@@ -97,14 +97,23 @@ class TacticalController(ToolController):
             cached = self._table = (game_data, kind, tactical.table(game_data, kind == "space"))
         return cached[2]
 
+    def _factions(self):
+        """The loaded catalogue's faction list (None without one): the
+        openings judge spawn markers' owners by its Neutral (E2 a)."""
+        objects = getattr(self.hub, "objects", None)
+        xml = getattr(getattr(objects, "provider", None), "xml", None)
+        factions = getattr(xml, "factions", None)
+        return None if factions is None else tuple(factions)
+
     def openings(self):
         doc = self.map_document
         if doc is None:
             return ()
         table = self.table()
-        key = (weakref.ref(doc), doc.revision, table)
+        factions = self._factions()
+        key = (weakref.ref(doc), doc.revision, table, factions)
         if self._openings is None or self._openings[0] != key:
-            self._openings = (key, tactical.openings(doc, table))
+            self._openings = (key, tactical.openings(doc, table, factions))
         return self._openings[1]
 
     def footprint(self):

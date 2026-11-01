@@ -713,10 +713,27 @@ order (not the highest id or the largest x), at yaw 0 looking toward +y,
 zoomed fully out: land 460 at pitch 55, space 1900 at pitch 50. A start is a
 team's `Team_NN_Base_Position_Marker`, or on an EaW-layout space map (one
 with no `Team_NN_Base_Position_Marker`) a skirmish starbase. Markers are matched by type, so the list works without
-the game data or the catalogue. These cases were not tested in game, so the
-menu marks them THEORY and the status line says why:
+the game data or the catalogue.
 
-- a team with no spawn marker uses its base-position marker;
+A team with no spawn marker gets no starting units, and its opening camera is
+the map's stored camera target, at yaw 0 and zoomed fully out (OBSERVED in game
+on a FoC land skirmish, E9 a). A team whose `Team_NN_Spawn_Point_Marker`s are
+all owned by a faction rather than Neutral is treated the same: OBSERVED when
+they are owned by another faction than the team's player (E2 a owned them by
+Empire on a Rebel team) and THEORY when owned by the player's own faction; the
+label says so. The editor counts a
+spawn marker only when it is Neutral, so a team with some Neutral ones opens at
+its last Neutral one; that mixed case was not run (THEORY). The menu lists
+it as "map camera (no spawn marker)" or "map camera (no Neutral spawn
+marker)". Owners are judged only once the game data's faction list is
+loaded; without it every spawn marker counts.
+
+These cases were not tested in game, so the menu marks them THEORY and the
+status line says why:
+
+- a team with no usable spawn marker on a map with no stored camera uses its
+  base-position marker;
+- the map-camera opening on a space map (E9 a was run on land);
 - the EaW layout uses the last `Player_N_Spawn_Point_Marker` owned by the
   starbase's owner, or the starbase itself (a marker with no owner belongs
   to no start);
@@ -726,7 +743,12 @@ menu marks them THEORY and the status line says why:
 A team with spawn markers but no base-position marker is not a start.
 
 Check map's rule **C12** warns about each start whose opening view lies less
-than half inside the playable bounds. It measures a 16:9 view, since the
+than half inside the playable bounds. For a team with no usable spawn marker
+it also adds an info finding: the team gets no starting units. It is OBSERVED
+on a FoC land skirmish for a team with no spawn marker (E9 a) and for spawn
+markers owned by another faction than the team's player (E2 a), and THEORY for
+its own faction, on space and on a campaign map; the finding says which. It
+measures a 16:9 view, since the
 player's screen size varies (THEORY). The warning gives the share, the
 distance and the pitch. C12 uses the loaded game's camera values. Without
 game data it uses the built-in FoC values and says so in the message.
@@ -910,9 +932,16 @@ are known only once the object models are loaded:
 - `!` means the count is above the largest one in any shipped map.
 
 The tooltip shows each count against that reference, the largest count in
-any of the 269 FoC maps (5,957 objects, 65 decals, 183 AI zones, 231 tracks;
-no light reference). This is THEORY: the game's real limits are not measured
-yet (E7), so a `!` is a warning sign, not a known failure. The readout
+any of the 269 FoC maps (5,957 objects, 65 decals, 183 AI zones, 231 tracks)
+and 2,060 lights (a FoC Galactic Conquest map). A `!` is a warning sign, not
+a known failure.
+
+Objects were measured in game on a FoC land skirmish (E7): maps of 6,000 to
+96,000 objects all loaded and played. Control came after about 11 s up to
+24,000 objects, 53 s at 48,000 and about 5 min at 96,000. The objects row
+says so, and from 40,000 objects the tooltip adds a load-time advisory. The
+threshold is an estimate between the measured 24,000 (about 11 s) and 48,000
+(53 s). The other kinds, space maps and EaW were not measured (THEORY). The readout
 updates once after an edit, never during a stroke or drag.
 
 ### Measure
@@ -1204,9 +1233,13 @@ no passability.
 **Height** over **Face width** (20 to 60 units: a near-vertical face), stays
 at full height for **Top width**, then falls back to the terrain over **Bank
 falloff**. A negative height lowers the side instead. **Impassable face
-(0x100)** marks the face's vertices Impassable. Texture stretch on
-near-vertical faces is an engine and renderer fact not yet checked in game
-(E13, THEORY).
+(0x100)** marks the face's vertices Impassable. A face's texture stretches
+along its slope. A layer's **Tilt angle**, with its **Z angle** facing the
+cliff, removes the stretch for faces facing that way; faces turned 90 degrees
+from it stay stretched. This was checked in game with Z angle 0 (E13,
+OBSERVED), and the game matches the D3D9 preview face for face; other Z
+angles follow the same texgen formula but are THEORY in game, so paint the face with a tilted
+layer (shipped rock layers mostly use 35 to 90 degrees) and check it there.
 
 Paths are saved in the map's sidecar file (see
 [The map sidecar file](#the-map-sidecar-file)).
@@ -2451,10 +2484,15 @@ The panel lists the map's gameplay objects, grouped by player: each Team
 (`Team_NN_` types) and then each owner.
 
 - **Start**: a `Team_NN_Base_Position_Marker`. **Team family**: any other
-  `Team_NN_` type. **Reinforcement point**: a `Reinforcement_Point` type
-  (where reinforcements land is THEORY, E4). **Build pad**: an object with a
-  Starting Object leaf. **Capture point**: a type with the `CAPTURE_POINT`
-  behaviour in the game XML.
+  `Team_NN_` type. **Reinforcement point**: a `Reinforcement_Point` type, or
+  a `Team_NN_Reinforcement_Point` type, which is listed under its team as
+  the team's own reinforcement point. In game, for a Rebel player (E4,
+  OBSERVED): the Team point is the player's at start, the generic and
+  `Plus2_Cap` points can be captured, and a placed faction point
+  (`Reinforcement_Point_Rebel`) cannot. The drop radius, the population it
+  adds and how the Team point maps for Empire and Consortium are THEORY.
+  **Build pad**: an object with a Starting Object leaf. **Capture point**: a
+  type with the `CAPTURE_POINT` behaviour in the game XML.
 - The header shows the header's player count (`num_players`), how many Team
   base markers run from Team_00 without a gap, and the count of each kind.
 - Warnings, each with its confidence: a gap in the Team base markers (save
@@ -2464,8 +2502,32 @@ The panel lists the map's gameplay objects, grouped by player: each Team
   (OBSERVED, E3: the skirmish lobby lists a map as (`num_players`), opens
   that many player rows whatever the markers, and does not list a map whose
   `num_players` is below 2), objects owned past the game
-  data's factions, and gameplay
-  objects outside the playable bounds.
+  data's factions, gameplay objects outside the playable bounds, and the
+  owner warnings below.
+- Owner warnings (OBSERVED in game on a FoC land skirmish, E2). Shipped FoC
+  maps keep every `Team_NN_` marker Neutral, and a team starts from Neutral
+  markers. The panel warns about:
+  - a team's `Team_NN_` markers owned by a faction, not Neutral. The game
+    still gave the team a faction-owned structure marker (E2 a);
+  - a team's `Team_NN_Spawn_Point_Marker`s that are not Neutral. When none
+    of them is Neutral, the team gets no starting units: OBSERVED when they
+    are owned by another faction than the team's player (E2 a ran Empire
+    markers on a Rebel team), THEORY when owned by its own faction. With some
+    Neutral ones, which the game uses is THEORY. The warning does not say
+    where the opening camera goes: View > Camera > Opening camera shows it,
+    with its own confidence (see Opening cameras and C12);
+  - on land, a reinforcement point or a build or bunker pad (not a `Team_NN_`
+    marker) owned by a faction, not Neutral: it is not present at game start
+    (E2 b: OBSERVED for reinforcement points and the bunker pad, THEORY for a
+    skirmish build pad, whose area was fogged in the test).
+
+  These need the game data's faction list and apply to maps with a
+  `Team_NN_Base_Position_Marker` (the FoC layout). EaW-layout maps own their
+  starts, spawn markers and pads by faction, and whether those start held is
+  THEORY (E2 c), so they get no owner warning. On space maps the Team
+  warnings are THEORY (E2 a was run on land), and on a campaign map (one
+  with an `Attacker Entry Position` or a `Defending Forces Position`) every
+  owner warning is THEORY (E2 was run on skirmish maps).
 - Double-click a row or a warning to select its objects and centre both
   views on them.
 
@@ -2579,7 +2641,7 @@ finding to select its objects and centre both views on it.
 | C1 | an object outside the playable bounds (warning) | OBSERVED (geometry); effect THEORY |
 | C2 | a land object more than the **Buried tolerance** (5 units) below the ground plus its type's `Layer_Z_Adjust` (warning), or more than 50 above (info) | THEORY |
 | C3 | a type the loaded game XML does not define (warning) | OBSERVED; load effect OBSERVED for one prop type, other classes THEORY (E6): the game loaded a skirmish with an unknown prop type without crashing (one case, 2026-10-23) |
-| C4 | a gameplay object owned past the faction list (error); a `Team_NN_` object owned by Neutral (warning) | OBSERVED / THEORY (E2) |
+| C4 | a gameplay object owned past the faction list (error); the Gameplay panel's owner warnings: a `Team_NN_` marker or spawn marker that is not Neutral, and on land a faction-owned reinforcement point or pad (warnings) | OBSERVED; the owner warnings OBSERVED (E2 a, b) on FoC land skirmish maps as each warning says (an own-faction spawn owner and a build pad THEORY), THEORY on space and campaign maps |
 | C5 | the Gameplay panel's start and player-count warnings; on space maps also its layout and arrival-line warnings | as the panel |
 | C6 | a start, pad or capture point that start 0 (Team_00's base marker) cannot reach, for ground vehicles (warning) | OBSERVED (graph) |
 | C7 | an AI zone with no connections (warning) | OBSERVED |
@@ -2587,7 +2649,7 @@ finding to select its objects and centre both views on it.
 | C9 | the lighting bake is stale (warning) | OBSERVED |
 | C10 | no lobby preview at `<mod>/Data/Art/Textures/<map file name>.DDS` (info) | OBSERVED |
 | C11 | under the live mirror mode, an object with no counterpart of its type within the **Symmetry tolerance** (warning), and each 16 by 16 vertex patch whose heights or slots differ from their mirror image (warning, at most 50, then one info line) | OBSERVED (geometry) |
-| C12 | a start whose opening view (16:9, see Opening cameras and C12) lies less than half inside the playable bounds (warning) | OBSERVED (E8, E9) for a FoC skirmish team with a spawn marker; each other start THEORY, as its warning says |
+| C12 | a start whose opening view (16:9, see Opening cameras and C12) lies less than half inside the playable bounds (warning); a team with no usable spawn marker gets no starting units (info) | OBSERVED (E8, E9) for a FoC skirmish team with a spawn marker; on FoC land, at the map camera with no starting units for a team with no spawn marker (E9 a) or whose spawn markers are all owned by another faction than its player (E2 a); each other start (an own-faction owner, some Neutral spawn markers, space, campaign maps, the EaW layout) THEORY, as its finding says |
 
 A rule that cannot run says so in an info finding starting "Skipped" with the
 reason: C3 and C4 need the game folder's XML, C10 a mod folder (**Settings >

@@ -33,8 +33,10 @@ SIDES = ("Left", "Right")
 STEP = 10.0
 TRACK_STEP = 100.0
 
-CLIFF_NOTE = ("Texture stretch on near-vertical faces is an engine and renderer fact "
-              "not yet checked in game (E13, THEORY)")
+# Ruling G3 (2026-11-01): E13 OBSERVED in game, face for face as the D3D9 preview draws it.
+CLIFF_NOTE = ("Faces stretch along their slope; a layer's Tilt angle, with its Z angle facing the cliff, "
+              "removes the stretch for faces facing that way (OBSERVED in game for Z angle 0, E13: the game "
+              "matches the editor's D3D9 preview; other Z angles follow the same texgen formula, THEORY in game)")
 
 WATER = 0x20
 IMPASSABLE = 0x100

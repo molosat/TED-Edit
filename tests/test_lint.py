@@ -7,7 +7,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import balance, lint
+from tededit import balance, gameplay, lint
 from tededit.brushes import Brush, raise_height
 from gameplay_helpers import crc, gameplay_map, provider_for, record
 from editing_helpers import big_map, make_editable_map  # noqa: F401
@@ -76,17 +76,35 @@ def test_c3_skipped_without_xml_with_reason():
 
 
 def test_c4_owner():
-    doc = gameplay_map([*(make() for make in BASES),
+    """G1 (ruling, 2026-11-01): C4 keeps the past-factions error and
+    lists the marker classifier's owner warnings; a Neutral Team marker is
+    no finding (E2 a and b, OBSERVED in game)."""
+    doc = gameplay_map([*(make() for make in BASES),                               # Rebel and Empire base markers
                         record(3, "Skirmish_Build_Pad", (300, 300, 0), owner=7, pad=True),
-                        record(4, "Team_01_Spawn_Point_Marker", (520, 500, 0), owner=2),
+                        record(4, "Team_01_Spawn_Point_Marker", (520, 500, 0), owner=2),     # Neutral
                         record(5, "Team_00_Spawn_Point_Marker", (120, 100, 0), owner=0),
                         record(6, "Prop_Rock", (200, 200, 0), owner=9)])
-    found = {f.objectids[0]: f for f in check(doc, ("C4",))}
-    assert sorted(found) == [3, 4]          # a prop is not a gameplay object
-    assert found[3].severity == "error" and found[3].confidence == "OBSERVED"
-    assert found[4].severity == "warning" and found[4].confidence == "THEORY (E2)" and "Neutral" in found[4].message
-    doc = gameplay_map([*(make() for make in BASES), record(5, "Team_00_Spawn_Point_Marker", (120, 100, 0), owner=0)])
+    found = check(doc, ("C4",))
+    errors = [f for f in found if f.severity == "error"]
+    assert [f.objectids for f in errors] == [(3,)] and errors[0].confidence == "OBSERVED"
+    warnings = {f.objectids: f for f in found if f.severity == "warning"}
+    assert sorted(warnings) == [(1,), (2,), (5,)]          # a prop is not a gameplay object
+    assert warnings[(1,)].confidence == warnings[(2,)].confidence == "OBSERVED (E2 a)"
+    assert warnings[(5,)].confidence == gameplay.OWNER_SPLIT
+    assert "no starting units" in warnings[(5,)].message and "camera" not in warnings[(5,)].message
+    assert warnings[(1,)].position == (100., 100.)
+    # A Neutral Team marker is no finding: the old THEORY warning is gone.
+    neutral = [record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=2),
+               record(5, "Team_00_Spawn_Point_Marker", (120, 100, 0), owner=2),
+               record(7, "Reinforcement_Point_Plus2_Cap", (300, 300, 0), owner=2)]
+    doc = gameplay_map(neutral)
     assert check(doc, ("C4",)) == ()
+    # A faction-owned reinforcement point on a FoC (team-layout) land map; C5 never lists it.
+    doc = gameplay_map([neutral[0], record(7, "Reinforcement_Point_Plus2_Cap", (300, 300, 0), owner=0)])
+    [finding] = check(doc, ("C4",))
+    assert finding.severity == "warning" and finding.confidence == "OBSERVED (E2 b)"
+    assert finding.objectids == (7,) and finding.position == (300., 300.) and "game start" in finding.message
+    assert all(f.objectids != (7,) for f in check(doc, ("C5",)))
     [skipped] = check(doc, ("C4",), provider=provider_for(doc, xml=False))
     assert skipped.skipped and "faction list" in skipped.message
 

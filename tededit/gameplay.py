@@ -8,10 +8,16 @@ Classification (spec W6), in this order:
   OBSERVED (kernel): save regenerates the start positions (root c:3) from
   consecutive ``TEAM_%02d_BASE_POSITION_MARKER`` objects, the first of each
   type in list order, stopping at the first gap (``ted_base_positions``).
+- Reinforcement point (Team): ``Team_NN_Reinforcement_Point*``, the team's
+  reinforcement point, grouped under team NN (ruling G4, E4: FoC
+  places its faction points only through this marker).
 - Team family: any other ``Team_NN_<kind>`` type, grouped under team NN.
 - Reinforcement point: the name starts ``REINFORCEMENT_POINT`` (every one of
-  the kernel's ``TEAM_ASSIGNABLE_CLASSES`` reinforcement classes does); what
-  the engine does with one by type is THEORY (E4).
+  the kernel's ``TEAM_ASSIGNABLE_CLASSES`` reinforcement classes does).
+  OBSERVED in game for a Rebel player (E4): the generic and Plus2_Cap points
+  are capturable, a placed faction point is not, and the Team marker is the
+  team's own point at start; the drop radius, the population and the other
+  factions are THEORY.
 - Build pad: the record carries a Starting Object leaf (0x476).
 - Capture point: the type's behaviours (game XML) contain ``CAPTURE_POINT``.
 
@@ -44,11 +50,13 @@ matches by type CRC in object order.
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
+import math
 import re
 
 TEAM_PATTERN = re.compile(r"^Team_(\d\d)_", re.IGNORECASE)
 START_PATTERN = re.compile(r"^Team_(\d\d)_Base_Position_Marker$", re.IGNORECASE)
 REINFORCEMENT_PREFIX = "REINFORCEMENT_POINT"
+TEAM_REINFORCEMENT_PATTERN = re.compile(r"^Team_\d\d_Reinforcement_Point", re.IGNORECASE)
 CAPTURE_BEHAVIOUR = "CAPTURE_POINT"
 SPACE_START_PATTERN = re.compile(r"^Skirmish_(Rebel|Empire|Underworld)_Star_Base_1$", re.IGNORECASE)
 MINING_NAME = "MINERAL_EXTRACTOR_PAD"
@@ -108,7 +116,8 @@ KIND_LABELS = {Kind.START: "Start", Kind.TEAM: "Team family", Kind.REINFORCEMENT
                Kind.SLOT: "Planet structure slot", Kind.MINING: "Mining facility"}
 # The spec's tag for each rule (W6 classification table; E12 for space).
 KIND_CONFIDENCE = {Kind.START: "OBSERVED (kernel)", Kind.TEAM: "OBSERVED",
-                   Kind.REINFORCEMENT: "OBSERVED; behaviour THEORY (E4)",
+                   Kind.REINFORCEMENT: ("OBSERVED; capture and Team ownership at start OBSERVED for Rebel (E4); "
+                                        "the drop radius, population and other factions THEORY"),
                    Kind.PAD: "OBSERVED", Kind.CAPTURE: "OBSERVED",
                    Kind.SPAWN: "OBSERVED (E12); arrival THEORY", Kind.DEFENDER: "OBSERVED (E12)",
                    Kind.SLOT: "OBSERVED (E12)", Kind.MINING: "OBSERVED (E12)"}
@@ -117,7 +126,39 @@ WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "p
                       "owner-past-factions": "OBSERVED", "outside-bounds": "OBSERVED",
                       "team-station": "OBSERVED", "team-spawn": "OBSERVED", "spawn-without-start": "OBSERVED",
                       "arrival-blocked": "OBSERVED (XML flag); pathing THEORY (E10)",
-                      "arrival-damaging": "OBSERVED (XML flag); effect THEORY (E10)"}
+                      "arrival-damaging": "OBSERVED (XML flag); effect THEORY (E10)",
+                      # The owner warnings (ruling G1, 2026-11-01): E2 a and b, FoC land skirmish.
+                      "team-owner": "OBSERVED (E2 a)", "team-spawn-owner": "OBSERVED (E2 a)",
+                      "faction-start-object": "OBSERVED (E2 b)"}
+# E2 a was run on land: on space the Team owner warnings are THEORY.
+SPACE_OWNER_CONFIDENCE = "THEORY on space (E2 a was run on land)"
+# E2 a made every spawn marker of the team non-Neutral; a team with some Neutral ones was not run.
+MIXED_SPAWN_CONFIDENCE = "THEORY (E2 a ran with every spawn marker non-Neutral)"
+# E2 a owned the markers by the other side (Empire on a Rebel team); the team's own faction is THEORY.
+OWNER_SPLIT = "OBSERVED (E2 a) when owned by another faction than the team's player; THEORY for its own faction"
+OWNER_SPLIT_SAID = ("OBSERVED, E2 a, when the marker is owned by another faction than the team's player; "
+                    "THEORY when owned by its own faction")
+# E2 ran on skirmish maps: on a FoC-layout campaign map the owner warnings are THEORY.
+CAMPAIGN_OWNER_CONFIDENCE = "THEORY on a campaign map (E2 was run on skirmish maps)"
+# E2 b: the faction-owned skirmish build pad's area was fogged; reinforcement points and the bunker pad were seen.
+BUILD_PAD_CONFIDENCE = "THEORY (E2 b: the faction-owned build pad's area was fogged)"
+BUNKER_PAD_NAME = "BUNKER_PAD"
+OWNER_CODES = ("team-owner", "team-spawn-owner", "faction-start-object")
+
+
+def neutral_index(factions):
+    """The index of the faction named Neutral (case-insensitive), or None
+    without a faction list or without one so named."""
+    return next((index for index, name in enumerate(factions or ()) if str(name).casefold() == "neutral"), None)
+
+
+def spawn_usable(owner, neutral):
+    """Whether a Team spawn marker owned by ``owner`` starts its team (E2 a,
+    OBSERVED in game: a non-Neutral Team_NN_Spawn_Point_Marker is not used).
+    With ``neutral`` None (no faction list, or none named Neutral) and for a
+    marker with no owner the owner is not judged: the marker is usable. The
+    one rule the owner warnings and ``tactical.openings`` read."""
+    return neutral is None or owner is None or owner == neutral
 
 
 def classify(name: str, behaviours: frozenset, is_pad: bool, map_kind="land", text_id=None):
@@ -129,6 +170,8 @@ def classify(name: str, behaviours: frozenset, is_pad: bool, map_kind="land", te
         return _classify_space(name, behaviours, is_pad, text_id)
     if START_PATTERN.match(name):
         return Kind.START
+    if TEAM_REINFORCEMENT_PATTERN.match(name):
+        return Kind.REINFORCEMENT
     if team_of(name) is not None:
         return Kind.TEAM
     if name.upper().startswith(REINFORCEMENT_PREFIX):
@@ -371,7 +414,7 @@ def marker_report(document, provider, *, types=None, pads=None, bounds=_UNREAD, 
     num_players = _num_players(document) if num_players is _UNREAD else num_players
     rows = classify_objects(document, types, pads)
     report = build_report(rows, factions=types.factions, bounds=bounds, num_players=num_players,
-                          xml=types.xml is not None, map_kind=kind)
+                          xml=types.xml is not None, map_kind=kind, campaign=campaign_map(document))
     if kind == "space":
         report = _arrival(report, document, types, bounds)
     return report
@@ -424,10 +467,11 @@ def _arrival(report, document, types, bounds):
                    hazards=tuple(hazards))
 
 
-def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="land"):
+def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="land", campaign=False):
     """The report of classified rows: the teams, start counts and warnings.
     On space the player count is a THEORY note (ruling Q2), and the
-    space layout warnings and notes are added."""
+    space layout warnings and notes are added. ``campaign`` (the map holds a
+    campaign marker, ``campaign_map``) makes the owner warnings THEORY."""
     space = map_kind == "space"
     rows = tuple(rows)
     teams = {}
@@ -486,6 +530,11 @@ def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="lan
                 f"{len(past)} gameplay object{'s are' if len(past) != 1 else ' is'} owned past the "
                 f"{len(factions)} factions of the game data",
                 past, WARNING_CONFIDENCE["owner-past-factions"]))
+        neutral = neutral_index(factions)
+        if starts and neutral is not None:
+            # The team layout (a Team base marker) is FoC's, as start_markers decides; the EaW
+            # layout keeps its faction-owned starts and pads (E2 c is THEORY).
+            _owner_warnings(rows, tuple(factions), neutral, space, warnings, campaign)
     if bounds is not None:
         (x0, y0), (x1, y1) = bounds
         outside = tuple(row.objectid for row in rows
@@ -498,6 +547,88 @@ def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="lan
                 f"playable bounds", outside, WARNING_CONFIDENCE["outside-bounds"]))
     return MarkerReport(rows, teams, num_players, consecutive, tuple(warnings), tuple(notes),
                         None if factions is None else tuple(factions), "space" if space else "land")
+
+
+def _owner_name(factions, owner):
+    return factions[owner] if 0 <= owner < len(factions) else f"owner {owner}"
+
+
+def _owner_warnings(rows, factions, neutral, space, warnings, campaign=False):
+    """The owner warnings of a team-layout map (ruling G1): per team,
+    its Team markers owned by a faction (rule 1) and its spawn markers that
+    are not usable (rule 2; only spawn markers at a finite position count,
+    as for ``tactical.openings``; the warning never says where the opening
+    goes: ``tactical.openings`` alone places and labels it, a review);
+    on land, each faction-owned
+    reinforcement point or pad that is not a Team marker (rule 3). An owner
+    past the faction list is the owner-past-factions warning, not rule 1's
+    or rule 3's. Every label is THEORY on space and on a campaign map
+    (rulings, 2026-11-01)."""
+    if space:
+        theory, theory_said = SPACE_OWNER_CONFIDENCE, "THEORY on space: E2 a was run on land"
+    elif campaign:
+        theory, theory_said = CAMPAIGN_OWNER_CONFIDENCE, "THEORY on a campaign map: E2 was run on skirmish maps"
+    else:
+        theory = theory_said = None
+    said = theory_said or "OBSERVED, E2 a"
+    team_confidence = theory or WARNING_CONFIDENCE["team-owner"]
+    owned, spawns = {}, {}
+    for row in rows:
+        if row.team is None:
+            continue
+        if TEAM_SPAWN_PATTERN.match(row.name):
+            if math.isfinite(row.position[0]) and math.isfinite(row.position[1]):
+                spawns.setdefault(row.team, []).append(row)
+        elif row.owner is not None and row.owner != neutral and row.owner < len(factions):
+            owned.setdefault(row.team, []).append(row)
+    for team, found in sorted(owned.items()):
+        owners = ", ".join(dict.fromkeys(_owner_name(factions, row.owner) for row in found))
+        many = len(found) != 1
+        warnings.append(Warning(
+            "team-owner",
+            f"Team_{team:02d}: {len(found)} Team marker{'s are' if many else ' is'} owned by {owners}, not "
+            f"Neutral: shipped maps keep every Team marker Neutral, and in game a faction-owned Team structure "
+            f"marker still served its team ({said})",
+            tuple(row.objectid for row in found), team_confidence))
+    for team, markers in sorted(spawns.items()):
+        unused = [row for row in markers if not spawn_usable(row.owner, neutral)]
+        if not unused:
+            continue
+        owners = ", ".join(dict.fromkeys(_owner_name(factions, row.owner) for row in unused))
+        if len(unused) == len(markers):
+            which = "its spawn marker is" if len(markers) == 1 else f"all {len(markers)} spawn markers are"
+            message = (f"Team_{team:02d}: {which} owned by {owners}, not Neutral: the game does not use a "
+                       f"non-Neutral spawn marker, so the team gets no starting units "
+                       f"({theory_said or OWNER_SPLIT_SAID})")
+            confidence = theory or OWNER_SPLIT
+        else:
+            message = (f"Team_{team:02d}: {len(unused)} of {len(markers)} spawn markers "
+                       f"{'is' if len(unused) == 1 else 'are'} owned by {owners}, not Neutral: with every spawn "
+                       f"marker non-Neutral the game used none (OBSERVED, E2 a); with some Neutral, which ones it "
+                       f"uses is THEORY")
+            confidence = theory or MIXED_SPAWN_CONFIDENCE
+        warnings.append(Warning("team-spawn-owner", message, tuple(row.objectid for row in unused), confidence))
+    if space:
+        return
+    for row in rows:
+        if (row.team is None and row.kind in (Kind.REINFORCEMENT, Kind.PAD) and row.owner is not None
+                and row.owner != neutral and row.owner < len(factions)):
+            if row.kind is Kind.REINFORCEMENT:
+                what, seen = "reinforcement point", True
+            else:
+                bunker = row.name.upper() == BUNKER_PAD_NAME
+                what, seen = ("bunker pad" if bunker else "build pad"), bunker
+            if theory:
+                confidence, tag = theory, theory_said
+            elif seen:
+                confidence, tag = WARNING_CONFIDENCE["faction-start-object"], "OBSERVED, E2 b"
+            else:
+                confidence, tag = BUILD_PAD_CONFIDENCE, "THEORY for a build pad: its area was fogged in E2 b"
+            warnings.append(Warning(
+                "faction-start-object",
+                f"{row.name} ({row.objectid}) is a {what} owned by {_owner_name(factions, row.owner)}, not "
+                f"Neutral: on a FoC map a faction-owned reinforcement point or pad is not present at game start "
+                f"({tag})", (row.objectid,), confidence))
 
 
 def _space_checks(rows, starts, consecutive, num_players, warnings, notes):
@@ -546,12 +677,14 @@ def _space_checks(rows, starts, consecutive, num_players, warnings, notes):
 
 @dataclass(frozen=True)
 class MarkerAt:
-    """One marker: its index in ``document.objects``, its id and its x/y."""
+    """One marker: its index in ``document.objects``, its id, its x/y and
+    its owner (None when the record has none)."""
 
     index: int
     objectid: int
     x: float
     y: float
+    owner: int | None = None
 
 
 @dataclass(frozen=True)
@@ -591,6 +724,13 @@ def _marker_crcs():
     return table
 
 
+def campaign_map(document) -> bool:
+    """Whether the map holds a campaign marker (Attacker Entry Position,
+    Defending Forces Position), matched by type CRC as ``start_markers``."""
+    crcs = _marker_crcs()
+    return any(crcs.get(obj.type_crc, ("",))[0] == "campaign" for obj in document.objects)
+
+
 def start_markers(document) -> tuple:
     """The map's starts for the opening cameras, from one pass over
     ``document.objects``: the team layout (a Team_NN base marker; the first
@@ -610,7 +750,8 @@ def start_markers(document) -> tuple:
         if kind == "campaign":
             campaign = True
             continue
-        marker = MarkerAt(index, int(obj.objectid), float(obj.position[0]), float(obj.position[1]))
+        marker = MarkerAt(index, int(obj.objectid), float(obj.position[0]), float(obj.position[1]),
+                          None if obj.owner is None else int(obj.owner))
         if kind == "base":
             bases.setdefault(detail, marker)
         elif kind == "spawn":

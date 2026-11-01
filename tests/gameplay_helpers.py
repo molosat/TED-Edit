@@ -22,7 +22,11 @@ TYPES_XML = b"""<?xml version="1.0"?>
   <Marker Name="Team_00_Spawn_Point_Marker"><Behavior>MARKER</Behavior></Marker>
   <Marker Name="Team_01_Spawn_Point_Marker"><Behavior>MARKER</Behavior></Marker>
   <Marker Name="Reinforcement_Point_Plus2_Cap"><Behavior>MARKER</Behavior></Marker>
+  <Marker Name="Team_00_Reinforcement_Point_Plus2_Cap"><Behavior>MARKER</Behavior></Marker>
   <GroundBuildable Name="Skirmish_Build_Pad">
+    <Behavior>TACTICAL_BUILD_OBJECTS</Behavior>
+  </GroundBuildable>
+  <GroundBuildable Name="Bunker_Pad">
     <Behavior>TACTICAL_BUILD_OBJECTS</Behavior>
   </GroundBuildable>
   <GroundStructure Name="Garrison_Bunker_Capturable">
@@ -59,12 +63,14 @@ def record(objectid, name, position, *, owner=None, rotation=(0., 0., 0.), pad=F
 
 
 def gameplay_map(objects=(), *, size=33, num_players=2, bounds=((20., 20.), (620., 620.)),
-                 codes=None, heights=None, path="gameplay.ted", lighting=False):
+                 codes=None, heights=None, path="gameplay.ted", lighting=False, camera=None, camera_yaw=0.):
     """A land map with ``objects`` (record bytes), a header carrying
     num_players (None leaves the mini out), playable bounds and a
     passability plane ``codes`` [iy, ix] (all Clear by default).
     ``lighting`` adds what a save's lighting bake reads (the water and sun
-    minis, as test_document_save's lit maps carry)."""
+    minis, as test_document_save's lit maps carry). ``camera`` (x, y, z)
+    adds the stored map camera (c:1/c:10C) with that target and
+    ``camera_yaw``."""
     width = height = size
     heights = np.zeros((height, width), dtype=np.int16) if heights is None else np.asarray(heights, np.int16)
     codes = np.ones((height, width), dtype=np.uint32) if codes is None else np.asarray(codes, np.uint32)
@@ -85,6 +91,8 @@ def gameplay_map(objects=(), *, size=33, num_players=2, bounds=((20., 20.), (620
         grid = fx.height_grid(width, height, cells=cells, layers=layers)
     if bounds is not None:
         extra += fx.land_bounds((*bounds[0], 0.), (*bounds[1], 0.))
+    if camera is not None:
+        extra += fx.chunk(0x10C, fx.camera_stream(target=camera, pitch=40., yaw=camera_yaw, distance=300.))
     obj_list = fx.chunk(0x01, b"".join(objects), container_bit=True)
     object_chunk = fx.chunk(0x102, fx.chunk(0x00, b"") + obj_list + fx.chunk(0x08, b""), container_bit=True)
     header = fx.canvas_header((0x01, 0x02) if num_players is not None else (0x01,), kind=1,

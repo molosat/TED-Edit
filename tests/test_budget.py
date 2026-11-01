@@ -59,6 +59,39 @@ def test_over_reference_is_marked(monkeypatch):
     assert "Objects: 6 (no reference)" in budget.count(doc, lights_for(doc)).tooltip
 
 
+def test_measured_objects_and_the_load_advisory():
+    """G5 (ruling, 2026-11-01; E7 measured on FoC land): the shipped
+    maxima stay the references (lights 2,060); the objects row adds the
+    measured load, and from 40,000 objects the tooltip warns of a slow load.
+    The status text and its "!" are unchanged."""
+    assert budget.REFERENCE["objects"] == 5957 and budget.REFERENCE["lights"] == 2060
+    doc = object_map()
+    result = budget.count(doc, lights_for(doc))
+    lines = result.tooltip.split("\n")
+    assert lines[0] == ("Objects: 6 (largest shipped map: 5,957); FoC land loaded and played at 96,000 objects "
+                        "(measured, E7)")
+    assert "Lights: 12 (largest shipped map: 2,060)" in lines
+    assert budget.REFERENCE_NOTE == ("Each reference is the largest count in a shipped map, not a measured limit. "
+                                     "Only objects on FoC land are measured (E7); the other kinds, space and EaW "
+                                     "are THEORY")
+    assert budget.SLOW_LOAD_NOTE not in result.tooltip
+    assert budget.SLOW_LOAD_OBJECTS == 40000
+    for value, slow in ((39999, False), (40000, True), (96000, True)):
+        shown = budget.Budget((budget.Count("objects", value),))
+        assert (budget.SLOW_LOAD_NOTE in shown.tooltip) is slow
+        assert shown.text == f"{value:,}! objects"
+    # Ruling (2026-11-01): the 40,000 threshold is an estimate between the measured 24,000 and 48,000.
+    assert budget.SLOW_LOAD_NOTE == ("Load time: maps of 40,000 objects or more may load slowly. In testing a map "
+                                     "loaded in about 11 s at 24,000 objects, 53 s at 48,000 and about 5 min at "
+                                     "96,000 (FoC land, E7); 40,000 is an estimate between 24,000 and 48,000")
+    lines = budget.Budget((budget.Count("objects", 48000),)).tooltip.split("\n")
+    assert lines[1] == budget.SLOW_LOAD_NOTE         # right under the objects row
+    # Review M5: FoC land facts; a space map shows neither.
+    space = budget.count(object_map("space"), None)
+    assert not space.land and "96,000" not in space.tooltip
+    assert budget.SLOW_LOAD_NOTE not in budget.Budget((budget.Count("objects", 48000),), land=False).tooltip
+
+
 def test_hidden_objects_are_counted():
     doc = object_map()
     before = budget.count(doc, None).text

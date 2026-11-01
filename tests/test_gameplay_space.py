@@ -1,10 +1,12 @@
 """Phase 8 M9 verification criteria: the space marker kinds in the one classifier (X9, E12).
 
-Land classification stays Phase 7 W6's exactly (Review Focus 1); on space
+Land classification stays Phase 7 W6's exactly (Review Focus 1), but for
+ruling G4 (Team reinforcement points); on space
 the starbases and Team_NN base markers are starts, the spawn and entry
 markers, the defender setups, the planet structure slots and the mining
 facilities have their own kinds, and there is no reinforcement point."""
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -76,11 +78,15 @@ def test_kinds_for_and_labels():
     assert gameplay.SPACE_START_PATTERN.pattern == r"^Skirmish_(Rebel|Empire|Underworld)_Star_Base_1$"
 
 
-# Review Focus 1: the Phase 7 classify, frozen here as it shipped (449cdc0).
+# Review Focus 1: the Phase 7 classify, frozen here as it shipped (449cdc0),
+# with the one later change: ruling G4 (2026-11-01, E4) makes a
+# Team_NN_Reinforcement_Point* the team's reinforcement point.
 def phase7_classify(name, behaviours, is_pad):
     name = name or ""
     if gameplay.START_PATTERN.match(name):
         return Kind.START
+    if re.match(r"^Team_\d\d_Reinforcement_Point", name, re.IGNORECASE):
+        return Kind.REINFORCEMENT
     if gameplay.team_of(name) is not None:
         return Kind.TEAM
     if name.upper().startswith("REINFORCEMENT_POINT"):
@@ -165,9 +171,11 @@ def test_space_report_layouts(layout, num_players, kinds, warnings):
     report = marker_report(doc, provider)
     assert report.kind == "space"
     assert {r.objectid: r.kind for r in report.rows} == kinds
-    codes = _codes(report)
+    # The layout warnings; the G1 owner warnings (faction-owned Team markers here) are pinned in test_gameplay.
+    codes = {code: w for code, w in _codes(report).items() if code not in gameplay.OWNER_CODES}
     assert {code: w.objectids for code, w in codes.items()} == warnings
-    assert all(w.confidence == gameplay.WARNING_CONFIDENCE[w.code] == "OBSERVED" for w in report.warnings)
+    assert all(w.confidence == gameplay.WARNING_CONFIDENCE[w.code] == "OBSERVED" for w in report.warnings
+               if w.code not in gameplay.OWNER_CODES)
     if "team-station" in codes:
         nn = f"Team_{report.row(codes['team-station'].objectids[0]).team:02d}"
         assert codes["team-station"].message == f"{nn} has a base marker but no {nn}_Space_Station"

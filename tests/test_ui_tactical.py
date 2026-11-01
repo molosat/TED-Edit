@@ -688,3 +688,30 @@ def test_status_tells_missing_geometry_from_missing_bounds(make_window, app, mon
         assert text.split("; ", 1)[1].startswith(expected), text   # the built-in note may follow
         if case != "bounds missing":
             assert "no playable bounds" not in text, text
+
+
+def test_openings_follow_the_faction_list(make_window, app):
+    """G2: the preview reads the one opening owner with the loaded faction
+    list; a catalogue change re-reads it, and a team whose only spawn
+    marker is not Neutral opens at the map camera. Nothing is written."""
+    from gameplay_helpers import FACTIONS, catalogue
+    doc = gameplay_map([base(0, 10, 200, 200), record(11, "Team_00_Spawn_Point_Marker", (220., 180., 0.), owner=0)],
+                       camera=(300., 310., 0.), camera_yaw=70.)
+    window, hub = open_window(make_window, app, doc)
+    tac = hub.tactical
+    before = doc_state(doc)
+    [opening] = tac.openings()
+    assert opening.anchor_role == "spawn"            # no faction list yet: the owner is not judged (R1)
+    window.template_provider.xml = catalogue()
+    window._refresh_templates()
+    app.processEvents()
+    assert tac._factions() == tuple(FACTIONS)
+    [opening] = tac.openings()
+    assert (opening.anchor_role, opening.confidence) == ("camera", "OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; THEORY for its own faction")
+    seen = statuses(hub)
+    assert tac.show_opening("team:00")
+    assert (tac._state.x, tac._state.y, tac._state.yaw_deg, tac._state.zoom) == pytest.approx((300., 310., 0., 1.))
+    assert seen[-1][1].startswith("Opening camera, Team 00: map camera (no Neutral spawn marker): distance 460, "
+                                  "pitch 55, yaw 0 (OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; THEORY for its own faction); ")
+    assert tac.toggle()
+    assert doc_state(doc) == before

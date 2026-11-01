@@ -263,6 +263,13 @@ def test_status_texts(hub, reports):
     click(hub, ((200.0, 300.0), (1000.0, 300.0)))
     assert hub.paths.apply()
     assert reports[-1][1].endswith(CLIFF_NOTE)
+    # G3 (ruling, 2026-11-01): E13 is OBSERVED in game and matches the D3D9 preview.
+    # Ruling (2026-11-01): Z angle 0 was run; other Z angles are THEORY in game.
+    assert CLIFF_NOTE == ("Faces stretch along their slope; a layer's Tilt angle, with its Z angle facing the "
+                          "cliff, removes the stretch for faces facing that way (OBSERVED in game for Z angle 0, "
+                          "E13: the game matches the editor's D3D9 preview; other Z angles follow the same texgen "
+                          "formula, THEORY in game)")
+    assert CLIFF_NOTE in hub.paths.setting("kind").tooltip
     hub.paths.select(None)
     road_settings(hub, "River")
     click(hub, ((200.0, 900.0), (640.0, 940.0), (1080.0, 1000.0)))

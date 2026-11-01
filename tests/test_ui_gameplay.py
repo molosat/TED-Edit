@@ -77,7 +77,11 @@ def test_panel_lists_rows_by_player_with_counts(gameplay_window):
     assert shown["Owner 1 (Empire) (1)"][0][0] == "Capture point"
     header = panel.header.text()
     assert "Players (num_players): 2" in header and "consecutive Team base markers: 2" in header
-    assert panel.warnings.count() == 0 and panel.warnings_label.text() == "Warnings (0)"
+    # Only the G1 owner warnings (the base markers and Team_01's spawn marker are faction-owned).
+    assert panel.warnings.count() == 3 and panel.warnings_label.text() == "Warnings (3)"
+    codes = [panel.warnings.item(i).data(Qt.UserRole + 1) for i in range(panel.warnings.count())]
+    assert sorted(codes) == ["team-owner", "team-owner", "team-spawn-owner"]
+    assert any("no starting units" in t and t.endswith(f"[{gameplay.OWNER_SPLIT}]") for t in panel.warning_texts())
     assert window.gameplay_dock is None if window.shell.name == "modern" else isinstance(window.gameplay_dock,
                                                                                           GameplayDock)
 

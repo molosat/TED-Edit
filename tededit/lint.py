@@ -43,8 +43,7 @@ CONFIDENCE = {
     "C1": "OBSERVED (geometry); effect THEORY",
     "C2": "THEORY",
     "C3": "OBSERVED; load effect OBSERVED for one prop type, other classes THEORY (E6)",
-    "C4": "OBSERVED",               # owned past the faction list
-    "C4-neutral": "THEORY (E2)",    # a Team_NN object owned by Neutral
+    "C4": "OBSERVED",               # owned past the faction list; the owner warnings carry their own (E2)
     "C5": "as the Gameplay panel (W6)",   # each finding carries its warning's own
     "C6": "OBSERVED (graph)",
     "C7": "OBSERVED",
@@ -261,12 +260,15 @@ def _c3(ctx):
 
 
 def _c4(ctx):
+    """An owner past the faction list (error), then the marker classifier's
+    owner warnings (ruling G1: a non-Neutral Team marker, a
+    non-Neutral Team spawn marker, a faction-owned reinforcement point or
+    pad on a FoC land map), each with its own confidence."""
     factions = ctx.types.factions
     if factions is None:
         return [_skipped("C4", "no game XML is loaded, so the faction list is unknown")]
     marker = ctx.marker
     by_id = {obj.objectid: obj for obj in ctx.document.objects}
-    neutral = next((i for i, name in enumerate(factions) if name.casefold() == "neutral"), None)
     out = []
     for row in marker.rows:
         obj = by_id.get(row.objectid)
@@ -277,11 +279,10 @@ def _c4(ctx):
                 "C4", "error", CONFIDENCE["C4"],
                 f"{row.name} ({row.objectid}) is owned by player {row.owner}, past the {len(factions)} "
                 f"factions of the game data", (obj,)))
-        elif row.team is not None and neutral is not None and row.owner == neutral:
-            out.append(_object_finding(
-                "C4", "warning", CONFIDENCE["C4-neutral"],
-                f"{row.name} ({row.objectid}) is a Team_{row.team:02d} object owned by Neutral "
-                f"(THEORY: the team's marker may not count for a player, E2)", (obj,)))
+    for warning in marker.warnings:
+        if warning.code in gameplay.OWNER_CODES:
+            objects = [by_id[oid] for oid in warning.objectids if oid in by_id]
+            out.append(_object_finding("C4", "warning", warning.confidence, warning.message, objects))
     return out
 
 
@@ -597,38 +598,50 @@ def _c11(ctx):
 def _c12(ctx):
     """Each start's opening view (E9) at CHECK_SIZE under the game camera
     (E8): a warning when less than MIN_INSIDE of it lies inside the playable
-    bounds. Silent without starts (C5 reports them)."""
+    bounds. A team the opening says gets no starting units (ruling
+    G2: no usable spawn marker) has an info note first, bounds or not.
+    Silent without starts (C5 reports them)."""
     document, table = ctx.document, ctx.tactical_table
-    found = tactical.openings(document, table)
+    found = tactical.openings(document, table, ctx.types.factions)
     if not found:
         return []
+    notes = {}
+    for op in found:
+        if op.units_note:
+            ids = () if op.start_objectid is None else (op.start_objectid,)
+            notes[op.key] = Finding("C12", "info", op.units_confidence, op.units_note, ids,
+                                    (float(op.state.x), float(op.state.y)))
     try:
         bounds = document.playable_bounds()
     except Exception as exc:
-        return [_unreadable("C12", f"the playable bounds are unreadable ({kernel.error_message(exc)})")]
+        return [*notes.values(),
+                _unreadable("C12", f"the playable bounds are unreadable ({kernel.error_message(exc)})")]
     if bounds is None:
-        return [_skipped("C12", tactical.NO_BOUNDS)]
+        return [*notes.values(), _skipped("C12", tactical.NO_BOUNDS)]
     # Every opening's message ends with it when the camera values are the built-in ones.
     built_in = tactical.built_in_note(table)
     out = []
     for op in found:
         ctx.check()
+        if op.key in notes:
+            out.append(notes[op.key])
         state = op.state
         footprint = tactical.view_footprint(state, table, document, tactical.CHECK_SIZE)
         position = (float(state.x), float(state.y))
+        # An opening at the map camera has no anchor object: its findings select the start.
+        anchor = op.anchor_objectid if op.anchor_objectid is not None else op.start_objectid
+        ids = () if anchor is None else (anchor,)
         if not footprint.polygon or footprint.inside is None:
             out.append(Finding("C12", "info", op.confidence,
                                f"Skipped: {op.start_label}'s opening view could not be computed "
-                               f"({footprint.reason})" + built_in,
-                               (op.anchor_objectid,), position))
+                               f"({footprint.reason})" + built_in, ids, position))
             continue
         inside = footprint.inside
         if inside < tactical.MIN_INSIDE:
             d, p = tactical.distance_at(table, state.zoom), tactical.pitch_at(table, state.zoom)
             out.append(Finding("C12", "warning", op.confidence,
                                f"{op.label}: only {inside:.0%} of the opening view lies inside the playable bounds "
-                               f"(a 16:9 view at distance {d:.0f}, pitch {p:.0f})" + built_in,
-                               (op.anchor_objectid,), position))
+                               f"(a 16:9 view at distance {d:.0f}, pitch {p:.0f})" + built_in, ids, position))
     return out
 
 

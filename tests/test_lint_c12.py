@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from editing_helpers import app, fake_3d, make_window  # noqa: F401
-from gameplay_helpers import gameplay_map, record, space_gameplay_map
+from gameplay_helpers import gameplay_map, provider_for, record, space_gameplay_map
 from tededit import cli, headless, lint, tactical
 from tededit.tactical import (CHECK_SIZE, LAND_BUILTIN, MIN_INSIDE, SPACE_BUILTIN, Footprint, distance_at, openings,
                               pitch_at, view_footprint)
@@ -19,19 +19,25 @@ from tededit.templates import TemplateProvider
 from test_tactical import LAND, data, xml
 
 WIDE = ((0., 0.), (2000., 2000.))
-THEORY_BASE = "THEORY (E9: no spawn marker, base marker used)"
+THEORY_BASE = "THEORY (E9: no spawn marker and no stored map camera, base marker used)"
+NO_UNITS = "the team gets no starting units"
 
 
-def base(nn, objectid, x, y):
-    return record(objectid, f"Team_{nn:02d}_Base_Position_Marker", (x, y, 0.))
+def base(nn, objectid, x, y, **kw):
+    return record(objectid, f"Team_{nn:02d}_Base_Position_Marker", (x, y, 0.), **kw)
 
 
-def spawn(nn, objectid, x, y):
-    return record(objectid, f"Team_{nn:02d}_Spawn_Point_Marker", (x, y, 0.))
+def spawn(nn, objectid, x, y, **kw):
+    return record(objectid, f"Team_{nn:02d}_Spawn_Point_Marker", (x, y, 0.), **kw)
 
 
 def c12(document, table=None):
     return lint.check_map(document, None, rules=("C12",), tactical_table=table)
+
+
+def views(found):
+    """C12's view findings, without the no-starting-units notes (G2)."""
+    return tuple(f for f in found if NO_UNITS not in f.message)
 
 
 def far_table(distance=700.):
@@ -65,7 +71,7 @@ def test_flags_below_half(case):
     make, objects, expected = CASES[case]
     document = make(objects)
     table = SPACE_BUILTIN if document.kind == "space" else LAND_BUILTIN
-    found = c12(document)
+    found = views(c12(document))
     by_anchor = {}
     for op in openings(document, table):
         fp = view_footprint(op.state, table, document, CHECK_SIZE)
@@ -104,6 +110,7 @@ def test_silent_and_skips(monkeypatch):
 
     found = c12(gameplay_map([base(0, 10, 100, 100)], bounds=None))
     assert [(f.severity, f.message, f.unreadable) for f in found] == [
+        ("info", "Team 00 has no spawn marker: the team gets no starting units (OBSERVED, E9 a, E2 a)", False),
         ("info", "Skipped: the map stores no playable bounds", False)]
 
     unreadable = gameplay_map([base(0, 10, 100, 100)], bounds=WIDE)
@@ -112,7 +119,7 @@ def test_silent_and_skips(monkeypatch):
         raise ValueError("corner chunk truncated")
 
     monkeypatch.setattr(unreadable, "playable_bounds", refuse)
-    found = c12(unreadable)
+    found = views(c12(unreadable))
     assert len(found) == 1 and found[0].unreadable and found[0].severity == "info"
     assert found[0].message.startswith("Skipped: the playable bounds are unreadable (")
     assert "corner chunk truncated" in found[0].message
@@ -126,7 +133,7 @@ def test_silent_and_skips(monkeypatch):
         return real(state, table, doc, size)
 
     monkeypatch.setattr(tactical, "view_footprint", failing)
-    found = c12(document)
+    found = views(c12(document))
     assert [(f.severity, f.objectids) for f in found] == [("info", (10,)), ("warning", (20,))]
     assert found[0].message == ("Skipped: Team 00's opening view could not be computed "
                                 "(the view reaches the horizon) (built-in camera values: no game data)")
@@ -148,16 +155,16 @@ def test_built_in_values_are_said(monkeypatch):
 
     monkeypatch.setattr(tactical, "view_footprint", failing)
     for document in (land, space):
-        found = c12(document)
+        found = views(c12(document))
         assert found and all(f.message.endswith("(built-in camera values: no game data)") for f in found)
-    assert [f.severity for f in c12(land)] == ["warning", "warning", "info"]
+    assert [f.severity for f in views(c12(land))] == ["warning", "warning", "info"]
     unreadable_file = tactical.table(data(b"not xml"), False)
-    found = c12(land, unreadable_file)
+    found = views(c12(land, unreadable_file))
     assert [f.severity for f in found] == ["warning", "warning", "info"]
     assert all(f.message.endswith("(built-in camera values: TACTICALCAMERAS.XML: not XML)") for f in found)
     from_file = tactical.table(data(xml()), False)
     assert from_file.source == "TACTICALCAMERAS.XML"
-    found = c12(land, from_file)
+    found = views(c12(land, from_file))
     assert [f.severity for f in found] == ["warning", "warning", "info"]
     assert not any("built-in" in f.message for f in found)
     assert all(f.message.endswith("(a 16:9 view at distance 460, pitch 55)") for f in found[:2])
@@ -173,7 +180,7 @@ def test_game_switch_makes_findings_stale(make_window, app, monkeypatch):
     open_check(window, app, gameplay_map([base(0, 10, 1900, 1900), base(1, 20, 100, 100)], bounds=WIDE), "legacy")
     controller = window.controllers.gameplay
     findings = run_check(window)
-    before = [f for f in findings if f.rule == "C12"]
+    before = [f for f in views(findings) if f.rule == "C12"]
     assert before and all("distance 460" in f.message and "built-in" in f.message for f in before)
     assert not controller.check_stale
     # The stand-in game data holds no install to read obstacle footprints from.
@@ -181,7 +188,7 @@ def test_game_switch_makes_findings_stale(make_window, app, monkeypatch):
     window.game_data = far_table()
     window.controllers.tactical.game_changed()
     assert controller.check_stale
-    after = [f for f in run_check(window) if f.rule == "C12"]
+    after = [f for f in views(run_check(window)) if f.rule == "C12"]
     assert not controller.check_stale
     assert after and all("distance 700" in f.message and "built-in" not in f.message for f in after)
     # The table is compared by value: an equal table read again is no change.
@@ -248,3 +255,30 @@ def test_rule_cost_guard_offscreen():
         times.append((time.perf_counter() - start) * 1000)
         assert len(found) == 8 and all(f.severity == "warning" for f in found)
     assert statistics.median(times) <= 50, times
+
+
+def test_no_starting_units_note():
+    """G2 (ruling, 2026-11-01): a team start with no usable spawn
+    marker gets C12's info note, OBSERVED (E9 a, E2 a); its opening is at
+    the map's stored camera, and both findings select the base marker."""
+    camera = (1000., 1000., 0.)
+    document = gameplay_map([base(0, 10, 300, 300), base(1, 20, 1900, 1900)], bounds=WIDE, camera=camera)
+    found = c12(document)
+    assert [(f.severity, f.objectids, f.confidence, f.message, f.position) for f in found] == [
+        ("info", (10,), "OBSERVED (E9 a, E2 a)",
+         "Team 00 has no spawn marker: the team gets no starting units (OBSERVED, E9 a, E2 a)", (1000., 1000.)),
+        ("info", (20,), "OBSERVED (E9 a, E2 a)",
+         "Team 01 has no spawn marker: the team gets no starting units (OBSERVED, E9 a, E2 a)", (1000., 1000.))]
+    # A non-Neutral spawn marker counts as none once the faction list is known (E2 a).
+    owned = gameplay_map([base(0, 10, 300, 300), spawn(0, 11, 1900, 1900, owner=0)], bounds=WIDE, camera=camera)
+    found = lint.check_map(owned, provider_for(owned), rules=("C12",))
+    assert [(f.severity, f.objectids) for f in found] == [("info", (10,))]
+    assert found[0].message.startswith("Team 00 has no Neutral spawn marker")
+    # Without the faction list the owner is not judged: the corner spawn marker anchors and is flagged.
+    assert [(f.severity, f.objectids) for f in c12(owned)] == [("warning", (11,))]
+    # A view at the map camera that is mostly outside is flagged on the base marker.
+    corner = gameplay_map([base(0, 10, 300, 300)], bounds=WIDE, camera=(1990., 1990., 0.))
+    note, view = c12(corner)
+    assert note.severity == "info" and view.severity == "warning" and view.objectids == (10,)
+    assert view.message.startswith("Team 00: map camera (no spawn marker): only ")
+    assert view.confidence == "OBSERVED (E9 a, E2 a)"

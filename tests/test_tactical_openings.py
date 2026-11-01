@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from gameplay_helpers import crc, gameplay_map, provider_for, record, space_gameplay_map
+from gameplay_helpers import FACTIONS, crc, gameplay_map, provider_for, record, space_gameplay_map
 from tededit import gameplay, tactical, terrain
 from tededit.d3d.camera import editor_camera_eye
 from tededit.gameplay import MarkerAt, start_markers
@@ -94,7 +94,9 @@ def eaw_space():
     ]
 
 
-THEORY_BASE = "THEORY (E9: no spawn marker, base marker used)"
+# G2 (ruling, 2026-11-01): a team start with no usable spawn marker opens at the map's
+# stored camera; on these maps there is none, so the base marker stays the THEORY fallback (R3).
+THEORY_BASE = "THEORY (E9: no spawn marker and no stored map camera, base marker used)"
 FALLBACKS = {
     "no spawn marker": (gameplay_map, [base(0, 10, 100, 100), base(1, 11, 500, 500), spawn(1, 12, 520, 480)],
                         [("team:00", 10, "base", THEORY_BASE), ("team:01", 12, "spawn", OBSERVED)]),
@@ -111,7 +113,8 @@ FALLBACKS = {
     "campaign map": (gameplay_map, [base(0, 40, 100, 100), spawn(0, 41, 120, 90), base(1, 42, 500, 500),
                                     record(43, "Attacker Entry Position", (300., 300., 0.))],
                      [("team:00", 41, "spawn", "THEORY (E9: campaign map)"),
-                      ("team:01", 42, "base", "THEORY (E9: no spawn marker, base marker used; campaign map)")]),
+                      ("team:01", 42, "base", "THEORY (E9: no spawn marker and no stored map camera, base marker "
+                                              "used; campaign map)")]),
     "defender marks a campaign": (space_gameplay_map, eaw_space() + [record(44, "Defending Forces Position", (0., 9., 0.))],
                                   [("owner:0", 512, "spawn", "THEORY (E9: EaW layout; campaign map)"),
                                    ("owner:1", 514, "spawn", "THEORY (E9: EaW layout; campaign map)")]),
@@ -256,3 +259,103 @@ def test_opening_record():
         opening.label = "x"
     assert tactical.TacticalState(1., 2., 0., 1.) == TacticalState(1., 2., 0., 1.)
     assert crc("Team_00_Base_Position_Marker") in gameplay._marker_crcs()
+
+
+# G2 (ruling, 2026-11-01; E9 a and E2 a OBSERVED in game on FoC land).
+CAMERA = (1768.3, 1319.3, 0.)
+MAP_CAMERA = "OBSERVED (E9 a, E2 a)"
+NEUTRAL = FACTIONS.index("Neutral")
+
+
+CAMERA_OWNED = "OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; THEORY for its own faction"
+
+
+def _at_camera(opening, label, note, confidence=MAP_CAMERA):
+    assert (opening.anchor_objectid, opening.anchor_role, opening.confidence) == (None, "camera", confidence)
+    assert (opening.state.x, opening.state.y) == pytest.approx(CAMERA[:2])
+    assert (opening.state.yaw_deg, opening.state.zoom) == (0.0, 1.0)      # not the stored yaw
+    assert opening.label == label
+    assert opening.units_note == note and opening.units_confidence == confidence
+
+
+def test_no_usable_spawn_opens_at_the_map_camera():
+    """A team-layout start with no spawn marker, or only non-Neutral ones,
+    opens at the stored camera target, at Distance_Max and yaw 0, and its
+    team gets no starting units; the base marker plays no part."""
+    document = gameplay_map([base(0, 10, 100, 100, owner=NEUTRAL), base(1, 11, 500, 500, owner=NEUTRAL),
+                             spawn(1, 12, 520, 480, owner=NEUTRAL)], camera=CAMERA, camera_yaw=70.)
+    none, kept = openings(document, LAND_BUILTIN, FACTIONS)
+    _at_camera(none, "Team 00: map camera (no spawn marker)",
+               "Team 00 has no spawn marker: the team gets no starting units (OBSERVED, E9 a, E2 a)")
+    assert none.start_objectid == 10 and none.key == "team:00" and none.start_label == "Team 00"
+    assert (kept.anchor_objectid, kept.anchor_role, kept.confidence, kept.units_note) == (12, "spawn", OBSERVED, "")
+    assert kept.start_objectid == 11
+    owned = [base(0, 10, 100, 100, owner=NEUTRAL), spawn(0, 13, 120, 90, owner=1), spawn(0, 14, 130, 80, owner=0)]
+    document = gameplay_map(owned, camera=CAMERA)
+    [opening] = openings(document, LAND_BUILTIN, FACTIONS)
+    # Ruling (2026-11-01): OBSERVED for another faction's owner, THEORY for the team's own.
+    _at_camera(opening, "Team 00: map camera (no Neutral spawn marker)",
+               "Team 00 has no Neutral spawn marker: the team gets no starting units (OBSERVED, E2 a, when they are owned by another faction than the team's player; THEORY for its own faction)",
+               CAMERA_OWNED)
+    # R1: without a faction list no owner is judged, so the last spawn marker anchors as before.
+    [opening] = openings(document, LAND_BUILTIN)
+    assert (opening.anchor_objectid, opening.confidence, opening.units_note) == (14, OBSERVED, "")
+    # R2: with a Neutral one left, the last usable one anchors (a marker with no owner is usable).
+    mixed = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, 120, 90, owner=NEUTRAL), spawn(0, 14, 130, 80),
+                          spawn(0, 15, 140, 70, owner=1)], camera=CAMERA)
+    [opening] = openings(mixed, LAND_BUILTIN, FACTIONS)
+    # Review I1: a team with some non-Neutral spawn markers was not run: THEORY.
+    assert (opening.anchor_objectid, opening.anchor_role, opening.confidence) == (
+        14, "spawn", "THEORY (E9: some spawn markers not Neutral, last Neutral one used)")
+    assert opening.label == "Team 00: spawn marker 14 (THEORY)" and opening.units_note == ""
+    # Review M2: a non-finite Neutral marker beside a non-Neutral one: no Neutral spawn marker.
+    odd = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, NAN, 90, owner=NEUTRAL), spawn(0, 15, 140, 70, owner=1)],
+                       camera=CAMERA)
+    [opening] = openings(odd, LAND_BUILTIN, FACTIONS)
+    assert opening.anchor_role == "camera" and opening.label == "Team 00: map camera (no Neutral spawn marker)"
+    only_broken = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, NAN, 90, owner=NEUTRAL)], camera=CAMERA)
+    [opening] = openings(only_broken, LAND_BUILTIN, FACTIONS)
+    assert opening.label == "Team 00: map camera (no finite spawn marker)"
+
+
+def test_no_map_camera_falls_back_to_the_base_marker():
+    """R3: no stored camera (or an unreadable or non-finite one): the base
+    marker, THEORY, and still no starting units."""
+    document = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, 120, 90, owner=1)])
+    [opening] = openings(document, LAND_BUILTIN, FACTIONS)
+    assert (opening.anchor_objectid, opening.anchor_role) == (10, "base")
+    assert opening.confidence == ("THEORY (E9: no Neutral spawn marker and no stored map camera, base marker used)")
+    assert opening.label == "Team 00: base marker 10 (THEORY)"
+    assert opening.units_note == ("Team 00 has no Neutral spawn marker: the team gets no starting units "
+                                  "(OBSERVED, E2 a, when they are owned by another faction than the team's player; THEORY for its own faction)")
+    assert opening.units_confidence == CAMERA_OWNED
+    assert tactical.map_target(gameplay_map()) is None
+    assert tactical.map_target(gameplay_map(camera=(NAN, 1., 0.))) is None
+    assert tactical.map_target(gameplay_map(camera=CAMERA)) == pytest.approx(CAMERA[:2])
+    # A non-finite stored target is no camera: the base marker again.
+    [opening] = openings(gameplay_map([base(0, 10, 100, 100)], camera=(1., INF, 0.)), LAND_BUILTIN, FACTIONS)
+    assert opening.anchor_role == "base"
+
+
+def test_map_camera_on_space_and_the_eaw_layout(monkeypatch):
+    """R4: on space the map-camera fallback and its no-units note are
+    THEORY; the EaW layout keeps its starbase fallback and no note."""
+    monkeypatch.setattr(tactical, "map_target", lambda document: (5., 6.))
+    space = space_gameplay_map([base(0, 10, -1000, -1000), spawn(0, 11, -900, -1000, owner=1)])
+    [opening] = openings(space, SPACE_BUILTIN, FACTIONS)
+    assert (opening.anchor_objectid, opening.anchor_role, opening.state.x, opening.state.y) == (None, "camera", 5., 6.)
+    assert opening.confidence == "THEORY (E9: map camera tested on land only)"
+    assert opening.label == "Team 00: map camera (no Neutral spawn marker) (THEORY)"
+    assert opening.units_note == ("Team 00 has no Neutral spawn marker: the team gets no starting units "
+                                  "(THEORY on space: E9 a and E2 a were run on land)")
+    assert opening.units_confidence == "THEORY on space (E9 a and E2 a were run on land)"
+    eaw = space_gameplay_map([record(500, "Skirmish_Underworld_Star_Base_1", (0., 0., 0.), owner=2)])
+    [opening] = openings(eaw, SPACE_BUILTIN, FACTIONS)
+    assert (opening.anchor_role, opening.units_note, opening.start_objectid) == ("starbase", "", 500)
+    # A campaign map keeps its THEORY reason beside the map camera.
+    land = gameplay_map([base(0, 10, 100, 100), record(43, "Attacker Entry Position", (300., 300., 0.))])
+    [opening] = openings(land, LAND_BUILTIN, FACTIONS)
+    assert opening.anchor_role == "camera" and opening.confidence == "THEORY (E9: campaign map)"
+    # Review M4: the no-units note is THEORY there too.
+    assert opening.units_confidence == "THEORY on a campaign map (E9 a and E2 a were run on skirmish maps)"
+    assert opening.units_note.endswith("(THEORY on a campaign map: E9 a and E2 a were run on skirmish maps)")

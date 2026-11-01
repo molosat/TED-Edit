@@ -13,7 +13,9 @@ from editing_helpers import fake_provider, pad_map
     ("team_03_base_position_marker", (), False, Kind.START),
     ("Team_01_Spawn_Point_Marker", (), False, Kind.TEAM),
     ("TEAM_02_BUILDPADS_POSITION", (), True, Kind.TEAM),          # the team family wins
-    ("Team_00_Reinforcement_Point_Plus2_Cap", (), False, Kind.TEAM),
+    ("Team_00_Reinforcement_Point_Plus2_Cap", (), False, Kind.REINFORCEMENT),     # G4 (E4)
+    ("team_02_reinforcement_point", (), False, Kind.REINFORCEMENT),
+    ("Team_01_Reinforcement_Point_Plus2_Cap", ("CAPTURE_POINT",), True, Kind.REINFORCEMENT),
     ("Reinforcement_Point", (), False, Kind.REINFORCEMENT),
     ("REINFORCEMENT_POINT_PLUS5_CAP", (), False, Kind.REINFORCEMENT),
     ("Skirmish_Build_Pad", ("TACTICAL_BUILD_OBJECTS",), True, Kind.PAD),
@@ -30,8 +32,25 @@ def test_classify_table_rows(name, behaviours, is_pad, kind):
 def test_kind_values_and_labels():
     # M9 Decision 1: the enum grows with the space kinds; the land kinds are the pinned fact.
     assert [k.value for k in gameplay.LAND_KINDS] == ["start", "team", "reinforcement", "pad", "capture"]
-    assert gameplay.KIND_CONFIDENCE[Kind.REINFORCEMENT].endswith("THEORY (E4)")
+    reinforcement = gameplay.KIND_CONFIDENCE[Kind.REINFORCEMENT]
+    assert reinforcement == ("OBSERVED; capture and Team ownership at start OBSERVED for Rebel (E4); "
+                             "the drop radius, population and other factions THEORY")
     assert set(gameplay.KIND_LABELS) == set(Kind)
+
+
+def test_team_reinforcement_point_is_the_teams_reinforcement_point():
+    """G4 (E4): a Team_NN_Reinforcement_Point* is a reinforcement point
+    grouped under its team; the space rules keep it Team family (no space
+    map places a reinforcement point, E12)."""
+    doc, provider = _map([record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=2),
+                          record(2, "Team_00_Reinforcement_Point_Plus2_Cap", (120, 100, 0), owner=2),
+                          record(3, "Reinforcement_Point_Plus2_Cap", (300, 300, 0), owner=2)])
+    report = marker_report(doc, provider)
+    row = report.row(2)
+    assert row.kind is Kind.REINFORCEMENT and row.team == 0 and row.player == ("team", 0)
+    assert report.row(3).kind is Kind.REINFORCEMENT and report.row(3).team is None
+    assert report.teams == {0: (1, 2)}
+    assert classify("Team_00_Reinforcement_Point_Plus2_Cap", frozenset(), False, "space") is Kind.TEAM
 
 
 def _map(objects, **options):
@@ -63,7 +82,9 @@ def test_rows_group_by_team_then_owner():
     ordered = gameplay.player_order(report.rows)
     assert ordered[:2] == [("team", 0), ("team", 1)]
     assert report.consecutive_starts == 2 and report.num_players == 2
-    assert report.warnings == ()
+    # Only the G1 owner warnings: faction-owned base markers and a faction-owned pad.
+    assert [(w.code, w.objectids) for w in report.warnings] == [
+        ("team-owner", (2,)), ("team-owner", (7,)), ("faction-start-object", (3,))]
     row = next(r for r in report.rows if r.objectid == 4)
     assert row.owner == 1 and row.position == (220., 200., 0.) and row.name.upper() == "GARRISON_BUNKER_CAPTURABLE"
 
@@ -126,7 +147,7 @@ def test_player_count_warning_is_observed():
 
 def test_owner_past_factions_and_outside_bounds():
     doc, provider = _map([
-        record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=0),
+        record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=2),
         record(2, "Skirmish_Build_Pad", (200, 200, 0), owner=3, pad=True),       # past Rebel, Empire, Neutral
         record(3, "Garrison_Bunker_Capturable", (10, 200, 0), owner=1),          # x < 20
         record(4, "Prop_Rock", (5, 5, 0), owner=7),                               # not gameplay: ignored
@@ -188,3 +209,184 @@ def test_type_table_reads_each_type_once():
     marker_report(doc, provider, types=table)
     marker_report(doc, provider, types=table)
     assert len(calls) == 2
+
+
+# G1 (ruling, 2026-11-01; E2 a and b OBSERVED in game): the owner warnings.
+NEUTRAL = FACTIONS.index("Neutral")
+E2A = "OBSERVED (E2 a)"
+E2A_SPACE = "THEORY on space (E2 a was run on land)"
+
+
+def _owner_warnings(report):
+    found = {}
+    for warning in report.warnings:
+        if warning.code in ("team-owner", "team-spawn-owner", "faction-start-object"):
+            found.setdefault(warning.code, []).append(warning)
+    return found
+
+
+def _owners_map():
+    return [
+        record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=1),             # rule 1
+        record(2, "Team_00_Reinforcement_Point_Plus2_Cap", (120, 100, 0), owner=0),    # rule 1 (G4: a reinforcement point)
+        record(3, "Team_00_Spawn_Point_Marker", (130, 100, 0), owner=1),               # rule 2: every spawn
+        record(4, "Team_01_Base_Position_Marker", (500, 500, 0), owner=NEUTRAL),
+        record(5, "Team_01_Spawn_Point_Marker", (510, 500, 0), owner=0),               # rule 2: 1 of 3
+        record(6, "Team_01_Spawn_Point_Marker", (520, 500, 0), owner=NEUTRAL),
+        record(7, "Team_01_Spawn_Point_Marker", (530, 500, 0)),                       # no owner: usable
+        record(8, "Reinforcement_Point_Plus2_Cap", (300, 300, 0), owner=0),            # rule 3
+        record(9, "Skirmish_Build_Pad", (310, 300, 0), owner=1, pad=True),             # rule 3
+        record(10, "Bunker_Pad", (320, 300, 0), owner=0, pad=True),                    # rule 3 (any pad)
+        record(11, "Reinforcement_Point_Plus2_Cap", (330, 300, 0), owner=NEUTRAL),
+        record(12, "Skirmish_Build_Pad", (340, 300, 0), owner=NEUTRAL, pad=True),
+        record(13, "Skirmish_Build_Pad", (350, 300, 0), pad=True),
+        record(14, "Garrison_Bunker_Capturable", (360, 300, 0), owner=0),              # a capture point: not rule 3
+        record(15, "Skirmish_Build_Pad", (370, 300, 0), owner=7, pad=True),            # past the factions: C4's error
+    ]
+
+
+def test_owner_warnings_invert_c4():
+    """G1: a non-Neutral Team marker, a non-Neutral spawn marker and a
+    faction-owned reinforcement point or pad on a FoC (team-layout) land map."""
+    doc, provider = _map(_owners_map())
+    found = _owner_warnings(marker_report(doc, provider))
+    [team] = found["team-owner"]
+    assert team.objectids == (1, 2) and team.confidence == E2A
+    assert team.message == ("Team_00: 2 Team markers are owned by Empire, Rebel, not Neutral: shipped maps keep "
+                            "every Team marker Neutral, and in game a faction-owned Team structure marker still "
+                            "served its team (OBSERVED, E2 a)")
+    every, some = found["team-spawn-owner"]
+    # Ruling (2026-11-01): OBSERVED for another faction's owner, THEORY for the team's own.
+    assert every.objectids == (3,) and every.confidence == SPLIT
+    assert every.message == ("Team_00: its spawn marker is owned by Empire, not Neutral: the game does not use a "
+                             "non-Neutral spawn marker, so the team gets no starting units "
+                             "(OBSERVED, E2 a, when the marker is owned by another faction than the team's player; THEORY when owned by its own faction)")
+    # Review I1: the mixed case was not run, so it is THEORY.
+    assert some.objectids == (5,) and some.confidence == "THEORY (E2 a ran with every spawn marker non-Neutral)"
+    assert some.message == ("Team_01: 1 of 3 spawn markers is owned by Rebel, not Neutral: with every spawn marker "
+                            "non-Neutral the game used none (OBSERVED, E2 a); with some Neutral, which ones it uses "
+                            "is THEORY")
+    starts = found["faction-start-object"]
+    assert [w.objectids for w in starts] == [(8,), (9,), (10,)]
+    # Ruling: reinforcement points and the bunker pad OBSERVED; the build pad THEORY (fogged).
+    assert [w.confidence for w in starts] == ["OBSERVED (E2 b)", "THEORY (E2 b: the faction-owned build pad's "
+                                              "area was fogged)", "OBSERVED (E2 b)"]
+    assert starts[0].message == ("REINFORCEMENT_POINT_PLUS2_CAP (8) is a reinforcement point owned by Rebel, not "
+                                 "Neutral: on a FoC map a faction-owned reinforcement point or pad is not present at "
+                                 "game start (OBSERVED, E2 b)")
+    assert starts[1].message.startswith("SKIRMISH_BUILD_PAD (9) is a build pad owned by Empire, not Neutral")
+    assert starts[1].message.endswith("(THEORY for a build pad: its area was fogged in E2 b)")
+    assert starts[2].message.startswith("BUNKER_PAD (10) is a bunker pad owned by Rebel")
+    assert starts[2].message.endswith("(OBSERVED, E2 b)")
+    # The past-factions owner stays its own warning, never also an owner warning.
+    report = marker_report(doc, provider)
+    assert next(w for w in report.warnings if w.code == "owner-past-factions").objectids == (15,)
+
+
+def test_owner_warnings_need_neutral_and_the_team_layout():
+    objects = _owners_map()
+    # Neutral everywhere: nothing.
+    neutral = [record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=NEUTRAL),
+               record(3, "Team_00_Spawn_Point_Marker", (130, 100, 0), owner=NEUTRAL),
+               record(8, "Reinforcement_Point_Plus2_Cap", (300, 300, 0), owner=NEUTRAL)]
+    doc, provider = _map(neutral)
+    assert _owner_warnings(marker_report(doc, provider)) == {}
+    # The EaW layout (no Team base marker): E2 c is THEORY, so no owner warning.
+    doc, provider = _map([o for k, o in enumerate(objects) if k not in (0, 3)])
+    assert _owner_warnings(marker_report(doc, provider)) == {}
+    # No game XML (no faction list): no owner is judged.
+    doc = gameplay_map(objects)
+    report = marker_report(doc, provider_for(doc, xml=False, names=("Team_00_Base_Position_Marker",
+                                                                    "Team_00_Spawn_Point_Marker")))
+    assert _owner_warnings(report) == {}
+    # A faction list with no Neutral: no owner is judged.
+    rows = gameplay.classify_objects(doc, gameplay.TypeTable(provider_for(doc), "land"), doc.pad_ids())
+    report = gameplay.build_report(rows, factions=("Rebel", "Empire"), bounds=None, num_players=None)
+    assert _owner_warnings(report) == {}
+    assert gameplay.neutral_index(("Rebel", "Empire")) is None
+    assert gameplay.neutral_index(FACTIONS) == NEUTRAL and gameplay.neutral_index(None) is None
+
+
+def test_spawn_usable_is_one_rule():
+    assert gameplay.spawn_usable(NEUTRAL, NEUTRAL) and gameplay.spawn_usable(None, NEUTRAL)
+    assert gameplay.spawn_usable(0, None)          # no Neutral known: never judged
+    assert not gameplay.spawn_usable(0, NEUTRAL) and not gameplay.spawn_usable(9, NEUTRAL)
+
+
+def test_owner_warnings_on_space_are_theory():
+    from gameplay_helpers import space_gameplay_map, space_provider_for
+    doc = space_gameplay_map([
+        record(1, "Team_00_Base_Position_Marker", (-1000., -1000., 0.), owner=NEUTRAL),
+        record(2, "Team_00_Spawn_Point_Marker", (-900., -1000., 0.), owner=1),
+        record(3, "Team_00_Space_Station", (-1000., -900., 0.), owner=0),
+        record(4, "Skirmish_Build_Pad", (0., 0., 0.), owner=0, pad=True)])
+    found = _owner_warnings(marker_report(doc, space_provider_for(doc)))
+    assert sorted(found) == ["team-owner", "team-spawn-owner"]       # no rule 3 on space
+    assert all(w.confidence == E2A_SPACE for ws in found.values() for w in ws)
+    assert found["team-spawn-owner"][0].message.endswith("(THEORY on space: E2 a was run on land)")
+
+
+
+def test_spawn_owner_warning_agrees_with_the_opening():
+    """Review M2: only finite spawn markers count, as for the openings.
+    a review (one owner): the warning never says where the opening
+    goes; tactical.openings alone places it and labels it."""
+    doc, provider = _map([
+        record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=NEUTRAL),
+        record(2, "Team_00_Spawn_Point_Marker", (float("nan"), 100, 0), owner=NEUTRAL),
+        record(3, "Team_00_Spawn_Point_Marker", (130, 100, 0), owner=1),
+        record(4, "Team_01_Spawn_Point_Marker", (530, 500, 0), owner=1)])
+    found = _owner_warnings(marker_report(doc, provider))
+    first, second = found["team-spawn-owner"]
+    assert first.objectids == (3,) and first.message.startswith("Team_00: its spawn marker is owned by Empire")
+    assert first.confidence == SPLIT
+    assert second.objectids == (4,)
+    assert second.message.endswith("so the team gets no starting units (OBSERVED, E2 a, when the marker is owned by another faction than the team's player; THEORY when owned by its own faction)")
+
+
+SPLIT = "OBSERVED (E2 a) when owned by another faction than the team's player; THEORY for its own faction"
+SPLIT_SAID = "OBSERVED, E2 a, when the marker is owned by another faction than the team's player; THEORY when owned by its own faction"
+
+
+def test_owner_warnings_on_a_campaign_map_are_theory():
+    """Ruling (2026-11-01): E2 ran on skirmish maps, so on a
+    FoC-layout campaign map every owner warning is THEORY."""
+    objects = _owners_map() + [record(20, "Attacker Entry Position", (400, 400, 0))]
+    doc, provider = _map(objects)
+    assert gameplay.campaign_map(doc) and not gameplay.campaign_map(_map(_owners_map())[0])
+    found = _owner_warnings(marker_report(doc, provider))
+    assert sorted(found) == ["faction-start-object", "team-owner", "team-spawn-owner"]
+    campaign = "THEORY on a campaign map (E2 was run on skirmish maps)"
+    for warnings in found.values():
+        for warning in warnings:
+            assert warning.confidence == campaign, warning
+            assert "OBSERVED" not in warning.message or "used none (OBSERVED, E2 a)" in warning.message
+    assert found["team-owner"][0].message.endswith("(THEORY on a campaign map: E2 was run on skirmish maps)")
+
+
+def test_spawn_owner_warnings_make_no_placement_claim():
+    """the classifier's spawn-owner warning states no opening
+    placement in any case (with or without a base marker, all or some
+    owned, land, space or campaign); tactical.openings is the one owner."""
+    from gameplay_helpers import space_gameplay_map, space_provider_for
+    cases = [
+        _map([record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=NEUTRAL),
+              record(2, "Team_00_Spawn_Point_Marker", (130, 100, 0), owner=1)]),
+        _map([record(2, "Team_00_Spawn_Point_Marker", (130, 100, 0), owner=1),
+              record(3, "Team_00_Spawn_Point_Marker", (140, 100, 0), owner=NEUTRAL),
+              record(4, "Team_01_Base_Position_Marker", (500, 500, 0), owner=NEUTRAL)]),
+        _map([record(1, "Team_00_Base_Position_Marker", (100, 100, 0), owner=NEUTRAL),
+              record(2, "Team_00_Spawn_Point_Marker", (130, 100, 0), owner=1),
+              record(3, "Team_00_Spawn_Point_Marker", (140, 100, 0), owner=NEUTRAL),
+              record(9, "Attacker Entry Position", (300, 300, 0))]),
+    ]
+    space = space_gameplay_map([record(1, "Team_00_Base_Position_Marker", (-1000., -1000., 0.), owner=NEUTRAL),
+                                record(2, "Team_00_Spawn_Point_Marker", (-900., -1000., 0.), owner=1)])
+    cases.append((space, space_provider_for(space)))
+    seen = 0
+    for doc, provider in cases:
+        for warning in _owner_warnings(marker_report(doc, provider)).get("team-spawn-owner", ()):
+            seen += 1
+            text = warning.message.lower()
+            assert "camera" not in text and "opening" not in text and "base marker" not in text, warning.message
+    assert seen == 4

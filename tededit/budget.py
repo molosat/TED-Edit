@@ -2,10 +2,13 @@
 zones, tracks and lights on the current map, each against the largest count
 of that kind in a shipped map.
 
-The engine's real limits are not measured (E7), so the reference is THEORY.
-An unknown count shows "?" and a partial one "+", never 0; hidden objects
-are counted (P8-D11). "Lights" are the ALO lights of the placed objects'
-models, known only for the models already loaded."""
+Each reference is the largest count in a shipped map, not a measured
+limit. Objects on FoC land are measured (E7, ruling G5): a map of
+96,000 loaded and played, and from 40,000 the load is slow, which the
+tooltip says; every other kind, space and EaW stay THEORY. An unknown count
+shows "?" and a partial one "+", never 0; hidden objects are counted
+(P8-D11). "Lights" are the ALO lights of the placed objects' models, known
+only for the models already loaded."""
 
 from dataclasses import dataclass
 
@@ -15,10 +18,19 @@ LABELS = {"objects": "Objects", "decals": "Decals", "zones": "AI zones", "tracks
 # `py -3.12 -m tededit.tools.budget_scan` on 2026-10-28 (269 FoC maps, none
 # unreadable): objects SKIRMISH_DEMO_LAND_ALDERAAN, decals and tracks
 # UM11_RAIDERS_OF_THE_LOST_HOLOCRON, zones TM06_LAND_MULTIPLAYER. lights is
-# None: no scan reads models.
-REFERENCE: dict[str, int | None] = {"objects": 5957, "decals": 65, "zones": 183, "tracks": 231, "lights": None}
-REFERENCE_NOTE = ("THEORY until E7 is measured: each reference is the largest count in a shipped map, "
-                  "not a measured limit")
+# the M13 E-fact pass's count of the models' lights (FoC GC Rattatak 01, an
+# outlier; ruling G5, 2026-11-01); budget_scan reads no models.
+REFERENCE: dict[str, int | None] = {"objects": 5957, "decals": 65, "zones": 183, "tracks": 231, "lights": 2060}
+REFERENCE_NOTE = ("Each reference is the largest count in a shipped map, not a measured limit. Only objects on "
+                  "FoC land are measured (E7); the other kinds, space and EaW are THEORY")
+# E7, measured in game on 2026-11-01 (the design notes): a FoC land skirmish loaded
+# and played 60 s at each of 6,000 to 96,000 objects; control after about 11 s up to 24,000, 53 s at
+# 48,000 and 323 s at 96,000.
+MEASURED = {"objects": "FoC land loaded and played at 96,000 objects (measured, E7)"}
+SLOW_LOAD_OBJECTS = 40000
+SLOW_LOAD_NOTE = ("Load time: maps of 40,000 objects or more may load slowly. In testing a map loaded in about "
+                  "11 s at 24,000 objects, 53 s at 48,000 and about 5 min at 96,000 (FoC land, E7); 40,000 is an "
+                  "estimate between 24,000 and 48,000")
 HIDDEN_NOTE = "Hidden objects are counted (P8-D11)"
 MODELS_NOT_LOADED = "the object models are not loaded"
 
@@ -34,6 +46,8 @@ class Count:
 @dataclass(frozen=True)
 class Budget:
     counts: tuple = ()
+    # The measured objects note and the load advisory are FoC land facts (E7): shown on land maps only.
+    land: bool = True
 
     def _over(self, count):
         reference = REFERENCE.get(count.kind)
@@ -64,9 +78,13 @@ class Budget:
             value = "?" if c.value is None else f"{c.value:,}" + ("+" if c.partial else "")
             against = "(no reference)" if reference is None else f"(largest shipped map: {reference:,})"
             line = f"{LABELS[c.kind]}: {value} {against}"
+            if self.land and c.kind in MEASURED:
+                line += f"; {MEASURED[c.kind]}"
             if c.reason:
                 line += f"; {c.reason}"
             lines.append(line)
+            if self.land and c.kind == "objects" and c.value is not None and c.value >= SLOW_LOAD_OBJECTS:
+                lines.append(SLOW_LOAD_NOTE)
         return "\n".join((*lines, REFERENCE_NOTE, HIDDEN_NOTE))
 
 
@@ -110,4 +128,4 @@ def count(document, lights):
             value += per_type.get(obj.type_crc, 0)
         counts.append(Count("lights", value, partial=missing > 0,
                             reason=f"{missing} types' models not loaded yet" if missing else ""))
-    return Budget(tuple(counts))
+    return Budget(tuple(counts), getattr(document, "kind", "land") != "space")

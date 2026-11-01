@@ -6,8 +6,9 @@ Pitch_Spline and Distance_Spline over one zoom fraction (27 deg at 170 zoomed
 in, 55 deg at 460 zoomed out); space keeps pitch 50 over 200..1900.
 
 Also the posed game camera (tactical_camera), the opening cameras at the
-last spawn marker in object order (openings, E9) and the view's footprint
-on z = 0 (view_footprint), the one owner of each.
+last usable spawn marker in object order, else the map's stored camera
+(openings, E9 and E2 a) and the view's footprint on z = 0
+(view_footprint), the one owner of each.
 """
 import math
 import re
@@ -240,53 +241,130 @@ def tactical_camera(state, table, document):
 @dataclass(frozen=True)
 class Opening:
     """One start's opening camera: ``key`` the start's key, ``start_label``
-    its label ("Team 00"), ``label`` the UI label, the anchor marker's id and
-    role ("spawn", "base" or "starbase"), the confidence and the state."""
+    its label ("Team 00"), ``label`` the UI label, the anchor marker's id
+    (None at the map camera) and role ("spawn", "camera", "base" or
+    "starbase"), the confidence and the state; ``start_objectid`` the
+    start's base marker or starbase; ``units_note`` and its confidence when
+    the team gets no starting units (a team start with no usable spawn
+    marker), else ""."""
 
     key: str
     start_label: str
     label: str
-    anchor_objectid: int
+    anchor_objectid: int | None
     anchor_role: str
     confidence: str
     state: TacticalState
+    start_objectid: int | None = None
+    units_note: str = ""
+    units_confidence: str = ""
 
 
-_NOUNS = {"spawn": "spawn marker", "base": "base marker", "starbase": "starbase"}
+_NOUNS = {"spawn": "spawn marker", "base": "base marker", "starbase": "starbase", "camera": "map camera"}
+# Ruling G2 (2026-11-01): E9 a (no spawn marker) and E2 a (only non-Neutral ones), FoC land.
+MAP_CAMERA = "OBSERVED (E9 a, E2 a)"
+MAP_CAMERA_SPACE = "THEORY on space (E9 a and E2 a were run on land)"
+MAP_CAMERA_CAMPAIGN = "THEORY on a campaign map (E9 a and E2 a were run on skirmish maps)"
+# E2 a owned the spawn markers by the other side; the team's own faction as owner is THEORY (ruling).
+MAP_CAMERA_OWNED = ("OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; "
+                    "THEORY for its own faction")
 
 
 def _finite(marker):
     return math.isfinite(marker.x) and math.isfinite(marker.y)
 
 
-def openings(document, table) -> tuple:
-    """Every start's opening (E9): the last spawn marker in object order,
-    else the start's base marker or starbase, at yaw 0 and zoom 1 (the
-    table's Distance_Max). OBSERVED for a FoC-skirmish team start with a
-    spawn marker; every other case is THEORY and says why. A marker whose
-    position is not finite is skipped (a corrupt map never raises in a UI
-    slot); a start left with no finite marker has no opening."""
+def map_target(document):
+    """The map's stored camera target (x, y): ``camera.target`` read
+    through the field registry; None when it is absent, unreadable or not
+    finite. Never raises (it runs in UI slots and Check map)."""
+    from .fields import read_field
+    try:
+        value = read_field(document, "camera.target").value
+        x, y = float(value[0]), float(value[1])
+    except Exception:  # noqa: BLE001 - absent (None), ambiguous or a broken record: no stored camera
+        return None
+    return (x, y) if math.isfinite(x) and math.isfinite(y) else None
+
+
+def openings(document, table, factions=None) -> tuple:
+    """Every start's opening (E9), at yaw 0 and zoom 1 (the table's
+    Distance_Max): the last usable spawn marker in object order
+    (``gameplay.spawn_usable`` with the faction list's Neutral, E2 a); a
+    team start with none opens at the map's stored camera target (lead's
+    ruling G2: OBSERVED, E9 a and E2 a, on FoC land) and notes that the team
+    gets no starting units; without a stored camera, the base marker
+    (THEORY). The EaW layout opens at its last spawn marker, else its
+    starbase (THEORY). Every case not seen in game is THEORY and says why.
+    A marker whose position is not finite is skipped (a corrupt map never
+    raises in a UI slot); a start left with nothing finite has no opening."""
     from . import gameplay
+    neutral = gameplay.neutral_index(factions)
+    space = getattr(document, "kind", "land") == "space"
+    target = None
+    target_read = False
     found = []
     for entry in gameplay.start_markers(document):
-        spawns = [marker for marker in entry.spawns if _finite(marker)]
-        if spawns:
-            anchor, role = spawns[-1], "spawn"
+        team = entry.layout == "team"
+        finite = [marker for marker in entry.spawns if _finite(marker)]
+        usable = [marker for marker in finite if not team or gameplay.spawn_usable(marker.owner, neutral)]
+        unused = len(usable) < len(finite)          # some finite spawn markers are not Neutral
+        reasons = []
+        units_note = units_confidence = ""
+        why = ""
+        if usable:
+            anchor, role = usable[-1], "spawn"
+            if unused:
+                # E2 a made every spawn marker non-Neutral: a team with some Neutral ones was not run.
+                reasons.append("some spawn markers not Neutral, last Neutral one used")
+        elif team:
+            why = ("no Neutral spawn marker" if unused
+                   else "no finite spawn marker" if len(finite) < len(entry.spawns) else "no spawn marker")
+            if space:
+                said, units_confidence = "THEORY on space: E9 a and E2 a were run on land", MAP_CAMERA_SPACE
+            elif entry.campaign:
+                said = "THEORY on a campaign map: E9 a and E2 a were run on skirmish maps"
+                units_confidence = MAP_CAMERA_CAMPAIGN
+            elif unused:
+                said = ("OBSERVED, E2 a, when they are owned by another faction than the team's player; THEORY "
+                        "for its own faction")
+                units_confidence = MAP_CAMERA_OWNED
+            else:
+                said, units_confidence = "OBSERVED, E9 a, E2 a", MAP_CAMERA
+            units_note = f"{entry.label} has {why}: the team gets no starting units ({said})"
+            if not target_read:
+                target, target_read = map_target(document), True
+            if target is not None:
+                anchor, role = None, "camera"
+                if space:
+                    reasons.append("map camera tested on land only")
+            elif _finite(entry.start):
+                anchor, role = entry.start, "base"
+                reasons.append(f"{why} and no stored map camera, base marker used")
+            else:
+                continue
         elif _finite(entry.start):
-            anchor, role = entry.start, "base" if entry.layout == "team" else "starbase"
+            anchor, role = entry.start, "starbase"
+            reasons.append("no spawn marker, starbase used")
         else:
             continue
-        reasons = []
-        if role != "spawn":
-            reasons.append(f"no spawn marker, {_NOUNS[role]} used")
         if entry.layout == "eaw":
             reasons.append("EaW layout")
         if entry.campaign:
             reasons.append("campaign map")
-        confidence = f"THEORY (E9: {'; '.join(reasons)})" if reasons else "OBSERVED (E9)"
-        label = f"{entry.label}: {_NOUNS[role]} {anchor.objectid}" + (" (THEORY)" if reasons else "")
-        found.append(Opening(entry.key, entry.label, label, anchor.objectid, role, confidence,
-                             TacticalState(anchor.x, anchor.y, 0.0, 1.0)))
+        if reasons:
+            confidence = f"THEORY (E9: {'; '.join(reasons)})"
+        elif role == "camera":
+            confidence = MAP_CAMERA_OWNED if unused else MAP_CAMERA
+        else:
+            confidence = "OBSERVED (E9)"
+        if anchor is None:
+            label, objectid, state = f"{entry.label}: map camera ({why})", None, TacticalState(*target, 0.0, 1.0)
+        else:
+            label, objectid = f"{entry.label}: {_NOUNS[role]} {anchor.objectid}", anchor.objectid
+            state = TacticalState(anchor.x, anchor.y, 0.0, 1.0)
+        found.append(Opening(entry.key, entry.label, label + (" (THEORY)" if reasons else ""), objectid, role,
+                             confidence, state, entry.start.objectid, units_note, units_confidence))
     return tuple(found)
 
 
