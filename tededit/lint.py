@@ -1,5 +1,6 @@
-"""Check map (Phase 7 W6): the rules C1-C10 over one map (Decision 15), and
-C11, the symmetry checker (Phase 8 X6), while a live mirror mode is set.
+"""Check map (Phase 7 W6): the rules C1-C10 over one map (Decision 15),
+C11, the symmetry checker (Phase 8 X6), while a live mirror mode is set,
+and C12, each start's opening camera view (Phase 8 X11).
 
 ``check_map`` reads the current map, its settings preview and the loaded
 catalogue and returns findings; it changes nothing. Each finding names its
@@ -15,9 +16,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import balance, gameplay, kernel, symmetry, symmetry_check
+from . import balance, gameplay, kernel, symmetry, symmetry_check, tactical
 
-RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11")
+RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12")
 SEVERITIES = ("error", "warning", "info")
 BURIED_TOLERANCE = 5.0     # setting check_buried_tolerance's default (units)
 FLOATING_LIMIT = 50.0      # C2: higher above the ground than this is an info finding
@@ -35,6 +36,7 @@ TITLES = {
     "C9": "Lighting stale",
     "C10": "Lobby preview",
     "C11": "Symmetry",
+    "C12": "Opening camera",
 }
 
 CONFIDENCE = {
@@ -50,6 +52,7 @@ CONFIDENCE = {
     "C9": "OBSERVED",
     "C10": "OBSERVED",
     "C11": "OBSERVED (geometry)",
+    "C12": "OBSERVED (E8, E9)",     # each warning carries its opening's own
 }
 
 Cancelled = balance.Cancelled
@@ -99,7 +102,7 @@ TERRAIN_INPUTS = ("height", "passability")
 # the M6 plan's a review record.
 RULE_INPUTS = {"C1": ("frame", "objects"), "C2": ("frame", "objects", "height"), "C3": ("objects",),
                "C4": ("objects",), "C5": ("objects",), "C6": ("frame", "objects", "height", "passability"),
-               "C8": ("frame", "passability")}
+               "C8": ("frame", "passability"), "C12": ("frame", "objects", "height")}
 
 
 def input_unreadable(document, *keys):
@@ -133,9 +136,13 @@ class Context:
 
     def __init__(self, document, provider, *, types=None, marker=None, mod_root=None, tolerance=BURIED_TOLERANCE,
                  cancelled=lambda: False, mirror="Off", symmetry_tolerance=symmetry_check.OBJECT_TOLERANCE,
-                 symmetry_height_tolerance=symmetry_check.HEIGHT_TOLERANCE):
+                 symmetry_height_tolerance=symmetry_check.HEIGHT_TOLERANCE, tactical_table=None):
         self.document, self.provider = document, provider
         self.kind = getattr(document, "kind", "land")
+        # C12's game camera; None is the built-in one of the map's kind.
+        if tactical_table is None:
+            tactical_table = tactical.table(None, self.kind == "space")
+        self.tactical_table = tactical_table
         self.types = gameplay.TypeTable(provider, self.kind) if types is None else types
         self._marker = marker
         self.mod_root, self.tolerance, self.cancelled = mod_root, tolerance, cancelled
@@ -587,22 +594,61 @@ def _c11(ctx):
     return out
 
 
+def _c12(ctx):
+    """Each start's opening view (E9) at CHECK_SIZE under the game camera
+    (E8): a warning when less than MIN_INSIDE of it lies inside the playable
+    bounds. Silent without starts (C5 reports them)."""
+    document, table = ctx.document, ctx.tactical_table
+    found = tactical.openings(document, table)
+    if not found:
+        return []
+    try:
+        bounds = document.playable_bounds()
+    except Exception as exc:
+        return [_unreadable("C12", f"the playable bounds are unreadable ({kernel.error_message(exc)})")]
+    if bounds is None:
+        return [_skipped("C12", tactical.NO_BOUNDS)]
+    # Every opening's message ends with it when the camera values are the built-in ones.
+    built_in = tactical.built_in_note(table)
+    out = []
+    for op in found:
+        ctx.check()
+        state = op.state
+        footprint = tactical.view_footprint(state, table, document, tactical.CHECK_SIZE)
+        position = (float(state.x), float(state.y))
+        if not footprint.polygon or footprint.inside is None:
+            out.append(Finding("C12", "info", op.confidence,
+                               f"Skipped: {op.start_label}'s opening view could not be computed "
+                               f"({footprint.reason})" + built_in,
+                               (op.anchor_objectid,), position))
+            continue
+        inside = footprint.inside
+        if inside < tactical.MIN_INSIDE:
+            d, p = tactical.distance_at(table, state.zoom), tactical.pitch_at(table, state.zoom)
+            out.append(Finding("C12", "warning", op.confidence,
+                               f"{op.label}: only {inside:.0%} of the opening view lies inside the playable bounds "
+                               f"(a 16:9 view at distance {d:.0f}, pitch {p:.0f})" + built_in,
+                               (op.anchor_objectid,), position))
+    return out
+
+
 CHECKS = {"C1": _c1, "C2": _c2, "C3": _c3, "C4": _c4, "C5": _c5, "C6": _c6, "C7": _c7, "C8": _c8,
-          "C9": _c9, "C10": _c10, "C11": _c11}
+          "C9": _c9, "C10": _c10, "C11": _c11, "C12": _c12}
 
 
 def check_map(document, provider, *, mod_root=None, rules=RULES, cancelled=lambda: False, types=None,
               marker=None, tolerance=BURIED_TOLERANCE, mirror="Off",
               symmetry_tolerance=symmetry_check.OBJECT_TOLERANCE,
-              symmetry_height_tolerance=symmetry_check.HEIGHT_TOLERANCE):
+              symmetry_height_tolerance=symmetry_check.HEIGHT_TOLERANCE, tactical_table=None):
     """The findings of ``rules`` on ``document`` (Decision 15), in rule
     order. ``types`` (a gameplay.TypeTable) and ``marker`` (its marker
     report) may be passed already read; ``tolerance`` is C2's
     check_buried_tolerance; ``mirror`` and the two symmetry tolerances are
-    C11's. Raises Cancelled when ``cancelled()`` turns true."""
+    C11's; ``tactical_table`` is C12's game camera (None: the built-in one
+    of the map's kind). Raises Cancelled when ``cancelled()`` turns true."""
     ctx = Context(document, provider, types=types, marker=marker, mod_root=mod_root, tolerance=tolerance,
                   cancelled=cancelled, mirror=mirror, symmetry_tolerance=symmetry_tolerance,
-                  symmetry_height_tolerance=symmetry_height_tolerance)
+                  symmetry_height_tolerance=symmetry_height_tolerance, tactical_table=tactical_table)
     findings = []
     for rule in ordered(rules):
         findings.extend(run_rule(ctx, rule))

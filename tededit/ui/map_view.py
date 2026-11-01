@@ -5,9 +5,10 @@ from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTransform, QWheelEvent
-from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
-                               QGraphicsScene, QGraphicsView, QWidget)
+from PySide6.QtGui import (QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+                           QTransform, QWheelEvent)
+from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
+                               QGraphicsRectItem, QGraphicsScene, QGraphicsView, QWidget)
 
 from ..model import MapModel
 from ..features import PendingTrack
@@ -52,6 +53,8 @@ def _tint_layers():
 TINT_LAYERS = _tint_layers()
 BOUNDS_COLOUR = "#ffff00"        # the playable rectangle (X6), the 3D BOUNDARY_COLOUR
 BOUNDS_Z = 19
+VIEW_FOOTPRINT_COLOUR = "#eedd89"   # the tactical preview's view footprint (M11), the minimap frustum's colour
+VIEW_FOOTPRINT_Z = 19.5
 OUTSIDE_COLOUR = "#ff2828"       # objects outside the bounds while the handles are on (X6)
 MASKED_COLOUR = "#9a9a9a"      # brush vertices a mask or a region keeps (X1)
 PATH_COLOUR = "#40ffa0"        # a stored or pending path's curve (X4)
@@ -169,6 +172,7 @@ class MapView(QGraphicsView):
         self._arrival_paths = None       # (ArrivalOverlay, {colour: QPainterPath} lines, circles) (M9)
         self._tint_items = {}            # X6: key -> QGraphicsPixmapItem (TINT_LAYERS)
         self._bounds_item = None         # X6: the playable rectangle
+        self._view_footprint_item = None  # M11: the tactical preview's view footprint
         self._bounds_shown = None        # the bounds it shows
         self._tint_images = {}           # X6: key -> the QImage shown
         self._outline = None
@@ -304,6 +308,28 @@ class MapView(QGraphicsView):
             return
         (x0, y0), (x1, y1) = bounds
         item.setRect(QRectF(min(x0, x1) / 20, -max(y0, y1) / 20, abs(x1 - x0) / 20, abs(y1 - y0) / 20))
+        item.setVisible(True)
+
+    def show_view_footprint(self, polygon):
+        """The tactical preview's view footprint (M11, Decision 9): the z = 0
+        polygon [(x, y), ...] in world units as a cosmetic 1.5 px outline at
+        z 19.5 that takes no mouse button; None hides it."""
+        item = self._view_footprint_item
+        if item is None:
+            if polygon is None:
+                return
+            item = self._view_footprint_item = QGraphicsPolygonItem()
+            pen = QPen(QColor(VIEW_FOOTPRINT_COLOUR), 1.5)
+            pen.setCosmetic(True)
+            item.setPen(pen)
+            item.setBrush(Qt.BrushStyle.NoBrush)
+            item.setZValue(VIEW_FOOTPRINT_Z)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.scene().addItem(item)
+        if polygon is None:
+            item.setVisible(False)
+            return
+        item.setPolygon(QPolygonF([QPointF(x / 20, -y / 20) for x, y in polygon]))
         item.setVisible(True)
 
     def _overlay_pixmap(self, item, image, z, opacity):
@@ -1049,6 +1075,7 @@ class MapView(QGraphicsView):
         # Put pixel centres on integer grid samples, including row zero at y=0.
         self._raster.setPos(-0.5, -model.height + 0.5)
         self._bounds_item = None          # scene().clear() deleted it; _push_bounds shows the new map's
+        self._view_footprint_item = None  # deleted too; _push_tactical shows the preview's, if any
         self._reference_item = self._reference_image = None   # pushed again for the new map (X8)
         self._slope_item = None
         image, self._slope_image = self._slope_image, None

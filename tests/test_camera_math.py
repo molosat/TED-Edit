@@ -7,10 +7,12 @@ import numpy as np
 import pytest
 
 from editing_helpers import app, fake_3d, flat_map, hub, make_editable_map, make_window  # noqa: F401
+from tededit import tactical
 from tededit.camera_math import (GameCameraTable, arrow, game_pose, game_table,
                                  orbit, overhead, pan, same_pose, zoom)
 from tededit.d3d.camera import EditorCamera, editor_view_basis, map_camera
 from tededit.d3d.overlays import pick_terrain, view_ray
+from test_tactical import LAND, SPACE, xml as tactical_xml
 
 
 def cam(*, distance=900, pitch=40, yaw=0):
@@ -89,33 +91,38 @@ def test_restored_overhead_applies_on_reopen_and_map_replacement(hub, flat_map, 
         assert camera.get("mode") == "Overhead"
         assert same_pose(camera.current(), overhead(doc))
         camera.hold_game(True)
-        assert camera.current().pitch_deg == 50
+        # E8 (Decision 2): land 55 at full zoom-out, space 50.
+        assert camera.current().pitch_deg == (50 if doc.kind == "space" else 55)
         # Replacing a map must also leave its transient game camera.
 
 
-@pytest.mark.parametrize("space", [False, True])
-@pytest.mark.parametrize("field", ["Pitch_Default", "Fov_Default", "Distance_Default"])
+@pytest.mark.parametrize("space, field", [(False, "Fov_Default"), (False, "Distance_Max"),
+                                          (False, "Pitch_Spline"), (False, "Distance_Spline"),
+                                          (True, "Fov_Default"), (True, "Distance_Min"),
+                                          (True, "Distance_Max"), (True, "Pitch_Default")])
 @pytest.mark.parametrize("empty", ["", "   "])
 def test_empty_game_camera_fields_fall_back(space, field, empty):
-    mode = "Space_Mode" if space else "Land_Mode"
-    fields = {"Pitch_Default": "51", "Fov_Default": "56", "Distance_Default": "470"}
-    fields[field] = empty
-    xml = (f'<TacticalCameras><TacticalCamera Name="{mode}">' +
-           "".join(f"<{key}>{value}</{key}>" for key, value in fields.items()) +
-           "</TacticalCamera></TacticalCameras>")
-    assert game_table(SimpleNamespace(read=lambda path: xml), space) == game_table(None, space)
+    """E8 (Decision 2): game_table derives from tactical.table, which falls
+    back whole on an empty field."""
+    land, space_fields = dict(LAND), dict(SPACE)
+    (space_fields if space else land)[field] = empty
+    data = SimpleNamespace(read=lambda path: tactical_xml(land, space_fields))
+    assert tactical.table(data, space).source.startswith("built-in (TACTICALCAMERAS.XML: ")
+    assert game_table(data, space) == game_table(None, space)
 
 
 def test_game_pose_reads_land_mode_and_restores(hub):
-    data = SimpleNamespace(read=lambda path: b'<TacticalCameras><TacticalCamera Name="Land_Mode">'
-        b'<Pitch_Default>51</Pitch_Default><Fov_Default>56</Fov_Default>'
-        b'<Distance_Default>470</Distance_Default></TacticalCamera></TacticalCameras>')
-    assert game_table(data, space=False) == GameCameraTable(51, 56, 470)
-    assert game_table(None, space=False) == GameCameraTable(50, 55, 460)
-    assert game_table(None, space=True) == GameCameraTable(50, 55, 1000)
+    content = tactical_xml(dict(LAND, Distance_Max="470", Distance_Spline="0 170, 0.3 220, 1 470",
+                                Pitch_Spline="0 27, 0.35 45, 1 56"), SPACE)
+    data = SimpleNamespace(read=lambda path: content)
+    assert game_table(data, space=False) == GameCameraTable(56, 55, 470)
+    # The opening pose: the pitch at full zoom-out and Distance_Max (E8, E9).
+    assert game_table(None, space=False) == GameCameraTable(55, 55, 460)
+    assert game_table(None, space=True) == GameCameraTable(50, 55, 1900)
     before = hub.camera.current()
     hub.camera.hold_game(True)
     assert hub.camera.current().distance == 460
+    assert hub.camera.current().pitch_deg == 55
     hub.camera.hold_game(False)
     assert hub.camera.current().target == pytest.approx(before.target)
     assert hub.camera.current().distance == before.distance

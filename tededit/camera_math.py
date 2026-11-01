@@ -1,10 +1,10 @@
 """Pure editor camera operations; angles in degrees and positions in world units."""
 import math
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, replace
 
 import numpy as np
 
+from . import tactical
 from .d3d.camera import EditorCamera, for_document, normalize_yaw
 
 WHEEL_STEP = 50.0
@@ -71,23 +71,10 @@ class GameCameraTable:
 
 
 def game_table(gamedata, space=False):
-    fallback = GameCameraTable(50., 55., 1000. if space else 460.)
-    if gamedata is None:
-        return fallback
-    try:
-        root = ET.fromstring(gamedata.read("DATA/XML/TACTICALCAMERAS.XML"))
-        name = "Space_Mode" if space else "Land_Mode"
-        for node in root.iter():
-            if node.tag.lower() == "tacticalcamera" and node.get("Name", node.get("name")) == name:
-                values = {child.tag.lower(): child.text for child in node}
-                table = GameCameraTable(*(float(values[key]) for key in
-                    ("pitch_default", "fov_default", "distance_default")))
-                if (all(math.isfinite(v) for v in (table.pitch, table.fov, table.distance))
-                        and 0 <= table.pitch <= 80 and 0 < table.fov < 180 and 0 <= table.distance <= 60000):
-                    return table
-    except (OSError, KeyError, TypeError, ValueError, ET.ParseError):
-        pass
-    return fallback
+    """The game camera's opening pose (E8, E9): the pitch at full zoom-out,
+    the FOV and Distance_Max, from tactical.table (its single owner)."""
+    table = tactical.table(gamedata, space)
+    return GameCameraTable(tactical.pitch_at(table, 1.), table.fov, table.distance_max)
 
 
 def game_pose(cam, table):

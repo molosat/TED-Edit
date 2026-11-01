@@ -92,6 +92,18 @@ def for_document(camera, document):
 PRIM_PLANE_OFFSET = 0.3
 
 
+# OBSERVED (M11 research, E8): the game keeps a fixed vertical angle, the
+# 55-degree horizontal FOV of a 4:3 frame (42.65 degrees), and widens the
+# view horizontally with the window aspect (Hor+). The editor keeps the
+# horizontal angle instead; EditorCamera.hor_plus picks the game's rule.
+HOR_PLUS_ASPECT = 4 / 3
+
+
+def hor_plus_vertical_deg(fov_deg) -> float:
+    """The game's fixed vertical angle for a horizontal FOV at 4:3."""
+    return 2 * math.degrees(math.atan(math.tan(math.radians(fov_deg) / 2) / HOR_PLUS_ASPECT))
+
+
 def prim_projection(camera, width, height):
     """The camera's projection with the engine's prim depth bias."""
     return camera.projection(width, height, camera.near + PRIM_PLANE_OFFSET, camera.far + PRIM_PLANE_OFFSET)
@@ -148,6 +160,8 @@ class EditorCamera:
 
     The aspect follows the pane unless editor_aspect is set, which reproduces
     Petroglyph's fixed 4:3 frame stretched to the pane (for capture diffs).
+    hor_plus keeps the game's fixed vertical angle instead (E8): the FOV is
+    then the horizontal angle at 4:3 and the width follows the aspect.
     OBSERVED: with editor_aspect, projected map objects land on the editor's
     capture of the same pose.
 
@@ -163,6 +177,7 @@ class EditorCamera:
     near: float = 1.0
     far: float = 60000.0
     editor_aspect: bool = False
+    hor_plus: bool = False
 
     def __post_init__(self):
         self.target = _xyz(self.target, "target").copy()
@@ -188,13 +203,17 @@ class EditorCamera:
 
     def projection(self, width, height, near=None, far=None):
         aspect = EDITOR_ASPECT if self.editor_aspect else width / height
+        if self.hor_plus:
+            return perspective_fov_rh(math.radians(hor_plus_vertical_deg(self.fov_deg)), aspect,
+                                      self.near if near is None else near, self.far if far is None else far)
         return editor_projection(self.fov_deg, self.near if near is None else near,
                                  self.far if far is None else far, aspect)
 
     def matrices(self, width, height):
         """(world, view, projection); the same pose and size answer from a
         small cache (the frame asks a dozen times), as fresh copies."""
-        key = (*self._pose(), self.fov_deg, self.near, self.far, self.editor_aspect, width, height)
+        key = (*self._pose(), self.fov_deg, self.near, self.far, self.editor_aspect, self.hor_plus,
+               width, height)
         cached = _MATRICES.get(key)
         if cached is None:
             if not all(math.isfinite(v) and v > 0 for v in (width, height)):

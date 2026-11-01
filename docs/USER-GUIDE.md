@@ -567,6 +567,114 @@ Use the 2D view for terrain and object editing gestures.
 The 3D view requires desktop OpenGL 3.3. If it can't start, the tab reports
 the problem and the 2D map remains available.
 
+### Game camera
+
+**View > Camera > Game camera**, the **Game camera** chip, or holding
+`Space` in a 3D view shows the game's opening camera at the current target:
+on land pitch 55 at distance 460, on space maps pitch 50 at distance 1900.
+These are the game's values for a fully zoomed-out camera and the distance
+of an opening camera (E8, E9). They come from `TACTICALCAMERAS.XML` in the
+game data, or from the built-in FoC values when no game data is loaded. The
+view keeps the editor's projection (55 degrees across the pane). Release
+`Space`, or choose **Perspective**, to return to the earlier pose.
+**Overhead** puts the earlier pose back, then shows the map from overhead. The Game camera only changes the view. It never changes the map's
+stored camera or any setting.
+
+### Tactical preview
+
+**View > Camera > Tactical preview** shows the 3D view through the game's
+tactical camera, with the game's limits applied. The command palette lists
+it too. It has no shortcut. The preview starts at the current target and
+yaw, zoomed fully out, and switches to the 3D tab. Only an opening camera
+starts at yaw 0. The status line
+gives the distance, the pitch and how much of the view lies inside the
+playable bounds. It says "no playable bounds" when the map stores none,
+and "no view footprint" with the reason when the view cannot be cut at
+z = 0 (for example when it reaches the horizon).
+
+The camera follows `TACTICALCAMERAS.XML` (E8, OBSERVED), or the built-in
+FoC values when there is no game data or the file cannot be read. The
+status line then ends with the reason, for example "(built-in camera
+values: no game data)", as C12 does. Changing the game data while the
+preview is on poses the camera again and repeats the status line.
+
+- **Wheel**: each notch zooms by the game's `Distance_Per_Mouse_Unit`.
+  Zooming stops at either end. On land the distance runs from 170 to 460
+  and the pitch follows it, from 27 degrees zoomed in to 55 zoomed out.
+  Between the spline's points the values are interpolated in straight
+  lines (THEORY). On
+  space maps the distance runs from 200 to 1900 at pitch 50. Partial wheel
+  steps add up.
+- **Pan**: right-drag, and the arrow keys, move the target. On land the
+  target stays on the terrain, kept at least `Min_Height_Above_Terrain`
+  above it (THEORY: not tested in game).
+- **Yaw**: an orbit drag and `Ctrl`+Left or Right turn the camera. You cannot
+  change the pitch: a vertical orbit drag and `Ctrl`+Up or Down do nothing.
+- **Projection**: the game keeps a vertical view angle of 42.65 degrees. A
+  wider pane shows more to the sides, not less above and below.
+- `Alt`+wheel under the height, texture and passability tools still changes
+  the brush and does not zoom.
+
+While the preview is on, the 2D map outlines the visible area in yellow, and
+in Modern the minimap draws the same outline instead of its usual view
+shape. The outline is where the view meets the plane z = 0, as the game's
+minimap draws it. It updates with each step, terrain edit, resize and
+change of game data. It has no Layers row because it belongs to the
+preview. A click on the minimap or an `Alt`+middle-click in 2D moves the
+preview there and keeps it on.
+
+The preview ends, and the camera returns to the pose it had before, when you
+press `Esc` in a 3D view or the 2D map (an erosion or auto-paint preview
+ends first), choose **Tactical preview** again or **Perspective**, switch
+the interface or the 3D renderer, or turn on **Look Through Camera (3D)**. **Overhead**, **Game camera** and
+**Home** end it the same way, then show their own camera. Switching the map
+ends it without restoring: the new map's camera applies. When another
+command moves the camera, for example the backdrop helper's **Preview from
+game camera** or resetting the 3D camera, the preview ends and that
+command's camera stays. The backdrop helper's **Cancel** then returns the
+camera to the pose it had before the preview. Holding `Space`
+does nothing while the preview is on.
+
+The preview only changes the view. It never changes the map, the undo
+history, the map's stored camera or any setting.
+
+### Opening cameras and C12
+
+**View > Camera > Opening camera** lists the map's starts. Choose one to see
+its opening camera in the tactical preview. **Next opening camera** steps
+through them in order, continuing from the last one shown. The status
+line gives the start, the distance and pitch, how certain the placement
+is, and how much of the view lies inside the playable bounds, with the
+built-in values' reason as above. Once you zoom, pan, turn or re-centre the
+preview, the menu no longer marks that start.
+
+The opening camera follows E9, OBSERVED in game on FoC skirmish maps: it
+centres on the team's last `Team_NN_Spawn_Point_Marker` in the map's object
+order (not the highest id or the largest x), at yaw 0 looking toward +y,
+zoomed fully out: land 460 at pitch 55, space 1900 at pitch 50. A start is a
+team's `Team_NN_Base_Position_Marker`, or on an EaW-layout space map (one
+with no `Team_NN_Base_Position_Marker`) a skirmish starbase. Markers are matched by type, so the list works without
+the game data or the catalogue. These cases were not tested in game, so the
+menu marks them THEORY and the status line says why:
+
+- a team with no spawn marker uses its base-position marker;
+- the EaW layout uses the last `Player_N_Spawn_Point_Marker` owned by the
+  starbase's owner, or the starbase itself (a marker with no owner belongs
+  to no start);
+- a campaign map (one with an `Attacker Entry Position` or a `Defending
+  Forces Position`).
+
+A team with spawn markers but no base-position marker is not a start.
+
+Check map's rule **C12** warns about each start whose opening view lies less
+than half inside the playable bounds. It measures a 16:9 view, since the
+player's screen size varies (THEORY). The warning gives the share, the
+distance and the pitch. C12 uses the loaded game's camera values. Without
+game data it uses the built-in FoC values and says so in the message.
+Changing the game folder marks the findings stale. C12 is silent on a map
+with no starts (C5 reports those). It reports "Skipped" when the map has no
+playable bounds or when a view cannot be computed.
+
 ### Grid and compass
 
 **View > Grid** draws lines over land maps in 2D and on the 3D terrain:
@@ -2226,10 +2334,11 @@ disabled and says why.
   the map's space extent shows the reason instead, Place refuses it, and
   nothing changes.
 - **Preview from game camera** moves the 3D camera to the game's space camera
-  (its pitch, field of view and distance, from the game data) at the playable
+  (its pitch, field of view and largest distance, 1900 in FoC, from the game
+  data, as the Game camera uses them) at the playable
   centre, and shows the object as a ghost in both views. The camera looks
-  from -y toward +y: THEORY (E11), from the shipped planets sitting toward
-  +y. The preview follows each change of the boxes.
+  from -y toward +y: the game camera at yaw 0 looks toward +y (OBSERVED,
+  E9). The preview follows each change of the boxes.
 - **Place** places it as one Undo step ("Place backdrop"), selects it and
   keeps the camera. **Cancel** clears the ghost and puts the camera back
   where it was before the first preview.
@@ -2411,11 +2520,13 @@ finding to select its objects and centre both views on it.
 | C9 | the lighting bake is stale (warning) | OBSERVED |
 | C10 | no lobby preview at `<mod>/Data/Art/Textures/<map file name>.DDS` (info) | OBSERVED |
 | C11 | under the live mirror mode, an object with no counterpart of its type within the **Symmetry tolerance** (warning), and each 16 by 16 vertex patch whose heights or slots differ from their mirror image (warning, at most 50, then one info line) | OBSERVED (geometry) |
+| C12 | a start whose opening view (16:9, see Opening cameras and C12) lies less than half inside the playable bounds (warning) | OBSERVED (E8, E9) for a FoC skirmish team with a spawn marker; each other start THEORY, as its warning says |
 
 A rule that cannot run says so in an info finding starting "Skipped" with the
 reason: C3 and C4 need the game folder's XML, C10 a mod folder (**Settings >
 Choose mod folder…**), C6 Team_00's base marker, C7 a readable AI zone list
-and C8 a land map with passability and readable tracks. C11 adds nothing
+and C8 a land map with passability and readable tracks, and C12 playable
+bounds. C11 adds nothing
 while the mirror is Off, and is skipped on space maps; its two tolerances,
 **Symmetry tolerance** (20 units) and **Symmetry height tolerance** (2 raw
 height steps), are with the Check map settings. The Symmetry differences
@@ -2905,6 +3016,8 @@ rule, place, message), errors first, then the summary line:
   names the folder it found on the error stream. A
   folder that does not exist, or game data that cannot be read, stops the
   command with exit code 2; it never runs without the game you asked for.
+- C12 uses the game camera values from the game data that `--game` or
+  `--mod` loads, and the built-in FoC values otherwise, as its message says.
 - C6, the balance path search, runs only with `--full`; otherwise one info
   line says it was skipped.
 - `--mirror` (`Off`, `X`, `Y`, `Diagonal`, `180°` or `4-way`; default `Off`)

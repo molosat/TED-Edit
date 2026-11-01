@@ -201,9 +201,9 @@ def check(doc, **kwargs):
 def test_c11_silent_when_mirror_off(tmp_path):
     doc = mirror_map(tmp_path, objects=moved(40))
     found = check(doc)
-    assert found == check(doc, rules=lint.RULES[:-1])
+    assert found == check(doc, rules=tuple(rule for rule in lint.RULES if rule != "C11"))
     assert not any(f.rule == "C11" for f in found)
-    assert lint.RULES[-1] == "C11" and lint.TITLES["C11"] == "Symmetry"
+    assert lint.RULES[-1] == "C12" and lint.TITLES["C11"] == "Symmetry"
 
 
 def test_c11_findings_and_order(tmp_path):
@@ -286,7 +286,7 @@ def test_check_panel_lists_the_tolerances(make_window, app):
         assert {"gameplay.symmetry_tolerance", "gameplay.symmetry_height_tolerance"} <= set(panel.controls)
         assert {"gameplay.symmetry_tolerance", "gameplay.symmetry_height_tolerance"} <= window.shell.reachable()
     tooltip = window.controllers.registry.command("map.check")[1].tooltip
-    assert "C1-C11" in tooltip
+    assert "C1-C12" in tooltip
 
 
 def test_c11_finding_click_centres(make_window, app):

@@ -4726,3 +4726,581 @@ def test_console_by_real_input(make_window, game_root, tmp_path, renderer):
     RESULTS[f"console_real_input[{renderer}]"] = dict(renderer=renderer, **steps)
     print(f"PHASE8 console_real_input {steps}", flush=True)
     assert steps["undone"]["same"], steps
+
+
+# Phase 8 M11 (plan verification criteria): the tactical camera preview and the start camera
+# check, on the real land map (TEDEDIT_REAL_MAP) and, for C12, on the real
+# space map (TEDEDIT_REAL_SPACE_MAP, skipped only while it is unset, as M9's).
+# Entering the preview, leaving it and Next opening camera each within the
+# Game camera latch (or its release) + 16 ms GUI at the median, with the first
+# frame; a wheel notch in the preview (the step, the footprint, the 2D outline
+# and the minimap) within the Perspective notch + 2 ms GUI at the median; the
+# 3D frame, and the 2D hover and frame with the outline, within the 20 % /
+# 50 ms rule; Check map's C12 within 16 ms GUI per run; and the preview by
+# real input.
+TACTICAL_SWITCH_SLACK_MS = 16.0
+TACTICAL_STEP_SLACK_MS = 2.0
+C12_RULE_MS = 16.0
+TACTICAL_RUNS = 5
+TACTICAL_STEPS = 30              # even: the alternating notches end where they began
+RIGHT_DOWN, RIGHT_UP = 0x0008, 0x0010
+
+
+def _qt_repaint(window):
+    """A synchronous repaint of the Qt-painted widgets a camera step changes
+    (the status bar and Modern's status strip, context bar, camera chips,
+    minimap and toasts, and the 2D map): never ``window.repaint()``, which
+    on OpenGL paints the GL widget too (paintGL, a 3D frame; see the erosion
+    gate's note), so the 3D frame stays out of the step on both renderers."""
+    shell = window.shell
+    for widget in (window.statusBar(), window.view, getattr(shell, "status", None),
+                   getattr(shell, "context_bar", None), getattr(shell, "camera_chips", None),
+                   getattr(shell, "minimap", None), getattr(shell, "toasts", None)):
+        if widget is not None and widget.isVisible():
+            widget.repaint()
+
+
+def _tactical_settle(window, view):
+    """The work a camera command causes, on either renderer: the pending
+    layouts, the Qt-painted widgets' synchronous repaint (``_qt_repaint``)
+    and exactly one synchronous 3D frame."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+    _qt_repaint(window)
+    _frame(view)
+
+
+def _tactical_doc(doc):
+    """The view-only proof: the map bytes, undo labels, dirty flag and planes
+    (generator_helpers.doc_state) and the stored map camera."""
+    from generator_helpers import doc_state
+    from tededit.d3d.camera import map_camera
+    stored = map_camera(doc)
+    pose = None if stored is None else (tuple(np.asarray(stored.target, dtype=float).tolist()), stored.pitch_deg,
+                                        stored.yaw_deg, stored.distance)
+    return doc_state(doc), pose
+
+
+def _wheel_3d(view, delta):
+    """One wheel event of ``delta`` (120 a notch) at the 3D view's centre."""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+    at = QPointF(view.width() / 2, view.height() / 2)
+    QApplication.sendEvent(view, QWheelEvent(at, QPointF(view.mapToGlobal(at)), QPoint(), QPoint(0, delta),
+                                             Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+
+
+def _wheel_steps(window, view, clock, count):
+    """``count`` notches alternating in and out (they end where they began),
+    each timed as the routed wheel event, the layouts and the Qt-painted
+    widgets' repaint (``_qt_repaint``), without the 3D frame on either
+    renderer (GUI CPU); the frame it asked for is drawn after, untimed."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    times = []
+    for n in range(count):
+        started = clock()
+        _wheel_3d(view, 120 if n % 2 == 0 else -120)
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        _qt_repaint(window)
+        times.append(clock() - started)
+        _frame(view)
+    return times
+
+
+def _first_opening(window):
+    openings = window.controllers.tactical.openings()
+    assert openings, "the map has no start: the opening gates would measure nothing"
+    return openings[0]
+
+
+_SHIPPED = {}
+
+
+def _shipped_starts_map(game_root):
+    """The shipped multiplayer land map with the most starts (ties: the
+    largest grid, then the name), read from the installed game as
+    test_budget_reference_matches_shipped_maps reads the shipped maps:
+    {"path", "name", "data", "grid", "starts"}. The real land map
+    (TEDEDIT_REAL_MAP, myrkr) is a campaign map with no start, so the gates
+    that need one use this map. Fails,
+    never skips, when the game has none. Scanned once per game folder."""
+    from tededit import tactical
+    from tededit.document import MapDocument
+    from tededit.gamedata import GameData
+    key = str(game_root)
+    if key not in _SHIPPED:
+        data = GameData(game_root)
+        found = []
+        for path in data.list("DATA/ART/MAPS/*"):
+            name = path.rsplit("/", 1)[-1]
+            if not (name.upper().startswith("_MP_LAND_") and name.upper().endswith(".TED")):
+                continue
+            content = data.read(path)
+            try:
+                doc = MapDocument.from_bytes(content, Path(name))
+            except Exception:  # noqa: BLE001 - an unreadable shipped map is not a candidate
+                continue
+            if doc.kind != "land" or doc.heights is None:
+                continue
+            starts = len(tactical.openings(doc, tactical.LAND_BUILTIN))
+            found.append(dict(path=path, name=name, data=content, grid=list(doc.heights.shape), starts=starts))
+        found.sort(key=lambda m: (-m["starts"], -m["grid"][0] * m["grid"][1], m["name"].upper()))
+        assert found and found[0]["starts"] > 0, \
+            f"the installed game at {game_root} has no shipped multiplayer land map with a start"
+        _SHIPPED[key] = found[0]
+    return _SHIPPED[key]
+
+
+def _shipped_record(shipped):
+    return dict(map=shipped["name"], grid=shipped["grid"], starts=shipped["starts"])
+
+
+def _settle_opened(window):
+    """After open_map: the 3D view up, the names, templates and XML read, the
+    window foreground and the view focused. Returns the view."""
+    from PySide6.QtWidgets import QApplication
+    window.tabs.setCurrentIndex(1)
+    assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
+    assert window.terrain_view is not None, window.renderer_failure
+    assert wait_for(lambda: not [k for k in window._tasks if k[0] in ("names", "templates", "xml")], 180000)
+    view = window.terrain_view
+    window.activateWindow(); view.setFocus(); QApplication.processEvents()
+    settled(window)
+    return view
+
+
+def _shipped_window(make_window, renderer, game_root, tmp_path):
+    """The shipped starts map (``_shipped_starts_map``) with the game data,
+    opened as tools_window opens the real map: Modern's 3D view, the Objects
+    entry, the window foreground and the view focused."""
+    from tededit.ui import main_window
+    from test_native_ui_modern import presents_again, switch
+    shipped = _shipped_starts_map(game_root)
+    main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
+    path = tmp_path / shipped["name"]
+    path.write_bytes(shipped["data"])
+    window = make_window(renderer)
+    assert window.open_map(path)
+    window.tabs.setCurrentIndex(1)
+    assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
+    if window.terrain_view is None:
+        pytest.skip(f"{renderer} unavailable: {window.renderer_failure}")
+    assert wait_for(lambda: not [k for k in window._tasks if k[0] in ("names", "templates", "xml")], 180000)
+    assert switch(window, "modern") == (True, "")
+    window.shell.hint.close_hint()
+    window.shell.activate_entry("Objects"); window.shell.hint.close_hint()
+    window.shell.browser.set_collapsed(False)
+    assert presents_again(window.terrain_view)
+    window.thumbnail_manager.stop()
+    window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
+    window.shell.browser.set_collapsed(True)
+    view = _settle_opened(window)
+    assert window.document.kind == "land", window.document.kind
+    assert len(window.controllers.tactical.openings()) == shipped["starts"]
+    return window, view, shipped
+
+
+def _load_shipped(window, game_root, tmp_path):
+    """The shipped starts map opened in ``window`` (a map switch). Returns
+    (the view, the map's record)."""
+    shipped = _shipped_starts_map(game_root)
+    path = tmp_path / shipped["name"]
+    path.write_bytes(shipped["data"])
+    assert window.open_map(path), window.statusBar().currentMessage()
+    view = _settle_opened(window)
+    assert window.document.kind == "land", window.document.kind
+    assert len(window.controllers.tactical.openings()) == shipped["starts"]
+    return view, shipped
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_tactical_enter_leave_budget(make_window, game_root, tmp_path, renderer):
+    """Through the window's actions on the real land map, each timed from the
+    trigger through the layouts and one synchronous frame (GUI CPU, after
+    quiet), at the median of TACTICAL_RUNS after one warm-up run of every
+    side, in the same order each run: the Tactical preview action (entering)
+    within the Game camera action + 16 ms; the action again (leaving) within
+    Perspective from the Game camera latch + 16 ms, both on the real land map
+    (249 x 249, no start); then, on the shipped starts map
+    (``_shipped_starts_map``), Next opening camera (entering at the first
+    start) within the Game camera action on the same map + 16 ms.
+    Each extra is recorded, a negative one too, without failing on it: the
+    pairs compare different actions."""
+    from tededit.camera_math import same_pose
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    tac, camera = hub.tactical, hub.camera
+    actions = window.command_actions
+    clock = cpu_ms()
+
+    def timed(command, view):
+        quiet(window)
+        started = clock()
+        actions[command].trigger()
+        _tactical_settle(window, view)
+        return clock() - started
+
+    def ready(commands):
+        for command in commands:
+            assert actions[command].isEnabled(), command
+        assert camera.get("mode") == "Perspective" and not tac.active()
+        return _tactical_doc(window.document), camera.current()
+
+    # The real land map: entering and leaving need no start.
+    before, pose = ready(("camera.game", "camera.perspective", "tactical.preview"))
+    sides = {name: [] for name in ("game", "perspective", "enter", "leave", "shipped_game", "next")}
+    for n in range(TACTICAL_RUNS + 1):          # the first run warms every side
+        spent = dict(game=timed("camera.game", view))
+        assert camera.get("mode") == "Game camera" and not tac.active()
+        spent["perspective"] = timed("camera.perspective", view)
+        assert camera.get("mode") == "Perspective" and same_pose(camera.current(), pose)
+        spent["enter"] = timed("tactical.preview", view)
+        assert tac.active() and tac.opening() is None, window.statusBar().currentMessage()
+        spent["leave"] = timed("tactical.preview", view)
+        assert not tac.active() and same_pose(camera.current(), pose)
+        if n:
+            for name, value in spent.items():
+                sides[name].append(value)
+    assert _tactical_doc(doc) == before
+    # The shipped starts map: Next opening camera against the Game camera there.
+    view, shipped = _load_shipped(window, game_root, tmp_path)
+    doc = window.document
+    first = _first_opening(window)
+    before, pose = ready(("camera.game", "camera.perspective", "tactical.next_opening"))
+    for n in range(TACTICAL_RUNS + 1):          # the first run warms both sides
+        spent = dict(shipped_game=timed("camera.game", view))
+        assert camera.get("mode") == "Game camera" and not tac.active()
+        actions["camera.perspective"].trigger()  # untimed: the latch released
+        _tactical_settle(window, view)
+        assert camera.get("mode") == "Perspective" and same_pose(camera.current(), pose)
+        spent["next"] = timed("tactical.next_opening", view)
+        assert tac.active() and tac.opening() == first.key, window.statusBar().currentMessage()
+        assert tac.toggle() and not tac.active()     # untimed: back to the pose for the next run
+        _tactical_settle(window, view)
+        assert same_pose(camera.current(), pose)
+        if n:
+            for name, value in spent.items():
+                sides[name].append(value)
+    median = {name: percentile(values, .5) for name, values in sides.items()}
+    pairs = (("enter", "game"), ("leave", "perspective"), ("next", "shipped_game"))
+    result = dict(renderer=renderer, opening=first.label, slack_ms=TACTICAL_SWITCH_SLACK_MS,
+                  shipped=_shipped_record(shipped), **{name: series(values) for name, values in sides.items()})
+    # The upper bound only (ruling): each pair compares two different
+    # actions (the Game camera latch also changes the camera mode, its chip
+    # and its menu check), so a head cheaper than its baseline is plausible
+    # and not a broken gate. The extra is recorded, negative or not. The
+    # broken-gate rule stays on the wheel-step gate, whose sides do the same
+    # work apart from the preview's own.
+    extras = {}
+    for side, baseline in pairs:
+        extras[side] = median[side] - median[baseline]
+        result[f"{side}_extra_median"] = round(extras[side], 2)
+    RESULTS[f"tactical_enter_leave[{renderer}]"] = result
+    print(f"PHASE8 tactical_enter_leave {result}", flush=True)
+    assert _tactical_doc(doc) == before, result
+    for side, extra in extras.items():
+        assert extra <= TACTICAL_SWITCH_SLACK_MS, (side, result)
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_tactical_footprint_frame_cost(make_window, game_root, tmp_path, renderer):
+    """At the first opening of the shipped starts map (``_shipped_starts_map``;
+    the real land map has no start): a wheel notch in the preview (the
+    step, the footprint, the 2D outline item and the minimap, without the 3D
+    frame) within the same notch in Perspective at the same target, pitch,
+    yaw and distance + 2 ms GUI, at the median of TACTICAL_STEPS alternating
+    in and out after as many untimed (a negative extra past the allowance is
+    a broken gate: both sides do the same work but the preview's); the 3D
+    frame p95 in the preview within
+    the 20 % / 50 ms rule of Perspective's; on Direct3D9, the 2D hover median
+    and frame p95 with the outline shown within the rule of the same 2D view
+    without it, at fit and at the closest zoom. Each side warmed and timed in
+    the same scope and order after quiet. The preview survives every rendered
+    frame."""
+    from PySide6.QtWidgets import QApplication
+    from tededit.camera_math import same_pose
+    from tededit.d3d.camera import EditorCamera
+    from tededit.tactical import tactical_camera
+    window, view, shipped = _shipped_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    tac, camera = hub.tactical, hub.camera
+    assert hub.session_controller.set("tool", "Select")
+    first = _first_opening(window)
+    minimap = window.shell.minimap
+    assert tac.show_opening(first.key), window.statusBar().currentMessage()
+    _tactical_settle(window, view)
+    posed, footprint = tac.camera(), tac.footprint()
+    assert footprint is not None and footprint.polygon, footprint
+    assert window.view._view_footprint_item is not None and window.view._view_footprint_item.isVisible()
+    assert minimap._camera_polygon() == list(footprint.polygon)
+    assert tac.toggle() and not tac.active()
+    plain_pose = EditorCamera(tuple(np.asarray(posed.target, dtype=float).tolist()), posed.pitch_deg,
+                              posed.yaw_deg, posed.distance)
+    clock = cpu_ms()
+    view.setFocus()
+    QApplication.processEvents()
+    # Perspective at the opening's target, pitch, yaw and distance.
+    camera.set_pose(plain_pose)
+    _tactical_settle(window, view)
+    _wheel_steps(window, view, clock, TACTICAL_STEPS)            # warm-up, the same scope and order
+    quiet(window)
+    plain_steps = _wheel_steps(window, view, clock, TACTICAL_STEPS)
+    assert same_pose(camera.current(), plain_pose) and not tac.active()
+    plain_3d = _3d_frames(window, view)
+    # The preview at the same opening.
+    assert tac.show_opening(first.key), window.statusBar().currentMessage()
+    _tactical_settle(window, view)
+    _wheel_steps(window, view, clock, TACTICAL_STEPS)            # warm-up
+    quiet(window)
+    shown_steps = _wheel_steps(window, view, clock, TACTICAL_STEPS)
+    assert tac.active(), window.statusBar().currentMessage()
+    assert tac._state.zoom == pytest.approx(1.0), tac._state    # the notches ended where they began
+    shown_3d = _3d_frames(window, view)
+    assert tac.active(), window.statusBar().currentMessage()   # no rendered frame ended it
+    now = tactical_camera(tac._state, tac.table(), doc)
+    assert same_pose(camera.current(), now) and same_pose(view.camera, now)
+    step_extra = percentile(shown_steps, .5) - percentile(plain_steps, .5)
+    allowance = _allowance(percentile(plain_steps, .5))
+    rule_3d = _rule_verdict(percentile(plain_3d, .95), percentile(shown_3d, .95))
+    result = dict(renderer=renderer, shipped=_shipped_record(shipped), opening=first.label, inside=footprint.inside,
+                  plain_step=series(plain_steps), step=series(shown_steps), step_extra_median=round(step_extra, 2),
+                  step_slack_ms=TACTICAL_STEP_SLACK_MS, negative_allowance_ms=round(allowance, 2),
+                  frame_3d=dict(plain=series(plain_3d), shown=series(shown_3d), p95=rule_3d))
+    ok = True
+    if renderer == "Direct3D9":
+        two_d = _legacy_2d(window)                  # the shell switch ends the preview
+        assert not tac.active()
+
+        def place(zoom):
+            window.tabs.setCurrentIndex(0)
+            two_d.fit()
+            if zoom == "closest":
+                _closest_2d(two_d, doc)
+            QApplication.processEvents()
+
+        for zoom in ("fit", "closest"):
+            place(zoom)
+            points = _2d_points(two_d, doc, VIEW_HOVERS, span=600.0 if zoom == "fit" else 30.0)
+            assert len(points) >= VIEW_HOVERS // 2, (zoom, len(points))
+            assert two_d._view_footprint_item is None or not two_d._view_footprint_item.isVisible()
+            plain = _2d_measure(window, two_d, points)
+            assert tac.show_opening(first.key), window.statusBar().currentMessage()   # shows the 3D tab
+            place(zoom)
+            assert tac.active() and two_d._view_footprint_item.isVisible()
+            ok = _gate_2d(result, f"2d_{zoom}", plain, _2d_measure(window, two_d, points)) and ok
+            assert tac.active(), window.statusBar().currentMessage()
+            assert tac.toggle() and not tac.active()
+    RESULTS[f"tactical_footprint[{renderer}]"] = result
+    print(f"PHASE8 tactical_footprint {result}", flush=True)
+    held, message = _broken(step_extra, "the preview's notch", allowance)
+    assert held, (message, result)
+    assert step_extra <= TACTICAL_STEP_SLACK_MS, result
+    assert rule_3d["within"], result
+    assert ok, result
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("kind", ["land", "space"])
+def test_c12_rule_cost(make_window, game_root, tmp_path, kind):
+    """Check map's C12 (``lint.run_rule(ctx, "C12")``) on the shipped starts
+    map (``_shipped_starts_map``; the real land map has no start) and on
+    TEDEDIT_REAL_SPACE_MAP (skipped only while it is unset, as M9's),
+    with the window's camera table: within 16 ms GUI CPU at the median of
+    TACTICAL_RUNS after an untimed run, each after quiet. A whole Check map
+    run must still pass test_native_phase7.py's Check gates (run that file
+    too). The installed game's TACTICALCAMERAS.XML reads strictly into the
+    built-in FoC table apart from its source (catches parse drift)."""
+    from dataclasses import replace
+    from tededit import lint
+    from tededit.tactical import LAND_BUILTIN, SPACE_BUILTIN
+    shipped = None
+    if kind == "space":
+        window, view = space_window(make_window, RENDERER, game_root, tmp_path)
+    else:
+        window, view, shipped = _shipped_window(make_window, RENDERER, game_root, tmp_path)
+    doc, tac = window.document, window.controllers.tactical
+    assert doc.kind == kind, doc.kind
+    table = tac.table()
+    builtin = SPACE_BUILTIN if kind == "space" else LAND_BUILTIN
+    assert table.source == "TACTICALCAMERAS.XML", table.source
+    assert replace(table, source=builtin.source) == builtin, table
+    openings = tac.openings()
+    assert openings, f"the real {kind} map has no start: C12 would measure nothing"
+    clock = cpu_ms()
+    times = []
+    for n in range(TACTICAL_RUNS + 1):          # the first run is the warm-up
+        ctx = lint.Context(doc, window.template_provider, tactical_table=table)
+        quiet(window)
+        started = clock()
+        findings = lint.run_rule(ctx, "C12")
+        spent = clock() - started
+        if n:
+            times.append(spent)
+    result = dict(kind=kind, map=_shipped_record(shipped) if shipped else doc.path.name if doc.path else None,
+                  gui=series(times), budget_ms=C12_RULE_MS, openings=[op.label for op in openings],
+                  table=table.source, findings=[f"{f.severity}: {f.message}" for f in findings])
+    RESULTS[f"c12_rule[{kind}]"] = result
+    print(f"PHASE8 c12_rule {result}", flush=True)
+    assert all(f.rule == "C12" for f in findings), result
+    assert not [f for f in findings if f.message.startswith("Skipped")], result
+    assert percentile(times, .5) <= C12_RULE_MS, result
+
+
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_tactical_by_real_input(make_window, game_root, tmp_path, renderer):
+    """Real input (SendInput) on the real land map with each renderer: View >
+    Camera > Tactical preview opened by clicks on the menu bar and the menus
+    enters the preview, which survives rendered frames (a native view never
+    echoes a pose that ends it); three wheel notches zoom it fully in (pitch
+    27, distance 170); a vertical orbit drag (Ctrl+right-drag,
+    ``camera.orbit_right``) changes nothing, a horizontal one only the yaw;
+    a vertical right-drag pans it with the pitch unchanged, and no drag pops
+    a menu (the 3D views have no context menu); Esc over the view ends it, restoring the earlier pose, with
+    the map bytes, undo labels, dirty flag and stored camera unchanged
+    (Review Focus 1 and 4)."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtWidgets import QApplication
+    from tededit.camera_math import same_pose
+    from tededit.tactical import tactical_camera
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    tac, camera = hub.tactical, hub.camera
+    assert doc.kind == "land", doc.kind
+    assert hub.session_controller.set("tool", "Select")
+    window.raise_()
+    window.activateWindow()
+    view.setFocus()
+    _pump(300)
+    if QApplication.activeWindow() is not window:
+        pytest.fail("the window could not be brought to the foreground for real input (no M11 skip is allowed)")
+
+    def centre(widget):
+        return QPointF(widget.width() / 2, widget.height() / 2)
+
+    def real_click(widget, point):
+        _cursor_to(widget, point)
+        _pump(100)
+        _send_inputs(("mouse", 0, LEFT_DOWN), ("mouse", 0, LEFT_UP))
+        _pump(250)
+
+    def focus_view():
+        window.raise_()
+        window.activateWindow()
+        view.setFocus()
+        _cursor_to(view, centre(view))
+        _pump(300)
+        assert QApplication.activeWindow() is window, QApplication.activeWindow()
+
+    def frames():
+        for _ in range(5):
+            _frame(view)
+            _pump(50)
+
+    def posed_now():
+        return tactical_camera(tac._state, tac.table(), doc)
+
+    before, pose = _tactical_doc(doc), camera.current()
+    steps = {}
+    bar, view_menu = window.menuBar(), window.view_menu
+    camera_menu = next(action.menu() for action in view_menu.actions()
+                       if action.menu() is not None and action.text().replace("&", "") == "Camera")
+    real_click(bar, QPointF(bar.actionGeometry(view_menu.menuAction()).center()))
+    assert wait_for(view_menu.isVisible, 3000), "View did not open"
+    real_click(view_menu, QPointF(view_menu.actionGeometry(camera_menu.menuAction()).center()))
+    assert wait_for(camera_menu.isVisible, 3000), "View > Camera did not open"
+    preview = window.command_actions["tactical.preview"]
+    real_click(camera_menu, QPointF(camera_menu.actionGeometry(preview).center()))
+    assert wait_for(tac.active, 3000), window.statusBar().currentMessage()
+    frames()
+    steps["entered"] = dict(active=tac.active(), checked=preview.isChecked(), zoom=tac._state.zoom if tac.active()
+                            else None, message=window.statusBar().currentMessage())
+    assert tac.active() and preview.isChecked(), steps        # rendered frames on the real surface kept it
+    assert same_pose(camera.current(), posed_now()) and same_pose(view.camera, posed_now()), steps
+    focus_view()
+    for _ in range(3):
+        _send_inputs(("mouse", 120, WHEEL))
+        _pump(150)
+    frames()
+    shown = tac.camera() if tac.active() else None
+    steps["wheel"] = dict(active=tac.active(), zoom=tac._state.zoom if tac.active() else None,
+                          pitch=None if shown is None else round(shown.pitch_deg, 3),
+                          distance=None if shown is None else round(shown.distance, 3))
+    assert tac.active(), steps
+    assert tac._state.zoom == 0.0, steps
+    assert shown.pitch_deg == pytest.approx(27.0) and shown.distance == pytest.approx(170.0), steps
+    assert same_pose(camera.current(), posed_now()) and same_pose(view.camera, posed_now()), steps
+    start = centre(view)
+
+    def right_drag(dx, dy, ctrl=False):
+        """A real right-drag from the view's centre in three moves, Ctrl held
+        for an orbit; any menu it popped is recorded, then closed."""
+        released = False
+        try:
+            _cursor_to(view, start)
+            _pump(100)
+            if ctrl:
+                _send_inputs(("key", VK_CONTROL, 0))
+                _pump(60)
+            _send_inputs(("mouse", 0, RIGHT_DOWN))
+            _pump(100)
+            for part in (1 / 3, 2 / 3, 1.0):
+                _cursor_to(view, QPointF(start.x() + dx * part, start.y() + dy * part))
+                _pump(100)
+            _send_inputs(("mouse", 0, RIGHT_UP))
+            released = True
+            _pump(150)
+        finally:
+            if not released:
+                _send_inputs(("mouse", 0, RIGHT_UP))
+            if ctrl:
+                _send_inputs(("key", VK_CONTROL, KEYUP))
+            _pump(150)
+        popup = QApplication.activePopupWidget()
+        if popup is not None:
+            popup.close()
+            _pump(100)
+        frames()
+        return None if popup is None else type(popup).__name__
+
+    state = tac._state
+    popup = right_drag(0.0, 60.0, ctrl=True)                    # vertical orbit: the pitch is locked
+    steps["orbit_vertical"] = dict(active=tac.active(), popup=popup, same=tac._state == state)
+    assert steps["orbit_vertical"] == dict(active=True, popup=None, same=True), steps
+    assert tac.camera().pitch_deg == pytest.approx(27.0), steps
+    popup = right_drag(60.0, 0.0, ctrl=True)                    # horizontal orbit: the yaw only
+    steps["orbit_horizontal"] = dict(active=tac.active(), popup=popup,
+                                     yaw=(round(state.yaw_deg, 3), round(tac._state.yaw_deg, 3)))
+    assert tac.active() and popup is None, steps
+    assert tac._state.yaw_deg != state.yaw_deg, steps
+    assert (tac._state.x, tac._state.y, tac._state.zoom) == (state.x, state.y, state.zoom), steps
+    assert tac.camera().pitch_deg == pytest.approx(27.0), steps
+    assert same_pose(camera.current(), posed_now()) and same_pose(view.camera, posed_now()), steps
+    state = tac._state
+    popup = right_drag(0.0, 60.0)                               # vertical pan
+    shown = tac.camera() if tac.active() else None
+    steps["drag"] = dict(active=tac.active(), popup=popup,
+                         moved=None if shown is None else (round(tac._state.x - state.x, 2),
+                                                           round(tac._state.y - state.y, 2)),
+                         pitch=None if shown is None else round(shown.pitch_deg, 3))
+    assert tac.active() and popup is None, steps
+    assert (tac._state.zoom, tac._state.yaw_deg) == (state.zoom, state.yaw_deg), steps
+    assert shown.pitch_deg == pytest.approx(27.0), steps
+    assert (tac._state.x, tac._state.y) != (state.x, state.y), steps        # the drag panned
+    assert same_pose(camera.current(), posed_now()) and same_pose(view.camera, posed_now()), steps
+    focus_view()
+    _send_inputs(("key", VK_ESCAPE, 0), ("key", VK_ESCAPE, KEYUP))
+    _pump(300)
+    frames()
+    item = window.view._view_footprint_item
+    steps["esc"] = dict(active=tac.active(), checked=preview.isChecked(),
+                        restored=same_pose(camera.current(), pose) and same_pose(view.camera, pose),
+                        outline=item is not None and item.isVisible())
+    RESULTS[f"tactical_real_input[{renderer}]"] = dict(renderer=renderer, **steps)
+    print(f"PHASE8 tactical_real_input {steps}", flush=True)
+    assert steps["esc"] == dict(active=False, checked=False, restored=True, outline=False), steps
+    assert _tactical_doc(doc) == before, steps

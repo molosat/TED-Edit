@@ -146,7 +146,7 @@ def _game(args):
 
 
 def _lint(args):
-    from . import headless, lint
+    from . import headless, lint, tactical
     document = _open(args.map)
     game = _game(args)
     if game is not None:
@@ -154,7 +154,9 @@ def _lint(args):
     provider = headless.provider_for(document, game)
     rules = lint.RULES if args.full else tuple(rule for rule in lint.RULES if rule != "C6")
     findings = list(lint.check_map(document, provider, mod_root=Path(args.mod) if args.mod else None,
-                                   rules=rules, mirror=args.mirror))
+                                   rules=rules, mirror=args.mirror,
+                                   tactical_table=tactical.table(None if game is None else game.data,
+                                                                 document.kind == "space")))
     if not args.full:
         findings.append(lint.Finding("C6", "info", lint.CONFIDENCE["C6"], SKIPPED_C6))
     findings.sort(key=lint.sort_key)

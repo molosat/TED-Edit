@@ -176,3 +176,56 @@ def test_space_maps_use_the_editors_space_planes():
     assert projection[2, 2] == pytest.approx(-1.0001, abs=1e-6) and projection[3, 2] == pytest.approx(-10.001, abs=1e-5)
     assert for_document(camera, SimpleNamespace(kind="land")) is camera
     assert for_document(None, SimpleNamespace(kind="space")) is None
+
+
+# EditorCamera((125, 200, 30), 50, -35, 460).matrices(1600, 600), recorded from
+# base ac4fbf6 (before hor_plus); the second projection is with editor_aspect.
+BASE_VIEW_1600x600 = [[0.8191520571708679, -0.4393850564956665, 0.36868783831596375, 0.0],
+                      [0.5735764503479004, 0.6275068521499634, -0.5265407562255859, 0.0],
+                      [-0.0, 0.6427876353263855, 0.7660444378852844, 0.0],
+                      [-217.1092987060547, -89.86186981201172, -423.7591552734375, 1.0]]
+BASE_PROJECTION_1600x600 = [[1.9209821224212646, 0.0, 0.0, 0.0], [0.0, 5.122619152069092, 0.0, 0.0],
+                            [0.0, 0.0, -1.000016689300537, -1.0], [0.0, 0.0, -1.000016689300537, 0.0]]
+BASE_EDITOR_ASPECT_PROJECTION_1600x600 = [[1.9209821224212646, 0.0, 0.0, 0.0], [0.0, 2.561309576034546, 0.0, 0.0],
+                                          [0.0, 0.0, -1.000016689300537, -1.0],
+                                          [0.0, 0.0, -1.000016689300537, 0.0]]
+
+
+def test_hor_plus_keeps_the_vertical_angle():
+    from tededit.d3d.camera import HOR_PLUS_ASPECT, hor_plus_vertical_deg
+    assert HOR_PLUS_ASPECT == 4 / 3
+    assert hor_plus_vertical_deg(55) == pytest.approx(42.65, abs=0.01)
+    camera = EditorCamera((125, 200, 30), 50, -35, 460, fov_deg=55, hor_plus=True)
+    y_scale = 1 / math.tan(math.radians(hor_plus_vertical_deg(55)) / 2)
+    for width, height in ((800, 600), (1600, 600), (600, 900)):
+        projection = camera.matrices(width, height)[2]
+        assert projection[1, 1] == pytest.approx(y_scale, rel=1e-6)
+        assert projection[0, 0] == pytest.approx(y_scale / (width / height), rel=1e-6)
+    # At 4:3 the fixed vertical angle is the editor's horizontal 55 degrees.
+    plain = EditorCamera((125, 200, 30), 50, -35, 460, fov_deg=55)
+    for hor, base in zip(camera.matrices(800, 600), plain.matrices(800, 600)):
+        np.testing.assert_allclose(hor, base, atol=1e-6)
+    # hor_plus off keeps every existing view as it was.
+    world, view, projection = plain.matrices(1600, 600)
+    np.testing.assert_array_equal(world, np.eye(4, dtype=np.float32))
+    np.testing.assert_array_equal(view, np.array(BASE_VIEW_1600x600, dtype=np.float32))
+    np.testing.assert_array_equal(projection, np.array(BASE_PROJECTION_1600x600, dtype=np.float32))
+    stretched = EditorCamera((125, 200, 30), 50, -35, 460, editor_aspect=True)
+    np.testing.assert_array_equal(stretched.matrices(1600, 600)[2],
+                                  np.array(BASE_EDITOR_ASPECT_PROJECTION_1600x600, dtype=np.float32))
+
+
+def test_hor_plus_is_part_of_the_pose():
+    from dataclasses import replace
+    from tededit.camera_math import same_pose
+    plain = EditorCamera((125, 200, 30), 50, -35, 460)
+    hor = replace(plain, hor_plus=True)
+    assert plain.hor_plus is False and hor.hor_plus is True
+    assert not same_pose(plain, hor)
+    # Ask the plain camera first, so a cache keyed without the flag would answer the other.
+    plain_projection = plain.matrices(1600, 600)[2]
+    hor_projection = hor.matrices(1600, 600)[2]
+    assert not np.array_equal(plain_projection, hor_projection)
+    # Positional construction is unchanged: the eighth field is still editor_aspect.
+    positional = EditorCamera((120, 230, 34), 42, 63, 777, 61, 2, 45000, True)
+    assert positional.editor_aspect is True and positional.hor_plus is False

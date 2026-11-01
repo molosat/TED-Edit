@@ -118,7 +118,7 @@ class GameplayController(ToolController):
         Command("gameplay.balance_cancel", "Cancel balance report", "cancel_balance", availability=_running,
                 transaction_boundary="none", tooltip="Stop the running balance report"),
         Command("map.check", "Check map", "run_check", availability=_can_check, transaction_boundary="none",
-                shortcut=("F7",), tooltip="Run the Check map rules C1-C11 and list the findings"),
+                shortcut=("F7",), tooltip="Run the Check map rules C1-C12 and list the findings"),
     )
 
     def __init__(self, hub):
@@ -255,8 +255,9 @@ class GameplayController(ToolController):
         """Everything a rule reads besides the content an edit changes: the
         tolerance (C2), the file name, the mod folder and whether the lobby
         preview exists there (C10), the footprints (C6), the saves, the
-        lighting bake's state (C9), and the live mirror mode and the two
-        symmetry tolerances (C11)."""
+        lighting bake's state (C9), the live mirror mode and the two
+        symmetry tolerances (C11), and the game camera table (C12, compared
+        by value)."""
         doc = self.session.map_document
         path, mod = getattr(doc, "path", None), self._mod_root()
         return Inputs(doc, self._edits, self._catalogue_state(),
@@ -264,7 +265,7 @@ class GameplayController(ToolController):
                        None if mod is None else str(mod), self._preview_exists(doc, mod), self._footprints,
                        self._saves, bool(getattr(doc, "lighting_stale", False)),
                        self.hub.session_controller.mirror_mode(), self.get("symmetry_tolerance"),
-                       self.get("symmetry_height_tolerance")))
+                       self.get("symmetry_height_tolerance"), self.hub.tactical.table()))
 
     @staticmethod
     def _preview_exists(document, mod):
@@ -588,7 +589,8 @@ class GameplayController(ToolController):
                                        mod_root=self._mod_root(), tolerance=self.get("check_buried_tolerance"),
                                        mirror=self.hub.session_controller.mirror_mode(),
                                        symmetry_tolerance=self.get("symmetry_tolerance"),
-                                       symmetry_height_tolerance=self.get("symmetry_height_tolerance"))
+                                       symmetry_height_tolerance=self.get("symmetry_height_tolerance"),
+                                       tactical_table=self.hub.tactical.table())
         except Exception as exc:
             self._check_run = None
             message = f"Check map failed: {kernel.error_message(exc)}"

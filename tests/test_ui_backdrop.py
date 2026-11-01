@@ -377,6 +377,40 @@ def test_preview_then_cancel_restores(rig, monkeypatch):
     assert state(rig.doc) == before and rig.dialogs[-1].result() == QDialog.DialogCode.Rejected
 
 
+def test_preview_from_the_tactical_preview_then_cancel(rig, monkeypatch):
+    """M11 final review 1: a pose captured while the tactical preview is on
+    never outlives it. Preview ends the tactical preview with a restore
+    before it keeps its pose, so Cancel returns the pose held before the
+    tactical preview (no Hor+, no tactical far clip), never the posed
+    tactical camera."""
+    window, hub = rig.window, rig.hub
+    from dataclasses import replace
+    pose = replace(hub.camera.current(), yaw_deg=33.0, distance=640.0)
+    hub.camera.set_pose(pose)
+    pose = hub.camera.current()
+    before = state(rig.doc)
+    tac = hub.tactical
+    assert tac.set_preview(True) and hub.camera.current().hor_plus
+    seen = {}
+
+    def script(dialog):
+        rig.deliver_all()
+        click(dialog.preview_button)
+        seen["active"] = tac.active()
+        seen["pose"] = hub.camera.current()
+        seen["saved"] = hub.backdrop._saved_pose
+        click(dialog.buttons.button(QDialogButtonBox.StandardButton.Cancel))
+
+    rig.open(monkeypatch, script)
+    assert seen["active"] is False
+    assert camera_math.same_pose(seen["pose"], preview_pose(window))
+    assert camera_math.same_pose(seen["saved"], pose) and not seen["saved"].hor_plus
+    final = hub.camera.current()
+    assert camera_math.same_pose(final, pose)
+    assert not final.hor_plus and final.far == pose.far
+    assert not tac.active() and state(rig.doc) == before
+
+
 def test_place_equals_the_preview(rig, monkeypatch):
     """Review Focus 5: one "Place backdrop" entry at the previewed ghost's
     (x, y, z) bit for bit, selected; the camera stays at the preview."""

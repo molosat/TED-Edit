@@ -220,3 +220,5 @@ from .generators import GeneratorController  # noqa: E402
 CONTROLLER_CLASSES.append(GeneratorController)
 from .scripting import ScriptController  # noqa: E402
 CONTROLLER_CLASSES.append(ScriptController)
+from .tactical import TacticalController  # noqa: E402
+CONTROLLER_CLASSES.append(TacticalController)

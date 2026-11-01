@@ -143,6 +143,30 @@ def test_minimap_frustum_reused_until_camera_size_or_snapshot_changes(hub, flat_
     widget.deleteLater()
 
 
+def test_minimap_frustum_key_holds_hor_plus(hub, flat_map, app, monkeypatch):
+    """Two cameras that differ only in ``hor_plus`` (M11, Decision 2) give
+    different projections: the minimap recomputes its frustum."""
+    from dataclasses import replace
+    from tededit.ui import minimap
+    widget = Minimap(hub, Host(), worker_pool=Queue())
+    widget.snapshot = capture_minimap(flat_map, 1)
+    widget.camera = EditorCamera((50, 50, 0), 60, 0, 100)
+    monkeypatch.setattr(widget, "_pane_size", lambda: (1600, 600))   # off the 4:3 reference aspect
+    calls = []
+    original = minimap.frustum_polygon
+
+    def counted(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(minimap, "frustum_polygon", counted)
+    first = widget._camera_polygon()
+    widget.camera = replace(widget.camera, hor_plus=True)
+    second = widget._camera_polygon()
+    assert len(calls) == 2 and second != first
+    widget.deleteLater()
+
+
 def test_minimap_cache_cancel_and_park(hub, flat_map, app):
     queue, host = Queue(), Host()
     widget = Minimap(hub, host, worker_pool=queue)
@@ -321,16 +345,18 @@ def test_minimap_space_partial_and_orientation(hub, app):
     hub.session.set_document("map", space)
     hub.camera.configure(space)
     widget._dispatch(); queue.finish(app)
-    assert widget.snapshot.bounds == (0, 0, *space.space_extent)
+    # A space map's extent is centred on (0, 0) (kernel.space_extent).
+    width, height = space.space_extent
+    assert widget.snapshot.bounds == (-width/2, -height/2, width/2, height/2)
     assert widget.image is not None
     before = space.history.labels
     widget.show()
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 85))
-    assert hub.camera.current().target == pytest.approx((*np.asarray(space.space_extent)/2, 0))
+    assert hub.camera.current().target == pytest.approx((0, 0, 0), abs=height/100)
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 0))
-    assert hub.camera.current().target[1] == pytest.approx(space.space_extent[1])
+    assert hub.camera.current().target[1] == pytest.approx(height/2)
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 169))
-    assert hub.camera.current().target[1] < space.space_extent[1]/50
+    assert hub.camera.current().target[1] < -height/2 + height/50
     assert space.history.labels == before
     unknown = SimpleNamespace(heights=None, layers=None, light=None, kind="land", width=0, height=0)
     hub.session.set_document("map", unknown)

@@ -36,11 +36,14 @@ wins, names case-insensitive and whole:
 
 There is no reinforcement point on space: no shipped space map places one.
 This module is the only one that matches marker names; every reader (the
-Gameplay panel, Check map's C5, the balance report) reads its report.
+Gameplay panel, Check map's C5, the balance report) reads its report, and
+the opening cameras (tactical.openings) read ``start_markers``, which
+matches by type CRC in object order.
 """
 
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import lru_cache
 import re
 
 TEAM_PATTERN = re.compile(r"^Team_(\d\d)_", re.IGNORECASE)
@@ -535,3 +538,93 @@ def _space_checks(rows, starts, consecutive, num_players, warnings, notes):
         notes.append(f"num_players is {num_players} but the map has {count} space start{'s' if count != 1 else ''} "
                      f"(THEORY on space: the lobby rule E3 was measured on land)")
     notes.append(SPACE_REINFORCEMENT_NOTE)
+
+
+# Start markers for the opening cameras (Phase 8 M11, X11 and E9). They are
+# matched by type CRC in object order: never by a name a provider, the
+# catalogue or the game XML gives, and never in object-id order.
+
+@dataclass(frozen=True)
+class MarkerAt:
+    """One marker: its index in ``document.objects``, its id and its x/y."""
+
+    index: int
+    objectid: int
+    x: float
+    y: float
+
+
+@dataclass(frozen=True)
+class StartMarkers:
+    """One start: ``key`` "team:NN" or "owner:K", ``layout`` "team" or
+    "eaw", ``start`` its base marker or starbase and ``spawns`` its spawn
+    markers, both in index order; ``campaign`` when the map holds a
+    campaign marker (Attacker Entry Position, Defending Forces Position)."""
+
+    key: str
+    label: str
+    layout: str
+    start: MarkerAt
+    spawns: tuple
+    campaign: bool
+
+
+_STARBASE_NAMES = ("Skirmish_Rebel_Star_Base_1", "Skirmish_Empire_Star_Base_1", "Skirmish_Underworld_Star_Base_1")
+
+
+@lru_cache(maxsize=1)
+def _marker_crcs():
+    """eaw_crc32 of each canonical marker name -> (role, detail): ("base", NN),
+    ("spawn", NN), ("player", N), ("starbase", name) or ("campaign", name)."""
+    from . import kernel
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    table = {}
+    for nn in range(100):
+        table[crc(f"Team_{nn:02d}_Base_Position_Marker")] = ("base", nn)
+        table[crc(f"Team_{nn:02d}_Spawn_Point_Marker")] = ("spawn", nn)
+    for player in range(10):
+        table[crc(f"Player_{player}_Spawn_Point_Marker")] = ("player", player)
+    for name in _STARBASE_NAMES:
+        table[crc(name)] = ("starbase", name)
+    for name in ("Attacker Entry Position", "Defending Forces Position"):
+        table[crc(name)] = ("campaign", name)
+    return table
+
+
+def start_markers(document) -> tuple:
+    """The map's starts for the opening cameras, from one pass over
+    ``document.objects``: the team layout (a Team_NN base marker; the first
+    in index order is the start), else the EaW layout, the layout of maps
+    with no Team_NN base marker (one entry per starbase owner; its Player_N
+    spawn markers are those with that owner, and a marker with no owner is
+    never claimed): a map holding both lists each start once. A team with
+    spawn markers but no base marker is not a start."""
+    crcs = _marker_crcs()
+    bases, team_spawns, starbases, player_spawns = {}, {}, {}, {}
+    campaign = False
+    for index, obj in enumerate(document.objects):
+        role = crcs.get(obj.type_crc)
+        if role is None:
+            continue
+        kind, detail = role
+        if kind == "campaign":
+            campaign = True
+            continue
+        marker = MarkerAt(index, int(obj.objectid), float(obj.position[0]), float(obj.position[1]))
+        if kind == "base":
+            bases.setdefault(detail, marker)
+        elif kind == "spawn":
+            team_spawns.setdefault(detail, []).append(marker)
+        elif obj.owner is None:
+            continue  # an unowned starbase or player spawn belongs to no start
+        elif kind == "starbase":
+            starbases.setdefault(obj.owner, (marker, detail))
+        else:
+            player_spawns.setdefault(obj.owner, []).append(marker)
+    if bases:
+        return tuple(StartMarkers(f"team:{nn:02d}", f"Team {nn:02d}", "team", bases[nn],
+                                  tuple(team_spawns.get(nn, ())), campaign) for nn in sorted(bases))
+    entries = [StartMarkers(f"owner:{owner}", f"Owner {owner} ({starbases[owner][1]})", "eaw",
+                             starbases[owner][0], tuple(player_spawns.get(owner, ())), campaign)
+                for owner in sorted(starbases)]
+    return tuple(entries)

@@ -34,7 +34,8 @@ HIDDEN_COMMANDS = frozenset({
     "objects.field_apply", "objects.field_cancel", "objects.z_spread_50",    # Edit > Scatter field (M9)
     "space.backdrop",                                        # Tools > Place backdrop or planet (M9)
     "generators.erosion", "generators.autopaint",            # Tools > Erosion and Auto-paint (M10)
-    "scripting.console", "scripting.batch"})                 # Tools > Python console and Macros (M12)
+    "scripting.console", "scripting.batch",                  # Tools > Python console and Macros (M12)
+    "tactical.preview", "tactical.next_opening"})            # View > Camera (M11)
 # The polygon fills (X2) apply and cancel from the paint tools' pages.
 EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
                   "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}

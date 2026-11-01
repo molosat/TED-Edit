@@ -40,6 +40,7 @@ from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
 from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
+from ..controllers.tactical import RENDERER_SWITCH
 from .shells import shell_class
 from .view_host import ViewHost
 from .activity import InputWatch
@@ -460,6 +461,10 @@ class MainWindow(QMainWindow):
         self.render_stats_timer.setInterval(RENDER_STATS_MS)
         self.render_stats_timer.timeout.connect(self._poll_render_stats)
         self.view_host.viewport_changed.connect(self._sync_render_poll)
+        # The tactical preview (M11, Decision 9): its footprint in 2D, its
+        # viewport shape from the 3D pane.
+        self.controllers.tactical.footprint_changed.connect(self._push_tactical)
+        self.view_host.viewport_changed.connect(self.controllers.tactical.viewport_changed)
         self.controllers.session_controller.changed.connect(self._sync_modifier_status)
         self.controllers.objects.readout_changed.connect(self._update_object_status)
         self.controllers.objects.hidden_changed.connect(self._update_object_status)
@@ -1051,6 +1056,42 @@ class MainWindow(QMainWindow):
             for mode, action in self.camera_mode_actions.items():
                 action.setChecked(self.controllers.camera.get("mode") == mode)
 
+    def _sync_tactical(self, *_):
+        with QSignalBlocker(self.command_actions["tactical.preview"]):
+            self.command_actions["tactical.preview"].setChecked(self.controllers.tactical.active())
+
+    def _fill_opening_menu(self):
+        """View > Camera > Opening camera, rebuilt at every show: one
+        checkable action per opening (its key in data), the shown one
+        checked; the menu owns them, so clear() deletes the last show's."""
+        menu, tactical = self.opening_menu, self.controllers.tactical
+        menu.clear()
+        openings = tactical.openings()
+        if not openings:
+            action = QAction("No starts on this map", menu)
+            action.setEnabled(False)
+            menu.addAction(action)
+            return
+        shown = tactical.opening()
+        for opening in openings:
+            action = QAction(opening.label, menu)
+            action.setStatusTip(f"Show {opening.start_label}'s opening camera in the tactical preview")
+            action.setData(opening.key)
+            action.setCheckable(True)
+            action.setChecked(opening.key == shown)
+            menu.addAction(action)
+
+    def _choose_opening(self, action):
+        key = action.data()
+        if key is not None:
+            self.controllers.tactical.show_opening(key)
+
+    def _push_tactical(self, *_):
+        """The tactical preview's view footprint in 2D (M11): hidden while it
+        is off or has no polygon."""
+        footprint = self.controllers.tactical.footprint()
+        self.view.show_view_footprint(footprint.polygon if footprint is not None and footprint.polygon else None)
+
     def _choose_terrain_renderer(self, _checked=False):
         self.set_terrain_renderer(self.sender().data())
 
@@ -1241,6 +1282,16 @@ class MainWindow(QMainWindow):
         self._command_action(camera_menu, "camera.home")
         self.controllers.camera.changed.connect(self._sync_camera_mode)
         self._sync_camera_mode("mode")
+        # The tactical preview (M11, Decision 9): no shortcut (P8-Q5).
+        camera_menu.addSeparator()
+        preview = self._command_action(camera_menu, "tactical.preview")
+        preview.setCheckable(True)
+        preview.triggered.connect(self._sync_tactical)      # after the dispatch: a refusal unchecks it
+        self._command_action(camera_menu, "tactical.next_opening")
+        self.opening_menu = camera_menu.addMenu("Opening camera")
+        self.opening_menu.aboutToShow.connect(self._fill_opening_menu)
+        self.opening_menu.triggered.connect(self._choose_opening)
+        self.controllers.tactical.state_changed.connect(self._sync_tactical)
         interface_menu = view_menu.addMenu("Interface")
         self._command_action(interface_menu, "interface.legacy")
         self._command_action(interface_menu, "interface.modern")
@@ -1525,6 +1576,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _detach_document(self):
+        tactical = getattr(self.controllers, "tactical", None)
+        if tactical is not None:
+            tactical.end(False, "map switch")    # before leaving(): the old map's pose is never re-posed
         self.controllers.camera.leaving()
         self.controllers.end_stroke()
         for controller in self.controllers.all():     # a map replacement ends any live colour preview (I11)
@@ -1640,6 +1694,7 @@ class MainWindow(QMainWindow):
         self.view.show_model(model)
         self._push_generators()
         self._push_bounds()
+        self._push_tactical()          # the cleared scene lost the footprint item (M11)
         self._configure_features(model, self.document is not None and self.document.editable)
         self._refresh_track_textures()
         self.controllers.zones.set("zone_mode", "")
@@ -3611,6 +3666,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Mod folder cleared")
 
     def set_terrain_renderer(self, choice):
+        # The tactical preview ends with its restore and says why (M11).
+        self.controllers.tactical.end(True, RENDERER_SWITCH)
         self._retire_terrain_input()
         if self.renderer_recovery.retry_pending:
             self.renderer_recovery.cancel_retry()
@@ -4007,6 +4064,7 @@ class MainWindow(QMainWindow):
         previous = self._game_root, self._mods
         self._game_root = Path(root) if root else None
         self.game_data = None
+        self.controllers.tactical.game_changed()       # the camera table is the built-in one until the next is read (M11)
         # Parsed object types, ALOs and textures are shared by one installation's loads.
         self._object_asset_cache = None
         self._particle_asset_cache = None
@@ -4133,6 +4191,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
                 return
             self.game_data, names = result
+            self.controllers.tactical.game_changed()   # its TACTICALCAMERAS table (M11)
             root = self.game_data.root
             options = {"mods": self._mods} if self._mods else {}
             self._start_task(("templates", self._game_generation),

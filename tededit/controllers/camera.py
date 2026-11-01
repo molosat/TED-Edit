@@ -13,6 +13,9 @@ if TYPE_CHECKING:
     from ..ui.viewport_input import ViewportSurface
 
 
+_EDITOR = EditorCamera((0, 0, 0), 55, -90, 500)    # the editor projection's defaults
+
+
 def _ready(controller):
     return Applicability.when(controller.map_document is not None, "Open a map")
 
@@ -75,15 +78,41 @@ class CameraController(ToolController):
             self._perspective_pose = replace(pose)
             self.set_pose(overhead(document) if self.get("mode") == "Overhead" else pose)
 
+    def _tactical(self):
+        """The tactical preview (Decision 8), or None on hubs without it."""
+        return getattr(self.hub, "tactical", None)
+
     def set_pose(self, pose):
         if not isinstance(pose, EditorCamera):
             raise TypeError("Editable camera must be an EditorCamera")
+        tactical = self._tactical()
+        if pose.hor_plus and not (tactical is not None and tactical.active()):
+            # A pose retained elsewhere (the 3D upload's restore) never
+            # re-applies the tactical camera after an end (M11).
+            return
+        pose = self._admit(pose)
         if not same_pose(self._pose, pose):
             self._pose = replace(pose)
             self.pose_requested.emit(self.current())
 
     def _adopt(self, pose):
-        self._pose = replace(pose)
+        kept = self._admit(pose)
+        self._pose = replace(kept)
+        if kept is not pose:
+            self.pose_requested.emit(self.current())   # the surface shows the kept pose too
+
+    def _admit(self, pose):
+        """The pose to keep (set_pose and _adopt): the tactical (Hor+) camera
+        is the preview's alone (M11). Another command's move ends the
+        preview; a Hor+ pose the preview does not own is kept in the
+        editor's own projection for the map's kind."""
+        tactical = self._tactical()
+        if tactical is not None:
+            tactical.camera_moved(pose)
+        if pose.hor_plus and not (tactical is not None and tactical.owns(pose)):
+            return for_document(replace(pose, fov_deg=_EDITOR.fov_deg, near=_EDITOR.near, far=_EDITOR.far,
+                                        hor_plus=False), self.map_document)
+        return pose
 
     def attach_surface(self, surface: "ViewportSurface | None"):
         old = self._surface
@@ -157,6 +186,9 @@ class CameraController(ToolController):
         self.set_pose(game_pose(self.current(), table))
 
     def game(self):
+        tactical = self._tactical()
+        if tactical is not None:
+            tactical.end(True)
         if not self.navigable():
             return False
         if self._saved is None:
@@ -166,6 +198,9 @@ class CameraController(ToolController):
         return True
 
     def hold_game(self, pressed):
+        tactical = self._tactical()
+        if tactical is not None and tactical.active():
+            return      # Space is inert while the tactical preview is shown
         if pressed:
             # Space is inert while latched; its release must not consume the
             # latch's saved pose or change the user's selected mode.
@@ -179,6 +214,9 @@ class CameraController(ToolController):
             self.leaving()
 
     def leaving(self):
+        tactical = self._tactical()
+        if tactical is not None:
+            tactical.end(True)
         self._held = False
         if self._saved is not None:
             saved, self._saved = self._saved, None
@@ -186,6 +224,9 @@ class CameraController(ToolController):
             ToolController.set(self, "mode", self._prior_mode)
 
     def close_transients(self):
+        tactical = self._tactical()
+        if tactical is not None:
+            tactical.end(True, "interface switch")
         self.leaving()
         super().close_transients()
 
@@ -213,11 +254,15 @@ class CameraController(ToolController):
                 z = float((1-v)*((1-u)*samples[0, 0]+u*samples[0, 1])+
                           v*((1-u)*samples[1, 0]+u*samples[1, 1]))
         elif doc.kind == "space" and doc.space_extent is not None:
-            extent = doc.space_extent
-            x, y = min(max(x, 0), extent[0]), min(max(y, 0), extent[1])
+            # A space map's extent is centred on (0, 0) (kernel.space_extent).
+            half_w, half_h = doc.space_extent[0] / 2, doc.space_extent[1] / 2
+            x, y = min(max(x, -half_w), half_w), min(max(y, -half_h), half_h)
         elif doc.width and doc.height:
             x, y = min(max(x, 0), (doc.width-1)*20), min(max(y, 0), (doc.height-1)*20)
         else:
             return False
+        tactical = self._tactical()
+        if tactical is not None and tactical.active():
+            return tactical.centre_on(x, y)    # the clamped point; the tactical camera samples its own z
         self.set_pose(replace(self.current(), target=(x, y, z)))
         return True

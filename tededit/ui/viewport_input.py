@@ -1736,6 +1736,12 @@ class ViewportInput(QObject):
         has_focus = getattr(self.surface, "hasFocus", None)
         return has_focus is None or has_focus()
 
+    def _tactical(self):
+        """The tactical preview while it is shown (Decision 9): the camera
+        input steers it instead of the free camera; None otherwise."""
+        tactical = getattr(self.controllers, "tactical", None) if self.controllers is not None else None
+        return tactical if tactical is not None and tactical.active() else None
+
     def _camera(self, pose):
         self.surface.camera = pose
         self.surface.request_frame()
@@ -1979,12 +1985,16 @@ class ViewportInput(QObject):
         elif self._button is not None and self._last is not None:
             delta = event.position()-self._last
             if operation.startswith("camera.") and self._camera_allowed():
-                pose = self.surface.camera
-                if operation == "camera.pan":
-                    pose = camera_math.pan(pose, delta.x(), delta.y(), self.surface.view_size()[0])
+                tactical, width = self._tactical(), self.surface.view_size()[0]
+                if tactical is not None:          # the preview keeps what the camera lock allows
+                    if operation == "camera.pan":
+                        tactical.pan(delta.x(), delta.y(), width)
+                    else:
+                        tactical.orbit(delta.x(), delta.y())
+                elif operation == "camera.pan":
+                    self._camera(camera_math.pan(self.surface.camera, delta.x(), delta.y(), width))
                 else:
-                    pose = camera_math.orbit(pose, delta.x(), delta.y())
-                self._camera(pose)
+                    self._camera(camera_math.orbit(self.surface.camera, delta.x(), delta.y()))
             self._cursor(operation == "camera.pan")
         self._last = event.position()
         event.accept()
@@ -2134,7 +2144,11 @@ class ViewportInput(QObject):
             if entry.operation_id == "objects.cycle_placement":
                 self.surface.cycle_placement.emit(1 if notches > 0 else -1)
             elif self._camera_allowed():
-                self._camera(camera_math.zoom(self.surface.camera, notches))
+                tactical = self._tactical()
+                if tactical is not None:
+                    tactical.zoom(notches)        # partial deltas are fractions of a notch
+                else:
+                    self._camera(camera_math.zoom(self.surface.camera, notches))
         event.accept()
 
     def escape_previews(self, event) -> bool:
@@ -2142,11 +2156,15 @@ class ViewportInput(QObject):
         and the key is consumed, only when a preview was shown (every
         Preview that is on then ends); with Preview on but nothing shown yet
         (a job running, the debounce waiting) every other Esc behaviour runs
-        as before, Preview staying on."""
+        as before, Preview staying on. With no generator preview shown, Esc
+        ends a shown tactical preview (M11, Decision 9), restoring the pose."""
         if event.key() != Qt.Key_Escape or self.controllers is None:
             return False
         generators = getattr(self.controllers, "generators", None)
-        if generators is None or not generators.escape():
+        tactical = getattr(self.controllers, "tactical", None)
+        # A generator preview first, then the tactical preview (Decision 9).
+        if not ((generators is not None and generators.escape())
+                or (tactical is not None and tactical.escape())):
             return False
         event.accept()
         return True
@@ -2245,8 +2263,15 @@ class ViewportInput(QObject):
         elapsed, self._arrow_time = now-self._arrow_time, now
         if not self._camera_allowed():
             return
+        arrows = ((Qt.Key_Left, "Left"), (Qt.Key_Right, "Right"), (Qt.Key_Up, "Up"), (Qt.Key_Down, "Down"))
+        tactical = self._tactical()
+        if tactical is not None:
+            for key, name in arrows:
+                if key in self._keys:
+                    tactical.arrow(name, self._ctrl, elapsed)
+            return
         pose = self.surface.camera
-        for key, name in ((Qt.Key_Left, "Left"), (Qt.Key_Right, "Right"), (Qt.Key_Up, "Up"), (Qt.Key_Down, "Down")):
+        for key, name in arrows:
             if key in self._keys:
                 pose = camera_math.arrow(pose, name, self._ctrl, elapsed)
         self._camera(pose)

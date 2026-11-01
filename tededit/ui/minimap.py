@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from ..d3d.camera import LookThroughCamera
+from ..tactical import clip_to_rect
 from .theme import apply_theme
 
 
@@ -51,7 +52,9 @@ def capture_minimap(document, revision):
     if kind == "space":
         extent = getattr(document, "space_extent", None)
         if extent is not None and len(extent) == 2 and np.isfinite(extent).all() and min(extent) > 0:
-            bounds = (0., 0., float(extent[0]), float(extent[1]))
+            # Centred on (0, 0) (kernel.space_extent), as CameraController.centre_on clamps.
+            half_w, half_h = float(extent[0]) / 2, float(extent[1]) / 2
+            bounds = (-half_w, -half_h, half_w, half_h)
     if bounds is None:
         shape = getattr(raw, "shape", ())
         rows, cols = shape if len(shape) == 2 else (getattr(document, "height", 0),
@@ -111,25 +114,6 @@ def render_minimap(snapshot: MinimapSnapshot, cancelled: Callable[[], bool]):
     return None if cancelled() else np.ascontiguousarray(rgba[::-1])
 
 
-def _clip(polygon, bounds):
-    for axis, limit, sign in ((0, bounds[0], 1), (0, bounds[2], -1),
-                              (1, bounds[1], 1), (1, bounds[3], -1)):
-        source, polygon = polygon, []
-        if not source:
-            break
-        previous = np.asarray(source[-1])
-        for point in map(np.asarray, source):
-            inside = sign*(point[axis]-limit) >= 0
-            before = sign*(previous[axis]-limit) >= 0
-            if inside != before:
-                t = (limit-previous[axis])/(point[axis]-previous[axis])
-                polygon.append(tuple(previous+t*(point-previous)))
-            if inside:
-                polygon.append(tuple(point))
-            previous = point
-    return polygon
-
-
 def _height_at(heights, x, y, bounds):
     rows, cols = heights.shape
     gx = np.clip((x-bounds[0])/(bounds[2]-bounds[0])*(cols-1), 0, cols-1)
@@ -180,7 +164,7 @@ def frustum_polygon(camera, width, height, heights, bounds, plane_z=0.):
                         break
                     hit = next_hit
             polygon.append(tuple(hit[:2]))
-        return _clip(polygon, bounds)
+        return clip_to_rect(polygon, bounds)
     except (ValueError, TypeError, np.linalg.LinAlgError, FloatingPointError):
         return []
 
@@ -270,6 +254,9 @@ class Minimap(QWidget):
         self.hub.session.document_replaced.connect(self._replaced)
         self.host.camera_changed.connect(self._camera_changed)
         self.host.viewport_changed.connect(self.update)
+        tactical = getattr(self.hub, "tactical", None)
+        if tactical is not None:
+            tactical.footprint_changed.connect(self.update)
         source = self.host.widget_3d()
         self.camera = deepcopy(getattr(source, "effective_camera", None))
 
@@ -282,6 +269,9 @@ class Minimap(QWidget):
         self.hub.session.document_replaced.disconnect(self._replaced)
         self.host.camera_changed.disconnect(self._camera_changed)
         self.host.viewport_changed.disconnect(self.update)
+        tactical = getattr(self.hub, "tactical", None)
+        if tactical is not None:
+            tactical.footprint_changed.disconnect(self.update)
 
     def set_active(self, active):
         self.active = active
@@ -397,9 +387,15 @@ class Minimap(QWidget):
         camera = self.camera
         if camera is None or self.snapshot.bounds is None:
             return []
+        tactical = getattr(self.hub, "tactical", None)
+        if tactical is not None and tactical.active():
+            # The tactical preview's footprint (M11, Decision 9), its one owner's.
+            footprint = tactical.footprint()
+            return list(footprint.polygon) if footprint is not None else []
         size = self._pane_size()
         key = (type(camera), tuple(camera.eye), tuple(camera.target), camera.fov_deg,
-               getattr(camera, "roll_deg", 0.), camera.near, camera.far, camera.editor_aspect, size)
+               getattr(camera, "roll_deg", 0.), camera.near, camera.far, camera.editor_aspect,
+               getattr(camera, "hor_plus", False), size)
         if self._frustum_snapshot is not self.snapshot or key != self._frustum_key:
             self._frustum = frustum_polygon(camera, *size, self.snapshot.heights, self.snapshot.bounds)
             self._frustum_key, self._frustum_snapshot = key, self.snapshot
