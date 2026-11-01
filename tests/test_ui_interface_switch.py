@@ -150,7 +150,7 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
                           "settings": "SettingsDock", "features": "FeaturesDock",
                           "gameplay": "GameplayDock", "check": "CheckDock",
                           "game_log": "GameLogDock",
-                          "prefabs": "PrefabsDock"}[name])
+                          "prefabs": "PrefabsDock", "console": "ConsoleDock"}[name])
     allocated = []
     original = cls.__init__
 

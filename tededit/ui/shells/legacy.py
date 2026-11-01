@@ -6,6 +6,7 @@ import shiboken6
 
 from ..check_panel import CheckDock
 from ..cinematics import CinematicsDock
+from ..console_panel import ConsoleDock
 from ..docks import LayersDock, ObjectsDock, PlacementDock, PrefabsDock, PropertiesDock, ToolsDock
 from ..events_dock import EventsDock
 from ..features_dock import FeaturesDock
@@ -19,12 +20,12 @@ LEFT, RIGHT, BOTTOM = (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.R
 # Construction and placement order of today's window (the saved layouts depend on the object names).
 DOCKS = (("layers", LEFT), ("tools", LEFT), ("objects", RIGHT), ("properties", RIGHT), ("placement", LEFT),
          ("cinematics", BOTTOM), ("events", BOTTOM), ("settings", RIGHT), ("features", RIGHT),
-         ("gameplay", RIGHT), ("check", RIGHT), ("game_log", RIGHT), ("prefabs", LEFT))
-# Phase 7 docks and the Prefabs dock (Phase 8 X5, tabbed with Place type)
-# start hidden (the View menu shows them), so the default and saved layouts
-# of today's docks are unchanged; a saved layout that shows one restores it
-# by its object name.
-HIDDEN_BY_DEFAULT = frozenset({"gameplay", "check", "game_log", "prefabs"})
+         ("gameplay", RIGHT), ("check", RIGHT), ("game_log", RIGHT), ("prefabs", LEFT), ("console", BOTTOM))
+# Phase 7 docks, the Prefabs dock (Phase 8 X5, tabbed with Place type) and
+# the Python Console (M12 X12) start hidden (the View menu or Tools > Python
+# console shows them), so the default and saved layouts of today's docks are
+# unchanged; a saved layout that shows one restores it by its object name.
+HIDDEN_BY_DEFAULT = frozenset({"gameplay", "check", "game_log", "prefabs", "console"})
 
 
 class CornerCombo(QComboBox):
@@ -64,6 +65,7 @@ class LegacyShell(Shell):
             "cinematics": CinematicsDock, "events": EventsDock,
             "settings": SettingsDock, "features": FeaturesDock, "gameplay": GameplayDock,
             "check": CheckDock, "game_log": GameLogDock, "prefabs": PrefabsDock,
+            "console": ConsoleDock,
         }
         for name, _area in DOCKS:
             options = {"controllers": hub, "binder": binder}

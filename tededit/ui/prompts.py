@@ -64,6 +64,10 @@ class QtPrompts(Prompts):
         self.asked.append(("open", title, pattern))
         return QFileDialog.getOpenFileName(self.parent, title, directory, pattern)[0]
 
+    def choose_open_many(self, title, directory, pattern):
+        self.asked.append(("open_many", title, pattern))
+        return tuple(QFileDialog.getOpenFileNames(self.parent, title, directory, pattern)[0])
+
     def choose_folder(self, title, directory):
         self.asked.append(("folder", title, directory))
         return QFileDialog.getExistingDirectory(self.parent, title, directory)

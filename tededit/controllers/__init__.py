@@ -218,3 +218,5 @@ from .backdrop import BackdropController  # noqa: E402
 CONTROLLER_CLASSES.append(BackdropController)
 from .generators import GeneratorController  # noqa: E402
 CONTROLLER_CLASSES.append(GeneratorController)
+from .scripting import ScriptController  # noqa: E402
+CONTROLLER_CLASSES.append(ScriptController)

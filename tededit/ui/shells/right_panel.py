@@ -9,6 +9,7 @@ from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
 from .history_tab import HistoryTab
 from ..check_panel import CheckPanel
+from ..console_panel import ConsolePanel
 from ..game_log import GameLogPanel
 from ..gameplay_panel import GameplayPanel
 from ..theme import apply_theme, retag, theme_batch
@@ -32,7 +33,8 @@ HIDDEN_COMMANDS = frozenset({
     "checkpoints.jump", "checkpoints.diff", "checkpoints.delete",    # the checkpoints list's buttons (X8)
     "objects.field_apply", "objects.field_cancel", "objects.z_spread_50",    # Edit > Scatter field (M9)
     "space.backdrop",                                        # Tools > Place backdrop or planet (M9)
-    "generators.erosion", "generators.autopaint"})           # Tools > Erosion and Auto-paint (M10)
+    "generators.erosion", "generators.autopaint",            # Tools > Erosion and Auto-paint (M10)
+    "scripting.console", "scripting.batch"})                 # Tools > Python console and Macros (M12)
 # The polygon fills (X2) apply and cancel from the paint tools' pages.
 EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
                   "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}
@@ -191,6 +193,7 @@ class RightPanel(QWidget):
         self.tabs.addTab(self.check, "Check")
         self.tabs.addTab(self.game_log, "Game Log")
         self.tabs.currentChanged.connect(self._show_layers)
+        self.console = None     # the Console tab (M12 X12), appended at the first show_console()
 
     @theme_batch()
     def _show_layers(self, index):
@@ -462,6 +465,21 @@ class RightPanel(QWidget):
             self.scroll.verticalScrollBar().setValue(0)   # the page from its top, not mid-editor
         focus = widget.draft_focus_widget() if hasattr(widget, "draft_focus_widget") else widget
         focus.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def show_console(self):
+        """Append the "Console" tab at the first call (it stays for the
+        session), select it and return its panel."""
+        if self.console is None:
+            self.console = ConsolePanel(self.window.controllers.scripting, self.tabs)
+            self.tabs.addTab(self.console, "Console")
+            apply_theme(self.console)   # built after the shell was themed, as every late page is
+        self.tabs.setCurrentWidget(self.console)
+        return self.console
+
+    def release(self):
+        """The shell is unbinding: the console stops following the controller."""
+        if self.console is not None:
+            self.console.release()
 
     def current_tab(self):
         return self.tabs.tabText(self.tabs.currentIndex())

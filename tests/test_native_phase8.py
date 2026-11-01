@@ -34,6 +34,17 @@ within the plain writes of the same planes + 50 ms; while a long job runs,
 the 3D frame and the 2D hover within 20 % or 50 ms of idle, a progress tick
 within 1 ms and Cancel within 16 ms, the worker returning within 200 ms; and
 the generators by real input.
+M12 (plan verification criteria), on the real land map: the Python console's first open
+within 150 ms wall and a reopen within the 20 % / 50 ms rule of the
+console's own page shown by the shell, in each shell; an empty script
+run within 16 ms GUI; a whole-map heights write by a script within the plain
+apply_shape of the same array + 50 ms, its Undo and Redo and an abandoned
+run within the plain write's Undo + 50 ms; the Macros menu of 100 snippets
+filled within 16 ms after the file changed; while a batch of real-map copies
+runs, the 3D frame and the 2D hover within 20 % or 50 ms of idle (wall and
+GUI CPU) and a poll tick within 1 ms; Cancel within 16 ms GUI and 48 ms
+wall, the worker stopping within 200 ms; each batch map within a plain
+open, edit and save x 1.1 + 0.5 s; and the console by real input.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -2227,6 +2238,9 @@ def _send_inputs(*events):
         if kind == "key":
             item.type = 1
             item.u.ki = KEYBDINPUT(value, 0, flags, 0, 0)
+        elif kind == "char":                 # a character typed as Unicode (KEYEVENTF_UNICODE)
+            item.type = 1
+            item.u.ki = KEYBDINPUT(0, value, flags | 0x0004, 0, 0)
         else:
             item.type = 0
             item.u.mi = MOUSEINPUT(0, 0, ctypes.c_uint32(value).value, flags, 0, 0)
@@ -3056,6 +3070,8 @@ GEN_CANCEL_WORKER_S = 0.2
 GEN_PROGRESS_TICK_MS = 1.0
 AUTOPAINT_WORKER_S = 1.0
 GEN_RUNS = 5
+GEN_DELIVERY_RUNS = 15           # the erosion delivery's interleaved rounds (Ruling R27): its median and broken-gate check
+GEN_DELIVERY_ROUND = ("repaint", "frame_before", "delivery", "upload_frame")   # each round's order, asserted
 GEN_RULES = 8
 GEN_BLEND = 60.0
 GEN_JOB_MIN_S = 3.0              # the long job runs at least this long on the worker
@@ -3224,7 +3240,23 @@ def test_erosion_preview_budget(make_window, game_root, tmp_path, monkeypatch, r
     20 % / 50 ms rule of the frame before it (recorded but not asserted on
     OpenGL when the delivery's own repaint uploads), and the 3D frame p95 with the
     surface shown within the rule of none. The default previews' summaries
-    are recorded (Open question Q2)."""
+    are recorded (Open question Q2).
+
+    The delivery side (Ruling R27): GEN_DELIVERY_RUNS rounds after an
+    untimed one, each in the order GEN_DELIVERY_ROUND (asserted): the
+    same repaint, the frame before, the delivery, the upload frame, so the
+    delivery and its baseline interleave and see the same drift. Both are
+    GUI CPU (``_repaint_only``, ``timed_delivery``), so the broken-gate
+    check (the delivery cheaper than the repaint by more than
+    max(0.5 ms, 10 %) of it) already reads GUI CPU and there is no wall
+    measure to keep for the over-budget direction (the 4 ms budget, and on
+    OpenGL the upload-frame rule, are GUI CPU too). On Direct3D9 the
+    delivery's own work is about nothing beside the repaint it includes
+    (the extra is within a millisecond of zero), and a single repaint's
+    CPU spreads about +-1 ms, so a median of five pairs crossed the
+    allowance in about one run in five (pre-existing on ``ac4fbf6``);
+    more interleaved pairs narrow that median without moving the allowance
+    or the budget."""
     from dataclasses import replace
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
@@ -3288,22 +3320,29 @@ def test_erosion_preview_budget(make_window, game_root, tmp_path, monkeypatch, r
     none_3d = _3d_frames(window, view)
     deliveries, repaints, before_frames, upload_frames = [], [], [], []
     early = 0
-    for n in range(GEN_RUNS + 1):
+    order = []
+    for n in range(GEN_DELIVERY_RUNS + 1):
         job, value, wall = _gen_preview(window, jobs, "erosion")
         repaint = _repaint_only(window, view)
+        order.append("repaint")
         before = _timed_frame(view)
+        order.append("frame_before")
         spent = timed_delivery(window, view, job, value)
+        order.append("delivery")
         preview = gen.preview("erosion")
         assert preview is value[0], window.statusBar().currentMessage()
         if _surface_uploaded(view, preview):
             early += 1                     # the delivery's repaint drew a frame (GL): its cost is in the delivery
         upload = _timed_frame(view)
+        order.append("upload_frame")
         assert _surface_uploaded(view, preview)
         if n:
             deliveries.append(spent)
             repaints.append(repaint)
             before_frames.append(before)
             upload_frames.append(upload)
+    assert order == list(GEN_DELIVERY_ROUND) * (GEN_DELIVERY_RUNS + 1), order     # interleaved (Ruling R27)
+    assert len(deliveries) == len(repaints) == GEN_DELIVERY_RUNS
     shown_3d = _3d_frames(window, view)
     assert _surface_uploaded(view, gen.preview("erosion"))
     extra = [d - r for d, r in zip(deliveries, repaints)]
@@ -3314,7 +3353,8 @@ def test_erosion_preview_budget(make_window, game_root, tmp_path, monkeypatch, r
                   upload_frame=series(upload_frames), upload_rule=upload,
                   frame_3d=dict(none=series(none_3d), shown=series(shown_3d), **_rule_verdict(frame_p, frame_o)),
                   vertices=len(preview.vertices), quads=len(preview.indices) // 6, summary=preview.summary,
-                  uploaded_by_delivery=early)
+                  uploaded_by_delivery=early, delivery_rounds=GEN_DELIVERY_RUNS, round_order=list(GEN_DELIVERY_ROUND),
+                  broken_clock="GUI CPU")
     result["negative_allowance_ms"] = round(_allowance(percentile(repaints, .5)), 2)
     # On OpenGL a delivery whose repaint uploaded the surface IS the upload
     # frame (rgb_rows, gl_quad_indices and glBufferData for the whole mesh):
@@ -3803,4 +3843,886 @@ def test_generators_by_real_input(make_window, game_root, tmp_path, renderer):
     settled(window)
     RESULTS[f"generators_real_input[{renderer}]"] = dict(renderer=renderer, **steps)
     print(f"PHASE8 generators_real_input {steps}", flush=True)
+    assert steps["undone"]["same"], steps
+
+
+# Phase 8 M12 (plan verification criteria): the Python console, macros and batch on the real
+# land map. The console's first open within 150 ms wall and a reopen within
+# the 20 % / 50 ms rule of the same shell's own show of an existing page
+# (Ruling R11) in each shell; an empty run within 16 ms GUI; a whole-map heights
+# write by a script within the plain apply_shape of the same array + 50 ms,
+# its Undo and Redo, and an abandoned run, within the plain write's Undo
+# (Redo) + 50 ms; the Macros menu of 100 snippets filled within 16 ms after
+# the file changed; while a batch runs, the 3D frame and the 2D hover within
+# the 20 % / 50 ms rule of idle (wall and GUI CPU) and a poll tick within
+# 1 ms; Cancel within 16 ms GUI and 48 ms wall, the worker stopping within
+# 200 ms; each batch map within a plain open, edit and save in a fresh
+# process (Ruling R12) x 1.1 + 0.5 s; and the console by real input (spec
+# section 5).
+CONSOLE_FIRST_OPEN_MS = 150.0
+SCRIPT_RUN_OVERHEAD_MS = 16.0
+SCRIPT_COMMIT_SLACK_MS = 50.0
+SCRIPT_UNDO_SLACK_MS = 50.0
+MACROS_MENU_MS = 16.0
+MACROS_SNIPPETS = 100
+BATCH_TICK_MS = 1.0
+BATCH_CANCEL_GUI_MS = 16.0
+BATCH_CANCEL_WALL_MS = 48.0
+BATCH_STOP_S = 0.2
+BATCH_MAPS = 3
+BATCH_OVERHEAD_FRACTION = 0.10
+BATCH_OVERHEAD_S = 0.5
+SCRIPT_RUNS = 5
+BATCH_WAIT_MS = 300000
+BATCH_GUI_MAPS = 10              # the GUI-cost batch outlasts its running measures (3 maps end in about 4 s)
+BATCH_GUI_BLOCKS = 2             # idle and running blocks interleaved per measure, each running block its own batch (R27)
+BATCH_THROUGHPUT_ROUNDS = 3      # plain and batch rounds interleaved over the same maps (Ruling R27)
+HEIGHTS_UP = "write_plane('heights', doc.heights + 1)"
+HEIGHTS_SNIPPET = "Heights up"
+LOOP_SNIPPET = "Python loop"
+LOOP_CODE = "while True:\n    pass\n"
+VK_RETURN, VK_A = 0x0D, 0x41
+
+
+def _console(window):
+    """The console panel of the current shell (None before Modern's first
+    show_console)."""
+    shell = window.shell
+    if shell.name == "legacy":
+        return shell.docks["console"].panel
+    return shell.right_panel.console
+
+
+def _same_bytes(a, b):
+    """doc_state equal but for the dirty flag (Undo after a save-free edit)."""
+    return (a[0], a[1], a[3]) == (b[0], b[1], b[3])
+
+
+def _save_snippet(name, code):
+    from tededit import snippets
+    snippets.update(lambda current: snippets.upsert(current, snippets.Snippet(name, code)))
+
+
+def _batch_sources(tmp_path, count):
+    """``count`` copies of the real map in a scratch folder (never the
+    window's own file)."""
+    from shutil import copyfile
+    from test_native_objects import real_map
+    folder = tmp_path / "batch_in"
+    folder.mkdir(exist_ok=True)
+    paths = []
+    for n in range(count):
+        path = folder / f"map{n}.ted"
+        if not path.exists():
+            copyfile(real_map(), path)
+        paths.append(path)
+    return paths
+
+
+def _sha(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _batch_dialog(window, monkeypatch, maps, snippet):
+    """The modeless Batch dialog (Tools > Macros > Batch run...) with
+    ``maps`` added by Add maps... (the file chooser answered) and the
+    snippet chosen, moved off the 3D view's centre."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    controller = window.controllers.scripting
+    window.command_actions["scripting.batch"].trigger()
+    dialog = window._batch_dialog
+    assert dialog is not None and dialog.isVisible()
+    monkeypatch.setattr(controller.prompts, "choose_open_many", lambda *args, **kwargs: tuple(map(str, maps)))
+    QTest.mouseClick(dialog.add_maps_button, Qt.LeftButton)
+    index = dialog.snippet_box.findText(snippet)
+    assert index >= 0, [dialog.snippet_box.itemText(i) for i in range(dialog.snippet_box.count())]
+    dialog.snippet_box.setCurrentIndex(index)
+    frame = window.frameGeometry()
+    dialog.move(frame.right() - dialog.frameGeometry().width() - 8, frame.top() + 60)
+    settled(window)
+    return dialog
+
+
+def _batch_run(window, dialog, monkeypatch, output):
+    """Choose... answered with the fresh folder ``output``, then Run clicked:
+    the controller's new job."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    controller = window.controllers.scripting
+    output.mkdir()
+    monkeypatch.setattr(controller.prompts, "choose_folder", lambda *args, **kwargs: str(output))
+    QTest.mouseClick(dialog.choose_button, Qt.LeftButton)
+    assert dialog.run_button.isEnabled(), dialog.reason.text()
+    QTest.mouseClick(dialog.run_button, Qt.LeftButton)
+    assert controller.batch_running(), window.statusBar().currentMessage()
+    return controller._job
+
+
+def _snippet_running(job):
+    """The first map's snippet has started (in the batch worker process)."""
+    return job.snippet_started
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_console_open_budget(make_window, game_root, tmp_path, renderer):
+    """Tools > Python console (its QAction triggered, as the menu click
+    does) to idle with the layouts and repaint, wall: the first open within
+    150 ms in each shell; a reopen within the 20 % / 50 ms rule of the same
+    shell's own show of an existing page (Ruling R11), at the median of five
+    after an untimed round. The gated baseline is the console's own page
+    shown by the shell's own mechanism, without the command (Modern: the
+    Console tab selected; Legacy: the hidden Console dock shown and
+    raised), so both sides lay out and paint the same page and the
+    difference is M12's own reopen work. Two other existing pages are
+    recorded beside it, not gated: Modern another right-panel tab, Legacy
+    the hidden Game Log dock (in the right column, whose docks relayout
+    too). Each side is warmed up once, then the samples interleave (Ruling
+    R19): every round times the reopen, then at once the gated baseline,
+    then the diagnostics, each from the same hidden state and in the same
+    scope (``quiet`` before, ``settle_ui`` after), so the reopen and its
+    baseline see the same drift. The wall rule gates the over-budget
+    direction. The broken-gate check (a reopen cheaper than the gated
+    baseline by more than max(0.5 ms, 10 %) of it) reads GUI CPU: the wall
+    of a show that presents carries the present/vsync wait, which on
+    OpenGL splits samples into two groups about 5 ms apart (21.5 and
+    26 ms), and the median of a two-group sample lands in either group
+    however many samples are taken, so more wall samples would not make
+    the symmetry check sound; the CPU of the same samples has no such
+    wait and agrees within a millisecond."""
+    from test_native_ui_modern import switch
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    action = window.command_actions["scripting.console"]
+    result = dict(renderer=renderer)
+    clock = cpu_ms()
+
+    def timed(show):
+        quiet(window)
+        began, started = perf_counter(), clock()
+        show()
+        settle_ui(window, view, frame=False)
+        return (perf_counter() - began) * 1000, clock() - started
+
+    def console_shown():
+        return _console(window) is not None and _console(window).isVisible()
+
+    def first_open(hide):
+        first = timed(action.trigger)
+        assert console_shown()
+        hide()
+        settled(window)
+        return dict(first_ms=round(first[0], 2), first_cpu_ms=round(first[1], 2))
+
+    def rounds(hide, baselines, gated):
+        """``baselines`` maps a name to (show, hide, shown); ``gated`` names
+        the one the reopen is gated against. Each round: the reopen, the
+        gated baseline, then the diagnostics (Ruling R19)."""
+        sides = dict(reopen=(action.trigger, hide, console_shown), **{gated: baselines[gated]})
+        sides.update((name, side) for name, side in baselines.items() if name != gated)
+        assert list(sides)[:2] == ["reopen", gated], list(sides)
+        for name, (show, side_hide, shown) in baselines.items():
+            show()                                 # each baseline's warm-up
+            settled(window)
+            assert shown(), name
+            side_hide()
+            settled(window)
+        times = {name: ([], []) for name in sides}
+        for n in range(SCRIPT_RUNS + 1):
+            for name, (show, side_hide, shown) in sides.items():
+                side_hide()
+                settled(window)
+                assert not shown(), name
+                wall, cpu = timed(show)
+                assert shown(), name
+                side_hide()
+                settled(window)
+                if n:
+                    times[name][0].append(wall)
+                    times[name][1].append(cpu)
+        measured = {name: dict(wall=series(walls), cpu=series(cpus)) for name, (walls, cpus) in times.items()}
+        reopen, plain = percentile(times["reopen"][0], .5), percentile(times[gated][0], .5)
+        reopen_cpu, plain_cpu = percentile(times["reopen"][1], .5), percentile(times[gated][1], .5)
+        allowance = _allowance(plain_cpu)
+        return dict(measured, gated=gated, rule=_rule_verdict(plain, reopen),
+                    wall_extra_ms=round(reopen - plain, 2), cpu_extra_ms=round(reopen_cpu - plain_cpu, 2),
+                    negative_allowance_ms=round(allowance, 2), broken=reopen_cpu - plain_cpu < -allowance)
+
+    assert window.shell.name == "modern" and window.shell.right_panel.console is None
+    tabs = window.shell.right_panel.tabs
+
+    def first_tab():
+        tabs.setCurrentIndex(0)
+    result["modern"] = first_open(first_tab)
+    assert tabs.count() == 9, tabs.count()             # one Console tab, appended once
+    console_tab = tabs.indexOf(window.shell.right_panel.console)
+    assert console_tab > 1, console_tab
+    result["modern"].update(rounds(first_tab, dict(
+        console_tab=(lambda: tabs.setCurrentIndex(console_tab), first_tab, console_shown),
+        other_tab=(lambda: tabs.setCurrentIndex(1), first_tab, lambda: tabs.currentIndex() == 1)), "console_tab"))
+    assert tabs.count() == 9, tabs.count()
+    assert switch(window, "legacy") == (True, "")
+    settled(window)
+    dock, log_dock = window.shell.docks["console"], window.shell.docks["game_log"]
+    assert not dock.isVisible() and not log_dock.isVisible()
+
+    def show_dock():
+        dock.show()
+        dock.raise_()
+
+    def show_log():
+        log_dock.show()
+        log_dock.raise_()
+    result["legacy"] = first_open(dock.hide)
+    result["legacy"].update(rounds(dock.hide, dict(
+        console_dock=(show_dock, dock.hide, console_shown),
+        game_log=(show_log, log_dock.hide, log_dock.isVisible)), "console_dock"))
+    result["budgets_ms"] = dict(first=CONSOLE_FIRST_OPEN_MS, reopen="the 20 % / 50 ms rule of the gated baseline (wall)",
+                                broken="max(0.5 ms, 10 %) of the gated baseline (GUI CPU)")
+    RESULTS[f"console_open[{renderer}]"] = result
+    print(f"PHASE8 console_open {result}", flush=True)
+    for shell in ("modern", "legacy"):
+        assert result[shell]["first_ms"] <= CONSOLE_FIRST_OPEN_MS, result
+        assert not result[shell]["broken"], (f"broken gate: the {shell} reopen's GUI CPU is cheaper than its baseline", result)
+        assert result[shell]["rule"]["within"], result
+
+
+@pytest.mark.native_timing
+def test_script_run_budget(make_window, game_root, tmp_path):
+    """Console runs from the Run button (QTest) to idle with the layouts and
+    repaint, GUI CPU, at the median of five after an untimed round: an empty
+    run (``pass``) within 16 ms; ``write_plane("heights", doc.heights + 1)``
+    (the whole map, objects reseated) within the plain ``doc.apply_shape``
+    of the same array with ``ground_offsets()`` + 50 ms; its Undo and Redo
+    within the plain write's Undo and Redo + 50 ms, the bytes after Undo
+    equal to those before; the same write followed by ``raise ValueError``:
+    the abandon, from its own start (``History.abandon_stroke``, after the
+    write) to idle, within the plain write's Undo + 50 ms with doc_state and
+    the history unchanged (the whole abandoned run is recorded). The
+    abandon is not the plain Undo's work (no entry moves), so the
+    broken-gate check skips it; ``drained_ms`` records both to the window
+    gone quiet. Each comparison fails as a broken gate when the script side
+    is cheaper than its baseline by more than max(0.5 ms, 10 % of the
+    baseline median). The timed ``abandon_stroke`` is put back after the
+    last abandoned run."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from generator_helpers import doc_state
+    from tededit.document import SCRIPT_LABEL
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    doc = window.document
+    panel = window.show_console()
+    settled(window)
+    clock = cpu_ms()
+    height, width = doc.heights.shape
+    rows, cols = slice(0, height), slice(0, width)
+
+    def timed(action):
+        quiet(window)
+        started = clock()
+        action()
+        settle_ui(window, view, frame=False)
+        return clock() - started
+
+    def run(code):
+        panel.editor.setPlainText(code)
+        return timed(lambda: QTest.mouseClick(panel.run_button, Qt.LeftButton))
+
+    abandoned = []
+    issue_stroke = doc._issue_stroke
+
+    def timed_issue(function, history, *args):
+        # script_run issues History's own abandon_stroke here (Ruling R23).
+        if function.__name__ == "abandon_stroke":
+            abandoned.append(clock())             # the abandon starts here: the write is done
+        return issue_stroke(function, history, *args)
+    doc._issue_stroke = timed_issue
+
+    def run_abandoned(code):
+        """(the abandon from its own start to idle, the whole run), GUI CPU."""
+        abandoned.clear()
+        panel.editor.setPlainText(code)
+        quiet(window)
+        started = clock()
+        QTest.mouseClick(panel.run_button, Qt.LeftButton)
+        settle_ui(window, view, frame=False)
+        done = clock()
+        assert len(abandoned) == 1, abandoned
+        return done - abandoned[0], done - started
+
+    empties = []
+    for n in range(SCRIPT_RUNS + 1):
+        entries = doc.history.entries()
+        spent = run("pass")
+        assert doc.history.entries() == entries, panel.log.toPlainText()[-400:]
+        if n:
+            empties.append(spent)
+
+    def one_round():
+        entries = len(doc.history.labels)
+        before = doc_state(doc)
+        target = (doc.heights + 1).astype(np.int16)
+        commit = run(HEIGHTS_UP)
+        assert doc.history.labels[entries:] == (SCRIPT_LABEL,), panel.log.toPlainText()[-400:]
+        after = doc.heights.copy()
+        assert not np.array_equal(after, before_heights)
+        undo = timed(window.undo)
+        assert _same_bytes(doc_state(doc), before), "Undo did not restore the bytes before the run"
+        redo = timed(window.redo)
+        assert np.array_equal(doc.heights, after)
+        undo_to(window, entries)
+        assert _same_bytes(doc_state(doc), before)
+        plain = timed(lambda: doc.apply_shape(rows, cols, target, label=PLAIN_LABEL, offsets=doc.ground_offsets()))
+        assert doc.history.labels[entries:] == (PLAIN_LABEL,)
+        assert np.array_equal(doc.heights, after)          # the same write as the script's
+        plain_undo = timed(window.undo)
+        assert _same_bytes(doc_state(doc), before)
+        plain_redo = timed(window.redo)
+        undo_to(window, entries)
+        assert _same_bytes(doc_state(doc), before)
+        state, history = doc_state(doc), doc.history.entries()
+        abandon, abandoned_run = run_abandoned(HEIGHTS_UP + "\nraise ValueError('abandoned')")
+        assert doc_state(doc) == state and doc.history.entries() == history, panel.log.toPlainText()[-400:]
+        assert "ValueError: abandoned" in panel.log.toPlainText()[-2000:]
+        return commit, undo, redo, plain, plain_undo, plain_redo, abandon, abandoned_run
+
+    before_heights = doc.heights.copy()
+    one_round()                                   # warm-up, both sides
+    times = [[] for _ in range(8)]
+    for _ in range(SCRIPT_RUNS):
+        for column, value in zip(times, one_round()):
+            column.append(value)
+    commit, undo, redo, plain, plain_undo, plain_redo, abandon, abandoned_runs = times
+
+    def drained(start_of, action):
+        """GUI CPU from ``start_of()`` to the window gone quiet (timers and
+        deferred work included, noise too): a diagnostic, not a gate."""
+        quiet(window)
+        action()
+        settle_ui(window, view, frame=False)
+        quiet(window)
+        return clock() - start_of()
+
+    entries = len(doc.history.labels)
+    abandon_drained = drained(lambda: abandoned[0], lambda: (abandoned.clear(), panel.editor.setPlainText(
+        HEIGHTS_UP + "\nraise ValueError('abandoned')"), QTest.mouseClick(panel.run_button, Qt.LeftButton)))
+    del doc._issue_stroke                         # the document's own _issue_stroke again
+    assert doc._issue_stroke == issue_stroke
+    doc.apply_shape(rows, cols, (doc.heights + 1).astype(np.int16), label=PLAIN_LABEL, offsets=doc.ground_offsets())
+    undo_started = []
+    undo_drained = drained(lambda: undo_started[0], lambda: (undo_started.append(clock()), window.undo()))
+    undo_to(window, entries)
+    sides = (("commit", commit, plain, SCRIPT_COMMIT_SLACK_MS), ("undo", undo, plain_undo, SCRIPT_UNDO_SLACK_MS),
+             ("redo", redo, plain_redo, SCRIPT_UNDO_SLACK_MS),
+             ("abandon", abandon, plain_undo, SCRIPT_UNDO_SLACK_MS))
+    budgets = {name: percentile(base, .5) + slack for name, _side, base, slack in sides}
+    extras = {name: percentile(side, .5) - percentile(base, .5) for name, side, base, _slack in sides}
+    allowances = {name: _allowance(percentile(base, .5)) for name, _side, base, _slack in sides}
+    result = dict(empty=series(empties), empty_budget_ms=SCRIPT_RUN_OVERHEAD_MS, commit=series(commit),
+                  plain=series(plain), undo=series(undo), plain_undo=series(plain_undo), redo=series(redo),
+                  plain_redo=series(plain_redo), abandon=series(abandon), abandoned_run=series(abandoned_runs),
+                  budgets_ms={k: round(v, 2) for k, v in budgets.items()},
+                  extras_ms={k: round(v, 2) for k, v in extras.items()},
+                  negative_allowance_ms={k: round(v, 2) for k, v in allowances.items()},
+                  drained_ms=dict(abandon=round(abandon_drained, 2), plain_undo=round(undo_drained, 2)),
+                  vertices=int(doc.heights.size), objects=len(doc.objects))
+    RESULTS["script_run"] = result
+    print(f"PHASE8 script_run {result}", flush=True)
+    for name, value in extras.items():
+        if name == "abandon":
+            continue        # a budget reference, not the same work: no entry moves, no Undo bookkeeping
+        held, message = _broken(value, name, allowances[name])
+        assert held, (message, result)
+    assert percentile(empties, .5) <= SCRIPT_RUN_OVERHEAD_MS, result
+    for name, side, _base, _slack in sides:
+        assert percentile(side, .5) <= budgets[name], (name, result)
+
+
+@pytest.mark.native_timing
+def test_macros_menu_budget(make_window, game_root, tmp_path):
+    """Tools > Macros with MACROS_SNIPPETS snippets in the library, the file
+    rewritten before each open (so the controller reads it again):
+    aboutToShow to the menu filled, with its layouts, within 16 ms GUI CPU
+    at the median of five after an untimed one."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    from tededit import snippets
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    controller, menu = window.controllers.scripting, window.macros_menu
+    clock = cpu_ms()
+    names = tuple(f"Snippet {n:03d}" for n in range(MACROS_SNIPPETS))
+
+    def rewrite(n):
+        items = tuple(snippets.Snippet(name, f"# {'x' * (n % 3)} {n}\n{HEIGHTS_UP}\n") for name in names)
+        snippets.update(lambda current: snippets.Library(items))
+
+    spent = []
+    for n in range(SCRIPT_RUNS + 1):
+        rewrite(n)
+        signature = snippets.signature()
+        quiet(window)
+        started = clock()
+        menu.aboutToShow.emit()
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        elapsed = clock() - started
+        assert controller._signature == signature           # the file was read again
+        filled = [action.data() for action in window._macro_actions if action.data()]
+        assert tuple(filled) == names, filled[:5]
+        if n:
+            spent.append(elapsed)
+    result = dict(snippets=MACROS_SNIPPETS, fill=series(spent), budget_ms=MACROS_MENU_MS,
+                  file_bytes=snippets.path_of().stat().st_size)
+    RESULTS["macros_menu"] = result
+    print(f"PHASE8 macros_menu {result}", flush=True)
+    assert percentile(spent, .5) <= MACROS_MENU_MS, result
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_batch_gui_cost(make_window, game_root, tmp_path, monkeypatch, renderer):
+    """A batch of BATCH_GUI_MAPS copies of the real map (enough to outlast
+    the running measures) with the heights + 1 snippet, started by the
+    Batch dialog's Run button while the real map is
+    open in the window. While it runs, the 3D frame p95 (and on the
+    Direct3D9 run the 2D hover median and frame p95) are within the 20 % /
+    50 ms rule of the same measures at idle, in GUI CPU and in wall time
+    (a GUI thread waiting for the GIL burns no cycles; Open question Q5);
+    each side warmed, settled (``quiet``) and measured in the same order.
+    Ruling R27: a running batch cannot be paused, so the samples interleave
+    by block, BATCH_GUI_BLOCKS times idle then running (the order
+    asserted), each running block on its own batch started for it and
+    cancelled after it, the blocks pooled per side; a running side cheaper
+    than idle in GUI CPU by more than max(0.5 ms, 10 %) is a broken gate.
+    The wall keeps the rule for the over-budget direction only: an OpenGL
+    frame's wall is mostly the present wait (about 6.5 ms for a 2.5 ms CPU
+    frame), which says nothing about a gate measuring less work. A
+    poll tick (``_poll_batch`` with its layouts) within 1 ms GUI CPU at the
+    median, both the cheap tick and a tick that carries a new row (the
+    row count forced stale, so the tick emits ``batch_changed`` and the
+    dialog rebuilds its table from the job's rows). Every running measure
+    ends while the batch still runs."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    doc = window.document
+    controller = window.controllers.scripting
+    maps = _batch_sources(tmp_path, BATCH_GUI_MAPS)
+    _save_snippet(HEIGHTS_SNIPPET, HEIGHTS_UP)
+    dialog = _batch_dialog(window, monkeypatch, maps, HEIGHTS_SNIPPET)
+    entries = doc.history.entries()
+    clock = cpu_ms()
+    result = dict(renderer=renderer, maps=BATCH_GUI_MAPS)
+    runs = []
+
+    def start():
+        job = _batch_run(window, dialog, monkeypatch, tmp_path / f"out{len(runs)}")
+        runs.append(job)
+        return job, perf_counter()
+
+    def finish(name, began):
+        job, started = began
+        running = not job.finished
+        result.setdefault(f"{name}_batch", []).append(dict(
+            rows_done=len(job.rows()), seconds=round(perf_counter() - started, 3), still_running=running))
+        controller.cancel_batch()
+        assert job.join(BATCH_WAIT_MS / 1000)
+        settled(window)
+        return running
+
+    def blocks(name, side, during=None):
+        """Ruling R27: BATCH_GUI_BLOCKS times an idle block then a running
+        block (its own batch, cancelled after it; ``during`` runs inside
+        the first running block), the order asserted. Returns the idle and
+        the running blocks and whether every running block ended while its
+        batch still ran."""
+        idle, running, order, valid = [], [], [], True
+        for n in range(BATCH_GUI_BLOCKS):
+            quiet(window)
+            idle.append(side())
+            order.append("idle")
+            began = start()
+            running.append(side())
+            order.append("running")
+            if during is not None and not n:
+                during()
+            valid = finish(name, began) and valid
+        assert order == ["idle", "running"] * BATCH_GUI_BLOCKS, order
+        result.setdefault("block_order", {})[name] = order
+        return idle, running, valid
+
+    def pooled(sides, index, inner=None):
+        """One measure's samples over the blocks of one side, in block order."""
+        return [v for block in sides for v in (block[index] if inner is None else block[index][inner])]
+
+    def side_3d():
+        _frames_now(view)                          # warm-up
+        quiet(window)
+        wall = []
+        return _frames_now(view, wall), wall
+
+    def verdict(name, idle, running, quantile, rules, broken=None):
+        """The 20 % / 50 ms rule; with ``broken`` (GUI CPU measures only,
+        Ruling R27) also the broken-gate check."""
+        plain, other = percentile(idle, quantile), percentile(running, quantile)
+        rules[name] = _rule_verdict(plain, other)
+        if broken is None:
+            return
+        allowance = _allowance(plain)
+        rules[name].update(negative_allowance_ms=round(allowance, 2), extra_ms=round(other - plain, 2))
+        if other - plain < -allowance:
+            broken.append(f"broken gate: {name} is {plain - other:.2f} ms cheaper while the batch runs")
+
+    broken = []
+    ticks, tick_walls, row_ticks, row_tick_walls = [], [], [], []
+    changed = []
+
+    def count_changed():
+        changed.append(True)
+
+    def tick(cpus, walls):
+        wall_began, started = perf_counter(), clock()
+        controller._poll_batch()
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        cpus.append(clock() - started)
+        walls.append((perf_counter() - wall_began) * 1000)
+
+    def ticking():
+        controller.batch_changed.connect(count_changed)
+        for _ in range(GEN_TICKS):
+            tick(ticks, tick_walls)
+            controller._rows_seen = -1               # the next tick carries a new row
+            emitted = len(changed)
+            tick(row_ticks, row_tick_walls)
+            assert len(changed) == emitted + 1       # the rebuild path ran
+        controller.batch_changed.disconnect(count_changed)
+
+    idle_blocks, busy_blocks, valid = blocks("3d", side_3d, during=ticking)
+    assert len(ticks) == len(row_ticks) == GEN_TICKS
+    idle_3d, busy_3d = pooled(idle_blocks, 0), pooled(busy_blocks, 0)
+    idle_3d_wall, busy_3d_wall = pooled(idle_blocks, 1), pooled(busy_blocks, 1)
+    rules = {}
+    verdict("cpu_p95", idle_3d, busy_3d, .95, rules, broken)
+    verdict("wall_p95", idle_3d_wall, busy_3d_wall, .95, rules)
+    result["3d"] = dict(idle=series(idle_3d), running=series(busy_3d), idle_wall=series(idle_3d_wall),
+                        running_wall=series(busy_3d_wall), **rules)
+    result["tick"] = dict(series(ticks), wall=series(tick_walls), budget_ms=BATCH_TICK_MS)
+    result["row_tick"] = dict(series(row_ticks), wall=series(row_tick_walls), budget_ms=BATCH_TICK_MS)
+    ok = all(rule["within"] for rule in rules.values())
+    if renderer == "Direct3D9":
+        two_d = _legacy_2d(window)                 # the shell switch keeps the batch dialog and controller
+        two_d.fit()
+        QApplication.processEvents()
+        points = _2d_points(two_d, doc, VIEW_HOVERS)
+
+        def side_2d():
+            _2d_now(two_d, points)                 # warm-up
+            quiet(window)
+            wall = ([], [])
+            return _2d_now(two_d, points, wall=wall, between=lambda: quiet(window)), wall
+
+        idle_blocks, busy_blocks, valid_2d = blocks("2d", side_2d)
+        valid = valid_2d and valid
+        idle_2d = (pooled(idle_blocks, 0, 0), pooled(idle_blocks, 0, 1))
+        busy_2d = (pooled(busy_blocks, 0, 0), pooled(busy_blocks, 0, 1))
+        idle_2d_wall = (pooled(idle_blocks, 1, 0), pooled(idle_blocks, 1, 1))
+        busy_2d_wall = (pooled(busy_blocks, 1, 0), pooled(busy_blocks, 1, 1))
+        rules = {}
+        verdict("cpu_hover_median", idle_2d[0], busy_2d[0], .5, rules, broken)
+        verdict("wall_hover_median", idle_2d_wall[0], busy_2d_wall[0], .5, rules)
+        verdict("cpu_frame_p95", idle_2d[1], busy_2d[1], .95, rules, broken)
+        verdict("wall_frame_p95", idle_2d_wall[1], busy_2d_wall[1], .95, rules)
+        result["2d"] = dict(idle_hover=series(idle_2d[0]), running_hover=series(busy_2d[0]),
+                            idle_hover_wall=series(idle_2d_wall[0]), running_hover_wall=series(busy_2d_wall[0]),
+                            idle_frame=series(idle_2d[1]), running_frame=series(busy_2d[1]),
+                            idle_frame_wall=series(idle_2d_wall[1]), running_frame_wall=series(busy_2d_wall[1]),
+                            **rules)
+        ok = all(rule["within"] for rule in rules.values()) and ok
+    result["broken"] = broken
+    result["broken_clock"] = "GUI CPU"
+    dialog.close()
+    settled(window)
+    RESULTS[f"batch_gui[{renderer}]"] = result
+    print(f"PHASE8 batch_gui {result}", flush=True)
+    assert doc.history.entries() == entries, result      # the window's map is never the batch's
+    assert valid, result                                 # every running measure ended while the batch ran
+    assert not broken, result
+    assert ok, result
+    assert percentile(ticks, .5) <= BATCH_TICK_MS, result
+    assert percentile(row_ticks, .5) <= BATCH_TICK_MS, result
+
+
+@pytest.mark.native_timing
+def test_batch_cancel_latency(make_window, game_root, tmp_path, monkeypatch):
+    """A batch of BATCH_MAPS real-map copies whose snippet loops in Python,
+    started by the dialog's Run button: once the first map's snippet runs,
+    the Cancel click (QTest, with its layouts) within 16 ms GUI CPU and
+    48 ms wall, and that map's "cancelled" row reaching the window within
+    200 ms of the click, at the median of five after an untimed run (the worst recorded).
+    The first map is "cancelled", the rest "not run"; no output is written
+    and every source keeps its bytes."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    from generator_helpers import doc_state
+    from tededit import batch
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    doc = window.document
+    maps = _batch_sources(tmp_path, BATCH_MAPS)
+    sources = {path: _sha(path) for path in maps}
+    _save_snippet(LOOP_SNIPPET, LOOP_CODE)
+    dialog = _batch_dialog(window, monkeypatch, maps, LOOP_SNIPPET)
+    returned = []
+    append = batch.BatchJob._append
+
+    def timed_append(job, row):
+        if row.status == "cancelled":
+            returned.append(perf_counter())
+        return append(job, row)
+    monkeypatch.setattr(batch.BatchJob, "_append", timed_append)
+    before = doc_state(doc)
+    clock = cpu_ms()
+    clicks, click_walls, workers, statuses = [], [], [], []
+    for n in range(SCRIPT_RUNS + 1):
+        returned.clear()
+        output = tmp_path / f"cancel{n}"
+        job = _batch_run(window, dialog, monkeypatch, output)
+        assert wait_for(lambda: _snippet_running(job), 60000), job.rows()
+        _pump(200)                                # well inside the loop
+        quiet(window)
+        assert not returned and dialog.cancel_button.isEnabled()
+        clicked = perf_counter()
+        started = clock()
+        QTest.mouseClick(dialog.cancel_button, Qt.LeftButton)
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        spent = clock() - started
+        click_wall = (perf_counter() - clicked) * 1000
+        assert wait_for(lambda: returned, 10000), "the batch map did not return after Cancel"
+        worker = returned[0] - clicked
+        assert job.join(10.0), "the batch thread did not end"
+        settled(window)
+        rows = job.rows()
+        statuses.append([row.status for row in rows])
+        assert [row.status for row in rows] == ["cancelled"] + ["not run"] * (BATCH_MAPS - 1), rows
+        assert not any(output.iterdir()), list(output.iterdir())
+        if n:                                     # the first run is the warm-up
+            clicks.append(spent)
+            click_walls.append(click_wall)
+            workers.append(worker)
+    dialog.close()
+    settled(window)
+    result = dict(maps=BATCH_MAPS, click=series(clicks), click_budget_ms=BATCH_CANCEL_GUI_MS,
+                  click_wall=series(click_walls), click_wall_budget_ms=BATCH_CANCEL_WALL_MS,
+                  worker_s=[round(v, 4) for v in workers], worker_median_s=round(percentile(workers, .5), 4),
+                  worker_worst_s=round(max(workers), 4), worker_budget_s=BATCH_STOP_S, statuses=statuses[-1])
+    RESULTS["batch_cancel"] = result
+    print(f"PHASE8 batch_cancel {result}", flush=True)
+    assert {path: _sha(path) for path in maps} == sources, result
+    assert doc_state(doc) == before, result
+    assert percentile(clicks, .5) <= BATCH_CANCEL_GUI_MS, result
+    assert percentile(click_walls, .5) <= BATCH_CANCEL_WALL_MS, result
+    assert percentile(workers, .5) <= BATCH_STOP_S, result
+
+
+# The plain steps of one batch map, run over the maps in a fresh process
+# spawned as the batch worker is (Ruling R12): its imports done before the
+# first map's clock, as the worker's are; each map's document dropped before
+# the next; the seconds per map and the process's peak working set printed as
+# one JSON line.
+PLAIN_CHILD = """
+import json, sys, time
+from pathlib import Path
+import numpy as np
+from tededit import batch
+from tededit.batch_worker import peak_working_set_mb
+from tededit.document import MapDocument
+paths, output = json.loads(sys.argv[1]), Path(sys.argv[2])
+seconds = []
+for path in paths:
+    started = time.perf_counter()
+    document = MapDocument.open(path, persist_cache=False)
+    height, width = document.heights.shape
+    document.apply_shape(slice(0, height), slice(0, width), (document.heights + 1).astype(np.int16),
+                         label="Plain", offsets=document.ground_offsets())
+    document.save(output / Path(path).name, backup=False)
+    seconds.append(time.perf_counter() - started)
+    del document
+print(json.dumps(dict(seconds=seconds, peak_mb=peak_working_set_mb())))
+"""
+
+
+@pytest.mark.native_timing
+def test_batch_throughput(make_window, game_root, tmp_path, monkeypatch):
+    """The batch of BATCH_MAPS real-map copies with the heights + 1 snippet
+    (the dialog's Run): each map's wall time (open, run, save: its row's
+    elapsed_s) within the same steps run over the same maps in a fresh
+    child process spawned as the worker is (Ruling R12: like for like with
+    the worker's cold process; ``MapDocument.open(persist_cache=False)``,
+    ``apply_shape`` with ``ground_offsets()``, ``save`` to a scratch path)
+    x 1.1 + 0.5 s at the median, after an untimed single-map run on each
+    side. A batch map cheaper than the plain one by more than 10 % of it is
+    a broken gate. Ruling R27: both sides are wall time by nature (two
+    processes, each map's own elapsed seconds; the GUI thread's CPU is not
+    the work), so the closest faithful alternative to R19's CPU check is
+    more interleaved samples: BATCH_THROUGHPUT_ROUNDS rounds, each the
+    plain child then the batch over the same maps (the order asserted),
+    every per-map sample pooled per side, so each median spans the same
+    drift; each process keeps its cold first map as before (R12). The
+    budget and the allowance are unchanged. Records the seconds per map,
+    maps per minute (the median round's total), and the
+    peak working set of the editor, the batch worker and the plain child
+    (the batch's memory lives in the worker, which reports its own)."""
+    import subprocess
+    import sys
+    from tededit.batch_worker import peak_working_set_mb
+    from tededit.game_templates import spawn_options
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    controller = window.controllers.scripting
+    maps = _batch_sources(tmp_path, BATCH_MAPS)
+    _save_snippet(HEIGHTS_SNIPPET, HEIGHTS_UP)
+
+    def plain(sources, name):
+        """(seconds per map, the child's peak working set) from a fresh process."""
+        output = tmp_path / name
+        output.mkdir()
+        environment, flags = spawn_options()
+        done = subprocess.run([sys.executable, "-c", PLAIN_CHILD, json.dumps([str(p) for p in sources]),
+                               str(output)], capture_output=True, env=environment, creationflags=flags,
+                              timeout=BATCH_WAIT_MS / 1000)
+        assert done.returncode == 0, done.stderr.decode("utf-8", errors="replace")[-2000:]
+        report = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
+        assert sorted(p.name for p in output.iterdir() if p.suffix == ".ted") == sorted(p.name for p in sources)
+        return report["seconds"], report["peak_mb"]
+
+    def batch_run(sources, name):
+        dialog = _batch_dialog(window, monkeypatch, sources, HEIGHTS_SNIPPET)
+        began = perf_counter()
+        job = _batch_run(window, dialog, monkeypatch, tmp_path / name)
+        assert wait_for(lambda: job.finished, BATCH_WAIT_MS), job.rows()
+        total = perf_counter() - began
+        settled(window)
+        rows = job.rows()
+        assert [row.status for row in rows] == ["written"] * len(sources), rows
+        dialog.close()
+        settled(window)
+        return [row.elapsed_s for row in rows], total, job.worker_peak_mb
+
+    plain(maps[:1], "plain_warm")                 # warm-up, both sides
+    batch_run(maps[:1], "batch_warm")
+    plains, batches, totals, plain_peaks, worker_peaks, order = [], [], [], [], [], []
+    for n in range(BATCH_THROUGHPUT_ROUNDS):      # interleaved rounds (Ruling R27)
+        quiet(window)
+        seconds, peak = plain(maps, f"plain{n}")
+        plains += seconds
+        plain_peaks.append(peak)
+        order.append("plain")
+        quiet(window)
+        seconds, total, peak = batch_run(maps, f"batch{n}")
+        batches += seconds
+        totals.append(total)
+        worker_peaks.append(peak)
+        order.append("batch")
+    assert order == ["plain", "batch"] * BATCH_THROUGHPUT_ROUNDS, order
+    assert len(plains) == len(batches) == BATCH_THROUGHPUT_ROUNDS * BATCH_MAPS
+    total = percentile(totals, .5)
+    worker_peak = None if None in worker_peaks else max(worker_peaks)
+    plain_peak = max(plain_peaks)
+    plain_median, batch_median = percentile(plains, .5), percentile(batches, .5)
+    budget = plain_median * (1 + BATCH_OVERHEAD_FRACTION) + BATCH_OVERHEAD_S
+    allowance = BATCH_OVERHEAD_FRACTION * plain_median
+    result = dict(maps=BATCH_MAPS, batch_s=[round(v, 3) for v in batches], plain_s=[round(v, 3) for v in plains],
+                  batch_median_s=round(batch_median, 3), plain_median_s=round(plain_median, 3),
+                  budget_s=round(budget, 3), negative_allowance_s=round(allowance, 3),
+                  rounds=BATCH_THROUGHPUT_ROUNDS, round_order=order, batch_totals_s=[round(v, 3) for v in totals],
+                  batch_total_s=round(total, 3), maps_per_minute=round(60.0 * BATCH_MAPS / total, 1),
+                  peak_working_set_mb=dict(editor=peak_working_set_mb(), worker=worker_peak, plain_child=plain_peak),
+                  summary=window.statusBar().currentMessage())
+    RESULTS["batch_throughput"] = result
+    print(f"PHASE8 batch_throughput {result}", flush=True)
+    assert worker_peak is not None, result
+    assert batch_median - plain_median >= -allowance, (
+        f"broken gate: a batch map is {plain_median - batch_median:.3f} s cheaper than the plain steps", result)
+    assert batch_median <= budget, result
+    assert not controller.batch_running()
+
+
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_console_by_real_input(make_window, game_root, tmp_path, renderer):
+    """Real input (SendInput) on the real map with each renderer: Tools >
+    Python console opened by clicks on the menu bar and the menu, the
+    editor clicked, ``write_plane('heights', doc.heights + 1)`` typed and
+    Ctrl+Return pressed: one "Script" entry. ``raise ValueError('x')``
+    typed over it and Ctrl+Return: the traceback in the log and nothing
+    changed. Ctrl+Z over the 3D view restores the bytes before the first
+    run (Review Focus 1)."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtWidgets import QApplication
+    from generator_helpers import doc_state
+    from tededit.document import SCRIPT_LABEL
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    doc = window.document
+    window.raise_()
+    window.activateWindow()
+    view.setFocus()
+    _pump(300)
+    if QApplication.activeWindow() is not window:
+        pytest.fail("the window could not be brought to the foreground for real input (no M12 skip is allowed)")
+
+    def centre(widget):
+        return QPointF(widget.width() / 2, widget.height() / 2)
+
+    def real_click(widget, point):
+        _cursor_to(widget, point)
+        _pump(100)
+        _send_inputs(("mouse", 0, LEFT_DOWN), ("mouse", 0, LEFT_UP))
+        _pump(250)
+
+    def chord(*keys):
+        _send_inputs(*[("key", key, 0) for key in keys], *[("key", key, KEYUP) for key in reversed(keys)])
+        _pump(200)
+
+    def type_text(text):
+        _send_inputs(*[event for char in text for event in (("char", ord(char), 0), ("char", ord(char), KEYUP))])
+        _pump(300)
+
+    def replace_text(text):
+        real_click(panel.editor, centre(panel.editor))
+        chord(VK_CONTROL, VK_A)
+        type_text(text)
+        assert panel.editor.toPlainText() == text, panel.editor.toPlainText()
+
+    before = doc_state(doc)
+    entries = len(doc.history.labels)
+    bar, menu = window.menuBar(), window.tools_menu
+    real_click(bar, QPointF(bar.actionGeometry(menu.menuAction()).center()))
+    assert wait_for(menu.isVisible, 3000), "Tools did not open"
+    real_click(menu, QPointF(menu.actionGeometry(window.command_actions["scripting.console"]).center()))
+    assert wait_for(lambda: _console(window) is not None and _console(window).isVisible(), 3000), "no console"
+    panel = _console(window)
+    steps = {}
+    replace_text(HEIGHTS_UP)
+    chord(VK_CONTROL, VK_RETURN)
+    assert wait_for(lambda: len(doc.history.labels) > entries, 30000), panel.log.toPlainText()[-400:]
+    steps["first_run"] = doc.history.labels[entries:]
+    assert steps["first_run"] == (SCRIPT_LABEL,), steps
+    assert panel.editor.toPlainText() == HEIGHTS_UP           # Ctrl+Return ran it and typed no line
+    after_run, history = doc_state(doc), doc.history.entries()
+    replace_text("raise ValueError('x')")
+    chord(VK_CONTROL, VK_RETURN)
+    assert wait_for(lambda: "ValueError: x" in panel.log.toPlainText(), 10000), panel.log.toPlainText()[-400:]
+    steps["error"] = dict(same=doc_state(doc) == after_run and doc.history.entries() == history,
+                          traceback=panel.log.toPlainText().strip().splitlines()[-1])
+    assert steps["error"]["same"], steps
+    window.raise_()
+    window.activateWindow()
+    view.setFocus()
+    _cursor_to(view, centre(view))
+    _pump(300)
+    assert QApplication.activeWindow() is window, QApplication.activeWindow()
+    chord(VK_CONTROL, VK_Z)
+    assert wait_for(lambda: len(doc.history.labels) == entries, 10000), doc.history.entries()
+    _pump(200)
+    steps["undone"] = dict(labels=doc.history.labels[entries:], same=_same_bytes(doc_state(doc), before))
+    RESULTS[f"console_real_input[{renderer}]"] = dict(renderer=renderer, **steps)
+    print(f"PHASE8 console_real_input {steps}", flush=True)
     assert steps["undone"]["same"], steps

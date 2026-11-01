@@ -18,6 +18,7 @@ from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, LayerChips, KeyHintStrip
 from .context_bar import BAR_TRAIL, ContextBar
+from ..console_panel import CONSOLE_TAB
 from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
 from ..idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP
@@ -689,6 +690,8 @@ class ModernShell(Shell):
         details = layout.get("details", "")
         pinned = layout.get("pinned", False)
         tab = layout.get("tab", 0)
+        if layout.get("tab_name") == CONSOLE_TAB and self.right_panel.console is None:
+            tab = 0     # the Console tab is added at first use (M12): a layout saved on it opens on the first tab
         width = layout.get("panel_width", 296)
         if (details not in ("", *CONTROLLER_ENTRIES, *DETAIL_PAGES) or type(pinned) is not bool
                 or type(tab) is not int or tab not in range(self.right_panel.tabs.count())

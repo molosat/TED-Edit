@@ -53,6 +53,15 @@ class Prompts:
         self.asked.append(("save", title, pattern))
         return self.paths.pop(0) if self.paths else ""
 
+    def choose_open_many(self, title, directory, pattern):
+        """Several files, () when cancelled (headless: the queued answer, a
+        sequence of paths or one path, else none)."""
+        self.asked.append(("open_many", title, pattern))
+        answer = self.paths.pop(0) if self.paths else ()
+        if isinstance(answer, str):
+            return (answer,) if answer else ()
+        return tuple(str(path) for path in answer)
+
     def choose_folder(self, title, directory):
         self.asked.append(("folder", title, directory))
         return self.paths.pop(0) if self.paths else ""

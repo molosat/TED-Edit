@@ -1,27 +1,84 @@
 """UI-free terrain, object, field and feature edits with guarded save."""
 
+import dataclasses
+import functools
 import hashlib
 import json
 import math
 import operator
 import os
 import struct
+import threading
+import types
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
-from . import kernel, object_layers, protection, sidecar as sidecars, verify
+from . import kernel, object_layers, protection, reference_image, sidecar as sidecars, verify
+from . import paths as path_records
 from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids, plane_change
 from .collector import paused
-from .history import History
+from .history import CHANGED, REVERTED, History, Stroke, _set as _private_set, _unset as _private_unset
 from .model import MapModel
 
 # X2: the whole-map form of reset_region, through the plane hook.
 RESET_SLOPES = "Reset Passability (slope codes only)"
 # X4: a stored path's Apply, one undo entry.
 APPLY_PATH = "Apply path"
+# X12 (P8-D8): a script run is one undo entry with this label, or nothing.
+SCRIPT_LABEL = "Script"
+SCRIPT_REFUSAL = "This command can't join the script's single undo entry; run it from its menu after the script"
+# History.capture during a script run takes only the run's own planes
+# (Ruling R28): the private record holds no window of any other.
+CAPTURE_REFUSAL = "A script's undo entry holds only the heights, layers and passability planes"
+# History.capture takes only a slice with step 1 whose int bounds lie inside
+# the plane and hold at least one value (Ruling R30): refused with this text
+# (a WriteRefusal in a run, a ValueError outside one) before anything is stored.
+WINDOW_REFUSAL = "A capture window is a slice with step 1 inside the plane, holding at least one value"
+# What only the document's own code replaces (Ruling R15): it sets them
+# through MapDocument._own, which keeps the one record of what it produced.
+# During a script run the record also holds a private copy of each plane
+# and the items of each pending list (Ruling R18), and every document-owned
+# operation, savepoint and the end of the run first check the live values
+# against it (MapDocument._check_provenance).
+OWNED_PLANES = ("heights", "layers", "passability")
+# What a script run's end found (_ScriptRun.outcome, Ruling R31): CHANGED,
+# the document differs from the run's start (one entry), or REVERTED, an edit
+# that the run wrote and then wrote back (no entry; the Redo list is cleared,
+# as any edit clears it, USER-GUIDE "One undo entry, or nothing"); "" is
+# neither. Both are history.py's (its close takes the verdict, R32).
+# During a run set_sidecar takes only a sidecar built from TED-Edit's own
+# types (Ruling R32): no script-defined class, so no script code runs when
+# the run's outcome or commit compares it.
+# What the last script run left (MapDocument._run_verdict, Rulings R31 and
+# R32): "" nothing changed; ENTRY_KEPT the map changed and the Script entry
+# was pushed; NO_ENTRY_KEPT the map changed but the history keeps no entries.
+ENTRY_KEPT, NO_ENTRY_KEPT = "entry kept", "no entry kept"
+SIDECAR_TYPES_REFUSAL = ("A script's sidecar is built from TED-Edit's own types only "
+                         "(no subclasses; tuples, not lists)")
+OWNED_ATTRIBUTES = ("sidecar", "objects", "decals", "tracks", "zones")
+OWNED = OWNED_PLANES + OWNED_ATTRIBUTES
+OWNED_LISTS = ("pending_operations", "pending_object_ops", "pending_field_ops")
+# Every ndarray the document hands out: the owned planes, the
+# baked light plane and the protect mask. A script run's provenance check
+# and a failed run's restore walk this one list: each array's dtype, shape,
+# strides, flag, buffer and content, so no handed-out array has a weaker
+# check than the planes'.
+HANDED_OUT = OWNED_PLANES + ("light", "protected")
+# The public attributes a script run records apart (Ruling R32): every one
+# of the document's public attributes is part of the owned record, by
+# identity, and each public list, dict and set by item identity; these have
+# their own record already (OWNED and OWNED_LISTS: R15, R18; the callbacks:
+# R24; the history: R21).
+UNRECORDED = frozenset(OWNED + OWNED_LISTS + ("callbacks", "history"))
+_CONTAINERS = (list, dict, set)
+PLANE_CHANGED = "The script changed doc.{name} directly; write planes with write_plane() so the change is undoable"
+ATTRIBUTE_REPLACED = "The script replaced doc.{name} directly; change it through the document's methods"
+CACHE_CHANGED = "The script changed doc.{name} directly; change it through the document's methods"
+TRANSFORM_IN_SCRIPT = ("Whole-map transforms can't run inside a script (they can't join its undo entry); "
+                       "run them as commands from the Tools menu")
 
 
 # Phase-1 outcomes of a save that installs a map file (_harden_before_install).
@@ -549,6 +606,295 @@ def footprint_refusal(type_crc, state):
         "Cell Snap and Skip occupied need every footprint they consult")
 
 
+# A guarded attribute a script deleted (getattr's default in the R18 check).
+_MISSING = object()
+
+
+class ScriptDirectWrite(Exception):
+    """A script run's document is not what the document's own operations
+    produced: a refusal raised before anything is snapshotted or changed
+    (Ruling R18)."""
+
+
+def _frozen_mask(mask):
+    """``mask`` over an immutable buffer: read-only, and no reference to it
+    can be made writable again (a cached mask the document hands out)."""
+    return np.frombuffer(mask.tobytes(), dtype=mask.dtype).reshape(mask.shape)
+
+
+# The plain values a script-passed record may hold (Ruling R32): Python's
+# own scalars and numpy's own scalar types, never a subclass.
+_EXACT_ATOMS = frozenset((str, int, float, bool, complex, bytes, type(None))) | frozenset(
+    kind for kind in vars(np).values()
+    if isinstance(kind, type) and issubclass(kind, np.generic) and kind.__module__ == "numpy")
+_exact_records = None
+
+
+def _exact_value(value, depth=0):
+    """Whether ``value`` is built only from exact immutable types:
+    _EXACT_ATOMS, tuples and frozensets of them, and the sidecar's own
+    frozen dataclasses (those of tededit.sidecar, object_layers, paths and
+    reference_image), the shapes sidecar.read produces. No dict, list or
+    set: a script could change one after it was taken (Ruling R32). Only
+    types are inspected and exact containers walked, so no method a script
+    defined is called."""
+    global _exact_records
+    kind = type(value)
+    if kind in _EXACT_ATOMS:
+        return True
+    if depth > 32:
+        return False
+    if kind is tuple or kind is frozenset:
+        return all(_exact_value(item, depth + 1) for item in value)
+    if _exact_records is None:
+        _exact_records = frozenset(
+            record for module in (sidecars, object_layers, path_records, reference_image)
+            for record in vars(module).values()
+            if isinstance(record, type) and dataclasses.is_dataclass(record) and record.__module__ == module.__name__
+            and record.__dataclass_params__.frozen)
+    if kind in _exact_records:
+        return all(_exact_value(getattr(value, f.name), depth + 1) for f in dataclasses.fields(kind))
+    return False
+
+
+def _items(container):
+    """A public list's, set's or dict's items (a dict's as (key, value)
+    pairs), for comparison by identity; nothing a script defined is called."""
+    return tuple(dict.items(container)) if type(container) is dict else tuple(container)
+
+
+def _same_contents(container, items):
+    """Whether ``container`` holds exactly ``items`` (``_items``), item by
+    item by identity."""
+    if type(container) is dict:
+        return len(container) == len(items) and all(
+            a is k and b is v for (a, b), (k, v) in zip(dict.items(container), items))
+    return _same_items(tuple(container), items)
+
+
+def _same_items(live, items):
+    """Whether the list ``live`` holds exactly the objects ``items`` (a
+    tuple), item by item by identity: an item that compares equal to
+    everything is still not the document's own."""
+    return len(live) == len(items) and all(a is b for a, b in zip(live, items))
+
+
+def _buffer_chain(array):
+    """The objects behind ``array``'s memory: its base, that base's base
+    while it is an array, and the buffer at the end."""
+    chain = []
+    base = array.base
+    while base is not None:
+        chain.append(base)
+        base = base.base if isinstance(base, np.ndarray) else None
+    # An array's memory moves only with its base (numpy refuses assigning
+    # .data; __setstate__ and a reallocating resize replace or drop the
+    # base, or change the shape), so the chain stands for the buffer.
+    return tuple(chain)
+
+
+class _OwnedPlane:
+    """One plane as the document owns it during a script run: the array
+    object it handed out, that object's metadata, buffer and flag before
+    the run, and a private copy of the content its own operations produced."""
+
+    __slots__ = ("array", "dtype", "shape", "strides", "writeable", "copy", "chain")
+
+    def __init__(self, array):
+        self.array = array
+        self.dtype, self.shape, self.strides = array.dtype, array.shape, array.strides
+        self.writeable = bool(array.flags.writeable)
+        self.chain = _buffer_chain(array)
+        self.copy = np.array(array, copy=True, order="C")
+        array.flags.writeable = False
+
+    def intact(self):
+        """Whether the handed-out object still has its own metadata and
+        buffer (its content may differ: a restore overwrites every sample)."""
+        array = self.array
+        return (array.dtype == self.dtype and array.shape == self.shape and array.strides == self.strides
+                and array.flags.c_contiguous and _same_items(_buffer_chain(array), self.chain))
+
+
+class _FrozenArray:
+    """A handed-out array the document never writes during a run (the baked
+    light plane, the protect mask; a review): the object, its
+    metadata, flag and buffer before the run. Over an immutable buffer
+    (bytes, as ``_readonly`` and ``_frozen_mask`` build them) the same
+    buffer behind the same metadata is the same content, so no copy is taken;
+    any other array keeps a private copy, compared as a plane's is.
+    ``restored`` is a fresh object with the recorded metadata."""
+
+    __slots__ = ("array", "dtype", "shape", "strides", "writeable", "chain", "copy", "spare")
+
+    def __init__(self, array):
+        self.array = array
+        self.dtype, self.shape, self.strides = array.dtype, array.shape, array.strides
+        self.writeable = bool(array.flags.writeable)
+        self.chain = _buffer_chain(array)
+        immutable = bool(self.chain) and type(self.chain[-1]) is bytes and not self.writeable
+        self.copy = None if immutable else np.array(array, copy=True, order="C")
+        self.spare = array.view() if immutable else None
+
+    def intact(self):
+        array = self.array
+        return (array.dtype == self.dtype and array.shape == self.shape and array.strides == self.strides
+                and bool(array.flags.writeable) == self.writeable
+                and _same_items(_buffer_chain(array), self.chain)
+                and (self.copy is None or np.array_equal(array, self.copy)))
+
+    def restored(self):
+        return self.spare if self.copy is None else self.copy.copy()
+
+
+# The object snapshot's items (MapDocument._object_snapshot) a run's outcome
+# reads: the content (the objects, the preview bytes every
+# object, field and feature operation stages, the decals, tracks and zones,
+# the transform state and the sidecar), and the logs of the operations
+# applied (the object, field and ordered lists). The settings signature
+# (read from the preview bytes, None until first computed), the preview
+# check and the preview origin are derived caches: never compared.
+_SNAPSHOT_CONTENT = (1, 2, 6, 7, 8, 9, 12)
+_SNAPSHOT_LOGS = (0, 3, 4)
+
+
+class _ScriptRun:
+    """The owned record's run-only part (Ruling R18): the planes' private
+    copies, each pending list's object and items, the protect mask cache as
+    the run found it, the depth of document-owned operations, the history
+    and the stroke script_run opened (Ruling R21), and the document's and
+    the history's callback lists as the run found them (Ruling R24).
+
+    It is also the run's private transaction (Ruling R26): the label, the
+    before windows History.capture takes during the run (``windows``), the
+    object snapshot of the first capture, the redo stack the run found and
+    the history's public fields at the start (``settings``: max_entries,
+    evicted and the rest). Commit and rollback read only these, never the
+    public stroke's contents or the live settings. Held as the document's
+    private ``_run``: no public attribute of the document or the history
+    reaches it."""
+
+    __slots__ = ("planes", "lists", "hooks", "memo", "depth", "stroke", "history",
+                 "label", "windows", "objects_before", "redo_before", "settings",
+                 "public", "contents", "start", "start_contents", "frozen", "start_mask", "touched")
+
+    def __init__(self):
+        self.planes = {}
+        self.lists = {}
+        self.hooks = ()
+        self.memo = None
+        self.depth = 0
+        self.stroke = None
+        self.history = None
+        self.label = None
+        self.windows = {}
+        self.objects_before = None
+        self.redo_before = ()
+        self.settings = {}
+        # The document's public state (Ruling R32): every public attribute
+        # not in UNRECORDED by identity, and each public container's items
+        # ({name: (container, items)}), as the document's own writes left
+        # them (``public``, ``contents``, kept by MapDocument._write) and as
+        # the run found them (``start``, ``start_contents``, for a failure).
+        self.public = {}
+        self.contents = {}
+        self.start = {}
+        self.start_contents = {}
+        # The handed-out arrays the document does not write in a run
+        #: {name: _FrozenArray}
+        # as the document's own code last set them, and the protect mask
+        # the run found (``start_mask``), for a failed run's restore.
+        self.frozen = {}
+        self.start_mask = None
+        # Whether an owned operation applied an edit: set by
+        # the document's own writers (MapDocument._own, _write_window), so a
+        # change written back still counts as touched, and a capture alone
+        # never does.
+        self.touched = False
+
+    def entry(self):
+        """A fresh Stroke holding the transaction (for History's commit or
+        rollback); no script code ever sees it."""
+        return Stroke(self.label, planes=dict(self.windows), objects_before=self.objects_before,
+                      redo_before=self.redo_before)
+
+    def empty(self):
+        """Whether the run captured nothing."""
+        return not self.windows and self.objects_before is None
+
+    def outcome(self, document):
+        """What the run did, the one
+        answer the commit and the result's summary read, from the final
+        content against the private before-record, the same for every kind
+        (planes, objects, fields, the sidecar):
+
+        - CHANGED: a captured window's bytes or an item of the snapshot's
+          content (_SNAPSHOT_CONTENT) differ from the run's start;
+        - REVERTED: an owned operation applied an edit (``touched``, or a
+          content item replaced or an operation log grown) and the content
+          is as the run found it: no entry, the Redo list cleared;
+        - "": nothing was applied (a run that captured nothing, or only
+          snapshots): rolled back with the Redo list kept.
+
+        Read after the end check, so the live document is the owned record.
+        A run that captured nothing answers at once; otherwise only the
+        captured windows are compared, and each snapshot item by identity
+        first. No script code runs here (Ruling R32): the windows are the
+        document's own arrays, the logs compare item by item by identity
+        (a run only appends to them), and every content item is a kernel
+        value, bytes, or a sidecar set_sidecar took only when built from
+        exact immutable types."""
+        if self.empty():
+            return ""
+        for name, change in self.windows.items():
+            if not np.array_equal(getattr(document, name)[change.rows, change.columns], change.before):
+                return CHANGED
+        touched = self.touched
+        before = self.objects_before
+        if before is None:
+            return REVERTED if touched else ""
+        after = document._object_snapshot()
+        for index in _SNAPSHOT_CONTENT:
+            a, b = before[index], after[index]
+            if a is b:
+                continue
+            touched = True
+            if not a == b:
+                return CHANGED
+        if not touched:
+            touched = any(not _same_items(after[index], before[index]) for index in _SNAPSHOT_LOGS)
+        return REVERTED if touched else ""
+
+
+def _reinstate_history(history, settings, keep=()):
+    """The history's public fields back to ``settings`` (the run's start),
+    by identity, through the private path, and a public field the script
+    added removed; the names in ``keep`` (set by the commit or rollback
+    itself) are left as they are (Ruling R26)."""
+    public = vars(history)
+    for name in [name for name in public if not name.startswith("_") and name not in settings]:
+        _private_unset(history, name)
+    for name, value in settings.items():
+        if name not in keep and public.get(name, _MISSING) is not value:
+            _private_set(history, name, value)
+
+
+def _owned_operation(method):
+    """A document-owned operation (Ruling R18). During a script run its
+    entry checks the live document against the owned record before
+    anything is snapshotted or changed, and its exit records the pending
+    lists it produced (MapDocument._owned_call). Outside a run, or nested
+    inside another owned operation, it is the method itself."""
+
+    @functools.wraps(method)
+    def operation(self, *args, **kwargs):
+        run = self._run
+        if run is None or run.depth:
+            return method(self, *args, **kwargs)
+        return self._owned_call(method, self, *args, **kwargs)
+    return operation
+
+
 class MapDocument:
     """Heights are exact s16 samples; brush amounts and model heights are world units.
 
@@ -557,6 +903,37 @@ class MapDocument:
     and notifications. Clamp accounting counts brush saturation attempts since
     the last successful save, including attempts later undone.
     """
+
+    # The owned record's run-only part while a script run holds the document
+    # (_ScriptRun, Ruling R18); None outside a run. It is also the run flag
+    # (Ruling R22): only script_run sets and clears it (_begin_owned_run,
+    # _end_owned_run), and while it is set every public entry point that
+    # RUN_ADMITTED does not list is refused before it touches anything.
+    _run = None
+    # The one History stroke-control function script_run is issuing
+    # (_issue_stroke), else None: the run guard admits that function alone,
+    # by identity, and spends the token on entry, before the call can
+    # dispatch anything (Rulings R20, R22, R23).
+    _run_issued = None
+    # What the last script run left (Rulings R31, R32): "", ENTRY_KEPT or
+    # NO_ENTRY_KEPT, set by script_run alone, after the script's code is
+    # over, from the run's one outcome; scripting.run's result and summary
+    # read it.
+    _run_verdict = ""
+
+    def __setattr__(self, name, value):
+        """During a script run every public attribute (no leading ``_``) is
+        read-only (Ruling R29): an assignment is refused before anything
+        changes. The document's own code writes through ``_private_set``."""
+        if self._run is not None and name[:1] != "_":
+            raise kernel.WriteRefusal("script", SCRIPT_REFUSAL)
+        _private_set(self, name, value)
+
+    def __delattr__(self, name):
+        """As ``__setattr__``: a public attribute is not deleted during a run."""
+        if self._run is not None and name[:1] != "_":
+            raise kernel.WriteRefusal("script", SCRIPT_REFUSAL)
+        _private_unset(self, name)
 
     def __init__(self, path: str | Path | None, data: bytes | None = None, *, max_entries: int = 200,
                  persist_cache: bool = True):
@@ -594,12 +971,14 @@ class MapDocument:
         # (dims, triangles) of the editor's runtime occupancy of a type
         # (placement_tools.occupancy), None for a type that occupies nothing.
         self.occupancy = lambda type_crc: None
-        self.objects, self.errors, self.kind = opened.model.objects, dict(opened.model.errors), opened.model.kind
+        self._owned = {}
+        self.errors, self.kind = dict(opened.model.errors), opened.model.kind
         self.space_extent = opened.model.space_extent
-        self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
-        self.heights = None if opened.heights is None else opened.heights.copy()
-        self.layers = None if opened.model.layers is None else opened.model.layers.copy()
-        self.passability = None if opened.model.passability is None else opened.model.passability.copy()
+        self._own(objects=opened.model.objects, decals=opened.model.decals, tracks=opened.model.tracks,
+                  zones=opened.model.zones,
+                  heights=None if opened.heights is None else opened.heights.copy(),
+                  layers=None if opened.model.layers is None else opened.model.layers.copy(),
+                  passability=None if opened.model.passability is None else opened.model.passability.copy())
         self.light = self._readonly(opened.model.light)
         self._saved = self._snapshots()
         self._lit_heights = None if self.heights is None else self.heights.copy()
@@ -616,7 +995,7 @@ class MapDocument:
         self.source_changed = False
         self.clamps = 0
         self.callbacks = []
-        self._held = 0                 # notifications held by held_notifications()
+        self._held = 0                 # notifications held by _hold_notifications()
         self._held_pending = False
         # The Change being notified (changes.py), None outside a notification;
         # held and open-stroke changes merge until they are sent.
@@ -634,6 +1013,8 @@ class MapDocument:
         self.revision = 0
         self._dirty_memo = None
         self.history = History(self, max_entries)
+        # True while script_run() holds its one "Script" stroke open (X12).
+        self.script_running = False
         # Phase 7 seeded gestures (P7-D7): not saved, so every open starts at 0.
         self.gesture_counter = 0
         self.pending_object_ops = []
@@ -675,9 +1056,373 @@ class MapDocument:
         # a CRC missing from it, means unknown: no automatic layer.
         self.automatic_layers = None
         # The editor sidecar (P8-D4): document state, in every undo snapshot.
-        self.sidecar, self.sidecar_messages = self._read_sidecar(self.path)
+        sidecar, self.sidecar_messages = self._read_sidecar(self.path)
+        self._own(sidecar=sidecar)
         self._saved_sidecar = self.sidecar
         self._protected_memo = None
+
+    def _own(self, **values):
+        """Set guarded attributes (OWNED) as the document's own change and
+        record each value: the one record of what the document produced,
+        which a script run's provenance check (``_check_provenance``)
+        compares the live attributes with (Rulings R15, R18). Every replacement of an OWNED attribute in the
+        document's code goes through here."""
+        run = self._run
+        if run is not None:
+            run.touched = True              # an edit applied
+        for name, value in values.items():
+            self._write(name, value)       # public: refused to a script during a run (R29)
+            self._owned[name] = value
+            if run is not None and name in OWNED_PLANES:
+                # A plane the document installs during a run: its copy and
+                # metadata become the record, and it is handed out read-only.
+                run.planes.pop(name, None)
+                if value is not None:
+                    run.planes[name] = _OwnedPlane(value)
+
+    def _write(self, name, value):
+        """The document's own write of its attribute ``name``: the one
+        writer (Ruling R32). It goes round the public refusal (R29) and,
+        during a script run, the run's record of the public state takes the
+        new value, so the end check knows it for the document's own."""
+        _private_set(self, name, value)
+        run = self._run
+        if run is not None and name == "light":
+            run.frozen.pop(name, None)      # the document's own light plane (HANDED_OUT)
+            if isinstance(value, np.ndarray):
+                run.frozen[name] = _FrozenArray(value)
+        if run is not None and name[:1] != "_" and name not in UNRECORDED:
+            run.public[name] = value
+            if type(value) in _CONTAINERS:
+                run.contents[name] = (value, _items(value))
+            else:
+                run.contents.pop(name, None)
+
+    def _check_public(self) -> str:
+        """The public-state part of ``_check_provenance`` (Ruling R32): ""
+        when every public attribute outside UNRECORDED is the object the
+        record holds, none was added or deleted, and each recorded container
+        holds its recorded items; else the refusal text. Identity only."""
+        run = self._run
+        public = run.public
+        seen = 0
+        for name, value in vars(self).items():
+            if name[:1] == "_" or name in UNRECORDED:
+                continue
+            seen += 1
+            if public.get(name, _MISSING) is not value:
+                return ATTRIBUTE_REPLACED.format(name=name)
+        if seen != len(public):
+            missing = next(name for name in public if name not in vars(self))
+            return ATTRIBUTE_REPLACED.format(name=missing)
+        for name, (container, items) in run.contents.items():
+            if not _same_contents(container, items):
+                return CACHE_CHANGED.format(name=name)
+        return ""
+
+    def _restore_public(self):
+        """A failed run's first step: the public state as the run found it
+        (Ruling R32), every attribute the same object, a container the same
+        items, a public name the script added removed, before anything
+        reads them."""
+        run = self._run
+        live = vars(self)
+        for name in [name for name in live if name[:1] != "_" and name not in UNRECORDED
+                     and name not in run.start]:
+            _private_unset(self, name)
+        for name, value in run.start.items():
+            if live.get(name, _MISSING) is not value:
+                _private_set(self, name, value)
+        for name, (container, items) in run.start_contents.items():
+            if _same_contents(container, items):
+                continue
+            if type(container) is dict:
+                dict.clear(container)
+                dict.update(container, items)
+            elif type(container) is set:
+                set.clear(container)
+                set.update(container, items)
+            else:
+                container[:] = items
+
+    def owned(self, name):
+        """What the document's own code last set ``name`` (one of OWNED) to."""
+        return self._owned.get(name)
+
+    def adopt_owned(self):
+        """Record the live OWNED values as the document's own: a script run
+        starts from the document as it is."""
+        for name in OWNED:
+            self._owned[name] = getattr(self, name)
+
+    # --- script runs: provenance and the owned record (Ruling R18) ------------------
+
+    def _begin_owned_run(self):
+        """A script run starts from the document as it is: its live values
+        become the owned record, each plane gets a private copy and is
+        handed out read-only, and the pending lists' items are recorded."""
+        self.adopt_owned()
+        run = _ScriptRun()
+        for name in OWNED_PLANES:
+            plane = getattr(self, name)
+            if plane is not None:
+                run.planes[name] = _OwnedPlane(plane)
+        run.memo = self._protected_memo
+        light = getattr(self, "light", None)
+        if isinstance(light, np.ndarray):
+            run.frozen["light"] = _FrozenArray(light)
+        if run.memo is not None:
+            run.frozen["protected"] = run.start_mask = _FrozenArray(run.memo[1])
+        run.history = self.history
+        # The history's public fields at the start (R26): the commit uses
+        # these settings, and both ends put the fields back to them.
+        run.settings = {name: value for name, value in vars(self.history).items() if not name.startswith("_")}
+        # The callback lists (object and items): no document-owned operation
+        # registers a callback, so they stay as the run found them (R24).
+        run.hooks = tuple((name, owner, owner.callbacks, tuple(owner.callbacks))
+                          for name, owner in (("callbacks", self), ("history.callbacks", self.history)))
+        # The public state (R32): references only, no copy of any plane.
+        public = {name: value for name, value in vars(self).items()
+                  if name[:1] != "_" and name not in UNRECORDED}
+        run.public, run.start = public, dict(public)
+        run.contents = {name: (value, _items(value)) for name, value in public.items()
+                        if type(value) in _CONTAINERS}
+        run.start_contents = dict(run.contents)
+        self._run = run
+        _SCRIPT_THREAD.running = True       # construction refused in this thread (R22)
+        self._record_lists()
+
+    def _end_owned_run(self):
+        """The run is over (committed, abandoned or verified): every plane's
+        flag goes back to what it was, so the editor path is unchanged."""
+        run, self._run = self._run, None
+        if run is None:
+            return
+        _SCRIPT_THREAD.running = False
+        for record in run.planes.values():
+            try:
+                record.array.flags.writeable = record.writeable
+            except ValueError:
+                pass            # not settable on this object (an array the run found read-only)
+
+    def _record_lists(self):
+        """The pending lists as the document's own operations left them."""
+        self._run.lists = {name: (getattr(self, name), tuple(getattr(self, name))) for name in OWNED_LISTS}
+
+    def _check_provenance(self) -> str:
+        """The one provenance check of a script run (Ruling R18): "" when
+        every guarded attribute, the history's stroke (the run's own, R21),
+        the callback lists (R24),
+        each plane, pending list and the protect mask cache is what the
+        document's own operations produced, and the public state is its
+        record (``_check_public``, R32), else the refusal text. Every document-owned operation and savepoint calls it
+        on entry, and the run's end calls it; outside a run it is ""."""
+        run = self._run
+        if run is None:
+            return ""
+        owned = self._owned
+        for name in OWNED_ATTRIBUTES:
+            if getattr(self, name, _MISSING) is not owned.get(name):
+                return ATTRIBUTE_REPLACED.format(name=name)
+        if getattr(self, "history", _MISSING) is not run.history:
+            return ATTRIBUTE_REPLACED.format(name="history")
+        if getattr(self.history, "stroke", _MISSING) is not run.stroke:
+            return ATTRIBUTE_REPLACED.format(name="history.stroke")
+        for name, owner, items_list, items in run.hooks:
+            if getattr(owner, "callbacks", _MISSING) is not items_list or not _same_items(items_list, items):
+                return ATTRIBUTE_REPLACED.format(name=name)
+        frozen = run.frozen
+        for name in HANDED_OUT:             # every array the document hands out
+            if name in OWNED_PLANES:
+                live, record = getattr(self, name, _MISSING), run.planes.get(name)
+                if record is None:
+                    if live is not None:
+                        return PLANE_CHANGED.format(name=name)
+                    continue
+                if (live is not record.array or not record.intact() or live.flags.writeable
+                        or not np.array_equal(live, record.copy)):
+                    return PLANE_CHANGED.format(name=name)
+            elif name == "protected":
+                memo = self._protected_memo
+                if memo is not None:
+                    record = frozen.get(name)
+                    if (record is None or record.array is not memo[1] or not record.intact()
+                            or not self._mask_intact(memo)):
+                        return CACHE_CHANGED.format(name=name)
+            else:
+                live, record = getattr(self, name, _MISSING), frozen.get(name)
+                if record is None:
+                    if live is not None:
+                        return CACHE_CHANGED.format(name=name)
+                elif live is not record.array or not record.intact():
+                    return CACHE_CHANGED.format(name=name)
+        for name, (items_list, items) in run.lists.items():
+            live = getattr(self, name, _MISSING)
+            if live is not items_list or not _same_items(live, items):
+                return ATTRIBUTE_REPLACED.format(name=name)
+        # The public state (R32) at the same points: live gates read it
+        # (objects_editable and bounds_frame read doc.errors), so a change
+        # put back before the end is refused at the operation it served.
+        return self._check_public()
+
+    def _owned_call(self, method, *args, **kwargs):
+        """Run a document-owned operation at depth 0 of a script run: the
+        provenance check first, the pending lists recorded on the way out."""
+        run = self._run
+        self._require_provenance()
+        run.depth += 1
+        try:
+            return method(*args, **kwargs)
+        finally:
+            run.depth -= 1
+            if not run.depth:
+                self._record_lists()
+
+    def _require_provenance(self):
+        text = self._check_provenance()
+        if text:
+            raise ScriptDirectWrite(text)
+
+    @staticmethod
+    def _mask_intact(memo):
+        (_, shape), mask = memo
+        return (mask.dtype == np.bool_ and mask.shape == shape and mask.flags.c_contiguous
+                and not mask.flags.writeable)
+
+    def _run_plane(self, name):
+        """The owned copy History.capture reads during a script run: a plane
+        the run owns, else a WriteRefusal before anything is touched, so the
+        private record never holds a window of another plane (Ruling R28).
+        A name that is not a plain string is refused unread."""
+        record = self._run.planes.get(name) if type(name) is str else None
+        if record is None:
+            raise kernel.WriteRefusal("script", CAPTURE_REFUSAL)
+        return record.copy
+
+    def _plane_source(self, name):
+        """Where snapshots read a plane: the owned copy during a script run
+        (Ruling R18 (b)), the live plane otherwise."""
+        run = self._run
+        if run is not None:
+            record = run.planes.get(name)
+            if record is not None:
+                return record.copy
+        return getattr(self, name)
+
+    def _write_window(self, name, rows, columns, values):
+        """The document's one write of a plane window. During a run the
+        owned copy takes it, and so does the live plane (verified on entry),
+        whose flag is lifted for the write only."""
+        run = self._run
+        record = None if run is None else run.planes.get(name)
+        if record is None:
+            getattr(self, name)[rows, columns] = values
+            return
+        record.copy[rows, columns] = values
+        run.touched = True                  # an edit applied
+        plane = record.array
+        plane.flags.writeable = True
+        try:
+            plane[rows, columns] = values
+        finally:
+            plane.flags.writeable = False
+
+    def _install_planes(self):
+        """Make every live plane the owned copy, never writing into an array
+        that may have been changed: the handed-out object is written in place
+        (whole) only while its metadata is its own and its flag can be
+        lifted; otherwise an intact copy is installed through ``_own``.
+        Returns the Change naming what the live planes now show differently."""
+        change = NOTHING
+        for name, record in list(self._run.planes.items()):
+            live = getattr(self, name, _MISSING)
+            plane = record.array
+            if record.intact():
+                window = None
+                if live is plane:
+                    differs = plane != record.copy
+                    if not differs.any():
+                        continue
+                    window = _bbox(differs)
+                try:
+                    plane.flags.writeable = True
+                except ValueError:
+                    pass
+                else:
+                    try:
+                        plane[...] = record.copy
+                    finally:
+                        plane.flags.writeable = False
+                    if live is not plane:
+                        self._write(name, plane)
+                        self._owned[name] = plane
+                    change = change.merge(plane_change(name, window))
+                    continue
+            # Broken in place (dtype, shape, strides): an intact copy, whole.
+            self._own(**{name: record.copy.copy()})
+            change = change.merge(plane_change(name, None))
+        return change
+
+    def _restore_windows(self, windows):
+        """History's abandon during a run: the captured ``before`` windows go
+        into the owned copies, which are then installed (``_install_planes``);
+        returns what the install changed beyond those windows. Outside a run,
+        the windows are written into the live planes as before (None)."""
+        run = self._run
+        if run is None:
+            for name, plane in windows.items():
+                getattr(self, name)[plane.rows, plane.columns] = plane.before
+            return None
+        for name, plane in windows.items():
+            record = run.planes.get(name)
+            if record is None:
+                getattr(self, name)[plane.rows, plane.columns] = plane.before
+            else:
+                record.copy[plane.rows, plane.columns] = plane.before
+        return self._install_planes()
+
+    def _reinstall_owned(self):
+        """A failed run's last step: every guarded value back to the owned
+        record (every array of HANDED_OUT, attributes, the pending lists' items), the callback
+        lists as the run found them (before the held notifications go out,
+        so a callback the script registered is never called, R24), and the
+        protect mask cache as the run found it (or dropped, if it was broken)."""
+        run = self._run
+        self._install_planes()
+        for name in OWNED_ATTRIBUTES:
+            value = self._owned.get(name)
+            if getattr(self, name, _MISSING) is not value:
+                self._write(name, value)
+        for name in OWNED_PLANES:
+            if name not in run.planes and getattr(self, name, _MISSING) is not None:
+                self._write(name, None)  # a plane the map does not have stays absent
+        for name, (items_list, items) in run.lists.items():
+            if getattr(self, name, _MISSING) is not items_list or not _same_items(items_list, items):
+                items_list[:] = items
+                self._write(name, items_list)
+        for _, owner, items_list, items in run.hooks:
+            if not _same_items(items_list, items):
+                items_list[:] = items
+            if getattr(owner, "callbacks", _MISSING) is not items_list:
+                # The private path: History refuses assignment during a run.
+                _private_set(owner, "callbacks", items_list)
+        # The arrays of HANDED_OUT past the planes: the
+        # light plane as the document last set it (a fresh object with the
+        # recorded metadata when the one handed out was changed), and the
+        # protect mask the run found while it is intact (else dropped, to be
+        # built again).
+        for name in HANDED_OUT[len(OWNED_PLANES):]:
+            if name == "protected":
+                memo, record = run.memo, run.start_mask
+                self._protected_memo = (memo if memo is not None and record is not None and record.intact()
+                                        and self._mask_intact(memo) else None)
+                continue
+            record, live = run.frozen.get(name), getattr(self, name, _MISSING)
+            if record is None:
+                if live is not None:
+                    self._write(name, None)
+            elif live is not record.array or not record.intact():
+                self._write(name, record.restored())
 
     def _read_sidecar(self, path):
         # A save that would write the own sidecar refuses when the file is
@@ -709,24 +1454,33 @@ class MapDocument:
     @property
     def protected(self):
         """The protected-vertex mask of the sidecar's regions (X1), None
-        without regions; kept while the regions and the grid are the same."""
+        without regions; kept while the regions and the grid are the same.
+        The cached mask is read-only over an immutable buffer, so no one it
+        is handed to (a script included, Ruling R18) can write it."""
         if self.heights is None or not self.sidecar.protect:
             return None
         key = (self.sidecar.protect, self.heights.shape)
         memo = self._protected_memo
         if memo is None or memo[0] != key:
-            memo = self._protected_memo = (key, protection.protected_mask(*key))
+            memo = self._protected_memo = (key, _frozen_mask(protection.protected_mask(*key)))
+            run = self._run
+            if run is not None:
+                run.frozen["protected"] = _FrozenArray(memo[1])     # the document's own mask
         return memo[1]
 
     def set_sidecar(self, value, *, label) -> bool:
-        """Replace the sidecar as one undo entry (or inside the open gesture)."""
+        """Replace the sidecar as one undo entry (or inside the open gesture).
+        During a script run only a sidecar built from TED-Edit's own types
+        is taken, refused before it is compared (Ruling R32)."""
+        if self._run is not None and (type(value) is not sidecars.Sidecar or not _exact_value(value)):
+            raise kernel.WriteRefusal("script", SIDECAR_TYPES_REFUSAL)
         if value == self.sidecar:
             return False
         if self.sidecar.raw_top is not None:
             raise kernel.WriteRefusal("sidecar-unreadable", sidecars.UNREADABLE_TEXT)
         with self.grouped(label):
             self.history.capture_objects()
-            self.sidecar = value
+            self._own(sidecar=value)
             self._notify(Change(sidecar=True))
         return True
 
@@ -853,36 +1607,52 @@ class MapDocument:
         return kind
 
     def _object_snapshot(self):
+        run = self._run
+        if run is not None:
+            # During a script run a snapshot reads only the owned record
+            # (Ruling R18 (b)), never the live attributes or lists.
+            owned, lists = self._owned, run.lists
+            return (lists["pending_object_ops"][1], owned["objects"], self._object_preview_bytes,
+                    lists["pending_field_ops"][1], lists["pending_operations"][1], self._settings_signature,
+                    owned["decals"], owned["tracks"], owned["zones"], self._transform_state, self._check,
+                    self._preview_origin, owned["sidecar"])
         return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
                 tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature,
                 self.decals, self.tracks, self.zones, self._transform_state, self._check,
                 self._preview_origin, self.sidecar)
 
     def _restore_objects(self, state):
-        (operations, self.objects, self._object_preview_bytes,
-         fields, ordered, self._settings_signature, self.decals, self.tracks, self.zones,
-         transform_state, self._check, self._preview_origin, self.sidecar) = state
-        self.pending_object_ops = list(operations)
-        self.pending_field_ops = list(fields)
-        self.pending_operations = list(ordered)
+        (operations, objects, self._object_preview_bytes,
+         fields, ordered, self._settings_signature, decals, tracks, zones,
+         transform_state, self._check, self._preview_origin, sidecar) = state
+        self._own(objects=objects, decals=decals, tracks=tracks, zones=zones, sidecar=sidecar)
+        # Public attributes, written through the private path: a restore
+        # runs during script runs too (Ruling R29).
+        self._write("pending_object_ops", list(operations))
+        self._write("pending_field_ops", list(fields))
+        self._write("pending_operations", list(ordered))
         if transform_state[0] != self._transform_state[0]:
-            self.tree = kernel.parse_sealed(self.preview_bytes)
+            self._write("tree", kernel.parse_sealed(self.preview_bytes))
             _, light, lit_heights, errors, shape, planes = transform_state
-            self.height, self.width = shape
+            self._write("height", shape[0])
+            self._write("width", shape[1])
             # Whole planes belong to the transform snapshot: History's brush
             # windows cannot assign an array whose dimensions have changed.
             values = dict(planes)
             for name, dtype in (("heights", np.int16), ("layers", np.uint8),
                                 ("passability", np.uint16)):
                 data = values.get(name)
-                setattr(self, name, None if data is None else
-                        np.frombuffer(data, dtype=dtype).reshape(shape).copy())
-            self.light = None if light is None else np.frombuffer(light, dtype=np.uint8).reshape(shape)
+                self._own(**{name: None if data is None else
+                             np.frombuffer(data, dtype=dtype).reshape(shape).copy()})
+            self._write("light", None if light is None else
+                         np.frombuffer(light, dtype=np.uint8).reshape(shape))
             self._lit_heights = (None if lit_heights is None else
                                 np.frombuffer(lit_heights, dtype=np.int16).reshape(shape).copy())
             self._file_lit_heights = None
-            self.errors = dict(errors)
+            self._write("errors", dict(errors))
             self._transform_state = transform_state
+        if self._run is not None:
+            self._record_lists()        # restored by the document's own restore
         self._refresh_layer_names()
 
     def object_occurrences(self):
@@ -902,6 +1672,7 @@ class MapDocument:
             raise kernel.WriteRefusal("object-resolution", reason)
         return matches[0]
 
+    @_owned_operation
     def _apply_objects(self, operations, label):
         if not self.objects_editable:
             raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
@@ -928,14 +1699,16 @@ class MapDocument:
         self.history.capture_objects()
         self.pending_object_ops.extend(operations)
         self.pending_operations.extend(operations)
-        self._object_preview_bytes, self.objects, self._check = staged, objects, check
+        self._object_preview_bytes, self._check = staged, check
+        self._own(objects=objects)
         pruned = False
         if removed and object_layers.has_members(self.sidecar):
             # In the same entry: a later object that reuses a freed id never
             # inherits its group or layer, and Undo restores both together.
             value, count = object_layers.prune(self.sidecar, {o.objectid for o in objects})
             if count:
-                self.sidecar, pruned = value, True
+                self._own(sidecar=value)
+                pruned = True
         if automatic:
             self.end_stroke()
         self._notify(Change(objects_added=added, objects_removed=removed, objects_changed=changed | touched,
@@ -944,7 +1717,7 @@ class MapDocument:
 
     def _refresh_layer_names(self):
         try:
-            self.layer_names = self._layer_names_for(self.preview_bytes)
+            self._write("layer_names", self._layer_names_for(self.preview_bytes))
         except Exception:
             # An unreadable layer table already has a viewer error; unrelated
             # map settings must remain available on such a partial document.
@@ -1114,8 +1887,7 @@ class MapDocument:
         from . import bounds_edit
         if not self.settings_editable:
             raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first", joins_script=True)
         old_min, old_max = self.playable_corners()
         if old_min is None or old_max is None:
             raise kernel.WriteRefusal("bounds-form", self.BOUNDS_FORM)
@@ -1166,6 +1938,7 @@ class MapDocument:
                 changed += bool(self._stage_field(op, label))
         return changed
 
+    @_owned_operation
     def _commit_settings(self, staged, op, label, debts=None):
         """Adopt a validated settings preview with the shared undo snapshot;
         ``debts`` as ``kernel.deferred_staging`` collected them (None: unknown)."""
@@ -1190,7 +1963,7 @@ class MapDocument:
         self.pending_operations.append(op)
         self._object_preview_bytes, self._check = staged, check
         self._settings_signature = settings
-        self.layer_names = layer_names
+        self._write("layer_names", layer_names)
         if automatic:
             self.end_stroke()
         self._notify(Change(settings_changed=True))
@@ -1900,7 +2673,8 @@ class MapDocument:
         # Proven or not, members are then bound to the recovered bytes like
         # any open: a section the autosave copied unchanged (written by an
         # older build) names other bytes, so its own proofs decide.
-        document.sidecar, more = document._validated_sidecar(value, messages, data=data)
+        recovered, more = document._validated_sidecar(value, messages, data=data)
+        document._own(sidecar=recovered)
         document.sidecar_messages = more
         return document
 
@@ -1932,8 +2706,7 @@ class MapDocument:
     def _apply_map_transform(self, operation, label, *, confirm=None):
         if self.kind != "land" or not self.editable:
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke before transforming the map")
+        self._require_no_stroke("Finish the stroke before transforming the map", script_message=TRANSFORM_IN_SCRIPT)
         if operation.kind in sidecars.DROPS_RECORDS and sidecars.unreadable_sections(self.sidecar):
             # Data this build cannot read cannot be moved with the map, and
             # would name the wrong ground for a build that reads it.
@@ -1992,17 +2765,18 @@ class MapDocument:
         self._object_preview_bytes, self.tree, self._check = staged, opened.tree, None
         self._preview_origin = origin
         self.width, self.height = opened.model.width, opened.model.height
-        self.heights = opened.heights.copy()
-        self.layers = None if opened.model.layers is None else opened.model.layers.copy()
-        self.passability = None if opened.model.passability is None else opened.model.passability.copy()
+        self._own(heights=opened.heights.copy(),
+                  layers=None if opened.model.layers is None else opened.model.layers.copy(),
+                  passability=None if opened.model.passability is None else opened.model.passability.copy())
         self.light = self._readonly(opened.model.light)
-        self.objects = opened.model.objects
-        self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
+        self._own(objects=opened.model.objects, decals=opened.model.decals, tracks=opened.model.tracks,
+                  zones=opened.model.zones)
         self.layer_names, self.errors = opened.model.layer_names, dict(opened.model.errors)
         # Ids survive the transform; members it deleted leave their groups
         # and layers in the same entry (locked objects move with the map).
         moved, _ = object_layers.prune(moved, {o.objectid for o in self.objects})
-        self.sidecar, self.sidecar_messages = moved, messages
+        self._own(sidecar=moved)
+        self.sidecar_messages = messages
         if initial is not None:
             self._initial_settings_signature = initial
         self._settings_signature = settings
@@ -2043,8 +2817,7 @@ class MapDocument:
         changed."""
         if self.kind != "land" or not self.editable:
             raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first", joins_script=True)
         if self.passability is None or self.heights is None:
             raise kernel.WriteRefusal("plane-unavailable", "passability is not readable on this map")
         from . import slope_rule
@@ -2113,6 +2886,7 @@ class MapDocument:
         from .features import capability
         return capability(family, self.kind, command)
 
+    @_owned_operation
     def _apply_feature(self, family, command, index=None, point=None, values=(), *, results=None):
         from .features import FeatureOperation
         # Complete staging and display reads before touching history or redo.
@@ -2134,7 +2908,7 @@ class MapDocument:
         self.history.capture_objects()
         self.pending_operations.append(operation)
         self._object_preview_bytes, self._check = staged, check
-        setattr(self, family, decoded[family])
+        self._own(**{family: decoded[family]})
         if automatic:
             self.end_stroke()
         self._notify(Change(families=frozenset((family,))))
@@ -2534,8 +3308,7 @@ class MapDocument:
         import math
         if not self.objects_editable:
             raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first", joins_script=True)
         ids = tuple(objectids)
         if len(set(ids)) != len(ids):
             raise kernel.WriteRefusal("object-resolution", "An object is listed twice")
@@ -2570,7 +3343,7 @@ class MapDocument:
         behaviour_writes, dropped = self._behaviour_writes(
             [(obj.objectid, f"OBJECTID {obj.objectid}", values, template, name, obj.owner)
              for obj, values in carried], provider, required=_REPLACE_REQUIRED)
-        with self.held_notifications(), self.grouped(label):
+        with self._hold_notifications(), self.grouped(label):
             populate = kernel.import_kernel_module("ted_populate")
             new_ids = populate.allocate_ids([o.objectid for o in self.objects], len(targets))
             mapping = dict(zip((obj.objectid for obj in targets), new_ids))
@@ -2741,8 +3514,7 @@ class MapDocument:
         from dataclasses import replace as replaced
         if not self.objects_editable:
             raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first", joins_script=True)
         placements = tuple(placements)
         m = kernel._modules()
         if self.kind == "land":
@@ -2781,7 +3553,7 @@ class MapDocument:
             [(n, f"Object {n + 1} of the prefab", p.carried, indices[(p.choice, p.team_entry)][1],
               p.choice.name.upper(), dict(p.carried.raw).get("object.owner"))
              for n, p in enumerate(inside)], provider, required=frozenset())
-        with self.held_notifications(), self.grouped(label):
+        with self._hold_notifications(), self.grouped(label):
             populate = kernel.import_kernel_module("ted_populate")
             ids = tuple(populate.allocate_ids([o.objectid for o in self.objects], len(inside)))
             self._apply_objects([kernel.ObjectOperation(
@@ -2845,7 +3617,7 @@ class MapDocument:
 
     def paste_objects(self, provider, clipboard, px, py, pz=0.):
         """Paste fresh types, or captured clones, in one object transaction."""
-        self.paste_clone_count = 0
+        self._write("paste_clone_count", 0)
         if not clipboard:
             return []
         from dataclasses import replace
@@ -2896,7 +3668,7 @@ class MapDocument:
                       for oid, (entry, position, index, template, in_map) in zip(ids, surviving)]
         if operations:
             self._apply_objects(operations, "Paste objects")
-        self.paste_clone_count = sum(in_map for _, _, _, _, in_map in surviving)
+        self._write("paste_clone_count", sum(in_map for _, _, _, _, in_map in surviving))
         self._notify(NOTHING)      # the paste count; the objects were notified above
         return ids
 
@@ -2978,8 +3750,7 @@ class MapDocument:
 
         Returns True when the replay changed the preview bytes. A kernel
         refusal leaves the document as it was (still unverified)."""
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke before replaying")
+        self._require_no_stroke("Finish the stroke before replaying")
         origin, operations = self._replay_plan(self.pending_operations)
         current, opened, checkpoint = _replay(origin[1], operations, self.path, self.light, self.preview_bytes)
         settings = self._settings_snapshot(current)
@@ -2990,8 +3761,7 @@ class MapDocument:
         self._preview_origin = origin
         self._replay_checkpoint = checkpoint
         model = opened.model
-        self.objects = model.objects
-        self.decals, self.tracks, self.zones = model.decals, model.tracks, model.zones
+        self._own(objects=model.objects, decals=model.decals, tracks=model.tracks, zones=model.zones)
         self._settings_signature = settings
         self.layer_names = model.layer_names
         self.end_stroke()
@@ -3014,7 +3784,7 @@ class MapDocument:
             change = change.with_flags(stroke_active=active)
         if active:
             self._stroke_change = change.merge(self._stroke_change)
-        self.revision += 1
+        self._write("revision", self.revision + 1)
         self._shown = self._shown_state()
         self._deliver(change, tuple(self.callbacks))
 
@@ -3028,7 +3798,7 @@ class MapDocument:
             for index, callback in enumerate(callbacks):
                 owed = callback in self._missed
                 self._missed.discard(callback)
-                self.change = RESYNC if owed else change
+                self._write("change", RESYNC if owed else change)
                 try:
                     callback(self)
                 except BaseException:
@@ -3036,7 +3806,7 @@ class MapDocument:
                     self._recovery_needed()
                     raise
         finally:
-            self.change = previous
+            self._write("change", previous)
 
     def _recovery_needed(self):
         if getattr(self, "_recovering", False):
@@ -3055,7 +3825,7 @@ class MapDocument:
         self._missed.intersection_update(self.callbacks)     # removed since
         owed = tuple(callback for callback in self.callbacks if callback in self._missed)
         if owed:
-            self.revision += 1
+            self._write("revision", self.revision + 1)
             self._shown = self._shown_state()
             # A consumer that fails again waits for the next notification:
             # no hook reschedules, so a persistent failure cannot spin.
@@ -3089,11 +3859,16 @@ class MapDocument:
         return Change(objects_added=added, objects_removed=removed, objects_changed=changed,
                       planes=planes, families=families, settings_changed=settings, saving=True)
 
-    def _stroke_closed(self, cancelled=False):
+    def _stroke_closed(self, cancelled=False, change=None):
         """History closed the stroke: send what its open-stroke notifications
-        changed once more, as one closing change (a cancel resyncs)."""
+        changed once more, as one closing change (a cancel resyncs). An
+        abandon names what its restore changed in ``change`` instead, and a
+        restore that changed nothing sends nothing."""
         pending, self._stroke_change = self._stroke_change, None
-        if cancelled:
+        if change is not None:
+            if change.content:
+                self._notify(change)
+        elif cancelled:
             self._notify(FULL)
         elif pending is not None:
             self._notify(pending.with_flags(stroke_active=False, stroke_end=True))
@@ -3113,18 +3888,27 @@ class MapDocument:
                       families=families, settings_changed=settings, sidecar=before[12] != after[12])
 
     @contextmanager
-    def held_notifications(self):
+    def _hold_notifications(self):
         """Hold change notifications for a compound edit and send one when
-        it ends (after its stroke closes), so the views update once."""
+        it ends (after its stroke closes), so the views update once. The
+        document's own code calls this; the public name is the editor's and
+        is refused during a script run (Ruling R22)."""
         self._held += 1
         try:
             yield
         finally:
-            self._held -= 1
-            if not self._held and self._held_pending:
-                self._held_pending = False
-                change, self._held_change = self._held_change, None
-                self._notify(change)
+            self._release_notifications(self._held - 1)
+
+    held_notifications = _hold_notifications
+
+    def _release_notifications(self, depth):
+        """The hold back to ``depth``; at depth 0, the held change goes out
+        as one notification."""
+        self._held = depth
+        if not depth and self._held_pending:
+            self._held_pending = False
+            change, self._held_change = self._held_change, None
+            self._notify(change)
 
     def _notify_saved(self):
         """A save changes the path and dirty state; listeners see ``saving``
@@ -3157,9 +3941,32 @@ class MapDocument:
     @contextmanager
     def grouped(self, label):
         """One undo entry for several edits; joins a stroke that is already open.
-        A failure cancels the whole group, so no partial edit stays."""
-        if self.history.stroke is not None:
-            yield self.history.stroke
+        A failure cancels the whole group, so no partial edit stays; inside a
+        script run, a failing group is rolled back to its own start (a
+        savepoint) and the run keeps its earlier writes (Ruling R5). The
+        savepoint is taken only after the provenance check, from the owned
+        record, and its rollback installs owned copies (Ruling R18). Inside
+        a run the run's stroke is always open, so a group always joins it,
+        after the check (which refuses a cleared or swapped stroke, R21)."""
+        run = self._run
+        if run is not None or self.history.stroke is not None:
+            if run is None:
+                yield self.history.stroke
+                return
+            self._require_provenance()
+            planes = {name: record.copy.copy() for name, record in run.planes.items()}
+            objects, clamps = self._object_snapshot(), self.clamps
+            try:
+                yield self.history.stroke
+            except BaseException:
+                for name, saved in planes.items():
+                    record = self._run.planes.get(name)
+                    if record is not None:
+                        record.copy[...] = saved
+                self._install_planes()
+                self._restore_objects(objects)
+                self._write("clamps", clamps)
+                raise
             return
         stroke = self.begin_stroke(label)
         try:
@@ -3168,6 +3975,147 @@ class MapDocument:
             self.history.cancel_stroke()
             raise
         self.end_stroke()
+
+    def _issue_stroke(self, function, history, *args):
+        """script_run's own stroke control: History's ``function`` (bound at
+        import, so neither an instance attribute nor a class patch a script
+        made can stand in for it: Ruling R25 (b)) called on ``history``. The token names that one function: the
+        run guard admits it alone and spends the token on entry, so nothing
+        it calls, a callback included, is admitted (Rulings R20, R22, R23)."""
+        self._run_issued = function
+        try:
+            return function(history, *args)
+        finally:
+            self._run_issued = None
+
+    def _require_no_stroke(self, message="Finish the stroke first", *, joins_script=False,
+                           script_message=SCRIPT_REFUSAL):
+        """The one "a stroke is open" refusal: ``message`` outside a script
+        run; inside one, a command that ``joins_script`` (through ``grouped``)
+        passes and any other refuses with ``script_message``. Inside a run it
+        reads only the private run flag, never the script-reachable stroke
+        or ``script_running`` (Ruling R22)."""
+        if self._run is not None:
+            if joins_script:
+                return
+            raise kernel.WriteRefusal("script", script_message)
+        if self.history.stroke is None:
+            return
+        if self.script_running:
+            if joins_script:
+                return
+            raise kernel.WriteRefusal("script", script_message)
+        raise kernel.WriteRefusal("active-stroke", message)
+
+    @contextmanager
+    def script_run(self):
+        """A script run as one undo entry "Script" or nothing (X12, P8-D8).
+        Yields the open stroke. Any BaseException abandons the stroke (every
+        captured window, the object snapshot, the clamps count and the redo
+        stack restored) and is re-raised; a run that captured nothing is
+        abandoned too, keeping the redo stack.
+
+        The document's and the history's notifications are held for the
+        whole run and go out once after it, when script_running is clear
+        (Ruling R23): no callback, a script-registered one included, runs
+        inside a run, and every consumer still hears of the commit or the
+        abandon. Each hold is put back to the level the run found, so a
+        nested hold that a second watchdog shot cut short cannot leave the
+        views frozen.
+
+        Whether the run changed anything is the private record's one
+        outcome (``_ScriptRun.outcome``, Ruling R31), from bytes: nothing
+        (a run that captured nothing, or only snapshots) rolls back with the
+        redo stack kept; a change commits, even when the history keeps no
+        entries; a write written back commits nothing and clears the redo
+        stack, as any edit does. ``_run_verdict`` records the verdict for
+        scripting.run's result (a change at max_entries=0 keeps no entry,
+        and says so: Ruling R32)."""
+        self._run_verdict = verdict = ""
+        self._require_no_stroke()
+        self.script_running = True
+        clamps = self.clamps
+        history = self.history
+        held, history_held = self._held, history._hold_notifications()
+        self._held = held + 1
+        try:
+            self._begin_owned_run()
+            run = self._run
+            stroke = self._issue_stroke(_BEGIN_STROKE, history, SCRIPT_LABEL)
+            run.stroke = stroke             # part of the owned record (R21)
+            # The private transaction (R26): the redo stack the run found
+            # leaves the public stroke, which only mirrors the run from here.
+            run.label, run.redo_before = stroke.label, stroke.redo_before
+            stroke.redo_before = ()
+            try:
+                yield stroke
+                # The end of the run: the same provenance check (R18), the
+                # public state included (R32).
+                self._require_provenance()
+            except BaseException:
+                # Restores read only the owned record (R18 (b)) and the
+                # private transaction (R26): the run's own history rolls
+                # back what the run recorded, whatever the document, the
+                # history's stroke or its settings hold now (R21).
+                self._write("history", history)
+                self._restore_public()      # first: the restore below reads them (R32)
+                self._issue_stroke(_ABANDON_STROKE, history)
+                _reinstate_history(history, run.settings, keep=("stroke",))
+                self._reinstall_owned()
+                self._write("clamps", clamps)
+                raise
+            # Verified: the live document is the owned record, and no
+            # script code runs from here on, so the commit reads the planes
+            # and objects live; the transaction and the settings come from
+            # the private record (R26).
+            self._end_owned_run()
+            _private_set(history, "stroke", None)
+            settings = run.settings
+            if run.empty():
+                _ROLL_BACK(history, run.entry())
+                _reinstate_history(history, settings, keep=("stroke",))
+                self._write("clamps", clamps)
+            else:
+                # The verdict and the commit cannot complete apart: both
+                # run inside the recovery (Ruling R32), and the close takes
+                # the verdict instead of comparing again. A failure in
+                # either is rolled back from the private record (Ruling
+                # R28): the stacks as the run found them (the close may have
+                # pushed, evicted and dropped), the windows, the objects and
+                # the redo stack restored, the settings and the clamps put
+                # back; then it is raised, so the result says nothing
+                # changed and is true.
+                undo, dropped = history._undo[:], history._dropped[:]
+                try:
+                    outcome = run.outcome(self)
+                    if outcome:
+                        _CLOSE(history, run.entry(), settings["max_entries"], settings["evicted"], outcome)
+                    else:
+                        _ROLL_BACK(history, run.entry())
+                except BaseException:
+                    history._undo[:] = undo
+                    _private_set(history, "_dropped", dropped)
+                    _private_set(history, "stroke", None)
+                    _ROLL_BACK(history, run.entry())
+                    _reinstate_history(history, settings, keep=("stroke",))
+                    self._write("clamps", clamps)
+                    raise
+                if outcome:
+                    _reinstate_history(history, settings, keep=("stroke", "evicted"))
+                else:
+                    _reinstate_history(history, settings, keep=("stroke",))
+                    self._write("clamps", clamps)
+                if outcome == CHANGED:
+                    verdict = ENTRY_KEPT if settings["max_entries"] else NO_ENTRY_KEPT
+        finally:
+            self._run_verdict = verdict
+            self._end_owned_run()
+            self._run_issued = None
+            self.script_running = False
+            try:
+                self._release_notifications(held)
+            finally:
+                history._release_notifications(history_held)
 
     def _reseat_candidates(self, offsets, bounds):
         r0, r1, c0, c1 = bounds
@@ -3222,10 +4170,9 @@ class MapDocument:
         changed vertices and moved objects."""
         if not self.editable or self.kind != "land":
             raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first", joins_script=True)
         # One notification for the whole shape: the views redraw its window once.
-        with self.held_notifications(), self.grouped(label):
+        with self._hold_notifications(), self.grouped(label):
             changed = self._apply_plane("heights", rows, cols, heights, label=label, clamps=clamps)
             if passability is not None and self.passability is not None:
                 changed += self._apply_plane("passability", rows, cols, passability, label=label)
@@ -3246,8 +4193,7 @@ class MapDocument:
         from .terrain import sample_height
         if not self.editable or self.kind != "land":
             raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first")
         if self.revision != plan.revision or self.heights.shape != tuple(plan.shape):
             raise kernel.WriteRefusal("stale-plan", "The map changed since the import was planned; import again")
         if plan.objects and not self.objects_editable:
@@ -3274,7 +4220,7 @@ class MapDocument:
             painted = {int(v) for v in np.unique(fresh)}
         names_added = tuple((slot, name) for slot, name in plan.names_added if slot in painted)
         changed, ids, reseated = {}, (), 0
-        with self.held_notifications(), self.grouped(label):
+        with self._hold_notifications(), self.grouped(label):
             for slot, name in names_added:
                 self.set_field("terrain.layer_color", {"slot": int(slot)}, name)
             for name, values in writes.items():
@@ -3322,8 +4268,7 @@ class MapDocument:
         from .terrain import sample_heights
         if not self.editable or self.kind != "land" or self.heights is None:
             raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first")
         if sidecars.paths_unreadable(self.sidecar):
             raise kernel.WriteRefusal("paths-unreadable", "This map's paths were written by a newer TED-Edit")
         if index is not None and not 0 <= index < len(self.sidecar.paths):
@@ -3478,8 +4423,7 @@ class MapDocument:
         from . import paths as recipes
         if not self.editable or self.kind != "land" or self.heights is None:
             raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first")
         if self.revision != plan.revision or self.sidecar is not plan.sidecar:
             raise kernel.WriteRefusal("stale-plan", "The map changed since the path was planned; apply again")
         recipe = plan.path.recipe
@@ -3490,7 +4434,7 @@ class MapDocument:
         track, river_cells, reseated, beyond = None, 0, 0, 0
         touched = plan.touched
         try:
-            with self.held_notifications(), self.grouped(label):
+            with self._hold_notifications(), self.grouped(label):
                 if plan.old_track is not None:
                     self.delete_track(plan.old_track)
                 for name in recipes.PLANE_DTYPES:
@@ -3614,8 +4558,7 @@ class MapDocument:
         from .terrain import sample_height
         if not self.editable or self.kind != "land":
             raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        self._require_no_stroke("Finish the stroke first")
         reason = symmetry.check_half(mode, source, self.width, self.height)
         if reason:
             raise kernel.WriteRefusal("mirror-half", reason)
@@ -3666,7 +4609,7 @@ class MapDocument:
         sy, sx, target = symmetry.source_vertices(mode, source, self.width, self.height)
         band = symmetry.seam_band(mode, source, self.width, self.height, seam)
         copied = renumbered = 0
-        with self.held_notifications(), self.grouped("Mirror map"):
+        with self._hold_notifications(), self.grouped("Mirror map"):
             report("Mirroring the terrain")
             for name in ("heights", "layers", "passability"):
                 plane = getattr(self, name)
@@ -3789,7 +4732,15 @@ class MapDocument:
         return self.history.can_redo
 
     def _apply_plane(self, name, rows, columns, values, *, label, clamps=0):
-        plane = getattr(self, name)
+        run = self._run
+        if run is not None and not run.depth:
+            # A document-owned operation (Ruling R18), inlined here rather
+            # than decorated: brushes call this per stamp, and outside a run
+            # the only added work is the one attribute test above.
+            return self._owned_call(MapDocument._apply_plane, self, name, rows, columns, values, label=label,
+                                    clamps=clamps)
+        # The owned copy during a script run (verified on entry), else the live plane.
+        plane = getattr(self, name) if run is None else self._plane_source(name)
         if name in protection.PLANES:
             # Protect regions (X1, P8-K2): the one hook every brush, shape,
             # fill, mirror and generator write passes through.
@@ -3800,7 +4751,7 @@ class MapDocument:
                     values = np.where(keep, plane[rows, columns], values).astype(plane.dtype)
         changed = plane[rows, columns] != values
         count = int(np.count_nonzero(changed))
-        self.clamps += clamps
+        self._write("clamps", self.clamps + clamps)
         if not count:
             return 0
         automatic = self.history.stroke is None
@@ -3808,7 +4759,10 @@ class MapDocument:
             self.begin_stroke(label)
         self.history.capture_objects()
         self.history.capture(name, rows, columns)
-        plane[rows, columns] = values
+        if run is None:
+            plane[rows, columns] = values
+        else:
+            self._write_window(name, rows, columns, values)
         self.pending_operations.append(kernel.PlaneOperation(
             name, (rows.start, rows.stop), (columns.start, columns.stop),
             plane[rows, columns].tobytes()))
@@ -3872,18 +4826,19 @@ class MapDocument:
             raise kernel.WriteRefusal("terrain-unavailable", "Space maps have no editable terrain or lighting")
         if self.kind != "land" or not self.editable or self.light is None:
             raise kernel.WriteRefusal("read-only-map", "Lighting needs an editable land map")
-        if self.history.stroke is not None:
-            raise kernel.WriteRefusal("active-stroke", "Finish the stroke before computing shadows")
+        self._require_no_stroke("Finish the stroke before computing shadows")
         staged = self._stage_current(recompute_lighting=True)
         baked = kernel.open_document(self.path, staged).model.light
         if baked is None or baked.shape != self.light.shape:
             raise kernel.WriteRefusal("lighting-gate", "the baked lighting does not fit the map")
         lit_before, lit_after = self._lit_heights, self.heights.copy()
-        light = np.array(self.light, copy=True)           # the preview plane becomes writable
-        self.light = light
+        rows, columns = self.light.shape
         stroke = self.begin_stroke("Compute Terrain Shadows")
-        self.history.capture("light", slice(0, light.shape[0]), slice(0, light.shape[1]))
-        light[...] = baked
+        self.history.capture("light", slice(0, rows), slice(0, columns))
+        # The light plane stays an immutable buffer (Ruling R29: no one it
+        # is handed to, a script included, can write it): the bake installs
+        # a new one rather than writing into a writable copy.
+        self.light = self._readonly(baked)
         stroke.lit_heights = (lit_before, lit_after)      # undo and redo move the stale check with the plane
         file_lit_heights = self._file_lit_heights
         if file_lit_heights is None:
@@ -3981,10 +4936,10 @@ class MapDocument:
         self._preview_origin, self._replay_checkpoint = point, (staged, (), staged)
         self._settle_root()
         self._object_preview_bytes, self._check = staged, None
-        self.objects = objects
+        self._own(objects=objects)
         self._saved_objects = self.objects
         self._saved_object_ops = tuple(self.pending_object_ops)
-        self.decals, self.tracks, self.zones = decals, tracks, zones
+        self._own(decals=decals, tracks=tracks, zones=zones)
         self._saved_features = (self.decals, self.tracks, self.zones)
         self._saved_settings_signature = self._settings_signature
         self.layer_names = names
@@ -4200,3 +5155,161 @@ class MapDocument:
         self.clamps = 0
         self._notify_saved()
         return result
+
+
+# --- what a script run admits (Ruling R22) -----------------------------------------
+#
+# Whether a command is admitted during a script run never depends on state a
+# script can reach (doc.history, its stroke, script_running). The run flag is
+# MapDocument._run, which only script_run sets and clears. While it is set,
+# every public entry point of MapDocument and History that RUN_ADMITTED does
+# not list is refused before argument binding and before it reads or touches
+# anything; the one exception is the single History stroke-control function
+# script_run is issuing (_issue_stroke), admitted by identity and spent on
+# entry (Ruling R23). A public method added later is refused until it is
+# listed.
+#
+# The guard wraps only the refused entry points, once, at import: admitted
+# ones are the plain functions, so the editor's hot paths (stamps, strokes,
+# apply_shape) pay nothing, and a refused (cold) entry point pays one
+# attribute read outside a run. The document's own code reaches what it needs
+# through private names (_hold_notifications) or through the token.
+RUN_ADMITTED = {
+    "MapDocument": frozenset((
+        # Document-owned edit operations: each reaches _check_provenance (an
+        # owned primitive or grouped's run branch) before it snapshots or
+        # changes anything, and joins the run's one stroke.
+        "add_control_point", "add_decal", "add_environment", "add_hint", "add_track", "add_zone",
+        "apply_river_passability", "apply_shape", "auto_connect_zones", "clear_layer_colors", "connect_zones",
+        "delete_control_point", "delete_decal", "delete_object", "delete_objects", "delete_track", "delete_zone",
+        "disconnect_zones", "drop_objects_to_terrain", "duplicate_objects", "erase_zone_cells", "generate_zones",
+        "grouped", "load_environment_set", "load_material_set", "merge_environment_set", "mirror_sun",
+        "move_control_point", "move_decal", "move_object", "move_objects", "move_objects_keeping_offset",
+        "move_snapped_objects", "new_track", "offset_object_fields", "offset_objects_z", "paint_zone_cells",
+        "paste_objects", "place_object", "place_objects", "place_prefab", "remove_environment", "remove_hint",
+        "replace_hint_token", "replace_type", "reseat_objects", "reset_slope_passability",
+        "reset_zone_connections", "rotate_decal", "rotate_object", "rotate_objects", "scale_decal",
+        "select_environment", "set_control_point_properties", "set_decal_fields", "set_field", "set_hint_value",
+        "set_object_fields", "set_playable_bounds", "set_sidecar", "set_track_properties", "set_track_texture",
+        "set_track_width", "set_zone_centre", "set_zone_parameters",
+        # Read-only queries: they return values (or copies) and change no
+        # document state (a derived-read cache at most).
+        "behaviours_of", "bounds_frame", "carried_of", "carried_values", "copy_objects", "current_environment",
+        "environment_count", "export_environment_set", "export_material_set", "feature_capability",
+        "field_values", "footprint_state", "ground_offsets", "height_range", "known_footprint", "map_bounds",
+        "marker_hint", "mirror_bounds_symmetric", "mirror_plan", "num_players", "object", "object_cells",
+        "object_occurrences", "obstacle_cells", "occupied_cells", "owned", "pad_ids", "placement_bounds",
+        "placement_positions", "playable_bounds", "playable_corners", "preflight_reseat", "shield_cells",
+        "starting_object", "to_model",
+        # Read-only properties.
+        "can_redo", "can_undo", "dirty", "editable", "lighting_stale", "map_dirty", "objects_editable",
+        "preview_bytes", "protected", "replay_base_pending", "settings_editable", "settings_revision",
+        "sidecar_dirty", "source_digest", "verification", "verification_error",
+        # Not verification_check (Ruling R23): it hands out the live
+        # verify.PreviewCheck, whose ensure() is verify_now (refused), and
+        # no script needs it; verification and verification_error say the
+        # same as values.
+    )),
+    "History": frozenset((
+        # The owned primitives' capture of the run's stroke: during a run each
+        # checks provenance (at depth 0) and reads the owned record, never
+        # the live planes, and neither pushes nor pops an entry.
+        "capture", "capture_objects",
+        # Read-only queries.
+        "entries", "can_redo", "can_undo", "document", "dropped_pending", "labels", "redo_label", "undo_label",
+    )),
+}
+# The refusal text of a refused entry point; SCRIPT_REFUSAL unless listed.
+_RUN_REFUSAL_TEXTS = dict.fromkeys(("convert_water", "load_height_map", "recompute_height_map", "reset_passability",
+                                    "resize_map", "rotate_map", "shift_map"), TRANSFORM_IN_SCRIPT)
+# Whether this thread holds a script run (set and cleared with MapDocument._run):
+# what refuses construction during a run, where there is no document yet.
+_SCRIPT_THREAD = threading.local()
+
+
+def _named_like(wrapper, function):
+    """``wrapper`` named as ``function``: its module, name, qualified name and
+    docstring only. Not functools.wraps, which would hand out the unguarded
+    ``function`` as ``wrapper.__wrapped__`` (Ruling R25 (a)); a signature
+    is not copied either."""
+    for name in ("__module__", "__name__", "__qualname__", "__doc__"):
+        setattr(wrapper, name, getattr(function, name))
+    wrapper.__run_guarded__ = True
+    return wrapper
+
+
+def _refused_during_run(function, text, document_of):
+    """``function`` refused while its document's run flag is set, unless this
+    very entry point is the one script_run is issuing (the token, compared by
+    identity and spent here, before ``function`` can dispatch a callback or
+    reach another entry point: Ruling R23)."""
+    def entry(self, *args, **kwargs):
+        document = self if document_of is None else document_of(self)
+        if getattr(document, "_run", None) is not None:
+            if document._run_issued is not entry:
+                raise kernel.WriteRefusal("script", text)
+            document._run_issued = None
+        return function(self, *args, **kwargs)
+    return _named_like(entry, function)
+
+
+def _refused_in_run_thread(function, text):
+    """A class or static method (no document yet) refused in a thread that
+    holds a script run."""
+    def entry(*args, **kwargs):
+        if getattr(_SCRIPT_THREAD, "running", False):
+            raise kernel.WriteRefusal("script", text)
+        return function(*args, **kwargs)
+    return _named_like(entry, function)
+
+
+def _guarded_init(function, document_of):
+    """``__init__`` refused in a thread that holds a run (a new document or
+    history) and on an instance whose document is in a run (a reset in place)."""
+    def __init__(self, *args, **kwargs):
+        document = self if document_of is None else document_of(self)
+        if getattr(_SCRIPT_THREAD, "running", False) or getattr(document, "_run", None) is not None:
+            raise kernel.WriteRefusal("script", SCRIPT_REFUSAL)
+        function(self, *args, **kwargs)
+    return _named_like(__init__, function)
+
+
+def _guard_run_entry_points(cls, document_of=None):
+    """Wrap every public entry point of ``cls`` that RUN_ADMITTED does not
+    list (Ruling R22); class constants are data and stay as they are."""
+    admitted = RUN_ADMITTED[cls.__name__]
+    for name, value in list(vars(cls).items()):
+        if name.startswith("_") or name in admitted:
+            continue
+        text = _RUN_REFUSAL_TEXTS.get(name, SCRIPT_REFUSAL)
+        if isinstance(value, types.FunctionType):
+            value = _refused_during_run(value, text, document_of)
+        elif isinstance(value, property):
+            value = property(_refused_during_run(value.fget, text, document_of),
+                             None if value.fset is None else _refused_during_run(value.fset, text, document_of),
+                             value.fdel, value.__doc__)
+        elif isinstance(value, classmethod):
+            value = classmethod(_refused_in_run_thread(value.__func__, text))
+        elif isinstance(value, staticmethod):
+            value = staticmethod(_refused_in_run_thread(value.__func__, text))
+        else:
+            continue
+        setattr(cls, name, value)
+    cls.__init__ = _guarded_init(cls.__init__, document_of)
+
+
+def _history_document(history):
+    return getattr(history, "_document", None)
+
+
+_guard_run_entry_points(MapDocument)
+_guard_run_entry_points(History, _history_document)
+# script_run's stroke control, bound once here (after the guard wrapped them),
+# never looked up on History or the history at run time: these are the very
+# entry wrappers the token names, so a script that patches the class (or sets
+# an attribute on the instance) cannot stand in for the run's own abandon or
+# commit (Rulings R23, R25 (b)).
+_BEGIN_STROKE, _ABANDON_STROKE, _END_STROKE = History.begin_stroke, History.abandon_stroke, History.end_stroke
+# The commit and the empty run's rollback of the private transaction (Ruling
+# R26), bound here for the same reason.
+_CLOSE, _ROLL_BACK = History._close, History._roll_back

@@ -86,17 +86,22 @@ def retype_provider(document):
     return provider
 
 
-def make_editable_map(tmp_path, heights, *, layers=None, objects=(), names=None, lock=None, passability=None):
+def make_editable_map(tmp_path, heights, *, layers=None, objects=(), names=None, lock=None, passability=None,
+                      bounds=None):
     """``names`` (64 slot names, default the retail-like ones), ``lock`` (64
-    lock bytes, default none written) and ``passability`` (codes per vertex,
-    default every vertex Clear) are optional."""
+    lock bytes, default none written), ``passability`` (codes per vertex,
+    default every vertex Clear) and ``bounds`` (the playable rectangle
+    ((min x, min y), (max x, max y)), default none written) are optional."""
     rows, cols = heights.shape
     layers = np.zeros_like(heights) if layers is None else layers
     cells = ((heights.astype(np.int64) & 0xffff) | (layers.astype(np.int64) << 16)).ravel().tolist()
     codes = [1] * (rows * cols) if passability is None else np.asarray(passability).ravel().tolist()
+    extra = fx.passability_chunk(codes)
+    if bounds is not None:
+        extra += fx.land_bounds((*bounds[0], 0.), (*bounds[1], 0.))
     raw = fx.land_map(*objects, grid=fx.height_grid(cols, rows, cells=cells,
                       layers=fx.layer_list(fx.retail_like_names() if names is None else names, lock=lock)),
-                      extra_terrain=fx.passability_chunk(codes))
+                      extra_terrain=extra)
     return MapDocument.from_bytes(raw, tmp_path / "editing.ted")
 
 

@@ -10,6 +10,9 @@ def main():
     if '--templates-worker' in sys.argv[1:]:
         from tededit.game_templates import main as templates_main
         return templates_main()
+    if '--batch-worker' in sys.argv[1:]:
+        from tededit.batch_worker import main as batch_main
+        return batch_main()
     from tededit.__main__ import main as gui_main
     return gui_main()
 

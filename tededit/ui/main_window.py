@@ -265,6 +265,7 @@ class MainWindow(QMainWindow):
     gameplay_dock = property(lambda self: self._dock("gameplay"))
     check_dock = property(lambda self: self._dock("check"))
     game_log_dock = property(lambda self: self._dock("game_log"))
+    console_dock = property(lambda self: self._dock("console"))
     binder = property(lambda self: self.shell.binder)
 
     def __init__(self, parent=None):
@@ -411,6 +412,8 @@ class MainWindow(QMainWindow):
         self.controllers.overlays.checkpoint_changed.connect(self._push_tints)
         self.controllers.generators.preview_changed.connect(self._push_generators)
         self._generator_windows = {}     # kind -> its open Erosion or Auto-paint window (built at first use)
+        self._batch_dialog = None        # the modeless Batch dialog (M12), built at first use
+        self._macro_actions = []         # Tools > Macros' snippet entries, rebuilt on aboutToShow
         self.controllers.objects.changed.connect(self._object_setting_changed)
         self.view.selection_changed.connect(self.controllers.objects.select)
         self.session.selection_changed.connect(self._set_selection)
@@ -1204,6 +1207,13 @@ class MainWindow(QMainWindow):
         self._command_action(self.brush_presets_menu, "presets.save")
         self._command_action(self.brush_presets_menu, "presets.delete")
         self.controllers.presets.availability_changed.connect(self._sync_preset_commands)
+        # The Python console and the Macros submenu (M12 X12), right after
+        # Brush presets: the snippets are listed on aboutToShow, above a
+        # separator and Batch run... (created once, always last).
+        self._command_action(tools_menu, "scripting.console")
+        self.macros_menu = tools_menu.addMenu("Macros")
+        self._command_action(self.macros_menu, "scripting.batch")
+        self.macros_menu.aboutToShow.connect(self._fill_macros_menu)
         self.reset_slopes_action = self._command_action(tools_menu, "passability.reset_slopes")
         self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
@@ -2467,6 +2477,83 @@ class MainWindow(QMainWindow):
         window.raise_()
         window.activateWindow()
         return window
+
+    def show_console(self):
+        """The Python console (M12 X12): Legacy shows and raises its dock;
+        Modern adds the Console tab at the first call and selects it. The
+        library is read again (another window may have saved). Returns the
+        panel."""
+        shell = self.shell
+        if shell is None:
+            return None
+        if shell.name == "legacy":
+            dock = shell.docks["console"]
+            dock.show()
+            dock.raise_()
+            panel = dock.panel
+        else:
+            panel = shell.right_panel.show_console()
+        panel.reread()
+        panel.editor.setFocus(Qt.FocusReason.OtherFocusReason)
+        return panel
+
+    def batch_dialog(self):
+        """The modeless Batch dialog (M12 X12): one instance, built at the
+        first command and raised by the next. Closing it cancels a running
+        batch (its ``release``) and drops it."""
+        dialog = self._batch_dialog
+        if dialog is None:
+            from .batch_dialog import BatchDialog
+            dialog = BatchDialog(self.controllers.scripting, self)
+            dialog.finished.connect(self._batch_dialog_closed)
+            self._batch_dialog = dialog
+        else:
+            dialog.reread_library()
+        dialog.show()        # modeless
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
+
+    def _batch_dialog_closed(self, _result):
+        dialog = self.sender()
+        if self._batch_dialog is dialog:
+            self._batch_dialog = None
+            dialog.deleteLater()
+
+    def _fill_macros_menu(self):
+        """Tools > Macros on aboutToShow: one entry per snippet in the
+        library's order (data = the name), "No saved snippets" when there
+        are none, the library's read-only reason as a disabled entry, then a
+        separator and Batch run... (created once, kept last)."""
+        menu = self.macros_menu
+        for action in self._macro_actions:
+            menu.removeAction(action)
+            action.deleteLater()
+        self._macro_actions = []
+        library = self.controllers.scripting.snippets()
+        batch_action = self.command_actions["scripting.batch"]
+
+        def add(text, data=None):
+            action = QAction(text.replace("&", "&&"), menu)
+            if data is None:
+                action.setEnabled(False)
+            else:
+                action.setData(data)
+                action.triggered.connect(self._macro_triggered)
+            menu.insertAction(batch_action, action)
+            self._macro_actions.append(action)
+
+        names = library.names()
+        for name in names:
+            add(name, name)
+        if library.reason:
+            add(library.reason)
+        elif not names:
+            add("No saved snippets")
+        self._macro_actions.append(menu.insertSeparator(batch_action))
+
+    def _macro_triggered(self, _checked=False):
+        self.controllers.scripting.run_snippet(self.sender().data())
 
     def _generator_window_closed(self, _result):
         window = self.sender()
@@ -3749,6 +3836,7 @@ class MainWindow(QMainWindow):
         self._background_ready.set()  # let in-flight jobs finish and drop their results
         self.controllers.gameplay.stop_runs()   # a running balance report stops at its next check
         self.controllers.generators.stop_runs()     # an erosion or auto-paint job stops at its next iteration
+        self.controllers.scripting.stop_runs()      # a batch is cancelled and joined (CLOSE_WAIT_S)
         getattr(self, "_task_callbacks", {}).clear()
         cancel_object_templates()  # a templates job blocked on its workers returns at once
         pool = QThreadPool.globalInstance()

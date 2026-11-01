@@ -98,9 +98,12 @@ def _scan(path, tree):
 
 # Exactly the references tededit/ makes to the banned names: frozen
 # dataclasses normalising their own fields in __post_init__ (never a kernel
-# tree), and a widget attribute that happens to be named ``list`` (the
-# check panel's QListWidget). Any other reference, or one more of these,
-# fails the scan.
+# tree), the history's two private writers (a History is no kernel tree:
+# its public __setattr__ refuses assignment during a script run, Ruling
+# R26, and its own code and script_run's restore write through these),
+# and a widget attribute that happens to be named ``list`` (the check
+# panel's QListWidget). Any other reference, or one more of these, fails
+# the scan.
 ALLOWED = Counter({
     ("tededit/d3d/camera.py", "LookThroughCamera.__post_init__", "attr:__setattr__",
      "object.__setattr__(self, 'eye', _xyz(self.eye, 'eye').copy())"): 1,
@@ -108,6 +111,8 @@ ALLOWED = Counter({
      "object.__setattr__(self, 'fov_deg', float(np.clip(self.fov_deg, 0.01, 179.0)))"): 1,
     ("tededit/d3d/camera.py", "LookThroughCamera.__post_init__", "attr:__setattr__",
      "object.__setattr__(self, 'target', _xyz(self.target, 'target').copy())"): 1,
+    ("tededit/history.py", "", "attr:__delattr__", "_unset = object.__delattr__"): 1,
+    ("tededit/history.py", "", "attr:__setattr__", "_set = object.__setattr__"): 1,
     ("tededit/kernel.py", "EnvironmentOperation.__post_init__", "attr:__setattr__",
      "object.__setattr__(self, 'tee', bytes(self.tee))"): 1,
     ("tededit/kernel.py", "MapTransformOperation.__post_init__", "attr:__setattr__",

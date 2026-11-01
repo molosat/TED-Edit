@@ -2577,6 +2577,312 @@ their tail is shown.
 | Favourites | `This type is already a favourite`, `This type is not a favourite` | Use the other command. |
 | Favourites | `Not in this game or map` | The type is kept; it returns with a game or map that offers it. |
 
+## Python console, macros and batch
+
+**Tools > Python console** (after **Brush presets**) opens the Console: a
+tab at the end of the Modern right panel, or the **Python Console** dock in
+Legacy (hidden until you open it). It runs Python you type on the open map,
+inside TED-Edit. **Tools > Macros** runs a saved snippet, and **Tools >
+Macros > Batch run...** runs one over a list of map files.
+
+**Security:** Scripts run inside TED-Edit with the same rights as the
+editor: they can read and write any file you can and run any program. Run
+only code you wrote or have read. TED-Edit does not sandbox scripts.
+
+The one-undo-entry guard (below) holds against changes a script makes
+through the public methods and attributes of `doc` and `doc.history`. It
+does not hold against code that rewrites TED-Edit's modules or classes,
+uses private (`_`-prefixed) members or function internals
+(`object.__setattr__`), plays `gc` or `__del__` tricks, or starts threads. A profile or trace function a script
+sets ends with the script.
+
+The Console holds an editor, **Run** (`Ctrl+Return` while the editor has
+the focus), the **Time limit**, the **Snippet** controls, the output log and
+**Clear output**. The editor's text and the log are kept across interface
+switches.
+
+### What a script sees
+
+Each run starts with a fresh set of names; nothing carries over from the
+previous run.
+
+- `doc`: the open map's document (`None` with no map open). Change it
+  through its own methods, such as `doc.move_objects`, `doc.set_field`,
+  `doc.replace_type`, `doc.place_prefab`, `doc.apply_shape`,
+  `doc.set_playable_bounds` and `doc.reset_slope_passability`. During a run
+  its attributes are read-only: assigning or deleting one (`doc.height_scale
+  = 2`, `doc.light = ...`, `doc.sidecar = ...`) is refused, and the arrays it
+  hands out (`doc.heights`, `doc.layers`, `doc.passability`, `doc.light`,
+  `doc.protected`) cannot be written. Map state with no edit method, such as
+  the baked light plane or the height scale, cannot be changed by a script.
+  Changing one of its lists, dictionaries or sets in place
+  (`doc.errors[...] = ...`, `doc.selection.add(...)`,
+  `doc.recovery_hooks.append(...)`) or replacing an attribute through
+  `vars(doc)` is refused at the script's next edit or at the end of the
+  run, even if it was put back in between, and everything is put back.
+  `doc.set_sidecar` takes only a sidecar built from TED-Edit's own types
+  (`dataclasses.replace(doc.sidecar, ...)` with plain tuples, strings and
+  numbers; no lists, dictionaries or sets). A sidecar read back with
+  `tededit.sidecar.read` is taken as it is.
+- `selection`: the selected object ids when the run started, as a tuple.
+- `view`: a read-only snapshot taken when the run started: `view.centre`
+  (the view's centre in world x and y, or `None`), `view.cursor` (the
+  cursor's world position, or `None`) and `view.tool` (the current tool's
+  name). It is never a window or widget.
+- `provider`: the object types this map and game offer, as the editor uses
+  them (`provider.choices()`).
+- `write_plane(name, values, rows=None, cols=None)`: writes `values` into the
+  plane `"heights"`, `"layers"` or `"passability"` over the window `rows` x
+  `cols` (slices; the whole grid by default) and returns how many values
+  changed. `values` must have the window's shape and hold whole numbers in
+  the plane's range. A heights write reseats the objects on the terrain, as
+  the Ramp tool does; on a map whose objects are read-only it refuses when an
+  object in the window would have to move. Protect regions keep their
+  vertices.
+- `select(ids)`: selects those objects when the run ends without an error.
+  Locked, hidden and filtered-out objects are left out, and the status bar
+  says `<n> objects not selected (locked, hidden or missing)`.
+- `print(...)` writes to the output log. `input()` is not available.
+- `np` (numpy), `math`, and TED-Edit's own modules `arrange`, `masking`,
+  `object_ops`, `openness`, `paint_rules`, `raster`, `scatter`, `seeded`,
+  `shaping`, `slope_rule`, `splines`, `symmetry` and `terrain`. Any other
+  standard module can be imported.
+
+Raise the heights of a 40 x 40 vertex window by 20 units:
+
+```python
+rows, cols = slice(40, 80), slice(40, 80)
+write_plane("heights", doc.heights[rows, cols].astype(int) + 20, rows, cols)
+```
+
+Replace the type of every selected object:
+
+```python
+choice = next(c for c in provider.choices() if c.name.upper() == "PROP_TREE_01")
+result = doc.replace_type(selection, provider, choice)
+print(len(result.mapping), "objects replaced")
+```
+
+### One undo entry, or nothing
+
+A run that changes the map adds exactly one undo entry, **Script**: Undo
+puts back the map as it was before the run, and Redo the map as the run
+left it. The views update once, when the run ends. These end a run without
+any change, without an undo entry, and with the dirty flag and the Redo list
+as they were:
+
+- a run that changes nothing, including one that only reads or takes
+  snapshots (`doc.history.capture_objects()`): whether a run changed the map
+  is decided from the map's contents at the end, not from what it captured;
+- a syntax error (nothing runs);
+- any exception the script does not catch, including `exit()`,
+  `sys.exit(...)`, `quit()` and `KeyboardInterrupt`;
+- the time limit, or Cancel in a batch;
+- a direct write to a plane or to `doc.protected`: during a run they are
+  read-only, so `doc.heights[3, 3] += 1` fails at once with `ValueError:
+  assignment destination is read-only`;
+- assigning or deleting an attribute of `doc` or `doc.history`: refused at
+  once with `This command can't join the script's single undo entry; run it
+  from its menu after the script`;
+- any other change made around the document's methods: a plane,
+  `doc.light` or `doc.protected` changed another way (its flag set back, its
+  dtype, shape or strides changed, its buffer replaced) or a list it
+  holds changed in place (`doc.pending_operations.pop()`). The document's next command, or
+  the end of the run, fails with `The script changed doc.<plane> directly;
+  write planes with write_plane() so the change is undoable`, `The script
+  changed doc.light directly; change it through the document's methods` or
+  `The script replaced doc.<attribute> directly; change it through the
+  document's methods`, before it changes anything, and everything is put
+  back as the document last left it;
+- an uncaught refusal of undo control: the run owns its one entry, so
+  `doc.undo()`, `doc.redo()`, `doc.end_stroke()`, `doc.begin_stroke(...)`
+  and the history's `undo`, `redo`, `begin_stroke`, `end_stroke`,
+  `cancel_stroke` and `abandon_stroke` fail with `This command can't join
+  the script's single undo entry; run it from its menu after the script`,
+  before they touch anything, whatever the script has done to `doc.history`
+  first. A script that catches the error keeps its run as it was.
+
+The log shows the traceback, naming your script's lines (`<console>` or
+`<snippet NAME>`) and no frame of TED-Edit's runner. The status bar shows
+`Script done: one undo entry`, `Script done: no change`, `Script failed:
+<the error's last line>; nothing changed` or `Script stopped after <n> s;
+nothing changed`. When the history keeps no undo entries, a run that changes
+the map shows `Script done: the map changed; no undo entry is kept`.
+
+When a document method that joins the Script entry (`apply_shape`,
+`replace_type`, `place_prefab`, `set_playable_bounds`,
+`reset_slope_passability`) fails part-way and your script catches the
+error, the map goes back to where it was just before that call; the rest of
+the run is kept.
+
+A run that changes the map and then changes it back (a plane window written
+back, an object moved back, a setting or the sidecar set back) shows
+`Script done: no change` and adds no entry, but still clears the Redo list,
+as any edit does.
+
+Commands that cannot be part of one undo entry are refused inside a script.
+During a run the document and its history admit only their edits (the
+methods that join the Script entry) and their read-only queries; every other
+method of `doc` and `doc.history`, and opening another map, is refused
+before it reads or changes anything. An uncaught refusal ends the run like
+any error:
+
+| Inside a script | Refusal |
+|---|---|
+| `shift_map`, `rotate_map`, `resize_map`, `convert_water`, `reset_passability`, `load_height_map`, `recompute_height_map` | `Whole-map transforms can't run inside a script (they can't join its undo entry); run them as commands from the Tools menu` |
+| `import_region`, `plan_path`, `apply_path`, `mirror_half`, `replay_from_checkpoint`, `compute_shadows` | `This command can't join the script's single undo entry; run it from its menu after the script` |
+| `save`, `save_copy`, `undo`, `redo`, stroke control, `verification_check`, any other method that is not an edit or a query | `This command can't join the script's single undo entry; run it from its menu after the script` |
+| Assigning or deleting an attribute of `doc` (`height_scale`, `light`, `objects`, ...) or of `doc.history` (`max_entries`, `stroke`, ...), reading `doc.history.last_restored` | `This command can't join the script's single undo entry; run it from its menu after the script` |
+| `doc.history.capture(name, rows, cols)` of a plane other than heights, layers or passability | `A script's undo entry holds only the heights, layers and passability planes` |
+| `doc.history.capture(name, rows, cols)` whose `rows` or `cols` is not a slice with step 1 inside the plane holding at least one value | `A capture window is a slice with step 1 inside the plane, holding at least one value` |
+| `doc.set_sidecar(value, ...)` with a value not built from TED-Edit's own types (a subclass, a list or a dict for a tuple, another object) | `A script's sidecar is built from TED-Edit's own types only (no subclasses; tuples, not lists)` |
+
+The run keeps its own record of what it changed, the Redo list it found and
+the history's settings, and builds its undo entry (or puts everything back)
+from that record alone. Changing the contents of `doc.history.stroke` has no
+effect on the outcome.
+
+Change callbacks (`doc.callbacks`, `doc.history.callbacks`) are held while
+the script runs and called once after it ends, so none runs inside a run. A
+script cannot add, remove or replace a callback: the change is refused at
+its next edit or at the end of the run (`The script replaced doc.callbacks
+directly; change it through the document's methods`, or
+`doc.history.callbacks`), and the lists go back to what they were.
+Scripts are not sandboxed: a thread a script starts can keep running after
+the run ends, and acts as your own code would in the editor, outside the
+run's single undo entry.
+
+### The time limit
+
+**Time limit** (1-3600 s, 30 by default) applies to the Console, the macros
+and each map of a batch; it is kept between sessions. At the limit the
+script is stopped and the run changes nothing. The limit stops Python code
+only: a call that waits inside a library (`time.sleep`, a network read, a
+large numpy operation) stops when that call returns. While a box holds an
+incomplete number, Run is disabled with `Time limit: type a number from 1
+to 3600`.
+
+A Console run blocks the editor until it ends, with a wait cursor, because
+the run is one undo entry and nothing may edit the map in between. The
+Console therefore has no Cancel button: the time limit is its cancel.
+
+### Snippets and Tools > Macros
+
+**Save...** stores the editor's text as a snippet under a name you type
+(at most 80 characters; an existing name asks before it is replaced),
+**Load** puts a snippet's code in the editor and **Delete...** removes one.
+Snippets live in `snippets.json` in your user library, beside
+`brush_presets.json`, and are shared by every map and window; another
+window's save is seen at the next use.
+
+**Tools > Macros** lists the snippets by name; choosing one runs it on the
+open map, exactly as the Console runs it. When a macro fails, the Console
+opens with the traceback. With no snippets the menu says **No saved
+snippets**.
+
+A `snippets.json` that cannot be read, or that a newer TED-Edit wrote, is
+shown read-only with its reason in the Console, the Macros menu and the
+Batch dialog, and is never rewritten; the Console still runs its own text.
+Snippets the editor cannot read are kept in the file and written back
+unchanged.
+
+### Batch run
+
+**Batch run...** opens a modeless window (you can keep working while it
+runs):
+
+1. **Add maps...** or **Add folder...** (its `.ted` files) build the list; a
+   file is listed once however it is spelled. **Remove** and **Clear** edit
+   it.
+2. **Snippet**: `Console text` (the Console editor's text) or a saved
+   snippet.
+3. **Output folder**: each changed map is written there under its own file
+   name. A map the snippet did not change is not written. An existing file
+   in the output folder is never replaced, a sidecar of an output map's
+   name (`<name>.tededit.json`) included.
+4. **Overwrite originals** instead saves each changed map over its own
+   file, keeping a `.bak` backup beside it as **File > Save** does. Run asks
+   `Save over <n> original maps? Each gets a backup.` first. When the
+   snippet changed only a map's sidecar, the map file is left as it is and
+   only the sidecar beside it is saved over, with no backup of either; its
+   row reads `Saved over the original` without a backup name.
+5. **Run**. Each map is opened as its own document, one at a time in a
+   separate background process, never the map open in the window, so the
+   editor stays responsive; the progress bar counts the maps. **Cancel**
+   stops the running map's script and marks the maps not started as not
+   run. If the background process has not stopped 2 seconds after Cancel
+   (a script waiting inside a call, or a map still opening), it is ended
+   and its unfinished maps are marked not run; a map being saved at that
+   moment finishes its save first, so no partial file is left. Run is
+   enabled again once the batch has ended. Closing the window cancels the
+   batch too and ends a background process still running 2 seconds later.
+   A new Run waits for the batch it replaces to end before its first map.
+
+The inputs are taken when you choose Run; changing the Console text or the
+library afterwards does not change a running batch. Run stays disabled with
+the reason while `Add maps first`, `Choose an output folder, or tick
+Overwrite originals`, `The output folder no longer exists; choose another`,
+`The snippet is empty` or `No snippet named <name>` holds. Before Run, the
+table already shows each map that will be refused.
+
+A map's sidecar is saved beside its output map, as **File > Save As** does.
+A map listed while it is open in the window is read from disk, without the
+window's unsaved changes.
+
+Batch documents have no footprint, occupancy or `Layer_Z_Adjust` hooks (the
+window sets those for its own map only): **Cell Snap** and occupancy-aware
+placement do not apply in a batch. The batch process loads no game data:
+`provider` offers the map's own object types and their names only. `view` is
+`None`, `selection` is `()`, and `select()` only prints `select() is ignored
+in batch runs`.
+
+Each map gets one row (**Map**, **Result**, **Details**), in list order,
+and one map's failure never stops the others or touches their files:
+
+| Result | Details |
+|---|---|
+| written | `Written to <output path>` |
+| overwritten | `Saved over the original; backup <backup name>` (no backup for a change to the sidecar only) |
+| unchanged | `No change; nothing written` |
+| refused | `<name> is not a .ted map`, `<name> no longer exists`, `This map is open in the editor window; save or close it there, or untick Overwrite originals` (with Overwrite), `The output would replace the original; tick Overwrite originals or choose another folder`, `<name> already exists in the output folder; choose an empty folder or move it` (the output map, or its sidecar), or `Another map in this batch is written as <name>` (also with Overwrite, for a map listed twice) |
+| failed | `Cannot be opened: <reason>`, `Script failed: <error>; nothing changed`, `Not saved: <reason>` (the map's checks refused the save; nothing was written), `<name> already exists in the output folder; ...` or `The output folder no longer exists; choose another` (found again just before the save) |
+| stopped | `Script stopped after <n> s; nothing changed` |
+| cancelled | `Script cancelled; nothing changed`, or `Cancelled before saving; nothing written` (Cancel came after the script ran, before its save began) |
+| not run | `Not run (cancelled)` |
+| failed | `The batch worker stopped: <reason>` (the background process ended before it reported the map) |
+
+A written map whose sidecar could not be saved adds `; sidecar not written
+(<reason>)`; a map read from disk adds `; read from disk; unsaved changes in
+the window are not included`. At the end the status bar says `Batch done:
+<w> written, <u> unchanged, <f> failed`, plus `, <n> not run` after a
+Cancel.
+
+The output folder is checked again just before each save, but a file
+another program creates in the moment between that check and the save can
+still be replaced.
+
+### Messages for the console, macros and batch
+
+| Where | Message | What to do |
+|---|---|---|
+| Console | `Finish the stroke first` | Release the mouse, then run. |
+| Console | `A script is already running` | Wait for the run to end. |
+| Console | `Time limit must be a whole number of seconds from 1 to 3600` | Type a limit in the range. |
+| Console | `The saved script time limit could not be read; using 30 s` | Shown once at start; set the limit again. |
+| `write_plane` | `write_plane: values have shape (<r>, <c>); the window is (<r>, <c>)` | Pass values of the window's shape. |
+| `write_plane` | `write_plane: heights values must be whole numbers from -32768 to 32767` (or the layers and passability ranges) | Round and clip the values. |
+| `write_plane` | `write_plane: this map has no passability plane` | The map has no such plane. |
+| `write_plane` | `write_plane: open an editable land map`, `write_plane: no map is open` | Open an editable land map. |
+| `write_plane` | `write_plane: unknown plane '<name>'; use heights, layers or passability` | Use one of the three names. |
+| `write_plane` | `write_plane: rows must be a non-empty slice with step 1` (or `cols`) | Pass a plain slice. |
+| Snippets | `A snippet needs a name`, `A snippet name has at most 80 characters` | Type another name. |
+| Snippets | `A snippet has at most 1000000 characters` | Shorten the code. |
+| Snippets | `No snippet named <name>` | It was deleted elsewhere; choose another. |
+| Snippets | `snippets.json could not be read; fix or move it to save snippets` | Fix or move the file; it is never rewritten. |
+| Snippets | `snippets.json was written by a newer TED-Edit` | Use the newer TED-Edit to change the snippets. |
+| Snippets | `<n> unreadable snippets kept but not shown` | Those snippets stay in the file; fix them there. |
+| Snippets | `The snippet library was not saved: <reason>` | The file could not be written; nothing changed. |
+
 ## Command line
 
 Two commands check or preview a map without opening the editor. Run them
