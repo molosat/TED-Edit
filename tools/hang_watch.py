@@ -48,7 +48,8 @@ def _started(value):
 def snapshot():
     out = subprocess.run(["powershell", "-NoProfile", "-Command", QUERY],
                          capture_output=True, text=True, timeout=120, check=True).stdout
-    rows = json.loads(out or "[]")
+    # strict=False: command lines can hold raw control characters.
+    rows = json.loads(out or "[]", strict=False)
     procs = []
     for row in rows if isinstance(rows, list) else [rows]:
         started = _started(row.get("CreationDate"))

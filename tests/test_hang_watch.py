@@ -71,3 +71,16 @@ def test_the_live_snapshot_sees_this_process():
     import os
     from tools.hang_watch import snapshot
     assert os.getpid() in {proc.pid for proc in snapshot()}
+
+
+def test_a_command_line_with_a_control_character_is_read(monkeypatch):
+    """A raw control character in some process's command line once crashed the
+    watcher (strict JSON); the snapshot reads it and keeps going."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from tools import hang_watch
+
+    out = '[{"ProcessId": 7, "ParentProcessId": 1, "CreationDate": "/Date(5000)/", "CommandLine": "a\tb\x01c"}]'
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=out))
+    assert hang_watch.snapshot() == [Proc(7, 1, 5.0, "a\tb\x01c")]
