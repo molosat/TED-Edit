@@ -28,11 +28,11 @@ def moved(dx):
 
 def test_symmetric_map_has_no_differences(tmp_path):
     doc = mirror_map(tmp_path)
-    report = symmetry_check.compute(doc.heights, doc.layers, rows_of(doc), "X", None)
+    report = symmetry_check.compute(doc.heights, doc.layers, rows_of(doc), "X")
     assert not report.height_diff.any() and not report.slot_diff.any()
     assert report.unmatched == () and report.object_count == 0
-    assert (report.rgba[..., 3] == 0).all() and len(report.vertices) == 0
-    other = symmetry_check.compute(doc.heights, doc.layers, rows_of(doc), "Y", None)
+    assert (report.rgba[..., 3] == 0).all() and report.tint.empty
+    other = symmetry_check.compute(doc.heights, doc.layers, rows_of(doc), "Y")
     assert other.height_diff.any() and other.slot_diff.any() and other.unmatched
 
 
@@ -162,7 +162,7 @@ def test_rgba_colours(tmp_path):
     heights[20, 5] += 50                           # both
     layers[20, 5] = (layers[20, 5] + 1) % 3
     rows = [(1, "A", 400.0, 600.0)]                # no image: unmatched, nearest vertex (20, 30)
-    report = symmetry_check.compute(heights, layers, rows, "X", None)
+    report = symmetry_check.compute(heights, layers, rows, "X")
     rgba = report.rgba
     assert tuple(rgba[3, 3]) == (*symmetry_check.HEIGHT_RGB, 255)
     assert tuple(rgba[9, 4]) == (*symmetry_check.SLOT_RGB, 255)
@@ -179,7 +179,10 @@ def test_rgba_colours(tmp_path):
     assert (rgba[rest, 3] == 0).all()
     assert report.height_count == 4 and report.slot_count == 4 and report.object_count == 1
     assert "1 objects have no counterpart" in report.summary and "(X mirror)" in report.summary
-    assert len(report.vertices) and len(report.indices) == len(report.vertices) // 4 * 6
+    tint = report.tint                                  # 1 x 1 blocks: a vertex colours the cell it starts
+    drawn = {(int(y), int(x)) for y, x in zip(*np.nonzero(tint.rgba[..., 3]))}
+    assert tint.stride == 1 and drawn == {(min(y, 31), min(x, 31)) for y, x in marked}
+    assert (tint.rgba[tint.rgba[..., 3] > 0, 3] == round(symmetry_check.MESH_ALPHA * 255)).all()
 
 
 def test_patches_on_the_source_side_only():
@@ -187,7 +190,7 @@ def test_patches_on_the_source_side_only():
     heights = heights.copy()
     heights[1:4, 1:3] += 50                        # 6 left vertices in block (0, 0)
     heights[18:20, 2] += 50                        # 2 left vertices in block (1, 0)
-    report = symmetry_check.compute(heights, layers, [], "X", None)
+    report = symmetry_check.compute(heights, layers, [], "X")
     patches = symmetry_check.terrain_patches(report, "left")
     assert patches == ((6, (150.0, 150.0)), (2, (150.0, 470.0)))
     # Only the left side counts; the right images are not patches of their own.
@@ -319,7 +322,7 @@ def test_unnamed_types_are_not_claimed_unmatched():
     mixed = [(13, "TEAM_00_BASE_POSITION_MARKER", 100.0, 400.0), (14, 0x2222, 540.0, 400.0)]
     unmatched, uncertain = symmetry_check.compare_objects(mixed, "X", 33, 33, 20.0)
     assert unmatched == () and set(uncertain) == {13, 14}
-    report = symmetry_check.compute(np.zeros((33, 33), np.int16), None, rows, "X", None)
+    report = symmetry_check.compute(np.zeros((33, 33), np.int16), None, rows, "X")
     assert report.object_count == 0 and set(report.uncertain) == {13, 14}
     assert "2 objects of types with no name not compared" in report.summary
     assert not report.rgba[..., 3].any()              # nothing ringed

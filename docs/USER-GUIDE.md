@@ -846,6 +846,12 @@ After a height or passability edit the layer recomputes once, a moment after
 the last change, and not while a brush stroke is in progress. Opening another
 map clears it.
 
+In the 3D view this layer, the Footprints, Openness, Symmetry differences
+and checkpoint differences layers and the auto-paint preview lie on the
+terrain the view draws, on maps of every size. On a map of more than 32,768
+cells the 3D view colours blocks of cells (3 x 3 on a 513 x 513 map); the 2D
+map still shows every vertex.
+
 The **Footprints** layer is also off by default and a checkbox only. It
 fills each object's full obstacle rectangle (Obstacle_Width and the other
 sizes, or the model's collision box) in its owner's colour, at 50% opacity

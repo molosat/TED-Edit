@@ -231,6 +231,31 @@ void main() {
 """
 REFERENCE_UNIT = 6
 
+# The analysis tints (tint_drape) on the terrain's own vertex and index
+# buffers, raised by ``lift``: each fragment takes the texel of the block of
+# cells it lies in, and a clear texel draws nothing.
+_TINT_VERTEX = """#version 330 core
+layout(location=0) in vec3 position;
+uniform mat4 mvp;
+uniform float lift;
+out vec2 cell;
+void main() { gl_Position = mvp * vec4(position.xy, position.z + lift, 1.0); cell = position.xy / 20.0; }
+"""
+_TINT_FRAGMENT = """#version 330 core
+in vec2 cell;
+uniform sampler2D blocks;
+uniform float block_cells;
+uniform float opacity;
+out vec4 colour;
+void main() {
+    ivec2 block = clamp(ivec2(floor(cell / block_cells)), ivec2(0), textureSize(blocks, 0) - 1);
+    vec4 texel = texelFetch(blocks, block, 0);
+    if (texel.a == 0.0) discard;
+    colour = vec4(texel.rgb, opacity);
+}
+"""
+TINT_UNIT = 7
+
 
 def gl_quad_indices(indices):
     """Re-split zone_tint_mesh's quads (corners 0,0 1,0 1,1 0,1) along this
@@ -334,9 +359,9 @@ from .viewport_input import (CameraSurface, CinematicOverlays, FeatureOverlays, 
                              TRACK_PICK_PIXELS)
 
 
-# The tints held in <prefix>_vao/_vbo/_ebo/_count/_for besides the slope and
-# footprint ones (_draw_tint); "_generator" is the erosion preview's surface.
-_TINT_PREFIXES = ("_openness", "_symmetry", "_checkpoint", "_autopaint", "_generator")
+# The analysis tints (_draw_tint), each held in <prefix>_tex (its block
+# colours), _count (the indices it draws) and _for (the overlay uploaded).
+_TINT_PREFIXES = ("_slope", "_openness", "_footprint", "_symmetry", "_checkpoint", "_autopaint")
 
 
 class Terrain3DView(CameraSurface, QOpenGLWidget):
@@ -378,25 +403,21 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._zones = ((), -1, False)          # (zones, selected index, visible)
         self._zone_vao = self._zone_vbo = self._zone_ebo = 0
         self._zone_count, self._zone_dirty = 0, True
-        # Phase 8 X2: the slope heat map, uploaded once per SlopeMap.
-        self._slope_overlay = None
-        self._slope_vao = self._slope_vbo = self._slope_ebo = 0
-        self._slope_count, self._slope_for = 0, None
-        # Phase 8 X3: the footprints, uploaded once per FootprintMap.
-        self._footprint_overlay = None
-        self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
-        self._footprint_count, self._footprint_for = 0, None
-        # Phase 8 X6: the Openness and Symmetry differences tints, uploaded
-        # once per result, by key; X8's checkpoint differences, and X10's
-        # auto-paint tint and erosion surface (both built on the worker).
+        # Phase 8 X2 and X3: the slope heat map and the footprints; X6: the
+        # Openness and Symmetry differences tints, by key; X8's checkpoint
+        # differences and X10's auto-paint tint. Each is drawn on the terrain's
+        # own buffers with its block colours, uploaded once per result.
+        self._slope_overlay = self._footprint_overlay = None
         self._tint_overlays = {}
-        self._generator_surface = None
+        self._tint_program = 0
         for prefix in _TINT_PREFIXES:
-            setattr(self, prefix + "_vao", 0)
-            setattr(self, prefix + "_vbo", 0)
-            setattr(self, prefix + "_ebo", 0)
+            setattr(self, prefix + "_tex", 0)
             setattr(self, prefix + "_count", 0)
             setattr(self, prefix + "_for", None)
+        # X10's erosion surface: the worker's mesh, uploaded once per preview.
+        self._generator_surface = None
+        self._generator_vao = self._generator_vbo = self._generator_ebo = 0
+        self._generator_count, self._generator_for = 0, None
         # Phase 7 W1: the pending shape's predicted surface, rebuilt for a new
         # PredictedSurface only (identity), as the Direct3D overlay scene does.
         self._shape_vao = self._shape_vbo = self._shape_ebo = 0
@@ -741,15 +762,21 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self.request_frame()
 
     def set_slope_overlay(self, overlay):
-        """The slope heat map (X2): a ``slope_map.SlopeMap`` or None."""
+        """The slope heat map (X2): a ``slope_map.SlopeMap`` or None (which
+        forgets the uploaded one, as ``set_tint_overlay``)."""
         if overlay is not self._slope_overlay:
             self._slope_overlay = overlay
+            if overlay is None:
+                self._slope_count, self._slope_for = 0, None
             self.request_frame()
 
     def set_footprint_overlay(self, overlay):
-        """The footprints (X3): a ``footprints.FootprintMap`` or None."""
+        """The footprints (X3): a ``footprints.FootprintMap`` or None (which
+        forgets the uploaded one, as ``set_tint_overlay``)."""
         if overlay is not self._footprint_overlay:
             self._footprint_overlay = overlay
+            if overlay is None:
+                self._footprint_count, self._footprint_for = 0, None
             self.request_frame()
 
     def set_grid_lines(self, segments):
@@ -787,7 +814,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         """A tint ("openness", "symmetry", "checkpoint" or X10's "autopaint"):
         its result or None. None also forgets the uploaded one (its count and
         the overlay it was built from, which can hold whole-map arrays); the
-        buffers are kept for the next one, as ``set_generator_surface``."""
+        texture is kept for the next one."""
         if overlay is not self._tint_overlays.get(key):
             if overlay is None:
                 self._tint_overlays.pop(key, None)
@@ -1217,20 +1244,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                                getattr(self, '_reference_vbo', 0), getattr(self, '_reference_ebo', 0),
                                getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0),
                                getattr(self, '_shape_vbo', 0), getattr(self, '_shape_ebo', 0),
-                               getattr(self, '_slope_vbo', 0), getattr(self, '_slope_ebo', 0),
-                               getattr(self, '_footprint_vbo', 0), getattr(self, '_footprint_ebo', 0),
-                               getattr(self, '_openness_vbo', 0), getattr(self, '_openness_ebo', 0),
-                               getattr(self, '_symmetry_vbo', 0), getattr(self, '_symmetry_ebo', 0),
-                               getattr(self, '_checkpoint_vbo', 0), getattr(self, '_checkpoint_ebo', 0),
-                               getattr(self, '_autopaint_vbo', 0), getattr(self, '_autopaint_ebo', 0),
                                getattr(self, '_generator_vbo', 0), getattr(self, '_generator_ebo', 0)) if n]
         arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
                               getattr(self, '_grid_vao', 0), getattr(self, '_compass_vao', 0),
                               getattr(self, '_reference_vao', 0),
                               getattr(self, '_zone_vao', 0), getattr(self, '_shape_vao', 0),
-                              getattr(self, '_slope_vao', 0), getattr(self, '_footprint_vao', 0),
-                              getattr(self, '_openness_vao', 0), getattr(self, '_symmetry_vao', 0),
-                              getattr(self, '_checkpoint_vao', 0), getattr(self, '_autopaint_vao', 0),
                               getattr(self, '_generator_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
@@ -1250,16 +1268,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._zone_dirty = True
         self._shape_vao = self._shape_vbo = self._shape_ebo = 0
         self._shape_count, self._shape_surface_for = 0, None
-        self._slope_vao = self._slope_vbo = self._slope_ebo = 0
-        self._slope_count, self._slope_for = 0, None
-        self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
-        self._footprint_count, self._footprint_for = 0, None
-        for prefix in _TINT_PREFIXES:
-            setattr(self, prefix + "_vao", 0)
-            setattr(self, prefix + "_vbo", 0)
-            setattr(self, prefix + "_ebo", 0)
-            setattr(self, prefix + "_count", 0)
-            setattr(self, prefix + "_for", None)
+        self._generator_vao = self._generator_vbo = self._generator_ebo = 0
+        self._generator_count, self._generator_for = 0, None
         self._brush_dirty = True
         self._vao = self._vbo = self._ebo = self._marker_vao = self._marker_vbo = self._corners_tex = 0
 
@@ -1269,14 +1279,19 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._delete_tracks()
         textures = [n for n in (self._terrain_tex, self._overlay_tex, self._features_tex,
                                self._features_multiply_tex, self._features_additive_tex,
-                               getattr(self, "_reference_tex", 0)) if n]
+                               getattr(self, "_reference_tex", 0),
+                               *(getattr(self, prefix + "_tex", 0) for prefix in _TINT_PREFIXES)) if n]
         if textures:
             GL.glDeleteTextures(textures)
         for program in (self._program, self._marker_program, self._track_program,
-                        getattr(self, "_reference_program", 0)):
+                        getattr(self, "_reference_program", 0), getattr(self, "_tint_program", 0)):
             if program:
                 GL.glDeleteProgram(program)
-        self._reference_program = self._reference_tex = 0
+        for prefix in _TINT_PREFIXES:
+            setattr(self, prefix + "_tex", 0)
+            setattr(self, prefix + "_count", 0)
+            setattr(self, prefix + "_for", None)
+        self._reference_program = self._reference_tex = self._tint_program = 0
         self._reference_tex_for = None
         self._terrain_tex = self._overlay_tex = self._features_tex = self._program = self._marker_program = 0
         self._features_multiply_tex = self._features_additive_tex = 0
@@ -1676,12 +1691,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._draw_calls += 1
 
     def _draw_slope(self, mvp):
-        """The slope heat map (X2): one VBO, uploaded once per SlopeMap."""
+        """The slope heat map (X2): its blocks uploaded once per SlopeMap."""
         from ..slope_map import MESH_ALPHA
         self._draw_tint("_slope", self._slope_overlay, mvp, MESH_ALPHA)
 
     def _draw_footprints(self, mvp):
-        """The footprints (X3): one VBO, uploaded once per FootprintMap."""
+        """The footprints (X3): its blocks uploaded once per FootprintMap."""
         from ..footprints import MESH_ALPHA
         self._draw_tint("_footprint", self._footprint_overlay, mvp, MESH_ALPHA)
 
@@ -1697,9 +1712,63 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._draw_tint("_checkpoint", self._tint_overlays.get("checkpoint"), mvp, checkpoints.MESH_ALPHA)
         self._draw_tint("_autopaint", self._tint_overlays.get("autopaint"), mvp, symmetry_check.MESH_ALPHA)
 
-    def _draw_tint(self, prefix, overlay, mvp, alpha, xray=False):
-        """A translucent quad overlay held in ``prefix``_vao/_vbo/_ebo/_count/_for,
-        uploaded once per overlay (identity) from its own vertices and indices."""
+    def _draw_tint(self, prefix, overlay, mvp, alpha):
+        """An analysis tint (tint_drape) at ``alpha`` on the terrain's own
+        vertex and index buffers raised by tint_drape.LIFT, so it lies on the
+        triangles build_mesh draws on maps of every size; depth-tested and
+        never depth-written. Its block colours are a texture in ``prefix``_tex,
+        uploaded once per overlay (identity); only the cell rows holding drawn
+        blocks are drawn."""
+        heights = None if self._model is None else self._model.heights
+        if overlay is None or heights is None or not self._vao:
+            return
+        tint = overlay.tint
+        span = tint.span()
+        if span is None or not tint.fits(heights.shape):
+            return
+        if not self._tint_program:
+            self._tint_program = self._compile(_TINT_VERTEX, _TINT_FRAGMENT)
+        GL.glActiveTexture(GL.GL_TEXTURE0 + TINT_UNIT)
+        try:
+            if not getattr(self, prefix + "_tex"):
+                setattr(self, prefix + "_tex", int(GL.glGenTextures(1)))
+            GL.glBindTexture(GL.GL_TEXTURE_2D, getattr(self, prefix + "_tex"))
+            cells = tint.shape[1] - 1                 # build_mesh's cells are row-major, six indices each
+            if overlay is not getattr(self, prefix + "_for"):
+                GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+                rows, cols = tint.rgba.shape[:2]
+                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, cols, rows, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                                np.ascontiguousarray(tint.rgba))
+                for parameter in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, parameter, GL.GL_NEAREST)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAX_LEVEL, 0)
+                setattr(self, prefix + "_count", 6 * (span[1] - span[0]) * cells)
+                setattr(self, prefix + "_for", overlay)
+            from ..tint_drape import LIFT
+            program = self._tint_program
+            GL.glUseProgram(program)
+            GL.glUniformMatrix4fv(GL.glGetUniformLocation(program, "mvp"), 1, False,
+                                 np.ascontiguousarray(mvp, dtype=np.float32))
+            GL.glUniform1f(GL.glGetUniformLocation(program, "lift"), LIFT)
+            GL.glUniform1i(GL.glGetUniformLocation(program, "blocks"), TINT_UNIT)
+            GL.glUniform1f(GL.glGetUniformLocation(program, "block_cells"), float(tint.stride))
+            GL.glUniform1f(GL.glGetUniformLocation(program, "opacity"), alpha)
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+            GL.glDepthMask(GL.GL_FALSE)
+            GL.glBindVertexArray(self._vao)
+            GL.glDrawElements(GL.GL_TRIANGLES, getattr(self, prefix + "_count"), GL.GL_UNSIGNED_INT,
+                              ctypes.c_void_p(4 * 6 * span[0] * cells))
+            self._draw_calls += 1
+        finally:
+            GL.glDepthMask(GL.GL_TRUE)
+            GL.glDisable(GL.GL_BLEND)
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+
+    def _draw_mesh_tint(self, prefix, overlay, mvp, alpha, xray=False):
+        """A translucent mesh held in ``prefix``_vao/_vbo/_ebo/_count/_for
+        (the erosion preview's surface), uploaded once per overlay (identity)
+        from its own vertices and indices."""
         if overlay is None:
             return
         if overlay is not getattr(self, prefix + "_for"):
@@ -1775,7 +1844,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         once per preview, drawn as the shape surface is (an x-ray at
         SHAPE_SURFACE_ALPHA)."""
         from ..d3d.overlays import SHAPE_SURFACE_ALPHA
-        self._draw_tint("_generator", self._generator_surface, mvp, SHAPE_SURFACE_ALPHA, xray=True)
+        self._draw_mesh_tint("_generator", self._generator_surface, mvp, SHAPE_SURFACE_ALPHA, xray=True)
 
     def _draw_translucent(self, vao, count, mvp, alpha=0.35, xray=False):
         """Triangles from the marker program at ``alpha``, depth-tested (or,

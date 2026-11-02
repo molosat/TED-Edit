@@ -576,7 +576,7 @@ def test_footprint_overlay_budget(make_window, game_root, tmp_path, monkeypatch)
     result = dict(compute_s=[round(v, 3) for v in computed], request=series(requests), delivery=series(deliveries),
                   repaint=series(repaints), frame=series(frames), baseline_frame=series(baseline_frames),
                   extra_median=round(percentile(extra, .5), 2), objects=shown.objects, types=shown.types,
-                  quads=len(shown.indices) // 6, selection=series(selections), grid=[cols, rows],
+                  blocks=int(np.count_nonzero(shown.tint.rgba[..., 3])), selection=series(selections), grid=[cols, rows],
                   objects_with_cells=len(with_cells),
                   delivery_budget_ms=FOOTPRINT_DELIVERY_MS)
     RESULTS["footprint_overlay"] = result
@@ -2237,7 +2237,7 @@ def test_checkpoint_budget(make_window, game_root, tmp_path, monkeypatch):
     shown = hub.overlays.checkpoint_diff()
     result.update(create=series(creates), create_budget_ms=CHECKPOINT_CREATE_MS, budget_s=CHECKPOINT_DIFF_S,
                   delivery_budget_ms=CHECKPOINT_DELIVERY_MS, cells=shown.height_cells,
-                  quads=len(shown.indices) // 6)
+                  blocks=int(np.count_nonzero(shown.tint.rgba[..., 3])))
     RESULTS["checkpoint"] = result
     print(f"PHASE8 checkpoint {result}", flush=True)
     assert result["cells"] == rows * cols, result          # the diff really is map-wide
@@ -3793,7 +3793,8 @@ def test_autopaint_preview_budget(make_window, game_root, tmp_path, monkeypatch)
                   budget_s=AUTOPAINT_WORKER_S, delivery=series(deliveries), repaint=series(repaints),
                   extra_median=round(percentile(extra, .5), 2), delivery_budget_ms=GEN_DELIVERY_MS,
                   frame_3d=dict(off=series(off_3d), on=series(on_3d), p95=rule_3d), changed=preview.changed,
-                  counts=list(preview.counts), quads=len(preview.indices) // 6, summary=preview.summary,
+                  counts=list(preview.counts), tint_blocks=int(np.count_nonzero(preview.tint.rgba[..., 3])),
+                  summary=preview.summary,
                   negative_allowance_ms=round(_allowance(percentile(repaints, .5)), 2),
                   delivery_rule=f"{GEN_DELIVERY_MS} ms budget", delivery_rounds=GEN_DELIVERY_RUNS,
                   round_order=list(AUTOPAINT_DELIVERY_ROUND), blocks=AUTOPAINT_BLOCKS, broken_clock="GUI CPU",

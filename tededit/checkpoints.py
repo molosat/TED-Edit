@@ -15,6 +15,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import tint_drape
+
 MAX_CHECKPOINTS = 20
 FELL_OUT = "fell out of the 200-entry history"
 REPLACED = "was undone and replaced by a new edit"
@@ -110,8 +112,7 @@ class DiffReport:
     moved: int
     not_compared: tuple[str, ...]    # "plane: why", for planes and objects left out
     rgba: np.ndarray                 # (h, w, 4) uint8 on the current grid, clear where nothing changed
-    vertices: np.ndarray             # the 3D mesh, as symmetry_check.symmetry_mesh builds it
-    indices: np.ndarray
+    tint: tint_drape.BlockTint       # the 3D tint, as symmetry_check.symmetry_tint builds it
 
     @property
     def summary(self):
@@ -137,13 +138,12 @@ def _plane_state(before, after, name):
     return (changed.any(axis=tuple(range(2, changed.ndim))) if changed.ndim > 2 else changed), None
 
 
-def compute_diff(before: Snapshot, after: Snapshot, world, *, name="") -> DiffReport:
+def compute_diff(before: Snapshot, after: Snapshot, *, name="") -> DiffReport:
     """What changed from ``before`` (the checkpoint) to ``after`` (now): per
     plane, the vertices that differ, compared only when both states hold the
     plane readable at the same shape (else named in ``not_compared``, never
-    drawn as changed); objects by id (a changed type is removed plus added).
-    ``world`` is the current world height plane for the 3D mesh, or None."""
-    from .symmetry_check import symmetry_mesh
+    drawn as changed); objects by id (a changed type is removed plus added)."""
+    from .symmetry_check import symmetry_tint
     shape = after.shape if after.shape is not None else (0, 0)
     rgba = np.zeros((*shape, 4), np.uint8)
     hits = np.zeros(shape, np.uint8)
@@ -183,6 +183,5 @@ def compute_diff(before: Snapshot, after: Snapshot, world, *, name="") -> DiffRe
             ix, iy = int(round(x / _CELL)), int(round(y / _CELL))
             if -1 <= ix <= cols and -1 <= iy <= rows:
                 rgba[max(0, iy - 1):max(0, iy + 2), max(0, ix - 1):max(0, ix + 2)] = (*OBJECT_RGB, 255)
-    vertices, indices = symmetry_mesh(world, rgba)
     return DiffReport(name, counts["heights"], counts["layers"], counts["passability"], added, removed, moved,
-                      tuple(skipped), rgba, vertices, indices)
+                      tuple(skipped), rgba, symmetry_tint(rgba))

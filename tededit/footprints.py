@@ -3,8 +3,7 @@
 Each object's full obstacle rectangle (the placement footprint the 2D
 blocking uses, ``placement_tools.footprint_cells`` without collision
 triangles) is painted in its owner's colour. The 2D map draws ``rgba``;
-both 3D views draw ``vertices`` and ``indices``, quads laid out as the slope
-heat map's. ``cells`` keeps each object's cells for the selection highlight,
+both 3D views draw ``tint`` on their terrain (tint_drape). ``cells`` keeps each object's cells for the selection highlight,
 which the GUI thread rebuilds without a recompute."""
 
 import math
@@ -12,8 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import tint_drape
 from .placement_tools import UNRESOLVED, is_unresolved
-from .slope_map import _QUAD_INDICES, _argb
 
 OWNER_RGB = ((230, 60, 60), (60, 120, 230), (60, 190, 80), (240, 200, 40), (170, 80, 210), (40, 200, 210),
              (240, 130, 30), (240, 110, 180), (140, 200, 40), (120, 90, 50), (90, 90, 160), (255, 255, 255))
@@ -21,14 +20,11 @@ NO_OWNER_RGB = (160, 160, 160)
 SELECTED_RGB = (255, 255, 0)
 OPACITY_2D = 0.5
 MESH_ALPHA = 0.45
-MESH_LIFT = 0.6
-MESH_QUADS = 32768
 SELECTION_CELLS = 4096
 NOTE = ("Footprints are the full obstacle rectangles (Obstacle_Width and the other sizes, or the model's "
         "collision box); they are not yet trimmed to the collision mesh")
 NONE, NO_OWNER = -1, -2
 _COLOURS = np.array(OWNER_RGB + (NO_OWNER_RGB,), np.uint8)      # index 12: no owner
-_CELL = 20.0
 _EMPTY_CELLS = np.zeros((0, 2), np.int32)
 
 
@@ -39,8 +35,7 @@ class FootprintMap:
     owners: np.ndarray         # int16 [iy, ix]: NONE, NO_OWNER or owner % 12
     cells: dict                # objectid -> (n, 2) int32 cell x, y
     rgba: np.ndarray           # (h, w, 4) uint8, transparent where NONE
-    vertices: np.ndarray       # (n, 6) float32 rows (x, y, z, ARGB, u, v)
-    indices: np.ndarray        # uint32
+    tint: tint_drape.BlockTint
     objects: int               # objects with at least one footprint cell
     types: int                 # their types
     unresolved: int            # types whose dims are not known (resolving or failed)
@@ -107,55 +102,22 @@ def object_cells(x, y, heading, dims, shape, cache):
     return _distinct(cells, width)
 
 
-def footprint_mesh(world, owners, quads=MESH_QUADS):
-    """One quad per s x s block of cells (s chosen so the quads fit
-    ``quads``) that holds a footprint cell, at the world height plus
-    MESH_LIFT, in the colour of the block's first footprint cell (row-major)
-    at MESH_ALPHA."""
-    height, width = owners.shape
-    empty = np.zeros((0, 6), np.float32), np.zeros(0, np.uint32)
-    if height < 2 or width < 2:
-        return empty
+def footprint_tint(owners):
+    """One colour per block (tint_drape) holding a footprint cell: its
+    first footprint cell's (row-major) at MESH_ALPHA."""
     marked = np.flatnonzero(owners.reshape(-1) != NONE)
-    if not len(marked):
-        return empty
-    stride = max(1, math.ceil(math.sqrt((height - 1) * (width - 1) / quads)))
-    rows_n = len(range(0, height - 1, stride))
-    cols_n = len(range(0, width - 1, stride))
-    r, c = np.divmod(marked, width)
-    block = np.minimum(r // stride, rows_n - 1) * cols_n + np.minimum(c // stride, cols_n - 1)
-    order = np.argsort(block, kind="stable")
-    sorted_blocks = block[order]
-    first = np.ones(len(sorted_blocks), bool)
-    first[1:] = sorted_blocks[1:] != sorted_blocks[:-1]
-    blocks = sorted_blocks[first]
-    owner = owners.reshape(-1)[marked[order[first]]]
-    colour = _COLOURS[np.where(owner == NO_OWNER, len(OWNER_RGB), owner)]
-    argb = _argb(colour, MESH_ALPHA)
-    br, bc = np.divmod(blocks, cols_n)
-    r0, c0 = br * stride, bc * stride
-    r1, c1 = np.minimum(r0 + stride, height - 1), np.minimum(c0 + stride, width - 1)
-    corner_rows = np.stack((r0, r0, r1, r1), axis=-1).reshape(-1)
-    corner_cols = np.stack((c0, c1, c1, c0), axis=-1).reshape(-1)
-    count = len(blocks)
-    vertices = np.zeros((count * 4, 6), np.float32)
-    vertices[:, 0] = corner_cols * _CELL
-    vertices[:, 1] = corner_rows * _CELL
-    ground = 0.0 if world is None else world[corner_rows, corner_cols]
-    vertices[:, 2] = ground + np.float32(MESH_LIFT)
-    vertices[:, 3] = np.repeat(argb, 4).view(np.float32)
-    indices = (np.arange(count, dtype=np.uint32)[:, None] * 4 + _QUAD_INDICES).reshape(-1)
-    return vertices, indices
+    owner = owners.reshape(-1)[marked]
+    return tint_drape.first_marked(owners.shape, marked, _COLOURS[np.where(owner == NO_OWNER, len(OWNER_RGB), owner)],
+                                   MESH_ALPHA)
 
 
-def compute(rows, dims, shape, world):
+def compute(rows, dims, shape):
     """The overlay of ``rows`` ((objectid, type_crc, x, y, heading, owner) in
     roster order) on a grid of ``shape`` (the height plane's). ``dims`` maps
     a type CRC to its (w, h, xo, yo), None (a type without a footprint) or
     placement_tools.UNRESOLVED (failed to resolve); a type missing from
     ``dims`` is still resolving. Both are unresolved: counted, drawn as
-    nothing. A later row's cells overwrite an earlier one's colour.
-    ``world`` is the world height plane (or None: z 0)."""
+    nothing. A later row's cells overwrite an earlier one's colour."""
     shape = tuple(int(n) for n in shape)
     owners = np.full(shape, NONE, np.int16)
     cells, cache = {}, {}
@@ -179,8 +141,7 @@ def compute(rows, dims, shape, world):
     rgba[..., :3] = _COLOURS[np.where(shown, index, 0)]
     rgba[..., 3] = np.where(shown, 255, 0).astype(np.uint8)
     rgba[~shown, :3] = 0
-    vertices, indices = footprint_mesh(world, owners)
-    return FootprintMap(owners, cells, rgba, vertices, indices, len(cells), len(types), len(unresolved))
+    return FootprintMap(owners, cells, rgba, footprint_tint(owners), len(cells), len(types), len(unresolved))
 
 
 def footprint_mask(rows, dims, shape):

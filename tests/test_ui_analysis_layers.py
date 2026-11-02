@@ -257,32 +257,31 @@ def test_draw_order(monkeypatch, tmp_path):
     doc = mirror_map(tmp_path)
     heights = doc.heights.copy()
     heights[3, 3] += 50
-    world = doc.heights.astype(np.float32)
-    shown = {"slope": slope_map.compute(doc.heights, doc.height_scale, doc.passability),
-             "openness": openness.compute(doc.passability, "hover", [], {}, None, world),
+    shown = {"slope": slope_map.compute(doc.heights, doc.passability),
+             "openness": openness.compute(doc.passability, "hover", [], {}, None),
              "footprints": footprints.compute([(1, 7, 100.0, 100.0, 0.0, 0)], {7: (40., 40., -20., -20.)},
-                                              (33, 33), world),
-             "symmetry": symmetry_check.compute(heights, doc.layers, [], "X", world)}
+                                              (33, 33)),
+             "symmetry": symmetry_check.compute(heights, doc.layers, [], "X")}
     from dataclasses import replace as _replace
     from tededit import checkpoints
     before = checkpoints.capture(doc)
-    shown["checkpoint"] = checkpoints.compute_diff(before, _replace(before, heights=heights), world)  # M8 X8
-    scene, _renderer, _ = overlay_scene(monkeypatch)
+    shown["checkpoint"] = checkpoints.compute_diff(before, _replace(before, heights=heights))  # M8 X8
+    scene, _renderer, _ = overlay_scene(monkeypatch, model=doc.to_model())
     scene.set_slope(shown["slope"])
     scene.set_footprints(shown["footprints"])
     scene.set_tint("symmetry", shown["symmetry"])
     scene.set_tint("openness", shown["openness"])
     scene.set_tint("checkpoint", shown["checkpoint"])
     scene.sync(CAMERA, 800, 600)
-    meshes = {"slope": scene._slope[0], "footprints": scene._footprints[0],
-              "openness": scene._tints["openness"][0], "symmetry": scene._tints["symmetry"][0],
-              "checkpoint": scene._tints["checkpoint"][0]}
-    order = {id(mesh): key for key, mesh in meshes.items()}
-    drawn = [order[id(draw[1])] for draw in scene.zone_draws if id(draw[1]) in order]
+    textures = {"slope": scene._slope[0], "footprints": scene._footprints[0],
+                "openness": scene._tints["openness"][0], "symmetry": scene._tints["symmetry"][0],
+                "checkpoint": scene._tints["checkpoint"][0]}
+    order = {texture: key for key, texture in textures.items()}
+    drawn = [order[draw[7]] for draw in scene.zone_draws if draw[7] in order]
     assert drawn == ["slope", "openness", "footprints", "symmetry", "checkpoint"]
-    mesh = scene._tints["openness"][0]
+    texture = scene._tints["openness"][0]
     scene.sync(CAMERA, 800, 600)
-    assert scene._tints["openness"][0] is mesh             # rebuilt only for a new result
+    assert scene._tints["openness"][0] == texture          # rebuilt only for a new result
     scene.set_tint("openness", None)
     scene.sync(CAMERA, 800, 600)
     assert scene._tints.get("openness") is None
@@ -292,7 +291,7 @@ def test_draw_order(monkeypatch, tmp_path):
 def test_gl_view_draws_the_tints_in_order(app, monkeypatch, tmp_path):
     from tededit.ui.terrain3d import Terrain3DView
     doc = mirror_map(tmp_path)
-    shown = openness.compute(doc.passability, "hover", [], {}, None, None)
+    shown = openness.compute(doc.passability, "hover", [], {}, None)
     view = Terrain3DView()
     try:
         drawn = []

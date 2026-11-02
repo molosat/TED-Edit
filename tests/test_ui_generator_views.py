@@ -25,7 +25,7 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 
-from tededit import erosion, symmetry_check
+from tededit import erosion, symmetry_check, tint_drape
 from tededit.controllers.base import Prompts
 from tededit.d3d import overlay_scene as scene_module
 from tededit.d3d import overlays
@@ -147,7 +147,8 @@ def show(rig, kind, *, worker=False):
     else:
         assert Jobs.deliver((name, operation, deliver))
     preview = rig.gen.preview(kind)
-    assert preview is not None and preview.changed > 0 and len(preview.indices)
+    assert preview is not None and preview.changed > 0
+    assert not preview.tint.empty if kind == "autopaint" else len(preview.indices)
     return preview
 
 
@@ -156,14 +157,30 @@ def gl_draws(calls, count):
 
 
 def gl_uploads(calls, preview):
-    """The glBufferData calls that uploaded ``preview``'s rows or indices."""
+    """The glBufferData calls that uploaded ``preview``'s rows or indices
+    (the erosion surface), or the glTexImage2D of its blocks (a tint)."""
     from tededit.ui.terrain3d import gl_quad_indices, rgb_rows
+    if hasattr(preview, "tint"):
+        from OpenGL import GL
+        return [args for name, args in calls if name == "glTexImage2D" and args[2] == GL.GL_RGBA8
+                and args[3:5] == preview.tint.rgba.shape[1::-1]]
     sizes = {rgb_rows(preview.vertices).nbytes, gl_quad_indices(preview.indices).nbytes}
     return [args for name, args in calls if name == "glBufferData" and args[1] in sizes]
 
 
+def gl_tint_drawn(calls):
+    """Whether a frame drew a tint (its program's block size set): a tint
+    over every row draws as many indices as the terrain."""
+    return any(name == "glUniform1f" and args[0] == "block_cells" for name, args in calls)
+
+
 def gl_count(preview):
+    """The indices the GL view draws for ``preview``: the erosion surface's
+    own, or a tint's rows of the terrain's (tint_drape)."""
     from tededit.ui.terrain3d import gl_quad_indices
+    if hasattr(preview, "tint"):
+        first, stop = preview.tint.span()
+        return 6 * (stop - first) * (preview.tint.shape[1] - 1)
     return len(gl_quad_indices(preview.indices))
 
 
@@ -232,18 +249,19 @@ def test_autopaint_drawn_as_a_tint(rig, monkeypatch):
         assert "autopaint" in scene_module.TINT_KEYS and scene_module.TINT_KEYS[-1] == "autopaint"
         assert scene_module.TINT_LABELS["autopaint"] == "Auto-paint preview"
         d3d_frame(rig)
-        mesh, triangles = scene._tints["autopaint"]
-        assert same_mesh(fake, mesh, preview) and triangles == len(preview.indices) // 3
+        texture, first, stop = scene._tints["autopaint"]
+        assert (first, stop) == preview.tint.span()
         before = len(uploads(fake))
         d3d_frame(rig)
-        assert len(uploads(fake)) == before and scene._tints["autopaint"][0] == mesh
+        assert len(uploads(fake)) == before and scene._tints["autopaint"][0] == texture
         assert scene._generator is None
     else:
         calls = frame(rig, monkeypatch, frames=2)
         count = gl_count(preview)
         view = view3d(rig)
         assert view._autopaint_count == count and view._autopaint_for is preview
-        assert len(gl_draws(calls, count)) == 2 and len(gl_uploads(calls, preview)) == 2   # drawn twice, sent once
+        blocks = [args for name, args in calls if name == "glUniform1f" and args[0] == "block_cells"]
+        assert len(blocks) == 2 and len(gl_uploads(calls, preview)) == 1   # drawn twice, sent once
         opacity = [args[1] for name, args in calls if name == "glUniform1f" and args[0] == "opacity"]
         assert pytest.approx(symmetry_check.MESH_ALPHA) in opacity
 
@@ -263,8 +281,7 @@ def test_draw_order_in_the_d3d_scene(monkeypatch, tmp_path):
     heights = doc.heights.copy()
     heights[3, 3] += 500
     before = checkpoints.capture(doc)
-    checkpoint = checkpoints.compute_diff(before, dataclasses.replace(before, heights=heights),
-                                          doc.heights.astype(np.float32))
+    checkpoint = checkpoints.compute_diff(before, dataclasses.replace(before, heights=heights))
     snapshot = generators.take_snapshot(doc, frozenset())
     shown = {}
     for kind, job, params in (("erosion", generators.erosion_job, THERMAL),
@@ -275,18 +292,20 @@ def test_draw_order_in_the_d3d_scene(monkeypatch, tmp_path):
     scene.set_feature_overlays(shape_preview_overlays(doc.heights))
     scene.set_generator_surface(shown["erosion"])
     scene.sync(CAMERA, 800, 600)
-    meshes = {"checkpoint": scene._tints["checkpoint"][0], "autopaint": scene._tints["autopaint"][0],
-              "shape": scene._shape_surface[0], "erosion": scene._generator[0]}
+    meshes = {"shape": scene._shape_surface[0], "erosion": scene._generator[0]}
+    textures = {scene._tints["checkpoint"][0]: "checkpoint", scene._tints["autopaint"][0]: "autopaint"}
     order = {mesh: key for key, mesh in meshes.items()}
-    draws = [(order[draw[1]], draw[6]) for draw in scene.zone_draws if draw[1] in order]
-    xray = scene_module.PRESET_SHAPE_XRAY_AFTER
-    assert draws == [("checkpoint", scene_module.PRESET_BLOB_AFTER), ("autopaint", scene_module.PRESET_BLOB_AFTER),
-                     ("shape", xray), ("erosion", xray)]
+    tinted = scene_module.PRESET_TINT
+    draws = [(textures[draw[7]] if draw[5] == tinted else order[draw[1]], draw[6])
+             for draw in scene.zone_draws if draw[1] in order or draw[5] == tinted]
+    xray, tint = scene_module.PRESET_SHAPE_XRAY_AFTER, scene_module.PRESET_TINT_AFTER
+    assert draws == [("checkpoint", tint), ("autopaint", tint), ("shape", xray), ("erosion", xray)]
+    autopaint = scene._tints["autopaint"][0]
     scene.set_generator_surface(None)
     scene.set_tint("autopaint", None)
     scene.sync(CAMERA, 800, 600)
     assert scene._generator is None and scene._tints.get("autopaint") is None
-    assert ("mesh", meshes["erosion"]) in fake.released and ("mesh", meshes["autopaint"]) in fake.released
+    assert ("mesh", meshes["erosion"]) in fake.released and ("texture", autopaint) in fake.released
     scene.set_generator_surface(shown["erosion"])
     scene.sync(CAMERA, 800, 600)
     mesh = scene._generator[0]
@@ -305,12 +324,15 @@ def test_gl_cleanup_frees_the_generator_buffers(app, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(terrain3d, "GL", recorder)
             view._generator_vao, view._generator_vbo, view._generator_ebo = 41, 42, 43
-            view._autopaint_vao, view._autopaint_vbo, view._autopaint_ebo = 51, 52, 53
-            view._delete_mesh()
+            view._autopaint_tex, view._autopaint_count, view._autopaint_for = 51, 12, object()
+            view._delete_mesh()                         # new heights: the tint's texture stays
+            assert view._autopaint_tex == 51
+            view._release_resources()
         buffers = [n for name, args in recorder.calls if name == "glDeleteBuffers" for n in args[1]]
         arrays = [n for name, args in recorder.calls if name == "glDeleteVertexArrays" for n in args[1]]
-        assert {42, 43, 52, 53} <= set(buffers) and {41, 51} <= set(arrays)
-        assert view._generator_vao == view._generator_count == view._autopaint_vao == 0
+        textures = [n for name, args in recorder.calls if name == "glDeleteTextures" for n in args[0]]
+        assert {42, 43} <= set(buffers) and 41 in arrays and 51 in textures
+        assert view._generator_vao == view._generator_count == view._autopaint_tex == 0
         assert view._generator_for is None and view._autopaint_for is None
     finally:
         view.cleanup(); view.deleteLater(); app.processEvents()
@@ -319,15 +341,15 @@ def test_gl_cleanup_frees_the_generator_buffers(app, monkeypatch):
 def test_gl_tint_none_forgets_the_upload(app):
     """Final review (Minor 7): removing the auto-paint tint forgets the
     overlay it was uploaded from (whole-map arrays) and its count; the
-    buffers stay for the next one."""
+    texture stays for the next one."""
     view = CpuGL()
     try:
-        overlay = SimpleNamespace(vertices=np.zeros((0, 6), np.float32), indices=np.zeros(0, np.uint32))
+        overlay = SimpleNamespace(tint=tint_drape.empty_tint((33, 33)))
         view.set_tint_overlay("autopaint", overlay)
-        view._autopaint_vao, view._autopaint_count, view._autopaint_for = 51, 12, overlay   # as a draw uploads
+        view._autopaint_tex, view._autopaint_count, view._autopaint_for = 51, 12, overlay   # as a draw uploads
         view.set_tint_overlay("autopaint", None)
         assert view._tint_overlays.get("autopaint") is None
-        assert view._autopaint_for is None and view._autopaint_count == 0 and view._autopaint_vao == 51
+        assert view._autopaint_for is None and view._autopaint_count == 0 and view._autopaint_tex == 51
     finally:
         view.cleanup(); view.deleteLater(); app.processEvents()
 
@@ -398,9 +420,9 @@ def test_clear_removes_every_drawing(rig, monkeypatch, end):
     windows = generator_windows(rig) if end not in VIEW_ESC else ()
     shown = {kind: show(rig, kind) for kind in KINDS}
     calls = frame(rig, monkeypatch)
-    meshes = ()
+    meshes = texture = ()
     if rig.renderer == "d3d":
-        meshes = (rig.scene._generator[0], rig.scene._tints["autopaint"][0])
+        meshes, texture = (rig.scene._generator[0],), rig.scene._tints["autopaint"][0]
     else:
         assert gl_draws(calls, gl_count(shown["erosion"])) and gl_draws(calls, gl_count(shown["autopaint"]))
     ENDS[end](rig)
@@ -412,11 +434,11 @@ def test_clear_removes_every_drawing(rig, monkeypatch, end):
     calls = frame(rig, monkeypatch)
     if rig.renderer == "d3d":
         assert rig.scene._generator is None and rig.scene._tints.get("autopaint") is None
-        assert all(("mesh", mesh) in rig.fake.released for mesh in meshes)
-        assert not any(draw[1] in meshes for draw in rig.scene.zone_draws)
+        assert ("mesh", meshes[0]) in rig.fake.released and ("texture", texture) in rig.fake.released
+        assert not any(draw[1] in meshes or draw[7] == texture for draw in rig.scene.zone_draws)
     else:
         assert view._generator_count == 0 and view._generator_for is None
-        assert not any(gl_draws(calls, gl_count(preview)) for preview in shown.values())
+        assert not gl_draws(calls, gl_count(shown["erosion"])) and not gl_tint_drawn(calls)
     assert hub.shape.pending()                          # the Esc or the close ended the previews only
     if end in VIEW_ESC:
         (esc_2d if end == "Esc in the 2D view" else esc_3d)(rig)
@@ -435,7 +457,7 @@ def test_no_mesh_built_on_the_gui_thread(rig, monkeypatch):
             return real(*args, **kwargs)
         return build
     monkeypatch.setattr(overlays, "shape_surface_mesh", counted(overlays.shape_surface_mesh))
-    monkeypatch.setattr(symmetry_check, "symmetry_mesh", counted(symmetry_check.symmetry_mesh))
+    monkeypatch.setattr(symmetry_check, "symmetry_tint", counted(symmetry_check.symmetry_tint))
     for kind in KINDS:
         show(rig, kind, worker=True)
     assert counts["worker"] >= 2

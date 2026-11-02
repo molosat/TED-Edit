@@ -565,7 +565,7 @@ def _c11(ctx):
         rows.append((obj.objectid, symmetry_check.match_key(name, obj.type_crc),
                      float(obj.position[0]), float(obj.position[1])))
     ctx.check()
-    report = symmetry_check.compute(heights, getattr(document, "layers", None), rows, mode, None,
+    report = symmetry_check.compute(heights, getattr(document, "layers", None), rows, mode,
                                     object_tolerance=ctx.symmetry_tolerance,
                                     height_tolerance=ctx.symmetry_height_tolerance)
     ctx.check()

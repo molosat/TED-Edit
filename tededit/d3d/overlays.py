@@ -509,6 +509,20 @@ def reference_states(lighting):
     return before + [(STATE_SAMPLER, 0, 1, 3), (STATE_SAMPLER, 0, 2, 3)] + _LINEAR_FILTERS
 
 
+def tint_states(lighting):
+    """The analysis tints on their drape (tint_drape), (before, after
+    BeginPass): the selection highlight's PrimAlpha states (unlit, unfogged,
+    RGBA writes) with CLAMP and POINT filters on level 0, so each cell reads
+    its block's texel; after, the blob's with no depth write, as the drape
+    spans whole rows of cells, clear blocks included."""
+    before, _ = prim_render_states(lighting, unlit=True)
+    before = _replace(before, "COLORWRITEENABLE", 15)
+    before = before + [(STATE_SAMPLER, 0, 1, 3), (STATE_SAMPLER, 0, 2, 3)] + [
+        (STATE_SAMPLER, 0, state, value) for state, value in ((5, 1), (6, 1), (7, 0))]
+    _, after = blob_states(lighting)
+    return before, after + [(STATE_RENDER, 0, RS["ZWRITEENABLE"], 0)]
+
+
 def shape_xray_states(lighting):
     """The blob's after-BeginPass states with no depth test or depth write:
     the pending shape's predicted surface draws as an x-ray, so a lowering

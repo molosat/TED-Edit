@@ -124,10 +124,6 @@ from dataclasses import replace
 OBJECTS = {1: (0xA, 100.0, 100.0, 0.0), 2: (0xB, 200.0, 200.0, 0.0), 3: (0xC, 300.0, 300.0, 0.0)}
 
 
-def world_of(snapshot):
-    return snapshot.heights.astype(np.float32)
-
-
 def test_diff_counts_and_colours(flat_map):
     before = replace(checkpoints.capture(flat_map), objects=dict(OBJECTS))
     heights, layers, passability = before.heights.copy(), before.layers.copy(), before.passability.copy()
@@ -136,7 +132,7 @@ def test_diff_counts_and_colours(flat_map):
     layers[20, 26] = 1 if layers[20, 26] != 1 else 2
     objects = {1: OBJECTS[1], 3: (0xC, 300.5, 300.0, 0.0), 4: (0xD, 500.0, 500.0, 0.0)}
     after = replace(before, heights=heights, layers=layers, passability=passability, objects=objects)
-    report = checkpoints.compute_diff(before, after, world_of(after), name="Base")
+    report = checkpoints.compute_diff(before, after, name="Base")
     assert (report.height_cells, report.slot_cells, report.code_cells) == (1, 1, 1)
     assert (report.added, report.removed, report.moved) == (1, 1, 1)
     assert report.not_compared == ()
@@ -148,7 +144,7 @@ def test_diff_counts_and_colours(flat_map):
         assert all(tuple(rgba[r, c]) == (*checkpoints.OBJECT_RGB, 255)
                    for r in range(iy - 1, iy + 2) for c in range(ix - 1, ix + 2))
     assert rgba[0, 0, 3] == 0 and rgba[30, 2, 3] == 0
-    assert len(report.vertices) and len(report.indices)
+    assert not report.tint.empty and report.tint.shape == heights.shape
     assert report.summary == ('Since checkpoint "Base": 1 height, 1 slot and 1 passability cells changed; '
                               '1 objects added, 1 removed, 1 moved')
 
@@ -158,11 +154,11 @@ def test_single_plane_colours(flat_map):
     heights, passability = before.heights.copy(), before.passability.copy()
     heights[2, 2] += 1
     passability[6, 6] = 1 if passability[6, 6] != 1 else 2
-    report = checkpoints.compute_diff(before, replace(before, heights=heights, passability=passability), None)
+    report = checkpoints.compute_diff(before, replace(before, heights=heights, passability=passability))
     assert tuple(report.rgba[2, 2]) == (*checkpoints.HEIGHT_RGB, 255)
     assert tuple(report.rgba[6, 6]) == (*checkpoints.CODE_RGB, 255)
-    unchanged = checkpoints.compute_diff(before, before, None)
-    assert not unchanged.rgba[..., 3].any() and not len(unchanged.vertices)
+    unchanged = checkpoints.compute_diff(before, before)
+    assert not unchanged.rgba[..., 3].any() and unchanged.tint.empty
 
 
 def test_not_compared_planes(flat_map):
@@ -172,7 +168,7 @@ def test_not_compared_planes(flat_map):
     after = replace(before, shape=grown, heights=np.ones(grown, before.heights.dtype),
                     layers=np.ones(grown, before.layers.dtype), passability=np.ones(grown, before.passability.dtype),
                     objects={**OBJECTS, 9: (0xE, 60.0, 60.0, 0.0)})
-    report = checkpoints.compute_diff(before, after, world_of(after))
+    report = checkpoints.compute_diff(before, after)
     assert report.not_compared == ("heights: the map's size changed", "layers: the map's size changed",
                                    "passability: the map's size changed")
     assert (report.height_cells, report.slot_cells, report.code_cells) == (0, 0, 0)
@@ -187,24 +183,24 @@ def test_not_compared_planes(flat_map):
         layers = before.layers.copy()
         layers[3, 3] = 1 if layers[3, 3] != 1 else 2
         pair = (pair[0], replace(pair[1], layers=layers if pair[1].layers is not None else None))
-        report = checkpoints.compute_diff(*pair, None)
+        report = checkpoints.compute_diff(*pair)
         assert report.not_compared == ("layers: unreadable",), side
         assert report.slot_cells == 0 and not report.rgba[..., 3].any()
     # A snapshot that still holds the plane but names its error key.
     flagged = replace(before, errors=("texture",))
     layers = before.layers.copy()
     layers[3, 3] = 1 if layers[3, 3] != 1 else 2
-    report = checkpoints.compute_diff(flagged, replace(before, layers=layers), None)
+    report = checkpoints.compute_diff(flagged, replace(before, layers=layers))
     assert report.not_compared == ("layers: unreadable",) and report.slot_cells == 0
     unreadable_objects = replace(before, objects={}, errors=("objects",))
-    report = checkpoints.compute_diff(before, unreadable_objects, None)
+    report = checkpoints.compute_diff(before, unreadable_objects)
     assert report.not_compared == ("objects: unreadable",) and report.removed == 0
 
 
 def test_replace_type_is_removed_plus_added(flat_map):
     before = replace(checkpoints.capture(flat_map), objects={1: (0xA, 100.0, 100.0, 0.0)})
     for objects in ({7: (0xB, 100.0, 100.0, 0.0)}, {1: (0xB, 100.0, 100.0, 0.0)}):
-        report = checkpoints.compute_diff(before, replace(before, objects=objects), None)
+        report = checkpoints.compute_diff(before, replace(before, objects=objects))
         assert (report.added, report.removed, report.moved) == (1, 1, 0)
-    still = checkpoints.compute_diff(before, replace(before, objects={1: (0xA, 100.0005, 100.0, 0.0)}), None)
+    still = checkpoints.compute_diff(before, replace(before, objects={1: (0xA, 100.0005, 100.0, 0.0)}))
     assert (still.added, still.removed, still.moved) == (0, 0, 0)

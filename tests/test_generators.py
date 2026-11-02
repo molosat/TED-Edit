@@ -281,9 +281,8 @@ def test_surface_and_mesh_from_the_shared_builders(tmp_path):
     assert len(indices) and np.array_equal(preview.vertices, vertices) and np.array_equal(preview.indices, indices)
 
     paint = generators.paint_job(snap, job_inputs(doc, "autopaint", (RULES, 5)), Progress(3))
-    world = snap.heights.astype(np.float64) * snap.height_scale
-    vertices, indices = symmetry_check.symmetry_mesh(world, paint.rgba)
-    assert len(indices) and np.array_equal(paint.vertices, vertices) and np.array_equal(paint.indices, indices)
+    tint = symmetry_check.symmetry_tint(paint.rgba)
+    assert not tint.empty and np.array_equal(paint.tint.rgba, tint.rgba) and paint.tint.stride == tint.stride
 
 
 @pytest.mark.parametrize("n", [249, 513])
@@ -317,7 +316,7 @@ def test_nothing_changes_summary(tmp_path):
     paint = generators.paint_job(snap, job_inputs(doc, "autopaint", ((PaintRule("grass"),), 1)), Progress(1))
     assert paint.changed == 0 and paint.counts == (33 * 33,)
     assert paint.summary == "Auto-paint changes nothing here"
-    assert not paint.rgba.any() and not len(paint.indices)
+    assert not paint.rgba.any() and paint.tint.empty
 
 
 class CancelAt(Progress):

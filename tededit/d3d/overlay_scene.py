@@ -20,7 +20,7 @@ vertices (heights, normals or colours) changed.
 
 import numpy as np
 
-from .. import terrain_surface
+from .. import reference_image, terrain_surface, tint_drape
 from . import overlays
 from .camera import prim_projection
 from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE
@@ -44,6 +44,8 @@ PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER = 26, 27
 PRESET_BLOB, PRESET_BLOB_AFTER, PRESET_SELECTION = 28, 29, 30
 PRESET_SHAPE_XRAY_AFTER = 31   # Phase 7: the predicted shape surface, depth test off
 PRESET_REFERENCE = 20          # Phase 8 X8: the reference image, the blob's states with LINEAR mips
+PRESET_TINT = 21               # the analysis tints on their drape: the selection's states, POINT filters
+PRESET_TINT_AFTER = 22         # and the blob's after-BeginPass states with no depth write
 OPAQUE_EFFECT, ALPHA_EFFECT = MODE_EFFECTS[0], MODE_EFFECTS[2]   # PrimOpaque, PrimAlpha
 BRUSH_TEXTURE_KEY, HIGHLIGHT_TEXTURE_KEY = "editor_select_overlay", "select_overlay"
 _TEXTURES = {BRUSH_TEXTURE_KEY: overlays.BRUSH_TEXTURE, HIGHLIGHT_TEXTURE_KEY: overlays.HIGHLIGHT_TEXTURE}
@@ -149,14 +151,20 @@ class OverlayScene:
         self._feature_meshes, self._feature_key = [], None
         self._marker_meshes, self._marker_key = [], None   # the per-frame cinematic markers
         self._zone_tint = self._zone_key = None    # (mesh, triangle count), build key
-        self._slope = self._slope_for = None       # Phase 8 X2: (mesh, triangles), its SlopeMap
+        # The analysis tints' drape (tint_drape), shared by every tint:
+        # (heights key, the heights it holds, [(mesh, first, last vertex row)]
+        # per band). Each tint below is (texture, first, stop cell row).
+        self._drape = None
+        # A failed build is not retried until its heights, model or tints change.
+        self._drape_failures, self._drape_failed_for = [], None
+        self._slope = self._slope_for = None       # Phase 8 X2: its SlopeMap
         self._slope_source = None
         self._slope_failures = []
-        self._footprints = self._footprints_for = None   # Phase 8 X3: (mesh, triangles), its FootprintMap
+        self._footprints = self._footprints_for = None   # Phase 8 X3: its FootprintMap
         self._footprints_source = None
         self._footprint_failures = []
         # Phase 8 X6: the Openness and Symmetry differences tints, by key:
-        # (mesh, triangles), the result each was built for, its source, failures.
+        # the part, the result each was built for, its source, failures.
         self._tints, self._tints_for, self._tint_sources, self._tint_failures = {}, {}, {}, {}
         self._shape_surface = self._shape_surface_for = None   # Phase 7 W1: (mesh, triangles), its source
         # Phase 8 X10: the erosion preview's surface, (mesh, triangles), the
@@ -207,7 +215,7 @@ class OverlayScene:
         self._footprints_source = overlay
 
     def set_tint(self, key, overlay):
-        """A tint of TINT_KEYS: its result (vertices and indices) or None."""
+        """A tint of TINT_KEYS: its result (its ``tint``) or None."""
         self._tint_sources[key] = overlay
 
     def set_generator_surface(self, preview):
@@ -353,7 +361,7 @@ class OverlayScene:
 
     def _sync_tints(self):
         for key in TINT_KEYS:
-            part, built_for, failures = self._sync_tint(
+            part, built_for, failures = self._sync_block_tint(
                 self._tint_sources.get(key), self._tints.get(key), self._tints_for.get(key),
                 self._tint_failures.get(key, []), TINT_LABELS[key])
             self._tints[key], self._tints_for[key], self._tint_failures[key] = part, built_for, failures
@@ -366,18 +374,85 @@ class OverlayScene:
             "Erosion preview")
 
     def _sync_slope(self):
-        self._slope, self._slope_for, self._slope_failures = self._sync_tint(
+        self._slope, self._slope_for, self._slope_failures = self._sync_block_tint(
             self._slope_source, self._slope, self._slope_for, self._slope_failures, "Slope heat map")
 
     def _sync_footprints(self):
-        self._footprints, self._footprints_for, self._footprint_failures = self._sync_tint(
+        self._footprints, self._footprints_for, self._footprint_failures = self._sync_block_tint(
             self._footprints_source, self._footprints, self._footprints_for, self._footprint_failures, "Footprints")
 
+    def _sync_block_tint(self, overlay, part, built_for, failures, label):
+        """An analysis tint (tint_drape): its block colours uploaded as a
+        texture once per overlay (identity), never per frame, and the cell
+        rows of the drape it covers. Returns the (texture, first, stop) part,
+        the overlay it was built for and the failures."""
+        if overlay is built_for:
+            return part, built_for, failures
+        if part is not None:
+            self.renderer.release_texture(part[0])
+            part = None
+        span = None if overlay is None else overlay.tint.span()
+        if span is None:
+            return None, overlay, []
+        try:
+            texture = self.renderer.load_texture(reference_image.tga_bytes(tint_drape.canvas(overlay.tint)))
+        except Exception as exc:
+            if not _recoverable(exc): raise
+            return None, overlay, [f"{label} not drawn: {exc}"]
+        return (texture, *span), overlay, []
+
+    def _sync_drape(self):
+        """The tints' drape on the heights the terrain chunks draw, split along
+        their diagonal, in bands of tint_drape.BAND cell rows: built when a
+        tint is shown; new heights rebuild only the bands whose rows changed
+        (a stroke's move touches one or two)."""
+        heights = self._heights()
+        parts = (self._slope, self._footprints, *self._tints.values())
+        shown = heights is not None and min(heights.shape) >= 2 and any(part is not None for part in parts)
+        key = self._heights_key if shown else None
+        old = self._drape
+        attempt = (key, self._model, self._slope_for, self._footprints_for, *self._tints_for.values())
+        failed = self._drape_failed_for
+        if key is None:
+            self._drape_failures, self._drape_failed_for = [], None
+        if (None if old is None else old[0]) == key or (
+                old is None and failed is not None and len(failed) == len(attempt)
+                and failed[0] == key and all(a is b for a, b in zip(failed[1:], attempt[1:]))):
+            return
+        kept = {}
+        if old is not None:
+            changed = ((old[1] != heights).any(axis=1) if key is not None and old[1].shape == heights.shape
+                       else None)
+            for band in old[2]:
+                if changed is not None and not changed[band[1]:band[2] + 1].any():
+                    kept[band[1]] = band
+                else:
+                    self.renderer.release_mesh(band[0])
+        self._drape, self._drape_failures = None, []
+        if key is None:
+            return
+        built = []
+        try:
+            for first, last in tint_drape.bands(heights.shape):
+                band = kept.pop(first, None)
+                if band is None:
+                    vertices = tint_drape.drape(heights, (first, last)).view(LINE_VERTEX).reshape(-1)
+                    indices = tint_drape.triangles((last - first + 1, heights.shape[1]), terrain_surface.D3D)
+                    band = (self.renderer.set_prim_mesh(vertices, FVF_LINE, indices), first, last)
+                built.append(band)
+        except Exception as exc:
+            for band in (*built, *kept.values()):
+                self.renderer.release_mesh(band[0])
+            if not _recoverable(exc): raise
+            self._drape_failures, self._drape_failed_for = [f"Analysis tints not drawn: {exc}"], attempt
+            return
+        self._drape, self._drape_failed_for = (key, np.array(heights, copy=True), built), None
+
     def _sync_tint(self, overlay, part, built_for, failures, label):
-        """A translucent quad mesh (the slope heat map's or the footprints'):
-        rebuilt only for a new overlay (identity), never per frame. Returns
-        the (mesh, triangles) part, the overlay it was built for and the
-        failures."""
+        """A translucent mesh built on the worker (the erosion preview's
+        surface): rebuilt only for a new overlay (identity), never per frame.
+        Returns the (mesh, triangles) part, the overlay it was built for and
+        the failures."""
         if overlay is built_for:
             return part, built_for, failures
         if part is not None:
@@ -478,20 +553,33 @@ class OverlayScene:
         effect = self._effects.get((ALPHA_EFFECT, -1))
         if effect is None or self._object_white is None:
             return []
-        # The zone tint, depth-tested, then the pending shape's predicted
-        # surface (W1) and the erosion preview's (X10) as x-rays: their
-        # after-BeginPass states turn the depth test and write off for that
-        # draw alone (the renderer resets both before every draw).
-        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, after, self._object_white, TOPOLOGY_TRIANGLES, -1)
-                for part, after in ((self._slope, PRESET_BLOB_AFTER), (self._tints.get("openness"), PRESET_BLOB_AFTER),
-                                    (self._footprints, PRESET_BLOB_AFTER),
-                                    (self._tints.get("symmetry"), PRESET_BLOB_AFTER),
-                                    (self._tints.get("checkpoint"), PRESET_BLOB_AFTER),
-                                    (self._tints.get("autopaint"), PRESET_BLOB_AFTER),
-                                    (self._zone_tint, PRESET_BLOB_AFTER),
-                                    (self._shape_surface, PRESET_SHAPE_XRAY_AFTER),
-                                    (self._generator, PRESET_SHAPE_XRAY_AFTER)) if part is not None
-                for mesh, count in (part,)]
+        # The analysis tints, each its texture over the rows of the drape it
+        # covers; the zone tint, depth-tested, then the pending shape's
+        # predicted surface (W1) and the erosion preview's (X10) as x-rays:
+        # their after-BeginPass states turn the depth test and write off for
+        # that draw alone (the renderer resets both before every draw).
+        draws = []
+        if self._drape is not None:
+            _, heights, bands = self._drape
+            cells = heights.shape[1] - 1             # a band's cells are row-major, two triangles each
+            tints = ((self._slope, self._slope_for), (self._tints.get("openness"), self._tints_for.get("openness")),
+                     (self._footprints, self._footprints_for),
+                     *((self._tints.get(key), self._tints_for.get(key))
+                       for key in ("symmetry", "checkpoint", "autopaint")))
+            for part, source in tints:
+                if part is None or not source.tint.fits(heights.shape):
+                    continue
+                texture, first, stop = part
+                for mesh, low, high in bands:
+                    start, end = max(first, low), min(stop, high)
+                    if start < end:
+                        draws.append((effect, mesh, 6 * (start - low) * cells, 2 * (end - start) * cells, -1,
+                                      PRESET_TINT, PRESET_TINT_AFTER, texture, TOPOLOGY_TRIANGLES, -1))
+        return draws + [
+            (effect, mesh, 0, count, -1, PRESET_SELECTION, after, self._object_white, TOPOLOGY_TRIANGLES, -1)
+            for part, after in ((self._zone_tint, PRESET_BLOB_AFTER), (self._shape_surface, PRESET_SHAPE_XRAY_AFTER),
+                                (self._generator, PRESET_SHAPE_XRAY_AFTER)) if part is not None
+            for mesh, count in (part,)]
 
     @property
     def feature_draws(self):
@@ -654,6 +742,7 @@ class OverlayScene:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
         return (out + self._object_failures + self._zone_failures + self._slope_failures
                 + self._footprint_failures + [f for key in TINT_KEYS for f in self._tint_failures.get(key, ())]
+                + self._drape_failures
                 + self._generator_failures + self._line_failures
                 + (self._grid_failures if self._grid_source is not None else [])
                 + self._reference_failures
@@ -892,6 +981,9 @@ class OverlayScene:
         self.renderer.set_state_preset(PRESET_SELECTION, overlays.blob_states(lighting, selection=True)[0])
         self.renderer.set_state_preset(PRESET_SHAPE_XRAY_AFTER, overlays.shape_xray_states(lighting))
         self.renderer.set_state_preset(PRESET_REFERENCE, overlays.reference_states(lighting))
+        before, after = overlays.tint_states(lighting)
+        self.renderer.set_state_preset(PRESET_TINT, before)
+        self.renderer.set_state_preset(PRESET_TINT_AFTER, after)
         self._presets_for = lighting
 
     def _sync_rings(self):
@@ -938,6 +1030,7 @@ class OverlayScene:
         self._sync_slope()
         self._sync_footprints()
         self._sync_tints()
+        self._sync_drape()
         self._sync_zone_tint()
         self._sync_shape_surface()
         self._sync_generator_surface()
@@ -1042,16 +1135,14 @@ class OverlayScene:
         if self._zone_tint is not None:
             self.renderer.release_mesh(self._zone_tint[0])
         self._zone_tint = self._zone_key = None
-        if self._slope is not None:
-            self.renderer.release_mesh(self._slope[0])
-        self._slope = self._slope_for = None
-        if self._footprints is not None:
-            self.renderer.release_mesh(self._footprints[0])
-        self._footprints = self._footprints_for = None
-        for part in self._tints.values():
+        for part in (self._slope, self._footprints, *self._tints.values()):
             if part is not None:
-                self.renderer.release_mesh(part[0])
+                self.renderer.release_texture(part[0])
+        self._slope = self._slope_for = self._footprints = self._footprints_for = None
         self._tints, self._tints_for = {}, {}
+        for band in () if self._drape is None else self._drape[2]:
+            self.renderer.release_mesh(band[0])
+        self._drape, self._drape_failures, self._drape_failed_for = None, [], None
         if self._shape_surface is not None:
             self.renderer.release_mesh(self._shape_surface[0])
         self._shape_surface = self._shape_surface_for = None

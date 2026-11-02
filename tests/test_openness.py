@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tededit import balance, footprints, locomotion, openness
+from tededit import balance, footprints, locomotion, openness, tint_drape
 from editing_helpers import seated_map  # noqa: F401
 from test_passreset import passreset_map  # noqa: F401
 from test_map_transform import transform_map  # noqa: F401
@@ -127,33 +127,29 @@ def test_rgba_ramp_and_blocked_alpha():
     assert tuple(rgba[0, 2]) == (40, 160, 60, 255)
     assert rgba[0, 3, 3] == 0
     passability = np.zeros((9, 9), np.uint16)
-    result = openness.compute(passability, "hover", [], {}, ((0, 0), (80, 80)), None)
+    result = openness.compute(passability, "hover", [], {}, ((0, 0), (80, 80)))
     blocked = result.blocked
     assert (result.rgba[blocked, 3] == 0).all()
     assert (result.rgba[~blocked, 3] == 255).all()
 
 
-def test_mesh_skips_closed_blocks_and_caps_quads():
+def test_tint_skips_closed_blocks_and_caps_blocks():
     distance = np.full((33, 33), 100.0, np.float32)
     blocked = np.zeros((33, 33), bool)
     blocked[:, :16] = True
-    world = np.arange(33 * 33, dtype=np.float32).reshape(33, 33)
-    vertices, indices = openness.openness_mesh(world, distance, blocked)
-    assert len(vertices) and len(indices) == len(vertices) // 4 * 6
-    xs = vertices[:, 0] / 20
-    ys = vertices[:, 1] / 20
-    # Every quad touches a crossable vertex: its right column is at least 16.
-    quads = vertices.reshape(-1, 4, 6)
-    assert (quads[:, :, 0].max(axis=1) / 20 >= 16).all()
-    np.testing.assert_allclose(vertices[:, 2], world[ys.astype(int), xs.astype(int)] + openness.MESH_LIFT)
-    full = openness.openness_mesh(np.zeros((513, 513), np.float32), np.full((513, 513), 50.0, np.float32),
-                                  np.zeros((513, 513), bool))
-    assert 0 < len(full[0]) // 4 <= openness.MESH_QUADS
+    tint = openness.openness_tint(distance, blocked)
+    # Every drawn block touches a crossable vertex: its right column is at least 16.
+    assert tint.stride == 1 and tint.rgba.shape == (32, 32, 4)
+    assert (np.flatnonzero(tint.rgba[..., 3].any(axis=0)) == np.arange(15, 32)).all()
+    assert (tint.rgba[:, 15:, :3] == openness.ramp(np.array([100.0]))[0]).all()
+    full = openness.openness_tint(np.full((513, 513), 50.0, np.float32), np.zeros((513, 513), bool))
+    assert full.stride == 3 and full.rgba.shape[:2] == (171, 171) and full.rgba[..., 3].all()
+    assert full.rgba.shape[0] * full.rgba.shape[1] <= tint_drape.QUADS
 
 
 def test_summary_names_the_class_and_matrix():
     passability = np.zeros((9, 9), np.uint16)
-    result = openness.compute(passability, "ground-vehicle", [(1, 5, 80.0, 80.0, 0.0, 0)], {}, None, None)
+    result = openness.compute(passability, "ground-vehicle", [(1, 5, 80.0, 80.0, 0.0, 0)], {}, None)
     assert "Ground vehicle" in result.summary
     assert "by the measured passability matrix" in result.summary
     assert "within 60 units" in result.summary
@@ -169,11 +165,10 @@ def test_compute_cost_offscreen():
     rows = [(i, 7, float(x), float(y), float(h), 0)
             for i, (x, y, h) in enumerate(zip(rng.uniform(0, 10240, 2000), rng.uniform(0, 10240, 2000),
                                               rng.uniform(0, 360, 2000)))]
-    world = rng.random((513, 513)).astype(np.float32)
     times = []
     for _ in range(3):
         start = time.perf_counter()
-        openness.compute(passability, "ground-vehicle", rows, {7: DIMS}, ((0, 0), (10240, 10240)), world)
+        openness.compute(passability, "ground-vehicle", rows, {7: DIMS}, ((0, 0), (10240, 10240)))
         times.append(time.perf_counter() - start)
     assert statistics.median(times) <= 1.0
 

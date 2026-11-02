@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import erosion, masking, paint_rules, raster, shaping, slope_rule, symmetry_check
+from . import erosion, masking, paint_rules, raster, shaping, slope_rule, symmetry_check, tint_drape
 from .d3d import overlays
 from .progress import Cancelled, Progress
 
@@ -107,8 +107,7 @@ class PaintPreview:
     changed: int
     counts: tuple
     rgba: np.ndarray
-    vertices: np.ndarray
-    indices: np.ndarray
+    tint: tint_drape.BlockTint          # the 3D tint, as symmetry_check.symmetry_tint builds it
     summary: str
 
 
@@ -207,7 +206,7 @@ def paint_job(snapshot: Snapshot, inputs: JobInputs, progress: Progress) -> Pain
     differ = layers != snapshot.layers
     rgba = np.zeros(heights.shape + (4,), np.uint8)
     rgba[differ] = raster.slot_palette()[layers[differ]]
-    vertices, indices = symmetry_check.symmetry_mesh(world, rgba)
+    tint = symmetry_check.symmetry_tint(rgba)
     changed = int(np.count_nonzero(differ))
     if changed:
         per_rule = ", ".join(f"rule {i}: {count:,}" for i, count in enumerate(counts, 1))
@@ -217,4 +216,4 @@ def paint_job(snapshot: Snapshot, inputs: JobInputs, progress: Progress) -> Pain
     if progress.cancelled():
         raise Cancelled()
     _read_only(layers)
-    return PaintPreview(inputs, layers, changed, tuple(counts), rgba, vertices, indices, summary)
+    return PaintPreview(inputs, layers, changed, tuple(counts), rgba, tint, summary)

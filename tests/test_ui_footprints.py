@@ -118,10 +118,10 @@ def test_d3d_scene_draws_the_footprints(shape_window, seated_map, jobs, resolved
     scene.set_footprints(shown)
     scene.sync(CAMERA, 800, 600)
     assert scene._footprints_for is shown and scene._footprints is not None
-    assert scene._footprints[1] == len(shown.indices) // 3 and not scene._footprint_failures
-    mesh = scene._footprints[0]
+    assert scene._footprints[1:] == shown.tint.span() and not scene._footprint_failures
+    texture = scene._footprints[0]
     scene.sync(CAMERA, 800, 600)
-    assert scene._footprints[0] is mesh                  # rebuilt only for a new FootprintMap
+    assert scene._footprints[0] == texture               # rebuilt only for a new FootprintMap
     scene.set_footprints(None)
     scene.sync(CAMERA, 800, 600)
     assert scene._footprints is None
@@ -291,7 +291,7 @@ def test_footprint_overlay_separate_from_runtime_obstacles(shape_window, seated_
 
 def test_gl_view_draws_the_footprints_after_the_slope(app, monkeypatch):
     from tededit.ui.terrain3d import Terrain3DView
-    shown = footprints.compute([(1, 7, 100.0, 100.0, 0.0, 0)], {7: DIMS}, (33, 33), None)
+    shown = footprints.compute([(1, 7, 100.0, 100.0, 0.0, 0)], {7: DIMS}, (33, 33))
     view = Terrain3DView()
     try:
         drawn = []

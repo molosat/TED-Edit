@@ -205,12 +205,11 @@ class OverlayController(ToolController):
         serial = self._serial
         heights = doc.heights.copy()
         passability = None if doc.passability is None else doc.passability.copy()
-        scale = doc.height_scale
 
         def operation():
             from .. import slope_map
             try:
-                result = slope_map.compute(heights, scale, passability)
+                result = slope_map.compute(heights, passability)
                 return result, _image(result.rgba)
             except Exception as exc:      # delivered as a failure with its reason
                 return exc
@@ -343,15 +342,12 @@ class OverlayController(ToolController):
                 for o in doc.objects]
         dims, _missing = self._footprint_dims({row[1] for row in rows})
         identity = self._game_identity()     # the obstacle dims are the game catalogue's
-        heights = None if doc.heights is None else doc.heights.copy()
-        shape = (doc.height, doc.width) if heights is None else heights.shape
-        scale = doc.height_scale
+        shape = (doc.height, doc.width) if doc.heights is None else doc.heights.shape
 
         def operation():
             from .. import footprints
             try:
-                world = None if heights is None else heights.astype(np.float32) * np.float32(scale)
-                result = footprints.compute(rows, dims, shape, world)
+                result = footprints.compute(rows, dims, shape)
                 return result, _image(result.rgba)
             except Exception as exc:      # delivered as a failure with its reason
                 return exc
@@ -578,14 +574,11 @@ class OverlayController(ToolController):
                 for o in doc.objects]
         dims, _missing = self._footprint_dims({row[1] for row in rows})
         bounds = doc.playable_bounds()       # read by tint_unknown: None only when the map stores none
-        heights = doc.heights.copy()
-        scale = doc.height_scale
 
         def operation():
             from .. import openness
             try:
-                world = heights.astype(np.float32) * np.float32(scale)
-                result = openness.compute(passability, cls, rows, dims, bounds, world)
+                result = openness.compute(passability, cls, rows, dims, bounds)
                 return result, _image(result.rgba)
             except Exception as exc:      # delivered as a failure with its reason
                 return exc
@@ -637,12 +630,10 @@ class OverlayController(ToolController):
                  float(o.position[0]), float(o.position[1])) for o in doc.objects]
         heights = doc.heights.copy()
         layers = None if doc.layers is None else doc.layers.copy()
-        scale = doc.height_scale
 
         def operation():
             try:
-                world = heights.astype(np.float32) * np.float32(scale)
-                result = symmetry_check.compute(heights, layers, rows, mode, world, object_tolerance=tolerance,
+                result = symmetry_check.compute(heights, layers, rows, mode, object_tolerance=tolerance,
                                                 height_tolerance=height_tolerance)
                 return result, _image(result.rgba)
             except Exception as exc:      # delivered as a failure with its reason
@@ -749,12 +740,11 @@ class OverlayController(ToolController):
         inputs = self._checkpoint_inputs()
         serial = self._next_serial("checkpoint", inputs)
         after = checkpoints.capture(doc)
-        before, name, scale = target.snapshot, target.name, doc.height_scale
+        before, name = target.snapshot, target.name
 
         def operation():
             try:
-                world = None if after.heights is None else after.heights.astype(np.float32) * np.float32(scale)
-                result = checkpoints.compute_diff(before, after, world, name=name)
+                result = checkpoints.compute_diff(before, after, name=name)
                 return result, (_image(result.rgba) if result.rgba.size else None)
             except Exception as exc:      # delivered as a failure with its reason
                 return exc
