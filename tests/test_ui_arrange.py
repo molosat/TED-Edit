@@ -119,6 +119,23 @@ def test_face_point_cancelled_never_fires_later(rig, cancel):
     assert doc.history.labels == ()
 
 
+@pytest.mark.parametrize("mode", ["Eyedropper", "Ruler"])
+def test_face_point_needs_select_mode(rig, mode):
+    """M3 deferred minor: Face a point fires only on a Select press, so it
+    cannot be armed in another object mode (the click would do the mode's
+    action instead)."""
+    doc, hub, surface, router = rig
+    hub.objects.select((11, 12))
+    assert hub.registry.state("objects.face_point").enabled
+    assert hub.objects.set("mode", mode)
+    state = hub.registry.state("objects.face_point")
+    assert not state.enabled and state.reason == "Switch to Select mode to face a point"
+    assert not hub.registry.run("objects.face_point") and not hub.objects.face_pending
+    assert hub.objects.set("mode", "Select")
+    assert hub.registry.state("objects.face_point").enabled
+    assert doc.history.labels == ()
+
+
 def test_face_point_off_the_ground_stays_armed(rig):
     doc, hub, surface, router = rig
     hub.objects.select((11,))

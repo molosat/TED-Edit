@@ -573,8 +573,7 @@ class ModernShell(Shell):
 
     def _budget_readout(self, text, tooltip):
         self.status.set_segment("budget", text)
-        if self.status.toolTip() != tooltip:
-            self.status.setToolTip(tooltip)
+        self.status.set_segment_tooltip("budget", tooltip)   # over the budget segment only (M6 minor)
 
     def _progress_changed(self, done, total):
         self._thumbnail_progress = done, total

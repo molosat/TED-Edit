@@ -163,6 +163,23 @@ def test_preview_then_apply_is_one_entry(rig, kind):
     assert own(rig) == []                               # Preview is off: nothing recomputes
 
 
+def test_main_window_close_releases_the_generator_windows(rig):
+    """M10 deferred minor: closing the main window releases each open
+    generator window (Preview off, the job cancelled, the controller no
+    longer followed), not only the jobs' stop_runs."""
+    gen = rig.gen
+    windows = {kind: rig.window.generator_window(kind) for kind in KINDS}
+    job = start(rig, "erosion")
+    progress = gen._progress["erosion"]
+    assert all(window._listening for window in windows.values())
+    assert rig.window.close()
+    assert not any(window._listening for window in windows.values())
+    assert not any(window.isVisible() for window in windows.values())
+    assert rig.window._generator_windows == {}
+    assert not gen.preview_on("erosion") and progress.cancelled() and gen.state("erosion") == "idle"
+    assert not Jobs.deliver(job)
+
+
 def test_apply_passes_the_protection_hook(make_window, app, shell, monkeypatch, tmp_path):
     """The preview already keeps protected vertices, so the protect hook in
     ``_apply_plane`` changes nothing of what Apply commits."""

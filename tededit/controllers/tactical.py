@@ -293,10 +293,15 @@ class TacticalController(ToolController):
         moved = camera_math.orbit(self._posed, dx, dy)
         return self._move(replace(self._state, yaw_deg=float(moved.yaw_deg)))
 
-    def arrow(self, name, ctrl, elapsed):
+    def arrow(self, names, ctrl, elapsed):
+        """One hold tick of the arrows ``names`` (one name or several held
+        together): their steps compose into one move, so the camera is
+        posed and the footprint recomputed once per tick."""
         if not self._active:
             return False
-        moved = camera_math.arrow(self._posed, name, ctrl, elapsed)
+        moved = self._posed
+        for name in ((names,) if isinstance(names, str) else names):
+            moved = camera_math.arrow(moved, name, ctrl, elapsed)
         if ctrl:
             return self._move(replace(self._state, yaw_deg=float(moved.yaw_deg)))
         return self._move(replace(self._state, x=float(moved.target[0]), y=float(moved.target[1])))

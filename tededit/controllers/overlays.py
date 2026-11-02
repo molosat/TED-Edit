@@ -626,13 +626,19 @@ class OverlayController(ToolController):
         tint = self._tints["symmetry"]
         tint.unknown = ""
         tint.identity = (generation, types)
-        rows = [(o.objectid, symmetry_check.match_key(types.lookup(o.type_crc)[0], o.type_crc),
-                 float(o.position[0]), float(o.position[1])) for o in doc.objects]
+        # The type names are read on the worker (M6 minor): the first request
+        # after a catalogue change fills the table's entries off the GUI
+        # thread, once per distinct type. The table's reads are pure lookups
+        # of the catalogue, cached per CRC; a delivery under another table is
+        # dropped by its identity.
+        placed = [(o.objectid, o.type_crc, float(o.position[0]), float(o.position[1])) for o in doc.objects]
         heights = doc.heights.copy()
         layers = None if doc.layers is None else doc.layers.copy()
 
         def operation():
             try:
+                names = {crc: types.lookup(crc)[0] for crc in {row[1] for row in placed}}
+                rows = [(oid, symmetry_check.match_key(names[crc], crc), x, y) for oid, crc, x, y in placed]
                 result = symmetry_check.compute(heights, layers, rows, mode, object_tolerance=tolerance,
                                                 height_tolerance=height_tolerance)
                 return result, _image(result.rgba)

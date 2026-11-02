@@ -319,6 +319,21 @@ def test_builtins_listed_before_saved_names_on_space(make_window, app, shell):
     assert combo_items(combo) == ["alpha", "Zeta"] and combo.isVisibleTo(window)
 
 
+def test_saved_palettes_row_hidden_on_land_without_saved_palettes(make_window, app, shell):
+    """M9 deferred minor (recommended): on land with no saved palettes the
+    "Saved palettes" row is hidden, not a disabled empty combo; a saved
+    palette shows it again."""
+    from tededit.controllers.schema import Visibility
+    window, objects = density_window(make_window, app, shell, space=False)
+    assert objects.palette_choices() == ()
+    state = objects.applicability("palette_load")
+    assert state.visibility == Visibility.HIDDEN
+    assert not load_combo(window, app).isVisibleTo(window)
+    window, objects = density_window(make_window, app, shell, space=False, saved=(("alpha", "Asteroid Huge=20"),))
+    assert objects.applicability("palette_load").enabled
+    assert load_combo(window, app).isVisibleTo(window)
+
+
 def test_choices_read_qsettings_only_at_refreshes(make_window, app, shell):
     window, objects = density_window(make_window, app, shell, saved=(("alpha", "Asteroid Huge=20"),))
     window.settings.setValue("objects/palettes/beta", "Asteroid Small=5")

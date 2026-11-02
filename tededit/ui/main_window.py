@@ -1077,7 +1077,9 @@ class MainWindow(QMainWindow):
         menu.clear()
         openings = tactical.openings()
         if not openings:
-            action = QAction("No starts on this map", menu)
+            # No map reads as the commands' own reason, not as a map without starts.
+            text = "Open a map" if tactical.map_document is None else "No starts on this map"
+            action = QAction(text, menu)
             action.setEnabled(False)
             menu.addAction(action)
             return
@@ -2619,6 +2621,15 @@ class MainWindow(QMainWindow):
     def _macro_triggered(self, _checked=False):
         self.controllers.scripting.run_snippet(self.sender().data())
 
+    def _close_generator_windows(self):
+        """The window is closing: each open Erosion or Auto-paint window is
+        released (its Preview off, its job cancelled) and closed."""
+        windows, self._generator_windows = list(self._generator_windows.values()), {}
+        for window in windows:
+            window.release()
+            window.hide()
+            window.deleteLater()
+
     def _generator_window_closed(self, _result):
         window = self.sender()
         kind = getattr(window, "kind", None)
@@ -3604,6 +3615,7 @@ class MainWindow(QMainWindow):
             collector.release()
             kernel.forget_readonly_parses()
             self.test_loop.stop()       # follows no game further; closes or launches nothing
+            self._close_generator_windows()
             self._detach_tasks()
             # The map is saved, unchanged or explicitly discarded here, so the
             # recovery copy has no edits left to protect.

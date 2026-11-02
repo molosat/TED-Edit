@@ -176,13 +176,16 @@ NO_SAVED_PALETTES = "No saved palettes: type a palette name to save one"
 
 def _palette_load(c):
     """The "Saved palettes" row (M9 Decision 5): shown with the Density
-    fill on land and space alike (the built-ins are listed on space only)."""
+    fill on land and space alike (the built-ins are listed on space only);
+    hidden while there is nothing to list (land with no saved palette)."""
     if c.get("scatter_fill") != "Density":
         return Applicability(Visibility.HIDDEN, DENSITY_REASON)
     state = _density(c)
     if not state.enabled:
         return state
-    return Applicability.when(bool(c.palette_choices()), NO_SAVED_PALETTES)
+    if not c.palette_choices():
+        return Applicability(Visibility.HIDDEN, NO_SAVED_PALETTES)
+    return state
 
 
 def _reapply(c):
@@ -234,6 +237,18 @@ def _arrange_command(minimum, *, land=False):
             return Applicability.when(False, NO_TERRAIN)
         return Applicability.when(len(c.selected_ids()) >= minimum, f"Select at least {minimum} objects")
     return availability
+
+
+FACE_MODE = "Switch to Select mode to face a point"
+
+
+def _face_point(c):
+    """Face a point fires on a Select press only (the viewport routes the
+    other modes' presses to their own action), so it arms in Select mode."""
+    state = _arrange_command(1)(c)
+    if state.enabled and c.get("mode") != "Select":
+        return Applicability.when(False, FACE_MODE)
+    return state
 
 
 def _relative(c):
@@ -506,7 +521,7 @@ class ObjectsController(ToolController):
                 tooltip="Place the selection on a grid in selection order, from its lowest x and y"),
         Command("objects.snap_headings", "Snap headings", "snap_headings", availability=_arrange_command(1),
                 tooltip="Round each heading to the snap step"),
-        Command("objects.face_point", "Face a point", "face_point", availability=_arrange_command(1),
+        Command("objects.face_point", "Face a point", "face_point", availability=_face_point,
                 target_document="none", transaction_boundary="none",
                 tooltip="Click a point in the map: the selection turns to face it (Esc cancels)"),
         Command("objects.drop_to_terrain", "Drop to terrain", "drop_to_terrain",

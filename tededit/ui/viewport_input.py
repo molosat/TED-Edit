@@ -2266,9 +2266,9 @@ class ViewportInput(QObject):
         arrows = ((Qt.Key_Left, "Left"), (Qt.Key_Right, "Right"), (Qt.Key_Up, "Up"), (Qt.Key_Down, "Down"))
         tactical = self._tactical()
         if tactical is not None:
-            for key, name in arrows:
-                if key in self._keys:
-                    tactical.arrow(name, self._ctrl, elapsed)
+            held = tuple(name for key, name in arrows if key in self._keys)
+            if held:
+                tactical.arrow(held, self._ctrl, elapsed)   # one move per tick, however many are held
             return
         pose = self.surface.camera
         for key, name in arrows:

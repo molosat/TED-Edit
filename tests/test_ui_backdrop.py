@@ -379,6 +379,82 @@ def test_preview_then_cancel_restores(rig, monkeypatch):
     assert state(rig.doc) == before and rig.dialogs[-1].result() == QDialog.DialogCode.Rejected
 
 
+def test_box_change_while_previewing_keeps_the_moved_camera(rig, monkeypatch):
+    """M9 deferred minor: once previewing, a box change moves the ghost
+    only; a camera the user moved since Preview stays where it is."""
+    hub, seen = rig.hub, {}
+
+    def script(dialog):
+        rig.deliver_all()
+        click(dialog.preview_button)
+        moved = camera_math.orbit(hub.camera.current(), 40, 0)
+        hub.camera.set_pose(moved)
+        seen["moved"] = hub.camera.current()
+        replace_text(dialog.bearing, "90.0")
+        seen["after"] = hub.camera.current()
+        seen["ghost"] = hub.backdrop.ghost
+        click(dialog.buttons.button(QDialogButtonBox.StandardButton.Cancel))
+
+    rig.open(monkeypatch, script)
+    assert camera_math.same_pose(seen["after"], seen["moved"])
+    (_crc, (x, y, _z), _h), = seen["ghost"]
+    assert (x, round(y, 3)) == (1000.0, 0.0)
+
+
+def test_place_after_edits_while_previewing_equals_the_ghost(rig, monkeypatch):
+    """Preview, then box edits (the ghost follows, the camera stays), then
+    Place: the placed object is the last ghost, bit for bit."""
+    hub, seen = rig.hub, {}
+
+    def script(dialog):
+        rig.deliver_all()
+        dialog.type_box.setCurrentIndex(1)
+        click(dialog.preview_button)
+        replace_text(dialog.bearing, "71.5")
+        replace_text(dialog.distance, "0.61")
+        replace_text(dialog.offset, "-321.0")
+        replace_text(dialog.heading, "-14.0")
+        seen["ghost"] = hub.backdrop.ghost
+        click(ok_button(dialog))
+
+    rig.open(monkeypatch, script)
+    (type_crc, position, heading), = seen["ghost"]
+    assert rig.dialogs[-1].result() == QDialog.DialogCode.Accepted
+    (placed,) = rig.doc.objects
+    assert placed.type_crc == type_crc
+    assert bits(placed.position) == bits(position)
+    assert placed.rotation[2] == pytest.approx(heading)
+
+
+def test_type_list_redelivery_keeps_the_typed_values(rig, monkeypatch):
+    """M9 deferred minor: a re-delivery of the type list (the same type
+    still chosen) keeps the bearing, distance and offset typed; choosing
+    another type still writes its defaults."""
+    seen = {}
+
+    def script(dialog):
+        rig.deliver_all()
+        dialog.type_box.setCurrentIndex(dialog.type_box.count() - 1)     # not the first item
+        assert dialog.type_box.currentIndex() > 0
+        replace_text(dialog.bearing, "45.0")
+        replace_text(dialog.distance, "1.5")
+        replace_text(dialog.offset, "-100.0")
+        chosen = dialog.type_box.currentText()
+        rig.hub.backdrop.types_changed.emit()
+        seen["kept"] = (dialog.type_box.currentText() == chosen, dialog.bearing.value(), dialog.distance.value(),
+                        dialog.offset.value())
+        other = next(i for i in range(dialog.type_box.count()) if dialog.type_box.itemText(i) != chosen)
+        dialog.type_box.setCurrentIndex(other)
+        defaults = space_backdrop.defaults_for(dialog.type_box.currentText())
+        seen["other"] = ((dialog.bearing.value(), dialog.distance.value(), dialog.offset.value()),
+                         (defaults.bearing, defaults.distance, defaults.offset))
+        click(dialog.buttons.button(QDialogButtonBox.StandardButton.Cancel))
+
+    rig.open(monkeypatch, script)
+    assert seen["kept"] == (True, 45.0, 1.5, -100.0)
+    assert seen["other"][0] == pytest.approx(seen["other"][1])
+
+
 def test_preview_from_the_tactical_preview_then_cancel(rig, monkeypatch):
     """M11 final review 1: a pose captured while the tactical preview is on
     never outlives it. Preview ends the tactical preview with a restore

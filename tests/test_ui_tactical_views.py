@@ -216,6 +216,8 @@ def test_reachable_from_the_view_menu(make_window, app, shell):
         assert window.command_actions[command_id].shortcuts() == []  # no hotkey (P8-Q5)
         assert not window.command_actions[command_id].isEnabled()    # no map
         assert hub.registry.state(command_id).reason == "Open a map"
+    empty = show_menu(window, window.opening_menu)                   # no map: not "No starts" (M11 minor)
+    assert [action.text() for action in empty] == ["Open a map"] and not empty[0].isEnabled()
     if shell == "modern":
         chips = window.shell.camera_chips
         assert list(chips.buttons) == ["Perspective", "Overhead", "Game camera"]
@@ -306,6 +308,27 @@ def test_wheel_orbit_and_arrows_route_in_the_preview(rig):
         hold_arrow(view, key)
         assert (tac._state.x, tac._state.y) != (state.x, state.y) and tac._state.yaw_deg == state.yaw_deg
         check_posed(rig)
+    state, moves, footprints = tac._state, [], []                    # two held arrows: one move per tick
+    real = hub.camera.set_pose
+    hub.camera.set_pose = lambda pose: (moves.append(pose), real(pose))[1]
+
+    def heard():
+        footprints.append(tac._shown)
+    tac.footprint_changed.connect(heard)
+    try:
+        QTest.keyPress(view, Qt.Key_Left)
+        QTest.keyPress(view, Qt.Key_Up)
+        view.input._arrow_time = monotonic() - 0.1
+        view.input._arrows()
+        QTest.keyRelease(view, Qt.Key_Up)
+        QTest.keyRelease(view, Qt.Key_Left)
+    finally:
+        tac.footprint_changed.disconnect(heard)
+        del hub.camera.set_pose
+    assert len(moves) == 1 and len(footprints) == 1
+    assert tac._state.yaw_deg == state.yaw_deg and tac._state.zoom == state.zoom
+    assert (tac._state.x, tac._state.y) != (state.x, state.y)
+    check_posed(rig)
     state = tac._state
     hold_arrow(view, Qt.Key_Up, ctrl=True)                           # Ctrl+Up would pitch: locked
     assert tac._state == state

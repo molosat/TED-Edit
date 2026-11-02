@@ -63,6 +63,9 @@ def test_unresolved_types_count_and_draw_nothing():
     # A type whose footprint failed to resolve is unresolved, not empty.
     failed = compute(rows, {7: DIMS, 8: None, 9: placement_tools.UNRESOLVED}, (33, 33))
     assert failed.unresolved == 1 and "1 types still resolving or unreadable" in failed.summary
+    # Without game data no footprint is known: worded as Openness words it (M3 deferred minor).
+    assert ("1 types still resolving or unreadable, or unknown without game data (not drawn)"
+            in failed.summary)
     mask, unresolved = footprints.footprint_mask(rows, {7: DIMS, 8: None, 9: placement_tools.UNRESOLVED}, (33, 33))
     assert unresolved == 1 and mask.any()
 

@@ -96,7 +96,6 @@ class BackdropDialog(_CheckedDialog):
         self.type_box.clear()
         for backdrop in types or ():
             self.type_box.addItem(backdrop.name)
-        self.type_box.blockSignals(False)
         self.type_box.setEnabled(bool(types))
         if types is None:
             failure = self.controller.failure
@@ -110,9 +109,15 @@ class BackdropDialog(_CheckedDialog):
             index = self.type_box.findText(chosen)
             if index >= 0:
                 self.type_box.setCurrentIndex(index)
-        self._type_changed()
+        # Signals stay blocked through the restore: _type_changed would reset the boxes.
+        self.type_box.blockSignals(False)
+        # A re-delivery that keeps the chosen type keeps the values typed for it.
+        self._show_type(reset=self.type_box.currentText() != chosen)
 
     def _type_changed(self, *_):
+        self._show_type(reset=True)
+
+    def _show_type(self, *, reset):
         backdrop = self.controller.backdrop(self.type_box.currentText()) if self.type_box.count() else None
         if backdrop is None:
             self.scale_label.setText("")
@@ -123,7 +128,7 @@ class BackdropDialog(_CheckedDialog):
             self.depth_label.setText(f"Layer depth {backdrop.layer_z_adjust:g}")
             defaults = space_backdrop.defaults_for(backdrop.name)
             for box, value in ((self.bearing, defaults.bearing), (self.distance, defaults.distance),
-                               (self.offset, defaults.offset)):
+                               (self.offset, defaults.offset)) if reset else ():
                 box.blockSignals(True)
                 box.setValue(value)
                 box.blockSignals(False)
@@ -159,7 +164,7 @@ class BackdropDialog(_CheckedDialog):
             return
         self.readout.setText(f"Position ({x:.0f}, {y:.0f}, {z:.0f})")
         if self.previewing:
-            self.controller.preview(values)
+            self.controller.preview(values, pose=False)   # the ghost moves; the camera stays where the user has it
 
     def _preview(self):
         values = self.values()

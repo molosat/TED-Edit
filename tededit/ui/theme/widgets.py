@@ -1,10 +1,10 @@
 """Token-painted controls used by the Modern editing shell."""
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox,
                               QHBoxLayout, QLayout, QLineEdit, QPushButton, QSizePolicy,
-                              QSlider, QStyle, QStyleOptionFrame, QWidget)
+                              QSlider, QStyle, QStyleOptionFrame, QToolTip, QWidget)
 
 from . import tokens as tk
 from . import apply_theme
@@ -61,12 +61,90 @@ class RailButton(QAbstractButton):
 
 
 class StatusStrip(QWidget):
-    """The Modern status bar: ordered text segments painted in one row."""
+    """The Modern status bar: ordered text segments painted in one row. A
+    segment may carry its own tooltip, shown over that segment only."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.segments = {}
+        self.segment_tooltips = {}
+        self._tip = None             # (key, rect, text) of the tooltip this strip may be showing
         self.setObjectName("modernStatus")
+
+    def set_segment_tooltip(self, key, text):
+        """``key``'s tooltip (no repaint: it is read at the hover only)."""
+        self.segment_tooltips[key] = text
+
+    def segment_tooltip(self, key):
+        return self.segment_tooltips.get(key, "")
+
+    def _font(self):
+        t = _tokens(self)
+        font = QFont(t.font_family)
+        font.setPixelSize(t.type_scale["caption"])
+        return t, font
+
+    def _segment_rects(self):
+        """Each shown segment's rectangle, laid out as paintEvent lays it."""
+        t, font = self._font()
+        metrics = QFontMetrics(font, self)   # the paint device paintEvent measures with
+        rects, x = {}, t.spacing[4]
+        for key, text in self.segments.items():
+            if not text:
+                continue
+            width = metrics.horizontalAdvance(text)
+            rects[key] = QRect(x, 0, width, self.height())
+            x += width + t.spacing[6]
+        return rects
+
+    def segment_rect(self, key):
+        return self._segment_rects().get(key)
+
+    def _hit(self, point):
+        """(key, tooltip, rect) of the segment under ``point``; (None, "", None) over none."""
+        for key, rect in self._segment_rects().items():
+            if rect.contains(point):
+                return key, self.segment_tooltips.get(key, ""), rect
+        return None, "", None
+
+    def tooltip_at(self, point):
+        """The tooltip of the segment under ``point`` ("" over none)."""
+        return self._hit(point)[1]
+
+    _LAYOUT_EVENTS = (QEvent.Type.Resize, QEvent.Type.StyleChange, QEvent.Type.FontChange)
+    _THEME_PROPERTY = b"tedThemeVariant"
+
+    def _owns_tip(self):
+        """Whether the visible tooltip is still the one this strip showed; a
+        tip Qt dismissed, or another widget's, clears the state instead."""
+        if self._tip is not None and not (QToolTip.isVisible() and QToolTip.text() == self._tip[2]):
+            self._tip = None
+        return self._tip is not None
+
+    def _hide_tip(self):
+        if self._owns_tip():
+            QToolTip.hideText()      # the segments moved: the shown rectangle is stale
+        self._tip = None
+
+    def event(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.ToolTip:
+            key, text, rect = self._hit(event.pos())
+            if text:
+                # The segment's rectangle: Qt hides the tip once the pointer leaves it.
+                QToolTip.showText(event.globalPos(), text, self, rect)
+                self._tip = key, rect, text
+            else:
+                QToolTip.hideText()
+                self._tip = None
+                event.ignore()
+            return True
+        if kind in (QEvent.Type.Leave, QEvent.Type.Hide):
+            self._tip = None         # Qt hides the tip itself; this strip no longer owns one
+        elif self._tip is not None and (kind in self._LAYOUT_EVENTS or kind == QEvent.Type.DynamicPropertyChange
+                                        and bytes(event.propertyName()) == self._THEME_PROPERTY):
+            self._hide_tip()
+        return super().event(event)
 
     def set_segment(self, key, text):
         # Readouts repeat on every controller notification; an unchanged
@@ -74,6 +152,10 @@ class StatusStrip(QWidget):
         if key in self.segments and self.segments[key] == text:
             return
         self.segments[key] = text
+        # Only while this strip shows a tip: an earlier segment's new text can
+        # move the tip's segment, whose old rectangle Qt still holds.
+        if self._tip is not None and self._owns_tip() and self.segment_rect(self._tip[0]) != self._tip[1]:
+            self._hide_tip()
         self.update()
 
     def segment(self, key):
@@ -92,8 +174,7 @@ class StatusStrip(QWidget):
         painter.fillRect(self.rect(), QColor(p.surface))
         painter.setPen(QColor(p.border))
         painter.drawLine(0, 0, self.width(), 0)
-        font = QFont(t.font_family)
-        font.setPixelSize(t.type_scale["caption"])
+        _t, font = self._font()
         painter.setFont(font)
         painter.setPen(QColor(p.text_muted))
         x = t.spacing[4]

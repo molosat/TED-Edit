@@ -234,12 +234,13 @@ class BackdropController(ToolController):
             self.cancel()
         return True
 
-    def preview(self, values) -> bool:
+    def preview(self, values, *, pose=True) -> bool:
         """Show the backdrop's ghost and move the camera to the game's space
         pose at the playable centre (the pose before the first Preview is
         kept for Cancel, after a tactical preview or Game camera ends with
         its restore). View state only. Refused while cinematic Look
-        Through drives the rendered camera (``preview_reason`` says why)."""
+        Through drives the rendered camera (``preview_reason`` says why).
+        ``pose=False`` (a box change while previewing) moves the ghost only."""
         self.preview_reason = self.preview_refusal()
         if self.preview_reason:
             self._set_ghost(())
@@ -252,16 +253,17 @@ class BackdropController(ToolController):
             self.preview_reason = str(exc)
             self.report("warning", str(exc))
             return False
-        camera = self.hub.camera
-        centre = self._frame(self.session.map_document)[0]
-        table = camera_math.game_table(getattr(self.host, "game_data", None), space=True)
-        # A pose captured during a transient camera never outlives it: the
-        # tactical preview (or a Game camera hold or latch) ends with its
-        # restore before the pose for Cancel is kept (M11 final review 1).
-        camera.leaving()
-        if self._saved_pose is None:
-            self._saved_pose = camera.current()
-        camera.set_pose(space_backdrop.preview_camera(centre, table))
+        if pose or self._saved_pose is None:
+            camera = self.hub.camera
+            centre = self._frame(self.session.map_document)[0]
+            table = camera_math.game_table(getattr(self.host, "game_data", None), space=True)
+            # A pose captured during a transient camera never outlives it: the
+            # tactical preview (or a Game camera hold or latch) ends with its
+            # restore before the pose for Cancel is kept (M11 final review 1).
+            camera.leaving()
+            if self._saved_pose is None:
+                self._saved_pose = camera.current()
+            camera.set_pose(space_backdrop.preview_camera(centre, table))
         self._set_ghost(((self._crc(backdrop.name), point, heading),))
         return True
 

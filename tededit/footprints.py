@@ -42,7 +42,8 @@ class FootprintMap:
 
     @property
     def summary(self):
-        pending = f"; {self.unresolved} types still resolving or unreadable" if self.unresolved else ""
+        pending = (f"; {self.unresolved} types still resolving or unreadable, or unknown without game data "
+                   f"(not drawn)" if self.unresolved else "")
         return f"Footprints: {self.objects:,} objects of {self.types} types{pending}. {NOTE}"
 
     def cells_of(self, ids):
