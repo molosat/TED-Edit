@@ -490,6 +490,32 @@ too slow): it reports any pytest run older than `--minutes` (default 40),
 skipping xdist workers and native runs, and exits 1 at the first one, so it
 can sit in the background beside a long session.
 
+## Dead workers
+
+An xdist worker that dies mid-test (a native library's `exit(1)`, a crash, a
+failed allocation) shows as `[gwN] node down: Not properly terminated` and a
+failure with no traceback, blamed on the test it was running.
+`tests/worker_deaths.py` (registered after the hang guard) keeps the
+evidence. Each worker's capture files are named files in the hang folder
+instead of temporary ones, so they hold the running test's output. When a
+worker dies, the run prints its pid, exit code and test at once, and its
+summary lists every death. `<session>-deaths.txt` in the same folder holds,
+for each death, the exit code with a likely meaning, the test, the free
+memory and the end of that test's stdout and stderr. Exit code 1 with low free
+memory usually means OpenBLAS gave up on an allocation; `0xC0000005` is an
+access violation, whose stack faulthandler prints in the run's own output.
+A clean run leaves nothing behind. A run that is itself killed leaves its
+small worker files there; nothing sweeps them, since several runs share the
+folder at once and none can prove another's files abandoned. Exit codes and
+memory are read on Windows only.
+
+The evidence is best effort: if the folder cannot be written, or pytest's
+capture internals change, the controller prints one `worker death evidence
+not kept` line and the run is otherwise the same as without the plugin. Output
+a test holds in its own `capsys` or `capfd` fixture is not kept, since those
+fixtures capture into their own temporary files; only the global capture is
+moved.
+
 ## Nightly
 
 ```

@@ -181,6 +181,8 @@ SOURCE_EXEMPT = (
 ALLOWED_PLUGINS = {
     "tests/conftest.py": "the repository's conftest (seed, markers, offscreen gating)",
     "tests/hang_guard.py": "the per-test hang guard, registered by the conftest; adds the hang_timeout marker",
+    "tests/worker_deaths.py": "xdist worker death evidence, registered by the conftest; implements no shaping hook "
+                              "and is inert outside xdist workers and their controller (every runner process)",
     "pytest-xdist:xdist.plugin": "installed for the offscreen suite's -n; implements no shaping hook",
     "pytest-xdist:xdist.looponfail": "loaded with pytest-xdist; implements no shaping hook",
 }
