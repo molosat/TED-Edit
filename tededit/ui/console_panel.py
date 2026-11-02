@@ -44,6 +44,15 @@ def limit_reason(box) -> str:
     return LIMIT_REASON.format(low=scripting.MIN_LIMIT_S, high=scripting.MAX_LIMIT_S)
 
 
+def commit_limit(box, controller):
+    """Save the limit ``box`` names (nothing while its text is not a limit,
+    or names the saved one). Called only when an edit ends, a run starts or
+    the window closes, never per key: "3601" never saves "360" on the way."""
+    value = box.value()
+    if value is not None and value != controller.time_limit():
+        controller.set_time_limit(int(value))
+
+
 def show_limit(box, limit):
     """Show the controller's limit unless the box already names it, or holds
     the user's unfinished text."""
@@ -270,9 +279,7 @@ class ConsolePanel(QWidget):
     def commit_limit(self):
         """The edit ended (or a run starts, or the window closes): save the
         limit the box names."""
-        value = self.limit_box.value()
-        if value is not None and value != self.controller.time_limit():
-            self.controller.set_time_limit(int(value))
+        commit_limit(self.limit_box, self.controller)
 
     def _run_clicked(self, _checked=False):
         self._update()

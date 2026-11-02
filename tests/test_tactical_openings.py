@@ -10,7 +10,7 @@ import pytest
 from gameplay_helpers import FACTIONS, crc, gameplay_map, provider_for, record, space_gameplay_map
 from tededit import gameplay, tactical, terrain
 from tededit.d3d.camera import editor_camera_eye
-from tededit.gameplay import MarkerAt, start_markers
+from tededit.gameplay import MarkerAt, StartMarkers, start_markers
 from tededit.tactical import LAND_BUILTIN, SPACE_BUILTIN, Opening, TacticalState, openings, tactical_camera
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +74,7 @@ def test_last_spawn_in_file_order(case):
         assert opening.label == f"Team {nn}: spawn marker {objectid}"
     # The entries list the spawns in index order with the first base as start.
     markers = {entry.key: entry for entry in start_markers(document)}
+    assert sorted(markers) == sorted(expected)
     for key, entry in markers.items():
         assert entry.layout == "team" and entry.campaign is False
         assert entry.spawns[-1].objectid == expected[key][0]
@@ -197,10 +198,13 @@ def test_matching_needs_no_catalogue():
     unnamed = start_markers(document)
     names = ["Team_00_Base_Position_Marker", "Team_01_Base_Position_Marker", "Team_00_Spawn_Point_Marker",
              "Team_01_Spawn_Point_Marker", "Prop_Rock"]
-    # start_markers takes no provider: the same records read again match the same.
-    assert start_markers(gameplay_map(objects)) == unnamed
-    assert [(e.key, e.start.objectid, [m.objectid for m in e.spawns]) for e in unnamed] == [
-        ("team:00", 1, [2, 4]), ("team:01", 3, [5])]
+    # start_markers takes no provider: the starts are written out from the
+    # records above (index in the list, id, x/y, no owner), not recomputed.
+    assert unnamed == (
+        StartMarkers("team:00", "Team 00", "team", MarkerAt(0, 1, 100., 100.),
+                     (MarkerAt(1, 2, 110., 90.), MarkerAt(3, 4, 120., 80.)), False),
+        StartMarkers("team:01", "Team 01", "team", MarkerAt(2, 3, 500., 500.),
+                     (MarkerAt(4, 5, 520., 480.),), False))
     # The named report (provider and catalogue) finds the same start markers.
     report = gameplay.marker_report(document, provider_for(document, names=names))
     starts = sorted(row.objectid for row in report.rows if row.kind is gameplay.Kind.START)

@@ -250,6 +250,33 @@ def test_polygon_clicks_backspace_and_esc(make_window, monkeypatch, app, shell, 
     assert state(doc) == before
 
 
+def test_enter_during_a_handle_drag_waits_for_the_release(make_window, monkeypatch, app, shell, view,
+                                                          close_views):
+    """M9 deferred minor (row 31): Enter while a field handle is held is
+    consumed and applies nothing, as in the Spline, Path and shape tools
+    (Escape there cancels the drag and the pending gesture); the drag goes
+    on, and Enter after the release applies the moved field."""
+    window, objects, drive = open_field(make_window, monkeypatch, app, shell, view, "space")
+    close_views.append(window)
+    density, doc = objects.density, window.document
+    (cx, cy), (ex, ey) = RINGS["space"]
+    drive.click(cx, cy)
+    drive.click(ex, ey)
+    idle(app)
+    before = state(doc)
+    drive.move(ex, ey, held=Qt.NoButton)
+    drive.press(ex, ey)
+    assert density.field_dragging == 1
+    drive.key(Qt.Key_Return)
+    assert state(doc) == before and density.field_pending() and density.field_dragging == 1
+    drive.move(ex + 200.0, ey)
+    drive.release(ex + 200.0, ey)
+    assert density.field_dragging is None and density.field_pending()
+    idle(app)
+    drive.key(Qt.Key_Return)
+    assert doc.history.labels[-1] == LABEL and not density.field_pending()
+
+
 def test_handle_drag_moves_a_point_without_computing(make_window, monkeypatch, app, shell, view, close_views):
     window, objects, drive = open_field(make_window, monkeypatch, app, shell, view, "space")
     close_views.append(window)

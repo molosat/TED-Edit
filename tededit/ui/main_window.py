@@ -3596,6 +3596,8 @@ class MainWindow(QMainWindow):
         self._end_stroke()
         for panel in self.findChildren(ConsolePanel):
             panel.commit_limit()      # a time limit still being typed is saved, not lost
+        if self._batch_dialog is not None:
+            self._batch_dialog.commit_limit()
         self._finish_verification()
         if self._confirm_unsaved():
             # The theme default belongs to a live session: back to dark only

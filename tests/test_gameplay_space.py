@@ -282,6 +282,24 @@ def test_space_notes_and_no_xml():
                                                                                  "land", (), 0)
 
 
+def test_land_never_reads_text_id(monkeypatch):
+    """M9 deferred minor (row 31): only space classifies by Text_ID, so a
+    land table walks the chain for the behaviours alone, never Text_ID."""
+    from tededit import kernel
+    synth = kernel.import_kernel_module("ted_object_synth")
+    tags = []
+    original = synth._nearest
+    monkeypatch.setattr(synth, "_nearest", lambda chain, tag: tags.append(tag) or original(chain, tag))
+    _doc, provider = _space([record(1, "Mod_Mining_Rig", (0., 0., 0.))])
+    land = gameplay.TypeTable(provider, "land")
+    assert land.lookup(crc("Mod_Mining_Rig"))[0] is not None
+    assert land.text_id(crc("Mod_Mining_Rig")) is None
+    assert tags and "TEXT_ID" not in tags
+    tags.clear()
+    space = gameplay.TypeTable(provider, "space")
+    assert space.text_id(crc("Mod_Mining_Rig")) == MINING_TEXT and "TEXT_ID" in tags
+
+
 def test_text_id_read_once(monkeypatch):
     calls = []
     original = templates._type_chain

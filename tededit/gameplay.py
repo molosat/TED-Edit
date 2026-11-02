@@ -307,7 +307,8 @@ class TypeTable:
 
     def _read(self, type_crc):
         """(name, behaviours, Text_ID) of a type: its variant chain is
-        walked once for all three."""
+        walked once for all three. Text_ID is read on space only (the one
+        classification that uses it); on land it stays None."""
         name = (getattr(self.provider, "names", None) or {}).get(type_crc) or self._names().get(type_crc)
         behaviours, text_id = frozenset(), None
         if name and self.xml is not None:
@@ -320,7 +321,7 @@ class TypeTable:
                     if node is not None:
                         found.update(synth._tokens(node.text or ""))
                 behaviours = frozenset(found)
-                node = synth._nearest(chain, "TEXT_ID")
+                node = synth._nearest(chain, "TEXT_ID") if self.kind == "space" else None
                 if node is not None:
                     text_id = (node.text or "").strip() or None
         return name, behaviours, text_id
@@ -347,8 +348,8 @@ class TypeTable:
 
     def text_id(self, type_crc):
         """The type's Text_ID along its variant chain (None without the game
-        XML, for an unnamed type or without one), read with ``lookup``'s
-        chain walk."""
+        XML, for an unnamed type, without one, or on land, where nothing
+        reads it), read with ``lookup``'s chain walk."""
         return self._entry(type_crc)[2]
 
     def space(self, type_crc):

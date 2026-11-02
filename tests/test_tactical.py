@@ -244,6 +244,12 @@ def test_footprint_refusals():
         with pytest.raises(tactical.FootprintError, match=reason):
             tactical.footprint_polygon(camera, 800, 600)
     assert issubclass(tactical.FootprintError, ValueError)
+    # The boundary: an eye exactly on z = 0 is not above it (refused before
+    # the horizon test, though a level view would also reach the horizon).
+    on_plane = EditorCamera((0., 0., 0.), 0., 0., 300., hor_plus=True)
+    assert on_plane.eye[2] == 0.0
+    with pytest.raises(tactical.FootprintError, match="the camera is not above the plane z = 0"):
+        tactical.footprint_polygon(on_plane, 800, 600)
     # view_footprint reports them and never raises.
     sunk = _flat(-2000.)
     found = tactical.view_footprint(tactical.TacticalState(0., 0., 0., 1.), LAND_BUILTIN, sunk, (800, 600))

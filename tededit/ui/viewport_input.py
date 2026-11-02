@@ -12,7 +12,7 @@ from .. import camera_math, kernel
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from .. import terrain_surface
-from ..controllers.object_tools import SplineOverlay
+from ..controllers.object_tools import FieldOverlay, SplineOverlay
 from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
@@ -36,7 +36,7 @@ class ObjectOverlays:
     mirror_ghosts: tuple = ()                # the hover ghost's or line's live-mirror images (W4)
     lasso: tuple[tuple[int, int], ...] = ()  # the object lasso's outline in view pixels (X3)
     prefab_ghosts: tuple = ()                # the armed prefab's ghosts and their mirror images (X5)
-    field: object = None                     # the pending Ring or Polygon field's FieldOverlay (M9)
+    field: FieldOverlay | None = None        # the pending Ring or Polygon field's FieldOverlay (M9)
     backdrop_ghost: tuple = ()               # the backdrop helper's preview ghost (M9), view state only
 
 

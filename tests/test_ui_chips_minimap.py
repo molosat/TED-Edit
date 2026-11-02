@@ -204,6 +204,42 @@ def test_minimap_cache_cancel_and_park(hub, flat_map, app):
     widget.unbind()
 
 
+class Paints(QObject):
+    """Counts the paint events a widget receives."""
+
+    def __init__(self, widget):
+        super().__init__(widget)
+        self.count = 0
+        widget.installEventFilter(self)
+
+    def eventFilter(self, _watched, event):
+        if event.type() == QEvent.Type.Paint:
+            self.count += 1
+        return False
+
+
+def test_minimap_repaints_on_footprint_changed(hub, flat_map, app):
+    """M11 deferred minor (row 4): the tactical footprint moving repaints
+    the bound minimap (its outline is the footprint); unbound, it does not."""
+    widget = Minimap(hub, Host(), worker_pool=Queue())
+    widget.resize(200, 200)
+    widget.bind()
+    widget.set_active(True)
+    app.processEvents()
+    paints = Paints(widget)
+    hub.tactical.footprint_changed.emit()
+    app.processEvents()
+    assert paints.count >= 1
+    widget.unbind()
+    widget.show()
+    app.processEvents()
+    paints.count = 0
+    hub.tactical.footprint_changed.emit()
+    app.processEvents()
+    assert paints.count == 0
+    widget.deleteLater()
+
+
 def test_minimap_session_states_and_replacement(hub, flat_map, make_map, app):
     read_only_map, _ = make_map(33, 33, kind=2)
     queue, host = Queue(), Host()

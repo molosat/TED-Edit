@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import batch
-from .console_panel import button, limit_box, limit_reason, show_limit
+from .console_panel import button, commit_limit, limit_box, limit_reason, show_limit
 
 OVERWRITE_NOTE = "Each original is replaced; a backup is kept beside it"
 MAP_PATTERN = "Maps (*.ted)"
@@ -106,6 +106,7 @@ class BatchDialog(QDialog):
         form.addRow(self.overwrite_note)
         self.limit_box = limit_box(controller, "batchLimit")
         self.limit_box.changed.connect(self._limit_typed)
+        self.limit_box.editingFinished.connect(self.commit_limit)
         form.addRow("Time limit (s)", self.limit_box)
         layout.addLayout(form)
 
@@ -221,10 +222,12 @@ class BatchDialog(QDialog):
             self._inputs_changed()
 
     def _limit_typed(self):
-        value = self.limit_box.value()
-        if value is not None and value != self.controller.time_limit():
-            self.controller.set_time_limit(int(value))
-        self._update()
+        self._update()                      # Run and the reason follow every key; the save waits
+
+    def commit_limit(self):
+        """The edit ended (or a run starts, or the dialog or window closes):
+        save the limit the box names."""
+        commit_limit(self.limit_box, self.controller)
 
     def _console_text_changed(self):
         """The console's text is the "Console text" source's code: Run is
@@ -362,6 +365,7 @@ class BatchDialog(QDialog):
         self._update()
         if self.reason_now() or self.controller.batch_running():
             return
+        self.commit_limit()             # the job takes the controller's limit
         shown = self._showing_job
         self._showing_job = True        # start_batch's own batch_changed shows the new job's rows
         if not self.controller.start_batch(*self.inputs()):
@@ -384,5 +388,6 @@ class BatchDialog(QDialog):
             self.controller.cancel_batch()
 
     def done(self, result):
+        self.commit_limit()
         self.release()
         super().done(result)

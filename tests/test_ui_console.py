@@ -522,6 +522,48 @@ def test_batch_dialog_by_widgets(rig, monkeypatch):
     click(dialog.close_button)
 
 
+def test_batch_time_limit_is_saved_once_per_edit(rig, monkeypatch):
+    """M12 deferred minor (row 11): the Batch dialog's limit is not saved per
+    key either ("3601" never saves "360"); it is committed when the edit ends,
+    when Run starts a job, and when the dialog or the window closes."""
+    ctrl = rig.ctrl
+    calls = []
+    real = ctrl.set_time_limit
+    monkeypatch.setattr(ctrl, "set_time_limit", lambda s: calls.append(s) or real(s))
+    maps = batch_maps(rig.tmp_path, 1)
+    out = rig.tmp_path / "out"
+    out.mkdir()
+    save_library(("Lift", LIFT))
+    dialog = batch_dialog(rig)
+    typed(dialog.limit_box, "3601")
+    QTest.keyClick(dialog.limit_box.lineEdit(), Qt.Key.Key_Return)
+    assert calls == [] and ctrl.time_limit() == 30
+    typed(dialog.limit_box, "120")
+    assert calls == [] and ctrl.time_limit() == 30
+    dialog.limit_box.editingFinished.emit()               # as focus leaving the box does
+    assert calls == [120] and ctrl.time_limit() == 120
+    rig.prompts.paths[:] = [(str(maps[0]),)]
+    click(dialog.add_maps_button)
+    rig.prompts.paths[:] = [str(out)]
+    click(dialog.choose_button)
+    choose(dialog.snippet_box, "Lift")
+    typed(dialog.limit_box, "45")
+    assert calls == [120]
+    held_start(monkeypatch)
+    click(dialog.run_button)                              # a limit still being typed runs the job
+    assert calls == [120, 45] and ctrl._job is not None and ctrl._job.inputs.limit_s == 45
+    ctrl._job.run_inline()
+    ctrl._poll_batch()
+    typed(dialog.limit_box, "50")
+    click(dialog.close_button)
+    assert calls == [120, 45, 50]
+    dialog = batch_dialog(rig)
+    typed(dialog.limit_box, "60")
+    rig.window.close()
+    assert rig.window._closed and calls == [120, 45, 50, 60]
+    assert str(rig.window.settings.value(sc.SETTINGS_KEY)) == "60"
+
+
 def test_a_snippet_named_like_the_console_caption_is_a_snippet(rig, monkeypatch):
     """Ruling R17: the combo's items are identities, not captions. A saved
     snippet named exactly "Console text", chosen in the dialog, runs its own
