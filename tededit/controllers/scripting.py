@@ -29,6 +29,9 @@ from .schema import Command
 
 POLL_MS = 100
 LOG_CAP = 1_000_000
+# What a host's view that cannot answer raises from ``view_centre_world``
+# (none yet, a deleted widget, a malformed point); anything else is a bug.
+NO_VIEW_ERRORS = (AttributeError, RuntimeError, TypeError, ValueError, IndexError)
 CLOSE_WAIT_S = 5.0
 SETTINGS_KEY = "scripting/time_limit_s"
 
@@ -109,6 +112,9 @@ class ScriptController(ToolController):
     def __init__(self, hub):
         super().__init__(hub)
         self._log = ""
+        self._log_clears = 0            # Clear output count (a panel shows the log whole after one)
+        self._log_trimmed = 0           # characters the cap trimmed from the log's start since the last Clear
+        self._pending_cr = False        # the last append ended in a CR, held back: an LF may follow it
         self._running = False
         self._console_text = ""         # the console editor's text (the panel writes it)
         self._library = None
@@ -187,6 +193,7 @@ class ScriptController(ToolController):
         if result.ok and result.selected is not None:
             self._select(result.selected)
         self._append(f"\n>>> {filename} ({result.elapsed_s:.2f} s)\n{result.output}{result.error}")
+        self.flush_output()                 # the run's output ends here: a trailing CR is a line end
         self.report("info" if result.ok else "error", result.summary)
         return result
 
@@ -198,7 +205,7 @@ class ScriptController(ToolController):
         try:
             point = host.view_centre_world()
             centre = None if point is None else (float(point[0]), float(point[1]))
-        except Exception:    # noqa: BLE001 - no view yet: the script sees None
+        except NO_VIEW_ERRORS:      # no view yet, a deleted one or a malformed point: the script sees None
             centre = None
         view = getattr(host, "view", None)
         point = getattr(view, "cursor_world_position", None)
@@ -220,13 +227,43 @@ class ScriptController(ToolController):
     def output_text(self) -> str:
         return self._log
 
+    def output_trim(self) -> tuple[int, int]:
+        """(Clear output count, characters trimmed since the last Clear): a
+        panel edits what it shows in place from these, never comparing the
+        whole log."""
+        return self._log_clears, self._log_trimmed
+
     def clear_output(self):
         self._log = ""
+        self._pending_cr = False
+        self._log_clears += 1
+        self._log_trimmed = 0
         self.output_appended.emit("")
 
     def _append(self, text):
+        """Add ``text`` with its line ends as the log shows them (CRLF and a
+        lone CR are a line end, as a QPlainTextEdit shows them), then cap. A
+        trailing CR is held back until the next append or ``flush_output``,
+        so a CRLF split across two appends is one line end."""
+        if self._pending_cr:
+            text = "\r" + text
+        self._pending_cr = text.endswith("\r")
+        if self._pending_cr:
+            text = text[:-1]
+        self._add(text.replace("\r\n", "\n").replace("\r", "\n"))
+
+    def flush_output(self):
+        """The output ends here (a run ended): a held-back CR is a line end."""
+        if self._pending_cr:
+            self._pending_cr = False
+            self._add("\n")
+
+    def _add(self, text):
+        if not text:
+            return
         log = self._log + text
         if len(log) > LOG_CAP:
+            self._log_trimmed += len(log) - LOG_CAP
             log = log[len(log) - LOG_CAP:]
         self._log = log
         self.output_appended.emit(text)

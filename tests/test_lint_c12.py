@@ -4,7 +4,6 @@ footprint (tactical.view_footprint at CHECK_SIZE) under the game camera
 table of the map's kind; silent without starts, skipped with its reason
 without bounds or a footprint, and stale after a game switch."""
 import json
-import statistics
 import time
 from types import SimpleNamespace
 
@@ -239,22 +238,24 @@ def test_cli_includes_c12(tmp_path, capsys, monkeypatch):
 
 
 def test_rule_cost_guard_offscreen():
-    """C12 over 8 starts on a 513 x 513 map stays within 50 ms (median of 3).
-    An offscreen guard only: the native test is the gate."""
+    """C12 over 8 starts on a 513 x 513 map stays within 50 ms of this
+    thread's CPU time (the mean of 5 runs: CPU time, not wall, so a loaded
+    ``-n 4`` machine does not flake it; the mean, since Windows counts thread
+    time in clock ticks). An offscreen guard only: the native test is the gate."""
     objects = []
     for team in range(8):
         x, y = 300. + team * 1200., 10240. - 100.       # each by the far edge: every start is flagged
         objects += [base(team, 100 + team * 10, x, y), spawn(team, 101 + team * 10, x + 20, y + 20)]
     document = gameplay_map(objects, size=513, bounds=((0., 0.), (10240., 10240.)))
     assert len(openings(document, LAND_BUILTIN)) == 8
-    times = []
-    for _ in range(3):
+    runs, spent = 5, 0.0
+    for _ in range(runs):
         ctx = lint.Context(document, None)
-        start = time.perf_counter()
+        start = time.thread_time()
         found = lint.run_rule(ctx, "C12")
-        times.append((time.perf_counter() - start) * 1000)
+        spent += time.thread_time() - start
         assert len(found) == 8 and all(f.severity == "warning" for f in found)
-    assert statistics.median(times) <= 50, times
+    assert spent / runs * 1000 <= 50, spent / runs * 1000
 
 
 def test_no_starting_units_note():

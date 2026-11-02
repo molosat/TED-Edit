@@ -571,3 +571,12 @@ def test_shape_surface_default_unchanged():
     assert np.array_equal(tinted[:, keep].view(np.uint32), vertices[:, keep].view(np.uint32))
     corners = [(0, 0), (0, 1), (1, 1), (1, 0), (1, 2), (1, 3), (2, 3), (2, 2)]     # (row, col) of each row
     assert tinted[:, 3].view(np.uint32).tolist() == [int(colours[r, c]) for r, c in corners]
+
+
+@pytest.mark.parametrize("shape", [(4, 4), (3, 5), (2, 4), (3, 4, 1), (12,)])
+def test_shape_surface_argb_must_match_the_surface(shape):
+    """M10 deferred minor: an ``argb`` not of ``surface.z``'s shape (say a
+    full-resolution image over a sampled surface) is refused, never indexed."""
+    surface = seeded_surface()
+    with pytest.raises(ValueError, match="shape"):
+        ov.shape_surface_mesh(surface, argb=np.zeros(shape, np.uint32))

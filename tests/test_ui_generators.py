@@ -771,6 +771,10 @@ def test_refusals_change_nothing(rig, request, row):
 # --- Cancel and progress (Review Focus 3) ---------------------------------------------------
 
 def test_cancel_is_quick_and_clean(make_window, app, monkeypatch, tmp_path):
+    """Cancel costs at most 16 ms of GUI CPU and the worker stops at its next
+    step (at most one step after the cancel, counted, not timed: a wall
+    bound flakes under ``-n 4``; ``test_generator_cancel_latency`` is the
+    native wall gate); nothing is shown and the late delivery is dropped."""
     rig = open_rig(make_window, app, "legacy", monkeypatch, generator_map(tmp_path, n=129))
     gen = rig.gen
     assert gen.set_erosion_params(dataclasses.replace(erosion.default_for(erosion.HYDRAULIC), iterations=2000))
@@ -789,11 +793,10 @@ def test_cancel_is_quick_and_clean(make_window, app, monkeypatch, tmp_path):
         began = time.thread_time()
         assert gen.cancel("erosion")
         costs.append(time.thread_time() - began)
-        cancelled_at = time.monotonic()
-        worker.join(0.2)
-        ended = not worker.is_alive()
+        steps = progress.done                           # a step past this one saw the cancel
         worker.join(30.0)                               # bounded: a bug cannot hang the suite
-        assert ended, f"the worker ran on {time.monotonic() - cancelled_at:.3f} s after Cancel"
+        assert not worker.is_alive()
+        assert progress.done <= steps + 1, f"the worker ran {progress.done - steps} steps after Cancel"
         assert Jobs.deliver(job, results[0]) is False   # the late delivery is dropped
         assert gen.preview("erosion") is None and not gen.preview_on("erosion")
         assert doc_state(rig.doc) == before
@@ -1078,6 +1081,31 @@ def test_a_stroke_that_changes_nothing_still_rechecks(rig, monkeypatch):
     assert calls == [] and gen._unchecked == {"autopaint"}
     rig.doc.end_stroke()
     assert calls == ["autopaint"] and gen._unchecked == set()
+
+
+CLOSES = {"end": lambda doc: doc.end_stroke(), "cancel": lambda doc: doc.history.cancel_stroke(),
+          "abandon": lambda doc: doc.history.abandon_stroke()}
+
+
+@pytest.mark.parametrize("close", list(CLOSES))
+def test_a_reader_primed_inside_a_stroke_is_checked_at_its_close(rig, monkeypatch, close):
+    """M10 residual minor: a window opening inside an open stroke marks the
+    forgotten reasons unchecked, so the stroke's close checks them (and no
+    later trigger has to), however the stroke closes."""
+    gen = rig.gen
+    assert gen.receivers(SIGNAL("refusal_changed(QString)")) == 0
+    raise_at(rig)                                       # no reader: the reasons are forgotten
+    assert all(gen._reasons[kind] is None for kind in KINDS)
+    heard = []
+    gen.refusal_changed.connect(heard.append)
+    calls = counted_refusals(monkeypatch, gen)
+    rig.doc.begin_stroke("Open")
+    gen.prime_refusals()                                # as an opening window does
+    assert calls == [] and gen._unchecked == set(KINDS)
+    CLOSES[close](rig.doc)
+    assert rig.doc.history.stroke is None
+    assert set(calls) == set(KINDS) and gen._unchecked == set()     # a cancel's restore may refresh again
+    assert all(gen._reasons[kind] == gen.refusal(kind) for kind in KINDS)
 
 
 def test_no_refusal_check_without_a_reader(rig, monkeypatch):

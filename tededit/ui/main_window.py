@@ -3581,6 +3581,7 @@ class MainWindow(QMainWindow):
                 loop.recheck()          # the game's log folder, after a run (W7)
 
     def closeEvent(self, event):
+        from .console_panel import ConsolePanel
         from .theme import set_default_variant
         self.renderer_recovery.cancel_retry()
         if self.interface_switcher.pending is not None:
@@ -3593,6 +3594,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._end_stroke()
+        for panel in self.findChildren(ConsolePanel):
+            panel.commit_limit()      # a time limit still being typed is saved, not lost
         self._finish_verification()
         if self._confirm_unsaved():
             # The theme default belongs to a live session: back to dark only

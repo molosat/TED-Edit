@@ -777,9 +777,15 @@ def shape_surface_mesh(surface, argb=None):
     predicted heights; a cell whose four corners the shape leaves alone is
     skipped. ``argb``, a uint32 colour per sampled vertex (``surface.z``'s
     shape), colours each corner instead of the cyan (the erosion preview's
-    cut and fill)."""
+    cut and fill); any other shape raises ValueError."""
     empty = np.zeros((0, 6), np.float32), np.zeros(0, np.uint32)
-    if surface is None or surface.z.shape[0] < 2 or surface.z.shape[1] < 2:
+    if surface is None:
+        return empty
+    if argb is not None:
+        argb = np.asarray(argb, np.uint32)
+        if argb.shape != surface.z.shape:
+            raise ValueError(f"argb has shape {argb.shape}; the surface's is {surface.z.shape}")
+    if surface.z.shape[0] < 2 or surface.z.shape[1] < 2:
         return empty
     touched = surface.weight > 0
     cells = touched[:-1, :-1] | touched[1:, :-1] | touched[1:, 1:] | touched[:-1, 1:]
@@ -794,7 +800,7 @@ def shape_surface_mesh(surface, argb=None):
         points[:, k, 1] = surface.y[rows + dy]
         points[:, k, 2] = surface.z[rows + dy, cols + dx] + ZONE_LIFT
         if argb is not None:
-            colours[:, k] = np.asarray(argb, np.uint32)[rows + dy, cols + dx]
+            colours[:, k] = argb[rows + dy, cols + dx]
     vertices = _rows(points.reshape(-1, 3), colours.reshape(-1))
     indices = (np.arange(len(rows), dtype=np.uint32)[:, None] * 4 + _QUAD_INDICES).reshape(-1)
     return vertices, indices

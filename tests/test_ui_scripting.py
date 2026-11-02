@@ -171,6 +171,29 @@ def test_selection_and_view_in_scope(rig):
     assert ("warning", "2 objects not selected (locked, hidden or missing)") in rig.statuses
 
 
+
+@pytest.mark.parametrize("error", [AttributeError, RuntimeError, TypeError, ValueError, IndexError])
+def test_a_view_that_cannot_answer_is_none(rig, monkeypatch, error):
+    """M12 deferred minor: the view centre is None when the host's view
+    cannot answer (none yet, already deleted, a malformed point)."""
+    def broken():
+        raise error("no view")
+    monkeypatch.setattr(rig.window, "view_centre_world", broken)
+    result = rig.ctrl.run_console("print(view.centre)")
+    assert result.ok and result.output == "None\n"
+
+
+def test_a_bug_in_the_view_centre_is_not_swallowed(rig, monkeypatch):
+    """M12 deferred minor: ``_view`` catches only the errors of a view that
+    cannot answer; any other error is a bug and is raised, before the run
+    starts (no history entry)."""
+    def broken():
+        raise ZeroDivisionError("bug")
+    monkeypatch.setattr(rig.window, "view_centre_world", broken)
+    with pytest.raises(ZeroDivisionError):
+        rig.ctrl.run_console(LIFT)
+    assert rig.doc.history.labels == ()
+
 def stroke_open(rig):
     """A Raise press through the 2D view, not released."""
     assert rig.hub.session_controller.set("tool", "Raise")

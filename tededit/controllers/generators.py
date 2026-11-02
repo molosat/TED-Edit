@@ -474,13 +474,17 @@ class GeneratorController(ToolController):
         """A reader of ``refusal_changed`` connected (a window opening calls
         this): the reasons forgotten while nobody read them are checked
         again, quietly (the reader reads ``refusal`` itself as it opens). Not
-        a ``connectNotify`` override: PySide then keeps the windows alive."""
+        a ``connectNotify`` override: PySide then keeps the windows alive.
+        Inside an open stroke they are marked unchecked: the stroke's close
+        checks them."""
         doc = self.session.map_document
-        if doc is not None and doc.history.stroke is not None:
-            return                       # the stroke's close checks them
+        in_stroke = doc is not None and doc.history.stroke is not None
         for kind in KINDS:
             if self._reasons[kind] is None:
-                self._reasons[kind] = self.refusal(kind)
+                if in_stroke:
+                    self._unchecked.add(kind)
+                else:
+                    self._reasons[kind] = self.refusal(kind)
 
     def _refresh(self, kind):
         """The one invalidation: when the inputs moved past the latest

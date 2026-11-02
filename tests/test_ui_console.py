@@ -227,9 +227,33 @@ def test_time_limit_box_gates_run(rig, monkeypatch, text):
     assert rig.doc.history.labels == () and calls == [] and ctrl.time_limit() == 30
     typed(panel.limit_box, "45")
     assert panel.run_button.isEnabled() and panel.reason.text() == ""
-    assert ctrl.time_limit() == 45 and calls[-1] == 45
+    assert ctrl.time_limit() == 30 and calls == []      # committed at the end of the edit, not per key
+    QTest.keyClick(panel.limit_box.lineEdit(), Qt.Key.Key_Return)
+    assert ctrl.time_limit() == 45 and calls == [45]
     click(panel.run_button)
     assert rig.doc.history.labels == ("Script",)
+
+
+def test_time_limit_is_saved_once_per_edit(rig, monkeypatch):
+    """M12 deferred minor: typing "3601" one key at a time never saves the
+    complete prefix "360" on the way; the limit is committed when the edit
+    ends (Return or focus out), and Run commits a limit still being typed."""
+    ctrl = rig.ctrl
+    panel = console(rig)
+    calls = []
+    real = ctrl.set_time_limit
+    monkeypatch.setattr(ctrl, "set_time_limit", lambda s: calls.append(s) or real(s))
+    typed(panel.limit_box, "3601")
+    QTest.keyClick(panel.limit_box.lineEdit(), Qt.Key.Key_Return)
+    assert calls == [] and ctrl.time_limit() == 30 and not panel.run_button.isEnabled()
+    typed(panel.limit_box, "120")
+    assert calls == [] and ctrl.time_limit() == 30
+    QTest.keyClicks(panel.editor, LIFT)
+    QTest.keyClick(panel.editor, Qt.Key.Key_Return, CTRL)
+    assert calls == [120] and ctrl.time_limit() == 120 and rig.doc.history.labels == ("Script",)
+    typed(panel.limit_box, "7")
+    panel.limit_box.editingFinished.emit()               # as focus leaving the box does
+    assert calls == [120, 7] and ctrl.time_limit() == 7
 
 
 def test_snippet_controls(rig):
@@ -284,6 +308,130 @@ def test_log_rereads_the_controller(rig, monkeypatch):
     assert ctrl.output_text() == "" and panel.log.toPlainText() == ""
     assert ctrl.run_console("print('after')").ok
     assert panel.log.toPlainText() == ctrl.output_text() and panel.log.toPlainText().endswith("after\n")
+
+
+
+def test_a_trimmed_log_is_not_rebuilt(rig, monkeypatch):
+    """M12 deferred minor: once the cap trims the log, an append deletes the
+    trimmed start and adds the new text in place (no setPlainText of the
+    whole log), and the shown text stays output_text(), wide characters
+    included; the log keeps no undo history of its own."""
+    ctrl = rig.ctrl
+    panel = console(rig)
+    monkeypatch.setattr(sc, "LOG_CAP", 120)
+    rebuilt = []
+    real = panel.log.setPlainText
+    monkeypatch.setattr(panel.log, "setPlainText", lambda text: rebuilt.append(text) or real(text))
+    for i in range(6):
+        assert ctrl.run_console(f"print('line {i} \U0001F600' * 3)").ok
+        assert panel.log.toPlainText() == ctrl.output_text()
+    assert len(ctrl.output_text()) == 120 and rebuilt == []
+    assert not panel.log.document().isUndoAvailable()
+    ctrl._append("x" * 500)                             # longer than the cap: nothing shown survives
+    assert panel.log.toPlainText() == ctrl.output_text() == "x" * 120 and len(rebuilt) == 1
+    click(panel.clear_button)
+    assert panel.log.toPlainText() == ""
+
+
+SMILE = "\U0001F600"      # one code point, two UTF-16 units
+
+
+def test_trim_cuts_at_and_around_wide_characters(rig, monkeypatch):
+    """a cut just before and just after an astral character,
+    and one that spans several small appends, each edit the shown log in
+    place to exactly output_text()."""
+    ctrl = rig.ctrl
+    panel = console(rig)
+    rebuilt = []
+    real = panel.log.setPlainText
+    monkeypatch.setattr(panel.log, "setPlainText", lambda text: rebuilt.append(text) or real(text))
+
+    def append(text, log):
+        ctrl._append(text)
+        assert ctrl.output_text() == log and panel.log.toPlainText() == log
+        assert panel.log.document().characterCount() - 1 == len(log.encode("utf-16-le")) // 2
+    monkeypatch.setattr(sc, "LOG_CAP", 5)
+    append(f"ab{SMILE}cd", f"ab{SMILE}cd")
+    append("ZZ", f"{SMILE}cdZZ")                        # the cut just before the smile
+    append("Y", "cdZZY")                                # the cut just after it
+    monkeypatch.setattr(sc, "LOG_CAP", 6)
+    for text, log in (("a", "cdZZYa"), ("b", "dZZYab"), ("c", "ZZYabc"), (SMILE, f"ZYabc{SMILE}"),
+                      ("e", f"Yabc{SMILE}e"), ("f", f"abc{SMILE}ef")):
+        append(text, log)
+    append("WXYZ", "efWXYZ")                            # spans the four appends a, b, c and the smile
+    assert rebuilt == []
+
+
+def test_line_ends_are_shown_as_kept(rig, monkeypatch):
+    """output with CRLF and a lone CR is kept with the line
+    ends the log shows, so the shown text is output_text(), before and after
+    a trim."""
+    ctrl = rig.ctrl
+    panel = console(rig)
+    assert ctrl.run_console("print('a\\r\\nb\\rc')").ok
+    log = ctrl.output_text()
+    assert "\r" not in log and log.endswith("a\nb\nc\n")
+    assert panel.log.toPlainText() == log
+    monkeypatch.setattr(sc, "LOG_CAP", 7)
+    ctrl._append("x\r\ny\r")
+    assert ctrl.output_text() == "b\nc\nx\ny" == panel.log.toPlainText()     # the CR is held back
+    ctrl.flush_output()
+    assert ctrl.output_text() == "\nc\nx\ny\n"[-7:] == panel.log.toPlainText()
+
+
+def test_a_crlf_split_across_appends_is_one_line_end(rig):
+    """a CR ending one append and the LF starting the next
+    are one line end; a CR still held when the output ends (a run's end) is
+    a line end of its own."""
+    ctrl = rig.ctrl
+    panel = console(rig)
+    ctrl.clear_output()
+    ctrl._append("a\r")
+    assert ctrl.output_text() == "a" == panel.log.toPlainText()
+    ctrl._append("\nb\r")
+    ctrl._append("\r\nc\r")
+    assert ctrl.output_text() == "a\nb\n\nc" == panel.log.toPlainText()
+    ctrl.flush_output()
+    ctrl.flush_output()                                 # nothing held: nothing added
+    assert ctrl.output_text() == "a\nb\n\nc\n" == panel.log.toPlainText()
+    assert ctrl.run_console("print('d', end='\\r')").ok    # the run's end flushes its CR
+    assert ctrl.output_text().endswith("d\n") and panel.log.toPlainText() == ctrl.output_text()
+
+
+def test_several_appends_shown_at_once(rig, monkeypatch):
+    """appends the panel did not hear one by one (here its
+    signal blocked), trims included, are shown in one in-place edit at the
+    next notification: the shown text is output_text()."""
+    ctrl = rig.ctrl
+    panel = console(rig)
+    monkeypatch.setattr(sc, "LOG_CAP", 24)
+    ctrl._append(f"start {SMILE} 0123456789\n")
+    rebuilt = []
+    real = panel.log.setPlainText
+    monkeypatch.setattr(panel.log, "setPlainText", lambda text: rebuilt.append(text) or real(text))
+    ctrl.blockSignals(True)
+    try:
+        for text in ("one\r", "\ntwo ", f"{SMILE}three\r\n", "four"):
+            ctrl._append(text)
+    finally:
+        ctrl.blockSignals(False)
+    assert panel.log.toPlainText() != ctrl.output_text()
+    ctrl._append("!")
+    rig.app.processEvents()
+    whole = f"start {SMILE} 0123456789\none\ntwo {SMILE}three\nfour!"
+    assert panel.log.toPlainText() == ctrl.output_text() == whole[-24:]
+    assert rebuilt == []
+
+
+def test_a_typed_limit_is_saved_when_the_window_closes(rig):
+    """a limit typed but not committed (no Return, no focus
+    out) is saved when the window closes."""
+    panel = console(rig)
+    typed(panel.limit_box, "45")
+    assert rig.ctrl.time_limit() == 30
+    rig.window.close()
+    assert rig.window._closed and rig.ctrl.time_limit() == 45
+    assert str(rig.window.settings.value(sc.SETTINGS_KEY)) == "45"
 
 
 # -- Tools > Macros -----------------------------------------------------------------------------

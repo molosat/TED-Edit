@@ -11,7 +11,8 @@ methods connected in ``__init__`` and disconnected in ``release()``.
 Ctrl+Return runs the editor's text only while the editor has focus (no
 application shortcut, P8-Q5). The time limit is a ``NumberBox``: a text that
 is not a whole number of seconds in range disables Run with the reason and
-the controller is not called.
+the controller is not called. A limit is saved when its edit ends (Return or
+focus out) or a run starts, never per key: typing "3601" never saves "360".
 """
 
 from __future__ import annotations
@@ -51,6 +52,11 @@ def show_limit(box, limit):
     box.blockSignals(True)
     box.setValue(limit)
     box.blockSignals(False)
+
+
+def utf16_length(text) -> int:
+    """``text``'s length in UTF-16 units (a QTextDocument position)."""
+    return len(text.encode("utf-16-le")) // 2
 
 
 def button(text, slot, name):
@@ -108,6 +114,7 @@ class ConsolePanel(QWidget):
         form = QFormLayout()
         self.limit_box = limit_box(controller, "consoleLimit")
         self.limit_box.changed.connect(self._limit_typed)
+        self.limit_box.editingFinished.connect(self.commit_limit)
         form.addRow("Time limit (s)", self.limit_box)
         row.addLayout(form)
         row.addStretch(1)
@@ -140,8 +147,12 @@ class ConsolePanel(QWidget):
         self.log.setReadOnly(True)
         self.log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.log.setUndoRedoEnabled(False)   # appends and trims edit it in place: keep no history
         layout.addWidget(self.log, 3)
-        self._shown = ""
+        self._shown = ""                # the log as shown last, and its length in UTF-16 units
+        self._shown_units = 0
+        self._shown_clears = None       # output_trim() as shown last (None: nothing shown yet)
+        self._shown_trimmed = 0
         clear_row = QHBoxLayout()
         clear_row.addStretch(1)
         self.clear_button = button("Clear output", self._clear_clicked, "clearButton")
@@ -181,18 +192,39 @@ class ConsolePanel(QWidget):
             self.editor.setPlainText(text)
 
     def _output_changed(self, _text=""):
-        """Show ``output_text()``: the signal's text is never appended (the
-        cap trims the log's start and Clear empties it)."""
+        """Show ``output_text()`` (the cap trims the log's start and Clear
+        empties it). Between two Clears the log only grows at its end and is
+        trimmed at its start, so ``output_trim()`` says what to edit in place:
+        the start trimmed since the last show is deleted and the new end
+        inserted, work in proportion to those two, never to the log. After a
+        Clear, or when the document does not hold what was shown, the log is
+        shown whole."""
         log = self.controller.output_text()
-        if log == self._shown:
+        clears, trimmed = self.controller.output_trim()
+        shown = self._shown
+        dropped = trimmed - self._shown_trimmed
+        kept = len(shown) - dropped
+        if clears == self._shown_clears and dropped == 0 and len(log) == len(shown):
             return
-        if self._shown and log.startswith(self._shown):
-            cursor = QTextCursor(self.log.document())
+        document = self.log.document()
+        if (clears == self._shown_clears and dropped >= 0 and 0 <= kept <= len(log)
+                and document.characterCount() - 1 == self._shown_units):    # one position per unit shown
+            cursor = QTextCursor(document)
+            units = self._shown_units
+            if dropped:
+                removed = utf16_length(shown[:dropped])
+                cursor.setPosition(removed, QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+                units -= removed
+            added = log[kept:]
             cursor.movePosition(QTextCursor.MoveOperation.End)
-            cursor.insertText(log[len(self._shown):])
+            cursor.insertText(added)
+            units += utf16_length(added)
         else:
             self.log.setPlainText(log)
-        self._shown = log
+            units = utf16_length(log)
+        self._shown, self._shown_units = log, units
+        self._shown_clears, self._shown_trimmed = clears, trimmed
         bar = self.log.verticalScrollBar()
         bar.setValue(bar.maximum())
 
@@ -233,15 +265,20 @@ class ConsolePanel(QWidget):
         self.controller.console_text = self.editor.toPlainText()
 
     def _limit_typed(self):
+        self._update()                      # Run and the reason follow every key; the save waits
+
+    def commit_limit(self):
+        """The edit ended (or a run starts, or the window closes): save the
+        limit the box names."""
         value = self.limit_box.value()
         if value is not None and value != self.controller.time_limit():
             self.controller.set_time_limit(int(value))
-        self._update()
 
     def _run_clicked(self, _checked=False):
         self._update()
         if limit_reason(self.limit_box):
             return                          # the controller is not called
+        self.commit_limit()
         self.controller.run_console(self.editor.toPlainText())
 
     def _clear_clicked(self, _checked=False):

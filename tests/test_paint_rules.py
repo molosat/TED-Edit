@@ -224,7 +224,12 @@ def test_rule_refusal_accepts_the_limits():
 
 def test_plan_cancels(monkeypatch):
     judged = []
-    monkeypatch.setattr(paint_rules, "match", lambda *a, **k: judged.append(a))
+    real = paint_rules.match
+
+    def counted(*args, **kwargs):
+        judged.append(args)
+        return real(*args, **kwargs)        # a plan that judged a rule fails the assertion, not a TypeError
+    monkeypatch.setattr(paint_rules, "match", counted)
     progress = Progress(2)
     progress.cancel()
     rules = (PaintRule("rock"), PaintRule("sand"))

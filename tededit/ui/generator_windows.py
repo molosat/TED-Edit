@@ -347,6 +347,8 @@ class RuleTable(QTableWidget):
               "slope_min": (0.0, paint_rules.MAX_SLOPE), "slope_max": (0.0, paint_rules.MAX_SLOPE),
               "blend": (0.0, paint_rules.MAX_BLEND)}
     OPTIONAL = frozenset({"height_min", "height_max", "slope_min", "slope_max"})
+    UNITS = {"height_min": "world units", "height_max": "world units", "slope_min": "degrees",
+             "slope_max": "degrees", "blend": "world units"}
 
     edited = Signal(int, str)
 
@@ -373,11 +375,18 @@ class RuleTable(QTableWidget):
         combo = QComboBox()
         combo.activated.connect(self._texture_chosen)
         self.setCellWidget(row, 0, combo)
-        for key, _label in self.COLUMNS[1:]:
+        for key, label in self.COLUMNS[1:]:
             box = NumberBox("decimal", *self.LIMITS[key], 0.0, decimals=1)
             box.setProperty("rule_key", key)
+            box.setToolTip(self._tooltip(box, key, label))
             box.changed.connect(self._box_changed)
             self.setCellWidget(row, self.column(key), box)
+
+    def _tooltip(self, box, key, label) -> str:
+        """The cell's limits and units, and that an empty range cell is off."""
+        text = (f"{label} ({self.UNITS[key]}): {box.textFromValue(box.minimum())} to "
+                f"{box.textFromValue(box.maximum())}")
+        return text + (", or empty for no limit" if key in self.OPTIONAL else "")
 
     def show_rules(self, rules, names):
         """Show ``rules`` over the map's named slots ``names``, in place: a

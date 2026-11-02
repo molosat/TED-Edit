@@ -334,6 +334,23 @@ def test_rule_table_edits(rig):
     assert window.reason.text().startswith("Rule 1 Slope max: type a number from 0.0 to 90.0")
 
 
+
+def test_rule_cells_say_their_range(app):
+    """M10 deferred minor: every range and blend cell's tooltip names its
+    limits (the height cells' fixed +/-100000 included) and, for a range
+    cell, that empty means no limit."""
+    table = RuleTable()
+    try:
+        table.show_rules((PaintRule("rock"),), ("rock",))
+        assert table.box(0, "height_min").toolTip() == (
+            "Height min (world units): -100000.0 to 100000.0, or empty for no limit")
+        assert table.box(0, "height_max").toolTip() == (
+            "Height max (world units): -100000.0 to 100000.0, or empty for no limit")
+        assert table.box(0, "slope_max").toolTip() == "Slope max (degrees): 0.0 to 90.0, or empty for no limit"
+        assert table.box(0, "blend").toolTip() == f"Blend (world units): 0.0 to {paint_rules.MAX_BLEND:.1f}"
+    finally:
+        table.deleteLater()
+
 def test_rule_sets_from_the_window(rig):
     gen, prompts = rig.gen, rig.hub.prompts
     window = open_window(rig, "autopaint")
