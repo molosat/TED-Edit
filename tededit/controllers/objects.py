@@ -451,7 +451,8 @@ class ObjectsController(ToolController):
                 tooltip="World units Raise by adds to each object's z (negative lowers)"),
     )
     COMMANDS = (
-        Command("objects.place_at_centre", "Place at view centre", "place_at_centre", availability=lambda c: c.centre_availability()),
+        Command("objects.place_at_centre", "Place at view centre", "place_at_centre", availability=lambda c: c.centre_availability(),
+                reads_view=True),
         Command("objects.clear_add_list", "Clear Object List", "clear_add_list", target_document="none", transaction_boundary="none"),
         Command("objects.rotate_left", "Rotate selection -5°", "rotate_left", availability=_rotate, shortcut=("Q",), scope="viewport"),
         Command("objects.rotate_right", "Rotate selection +5°", "rotate_right", availability=_rotate, shortcut=("E",), scope="viewport"),

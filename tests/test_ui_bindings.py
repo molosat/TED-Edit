@@ -44,6 +44,59 @@ def test_availability_refresh_leaves_other_controllers_applicability_alone(app):
     binder.release()
 
 
+def test_a_local_setting_re_syncs_only_its_controller_and_a_shared_one_every_controller(app):
+    """Setting.local (the playback frame): its change leaves the other
+    controllers' bindings and commands alone, while a change to a shared
+    setting still reaches a provider in another controller that reads it."""
+    from tededit.controllers.schema import Applicability, Command
+    calls = []
+
+    class Owner(ToolController):
+        id = "owner"
+        SETTINGS = (Setting("frame", int, 0, "Frame", "Test", 0, local=True,
+                            applicability=lambda c: calls.append(("owner", "frame")) or Applicability()),
+                    Setting("mode", str, "a", "Mode", "Test", 1))
+        COMMANDS = (Command("owner.go", "Go", "go",
+                            availability=lambda c: calls.append(("owner", "go")) or Applicability()),)
+
+        def go(self):
+            return True
+
+    class Reader(ToolController):
+        id = "reader"
+        SETTINGS = (Setting("value", int, 0, "Value", "Test", 0,
+                            applicability=lambda c: calls.append(("reader", "value")) or Applicability.when(
+                                c.hub.owner.get("mode") == "a", "Mode b")),)
+        COMMANDS = (Command("reader.go", "Go", "go",
+                            availability=lambda c: calls.append(("reader", "go")) or Applicability()),)
+
+        def go(self):
+            return True
+
+    hub = SimpleNamespace(session=Session(), host=None)
+    owner, reader = Owner(hub), Reader(hub)
+    hub.owner = owner
+    registry = Registry()
+    registry.add(owner)
+    registry.add(reader)
+    binder = Binder(registry)
+    frame, value = QSpinBox(), QSpinBox()
+    frame.setRange(0, 1000)
+    binder.bind(frame, "owner.frame")
+    binder.bind(value, "reader.value")
+    buttons = QPushButton(), QPushButton()
+    binder.bind_command(buttons[0], "owner.go")
+    binder.bind_command(buttons[1], "reader.go")
+    calls.clear()
+    assert owner.set("frame", 12)
+    assert frame.value() == 12
+    assert calls and {who for who, _ in calls} == {"owner"}       # the reader was not re-synced
+    calls.clear()
+    assert owner.set("mode", "b")                                  # shared: the reader follows
+    assert ("reader", "value") in calls and ("reader", "go") in calls and not value.isEnabled()
+    binder.release()
+
+
 def bound(setting, widget):
     class Controller(ToolController):
         id = "sample"

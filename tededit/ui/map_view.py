@@ -212,6 +212,8 @@ class MapView(QGraphicsView):
         self.space_boundary = None
         self.cinematic_items = []
         self.cinematic_key_markers = []
+        self._cinematic_eye = None   # (marker, sight line or None) of the current eye
+        self._cinematic_signature = None   # what the path and key items were built from
         self.replay_items = []
         self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
@@ -1064,6 +1066,8 @@ class MapView(QGraphicsView):
         self._objects_visibility = None
         self.cinematic_items = []
         self.cinematic_key_markers = []
+        self._cinematic_eye = None
+        self._cinematic_signature = None
         self._cinematic_drag_item = None
         self.replay_items = []
         self.replay_markers = []
@@ -1583,57 +1587,106 @@ class MapView(QGraphicsView):
     def set_cinematic(self, document, frame=0, resolver=None, paths=None):
         """Draw the cinematic: ``paths`` (camera, target polylines from
         CinematicsController.paths()) skips resampling the flight paths on a
-        frame change (Decision 5); without it they are sampled here."""
+        frame change (Decision 5); without it they are sampled here.
+
+        Playback calls this every tick. While the document, its key frames and
+        the given paths are the same, the path and key items stay and only
+        move (a linked key follows its object or an animated actor); the
+        current eye and its sight line follow the frame."""
         from ..cinematic_eval import evaluate, path_polylines, resolve_position, track_keys
+        if document is None:
+            self._clear_cinematic()
+            return
+        keys = tuple(track_keys(document, slot) for slot in (0, 1))
+        lines = (None, None) if paths is None else tuple(paths[:2])
+        frames = tuple(tuple(key.frame for key in slot_keys) for slot_keys in keys)
+        cached = self._cinematic_signature
+        if (paths is None or cached is None or cached[0] is not document
+                or any(a is not b for a, b in zip(cached[1], lines)) or cached[2] != frames):
+            self._clear_cinematic()
+            self._build_cinematic_paths(document, frame, resolver, paths, keys, path_polylines)
+            if paths is not None:
+                self._cinematic_signature = (document, lines, frames)
+        markers = iter(self.cinematic_key_markers)
+        for slot_keys in keys:
+            for key in slot_keys:
+                next(markers).setPos(self._cinematic_point(resolve_position(key, resolver)))
+        sample = evaluate(document, frame, resolver)
+        self._set_cinematic_eye(sample.camera, sample.target)
+
+    def _cinematic_point(self, position):
+        return self.grid_to_scene(*world_to_grid(*position[:2]))
+
+    def _add_cinematic_item(self, path, colour):
+        pen = QPen(QColor(colour), 2)
+        pen.setCosmetic(True)
+        item = self.scene().addPath(path, pen)
+        item.setZValue(15)
+        item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.cinematic_items.append(item)
+        return item
+
+    def _remove_cinematic_item(self, item):
+        self.scene().removeItem(item)
+        self.cinematic_items.remove(item)
+
+    def _clear_cinematic(self):
         for item in self.cinematic_items:
             self.scene().removeItem(item)
         self.cinematic_items = []
         self.cinematic_key_markers = []
-        if document is None:
-            return
+        self._cinematic_eye = None
+        self._cinematic_signature = None
 
-        def point(position):
-            return self.grid_to_scene(*world_to_grid(*position[:2]))
-
-        def add_path(path, colour):
-            pen = QPen(QColor(colour), 2)
-            pen.setCosmetic(True)
-            item = self.scene().addPath(path, pen)
-            item.setZValue(15)
-            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            self.cinematic_items.append(item)
-            return item
-
+    def _build_cinematic_paths(self, document, frame, resolver, paths, keys, path_polylines):
+        """The camera and target paths and one item per typed key (placed by the caller)."""
         for slot, colour in ((0, "#43c6ff"), (1, "#ff71bb")):
-            keys = track_keys(document, slot)
-            if not keys:
+            if not keys[slot]:
                 continue
             lines = paths[slot] if paths is not None else path_polylines(document, slot, frame, resolver)
             path = QPainterPath()
             for line in lines:   # cuts are discontinuities: no fictitious flight across them
-                path.moveTo(point(line[0]))
+                path.moveTo(self._cinematic_point(line[0]))
                 for position in line[1:]:
-                    path.lineTo(point(position))
-            add_path(path, colour)
-            for key in keys:
+                    path.lineTo(self._cinematic_point(position))
+            self._add_cinematic_item(path, colour)
+            for key in keys[slot]:
                 marker = QPainterPath()
                 marker.addEllipse(-4, -4, 8, 8)
-                item = add_path(marker, colour)
-                item.setPos(point(resolve_position(key, resolver)))
+                item = self._add_cinematic_item(marker, colour)
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 item.setToolTip(f"{'Camera' if slot == 0 else 'Target'} key at frame {key.frame}")
                 self.cinematic_key_markers.append(item)
-        sample = evaluate(document, frame, resolver)
-        if sample.camera is not None:
-            marker = QPainterPath()
-            marker.addEllipse(-6, -6, 12, 12)
-            item = add_path(marker, "#ffe55c")
-            item.setPos(point(sample.camera))
-            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
-            if sample.target is not None:
-                sight = QPainterPath(point(sample.camera))
-                sight.lineTo(point(sample.target))
-                add_path(sight, "#ffe55c")
+
+    def _set_cinematic_eye(self, camera, target):
+        """The current eye's marker and its sight line to the target, kept
+        and moved from frame to frame."""
+        marker, sight = self._cinematic_eye or (None, None)
+        if camera is None:
+            for item in (marker, sight):
+                if item is not None:
+                    self._remove_cinematic_item(item)
+            self._cinematic_eye = None
+            return
+        if marker is None:
+            shape = QPainterPath()
+            shape.addEllipse(-6, -6, 12, 12)
+            marker = self._add_cinematic_item(shape, "#ffe55c")
+            marker.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        point = self._cinematic_point(camera)
+        marker.setPos(point)
+        if target is None:
+            if sight is not None:
+                self._remove_cinematic_item(sight)
+                sight = None
+        else:
+            line = QPainterPath(point)
+            line.lineTo(self._cinematic_point(target))
+            if sight is None:
+                sight = self._add_cinematic_item(line, "#ffe55c")
+            else:
+                sight.setPath(line)
+        self._cinematic_eye = (marker, sight)
 
     def set_replay(self, document, frame=0):
         """Show all authored Move destinations and the current object-to-point lines."""

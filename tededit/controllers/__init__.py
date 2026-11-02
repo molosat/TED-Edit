@@ -137,6 +137,13 @@ class Controllers:
         if not self.defer_refresh:
             controller.refresh()
 
+    def view_moved(self):
+        """The view's camera or centre moved: the controllers with a command
+        whose availability reads the view (Command.reads_view) re-check it."""
+        for controller in self._items:
+            if any(command.reads_view for command in controller.COMMANDS):
+                controller.view_availability_changed.emit()
+
     def close_strokes(self):
         return self.end_stroke()
 

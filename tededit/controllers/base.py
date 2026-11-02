@@ -71,6 +71,9 @@ class ToolController(QObject):
     changed = Signal(str)
     status = Signal(str, str)
     availability_changed = Signal()
+    # The view moved: re-check the commands whose availability reads it
+    # (Command.reads_view); emitted by Controllers.view_moved.
+    view_availability_changed = Signal()
     # Live colour preview (I11): (kernel field name, rgb or None to clear),
     # routed by the window to the 3D view; the second says the preview was
     # cancelled from outside the dialog (a shell swap, a map replacement).

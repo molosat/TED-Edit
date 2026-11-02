@@ -525,6 +525,7 @@ class Binder(QObject):
         self._watched.add(id(controller))
         self._links.connect(controller.changed, lambda name, c=controller: self._controller_changed(c, name))
         self._links.connect(controller.availability_changed, lambda c=controller: self.request_refresh(c))
+        self._links.connect(controller.view_availability_changed, lambda c=controller: self._view_moved(c))
 
     def bind(self, widget, key, *, read=None, write=None, signal=None, _scope=None):
         controller, setting = self.registry.setting(key)
@@ -706,8 +707,21 @@ class Binder(QObject):
             if binding.key == key:
                 self._sync_choices(binding)
                 self._to_widget(binding)
-        # One setting can gate another (the tool gates Target height).
-        self.request_refresh()
+        # One setting can gate another (the tool gates Target height), in any
+        # controller, so a change re-syncs everything unless the setting is
+        # local: then only its own controller's providers can read it.
+        setting = controller._settings.get(name)
+        self.request_refresh(controller if setting is not None and setting.local else None)
+
+    def _view_moved(self, controller):
+        """Re-check only the controller's commands that read the view; a
+        refresh that is held or batched takes the whole controller later."""
+        if self.deferred or self._suspended or self._batch or self._holding():
+            self.request_refresh(controller)
+            return
+        for trigger, owner, command in self._commands:
+            if owner is controller and command.reads_view:
+                self._apply_command(trigger, owner, command)
 
     def _mark_edited(self, binding):
         if not self._writing:

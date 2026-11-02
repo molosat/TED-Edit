@@ -108,6 +108,13 @@ class Setting:
     modern: bool = False
     surface: str = "details"
     tooltip: str | None = None             # the control's tooltip; the label when None (Decision 12)
+    # True when no other controller's provider (applicability, choices,
+    # range, value state, command availability) reads this value, so a change
+    # re-syncs only its own controller's bindings and commands. A playback
+    # frame changes 30 times a second and must not re-sync the whole editor.
+    # tests/test_controller_locality.py walks every registered provider and
+    # fails when one reads another controller's local setting.
+    local: bool = False
 
     @property
     def editor(self):
@@ -185,6 +192,11 @@ class Command:
     modern: bool = False
     scope: str = "global"
     tooltip: str | None = None             # the trigger's tooltip and the menu status tip; the label when None
+    # The availability reads the view: its camera or centre (Place at view
+    # centre). No setting announces a camera move, so the window calls
+    # Controllers.view_moved() once per turn after the view moves (navigation,
+    # look-through playback, a view switch) and binders re-check these only.
+    reads_view: bool = False
 
     @property
     def plain_label(self):

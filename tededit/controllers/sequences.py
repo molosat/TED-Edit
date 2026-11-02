@@ -363,7 +363,7 @@ class CinematicsController(SequenceController):
         Setting("slot", int, None, "Track", "Cinematic", 0, state_source=StateSource.SESSION,
                 editor_id="track_slots", choices=tuple(TRACK_NAMES.items()), surface="bar"),
         Setting("frame", int, 0, "Frame", "Cinematic", 1, state_source=StateSource.SESSION, editor_id="timeline",
-                surface="bar"),
+                surface="bar", local=True),
         Setting("keys", object, None, "Keys", "Cinematic", 2, state_source=StateSource.RECORDS,
                 editor_id="cinematic_keys", applicability=_open),
         Setting("look_through", bool, False, "Look Through Camera (3D)", "Cinematic", 3, applicability=_open),
@@ -541,13 +541,14 @@ class CinematicsController(SequenceController):
         self.capture_job = None   # the running CaptureJob (Decision 8)
 
     def attached(self):
+        # Any document edit or replacement can move a path: a map edit moves a
+        # linked object, a replay edit changes an actor attachment. Connected
+        # first, so the updated signal an edit sends (_edited) draws new paths.
+        self.session.document_edited.connect(self._invalidate_paths)
+        self.session.document_replaced.connect(self._invalidate_paths)
         super().attached()
         self.session.record_changed.connect(self._record_changed)
         self.changed.connect(self._setting_changed)
-        # Any document edit or replacement can move a path: a map edit moves a
-        # linked object, a replay edit changes an actor attachment.
-        self.session.document_edited.connect(self._invalidate_paths)
-        self.session.document_replaced.connect(self._invalidate_paths)
 
     def _invalidate_paths(self, *_):
         self._paths = {}
@@ -927,12 +928,15 @@ class CinematicsController(SequenceController):
             self._actor_game_data = game_data
             self.actor_provider = actor_provider or (CinematicActors(game_data) if game_data is not None else None)
             self._invalidate_paths()
+        # The window passes its type-name table each playback tick: compare
+        # the same table by identity, not entry by entry (thousands of types).
+        names = names or {}
         if replay_document is not self.replay_document or type_name != self._actor_type_name \
-                or (names or {}) != self._actor_names:
+                or (names is not self._actor_names and names != self._actor_names):
             self._invalidate_paths()
         self.replay_document = replay_document
         self._actor_type_name = type_name
-        self._actor_names = names or {}
+        self._actor_names = names
         self.begin_actor_preview()
 
     def begin_actor_preview(self):
@@ -1013,7 +1017,8 @@ class EventsController(SequenceController):
     save_title, save_pattern, suffix = "Save replay", "Game Recordings (*.rec)", ".rec"
 
     SETTINGS = (
-        Setting("frame", int, 0, "Frame", "Events", 0, state_source=StateSource.SESSION, editor_id="timeline"),
+        Setting("frame", int, 0, "Frame", "Events", 0, state_source=StateSource.SESSION, editor_id="timeline",
+                local=True),
         Setting("total_frames", int, 600, "Total Frames", "Events", 1, state_source=StateSource.RECORDS,
                 range=(100, 3600), applicability=_open, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("entries", object, None, "Events", "Events", 2, state_source=StateSource.RECORDS,

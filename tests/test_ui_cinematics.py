@@ -143,6 +143,35 @@ def test_dock_builds_add_edit_undo_redo_and_overlay(window, app, object_map):
     assert not window.view.cinematic_items
 
 
+def test_map_overlay_keeps_its_path_items_while_the_frame_moves(window, app, object_map):
+    """Playback redraws every tick: the paths and key markers stay the same
+    items and only the current eye moves; an edit rebuilds them."""
+    from tededit.raster import world_to_grid
+    dock, _ = load(window, object_map)
+    dock.timeline.setValue(0)
+    dock.add_key()
+    dock.edit_field(0, "position", (40., 30., 80.))
+    dock.timeline.setValue(200)
+    dock.add_key()
+    dock.edit_field(1, "position", (400., 300., 80.))
+    view = window.view
+    paths = [item for item in view.cinematic_items if item not in view.cinematic_key_markers]
+    statics = view.cinematic_items[:3]          # camera path, then its two keys
+    assert statics[1:] == view.cinematic_key_markers and len(view.cinematic_items) == 5   # + eye, sight
+    eye = view.cinematic_items[3:]
+    for frame in (50, 100, 150):
+        dock.timeline.setValue(frame)
+        assert view.cinematic_items[:3] == statics and view.cinematic_items[3:] == eye
+        camera = evaluate(dock.document, frame, dock.resolver).camera
+        assert eye[0].pos() == view.grid_to_scene(*world_to_grid(*camera[:2]))
+    dock.edit_field(1, "position", (500., 300., 80.))     # an edit resamples the path at once
+    assert view.cinematic_items[0] is not paths[0] and len(view.cinematic_items) == 5
+    key = view.cinematic_key_markers[1].pos()
+    assert key == view.grid_to_scene(*world_to_grid(500., 300.))
+    dock.set_document(None)
+    assert not view.cinematic_items
+
+
 def test_link_only_with_one_selected_map_object_and_unlink(window, app, object_map):
     dock, doc = load(window, object_map)
     dock.add_key()

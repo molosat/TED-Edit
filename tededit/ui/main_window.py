@@ -465,6 +465,15 @@ class MainWindow(QMainWindow):
         # viewport shape from the 3D pane.
         self.controllers.tactical.footprint_changed.connect(self._push_tactical)
         self.view_host.viewport_changed.connect(self.controllers.tactical.viewport_changed)
+        # Commands that read the view (Place at view centre) re-check once a
+        # turn after it moves: 3D navigation and look-through playback (the
+        # effective camera), a view switch or resize, a 2D scroll or zoom.
+        self._view_move_pending = False
+        self.view_host.camera_changed.connect(self._view_moved)
+        self.view_host.viewport_changed.connect(self._view_moved)
+        for bar in (self.view.horizontalScrollBar(), self.view.verticalScrollBar()):
+            bar.valueChanged.connect(self._view_moved)
+            bar.rangeChanged.connect(self._view_moved)
         self.controllers.session_controller.changed.connect(self._sync_modifier_status)
         self.controllers.objects.readout_changed.connect(self._update_object_status)
         self.controllers.objects.hidden_changed.connect(self._update_object_status)
@@ -5284,6 +5293,16 @@ class MainWindow(QMainWindow):
                 self.terrain_view.set_cinematic_camera(None)
             self._push_cinematic_overlays(CinematicOverlays())
             cinematics.report("notice", f"Camera preview unavailable: {exc}")
+
+    def _view_moved(self, *_):
+        if not self._closed and not self._view_move_pending:
+            self._view_move_pending = True
+            call_later(0, self, self._announce_view_moved)
+
+    def _announce_view_moved(self):
+        self._view_move_pending = False
+        if not self._closed:        # a close released the binders after the move was posted
+            self.controllers.view_moved()
 
     def _push_cinematic_overlays(self, state):
         """Every view draws the cinematic from one state, so the markers follow
