@@ -8,6 +8,8 @@ model. ``full_resync(window)`` rebuilds all of it from the document the
 way opening the map does. After an edit the two must agree.
 """
 
+from contextlib import contextmanager
+
 import numpy as np
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent
@@ -16,6 +18,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication, 
                                QWidget)
 
 from tededit.ui.map_view import ObjectMarker
+from tededit.ui.timers import call_later
 
 
 def settle(window, app=None):
@@ -329,13 +332,50 @@ def _equal(a, b):
     return a == b
 
 
+@contextmanager
+def held_prebuild(window):
+    """Keep the Modern right panel's idle prebuild from building a page.
+
+    The prebuild builds a hidden page (the Environment page's camera.*
+    spins) PREBUILD_DELAY_MS after the latest edit; on a slow step it fired
+    between the delta snapshot and the full resync's, so only one side had
+    the page. An active timer also stops a running chain's next step
+    (RightPanel.prebuild), so a long interval holds both. On exit the timer
+    gets its configured interval back: a pending prebuild restarts its quiet
+    delay, as an edit does (start(msec) would replace the interval the
+    panel's later start() calls use), and a held chain resumes."""
+    from tededit.ui.shells.right_panel import RightPanel
+    held = []
+    try:
+        for panel in window.findChildren(RightPanel):
+            timer = panel._prebuild_timer
+            # Recorded before the hold, so a failure on a later panel releases this one.
+            held.append((panel, timer.interval(), timer.isActive()))
+            timer.setInterval(24 * 3600 * 1000)
+            timer.start()
+        yield
+    finally:
+        for panel, interval, active in held:
+            if not shiboken6.isValid(panel):
+                continue
+            timer = panel._prebuild_timer
+            timer.setInterval(interval)
+            if active:
+                timer.start()
+            else:
+                timer.stop()
+                call_later(0, panel, panel.prebuild)
+
+
 def assert_equivalent(window, app=None, label=""):
     """The delta-synced state equals the state after a full resync."""
     settle(window, app)
-    delta = state(window)
-    full_resync(window)
-    settle(window, app)
-    reference = state(window)
+    # Both snapshots see the same built pages.
+    with held_prebuild(window):
+        delta = state(window)
+        full_resync(window)
+        settle(window, app)
+        reference = state(window)
     # The idle verifier may finish a pending check while the reference is
     # built (its worker runs during the resync's event-loop turns): each
     # side's indicators must match its own pair state, and both sides
