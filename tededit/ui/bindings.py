@@ -347,6 +347,11 @@ class _Binding:
         self.tristate = widget.isTristate() if isinstance(widget, QCheckBox) else False
         self.base_tooltip = ""          # the control's own tooltip (bind fills it)
         self.applied_tooltip = None     # the applicability text the binder last set, if any
+        # A plain spin or slider whose range is a provider: an incremental
+        # refresh compares its bounds with the ones last applied.
+        self.provided_range = (callable(setting.range) and isinstance(widget, (QAbstractSpinBox, QAbstractSlider))
+                               and not hasattr(widget, "set_binding_range"))
+        self.shown_bounds = None
 
 
 class _BindingScope:
@@ -677,7 +682,8 @@ class Binder(QObject):
                 continue
             choices_changed = self._sync_choices(binding)
             self._sync_composite_range(binding)
-            if resync or choices_changed or binding.value_state is not binding.setting.state_of(binding.controller):
+            if resync or choices_changed or binding.value_state is not binding.setting.state_of(binding.controller) \
+                    or binding.provided_range and binding.setting.bounds(binding.controller) != binding.shown_bounds:
                 self._to_widget(binding)
             self._apply(binding, states)
         for trigger, controller, command in self._commands:
@@ -854,6 +860,7 @@ class Binder(QObject):
         blocked = widget.blockSignals(True)
         try:
             bounds = binding.setting.bounds(binding.controller)
+            binding.shown_bounds = bounds
             if bounds is not None and isinstance(widget, (QAbstractSpinBox, QAbstractSlider)) \
                     and (widget.minimum(), widget.maximum()) != tuple(bounds):
                 widget.setRange(*bounds)

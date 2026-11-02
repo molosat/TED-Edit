@@ -92,8 +92,9 @@ def evaluate_every_provider(hub):
 
 def settle(window, app):
     """One full refresh of every binder, so later comparisons see only what
-    happens after it (opening the map leaves some displays to a later full
-    refresh: plain spin ranges and choices whose inputs are not announced)."""
+    happens after it. Only an injected provider needs it (its state changes
+    with no announcement); opening a map and setting up playback leave every
+    display current without one, and placement_window checks that."""
     app.processEvents()
     for binder in binders(window):
         binder._resync = True
@@ -157,7 +158,7 @@ def placement_window(make_window, app, monkeypatch, kind, shell):
     hub.cinematics.set("slot", 0)
     hub.cinematics.set("end_frame", 200)
     hub.cinematics.set("look_through", True)
-    settle(window, app)
+    app.processEvents()                 # no full refresh: the open itself must leave every display current
     return window
 
 

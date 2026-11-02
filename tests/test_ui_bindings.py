@@ -44,6 +44,41 @@ def test_availability_refresh_leaves_other_controllers_applicability_alone(app):
     binder.release()
 
 
+def test_an_incremental_refresh_syncs_a_provided_spin_and_slider_range(app):
+    """A range provider that changes with no value or choice change (a land
+    map opened under a bound height spin) reaches a plain spin and slider on
+    the controller's availability refresh, without a full refresh; an
+    unchanged range does not rewrite the widget."""
+    from PySide6.QtWidgets import QDoubleSpinBox, QSlider
+
+    class Controller(ToolController):
+        id = "ranged"
+        SETTINGS = (Setting("height", float, 0.0, "Height", "Test", 0, decimals=3, range=lambda c: c.bounds),
+                    Setting("step", int, 0, "Step", "Test", 1, range=lambda c: c.steps))
+
+    controller = Controller(SimpleNamespace(session=Session(), host=None))
+    controller.bounds, controller.steps = (0.0, 99.99), (0, 10)
+    registry = Registry()
+    registry.add(controller)
+    binder = Binder(registry)
+    spin, slider = QDoubleSpinBox(), QSlider()
+    spin.setDecimals(3)
+    binder.bind(spin, "ranged.height")
+    binder.bind(slider, "ranged.step")
+    assert (spin.minimum(), spin.maximum()) == (0.0, 99.99) and (slider.minimum(), slider.maximum()) == (0, 10)
+    writes = []
+    original = Binder._to_widget
+    binder._to_widget = lambda binding: writes.append(binding.key) or original(binder, binding)
+    controller.refresh()                # nothing changed: no widget rewrite
+    assert writes == []
+    controller.bounds, controller.steps = (-1600.0, 1599.951), (-5, 50)
+    controller.refresh()
+    assert (spin.minimum(), spin.maximum()) == (-1600.0, 1599.951)
+    assert (slider.minimum(), slider.maximum()) == (-5, 50)
+    assert sorted(writes) == ["ranged.height", "ranged.step"]
+    binder.release()
+
+
 def test_a_local_setting_re_syncs_only_its_controller_and_a_shared_one_every_controller(app):
     """Setting.local (the playback frame): its change leaves the other
     controllers' bindings and commands alone, while a change to a shared
