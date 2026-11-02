@@ -38,6 +38,9 @@ class _Entry:
 
 _ENTRIES: OrderedDict[str, _Entry] = OrderedDict()
 _LOCK = threading.Lock()
+# Bumped by forget_parsed_xml: a parse begun under an earlier epoch (a
+# stale warm-up task of the previous game) never enters the cache.
+_EPOCH = 0
 
 
 def _parse(gamedata) -> ParsedXml:
@@ -61,15 +64,24 @@ def parsed_xml(gamedata) -> ParsedXml:
     identity = getattr(gamedata, "_cache_key", None)
     if identity is None:
         return _parse(gamedata)
+    with _LOCK:
+        epoch = _EPOCH
     key = identity()
     with _LOCK:
-        entry = _ENTRIES.get(key)
-        if entry is None:
-            entry = _ENTRIES[key] = _Entry()
-            while len(_ENTRIES) > _RETAINED:
-                _ENTRIES.popitem(last=False)
+        if epoch != _EPOCH:
+            # Forgotten since this call began (a game switch): the parse is
+            # the caller's alone and never enters the cache.
+            entry = None
         else:
-            _ENTRIES.move_to_end(key)
+            entry = _ENTRIES.get(key)
+            if entry is None:
+                entry = _ENTRIES[key] = _Entry()
+                while len(_ENTRIES) > _RETAINED:
+                    _ENTRIES.popitem(last=False)
+            else:
+                _ENTRIES.move_to_end(key)
+    if entry is None:
+        return _parse(gamedata)
     with entry.lock:
         if entry.parsed is None:
             entry.parsed = _parse(gamedata)
@@ -83,5 +95,7 @@ def definitions(gamedata) -> dict:
 
 def forget_parsed_xml():
     """Drop every retained parse (tests)."""
+    global _EPOCH
     with _LOCK:
+        _EPOCH += 1
         _ENTRIES.clear()

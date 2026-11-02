@@ -630,3 +630,111 @@ def test_native_view_announces_each_run_of_uploads(app):
     assert len(announced) == 2
     view._objects = None
     view.close()
+
+
+class _UploadScene:
+    """An ObjectScene stand-in that records the upload budget of each sync."""
+    def __init__(self):
+        self.uploads_pending, self.status, self.budgets = True, (), []
+
+    def set_assets(self, assets):
+        pass
+
+    def set_document(self, document):
+        pass
+
+    def set_lighting(self, lighting):
+        pass
+
+    def set_shadows(self, shadows):
+        pass
+
+    def sync(self, camera, width, height, seconds=0., budget=None):
+        from tededit.d3d.objects_scene import BUDGET
+        self.budgets.append(BUDGET if budget is None else budget)
+
+
+def _map_document():
+    from tededit.document import MapDocument
+    from test_objects import fx
+    return MapDocument.from_bytes(fx.land_map())
+
+
+FRAME = (object(), (64, 64))
+
+
+def test_a_new_maps_objects_upload_with_the_arrival_budget(app):
+    """A newly opened map's object materials upload ARRIVAL_UPLOAD_BUDGET a
+    frame until they first run out (the real map's 70 took four frames at
+    the per-frame budget, ~0.3 s more before its objects showed); an
+    edit's new materials on that map keep the per-frame budget."""
+    from tededit.d3d.objects_scene import BUDGET
+    from tededit.ui import d3d_view
+    view = D3DTerrainView()
+    scene = view._objects = _UploadScene()
+    view.set_document(_map_document())
+    view._sync_objects(*FRAME)                  # no assets yet
+    view.set_object_assets(SimpleNamespace())
+    view._sync_objects(*FRAME)
+    view._sync_objects(*FRAME)
+    scene.uploads_pending = False
+    view._sync_objects(*FRAME)                  # the last of them: announced
+    scene.uploads_pending = True                # an edit's new type on the same map
+    view.set_object_assets(SimpleNamespace())
+    view._sync_objects(*FRAME)
+    assert scene.budgets == [BUDGET] + [d3d_view.ARRIVAL_UPLOAD_BUDGET] * 3 + [BUDGET]
+    view.set_document(_map_document())          # another map opened
+    del scene.budgets[:]
+    view._sync_objects(*FRAME)
+    assert scene.budgets == [d3d_view.ARRIVAL_UPLOAD_BUDGET]
+    assert d3d_view.ARRIVAL_UPLOAD_BUDGET > BUDGET
+    view._objects = None
+    view.close()
+
+
+def test_the_upload_bookkeeping_keeps_no_replaced_document(app):
+    """What marks a map's uploads done must not hold the map: a replaced
+    document (and its history) stays reachable otherwise until the next map
+    finishes uploading, which may be never."""
+    view = D3DTerrainView()
+    scene = view._objects = _UploadScene()
+    first = _map_document()
+    view.set_document(first)
+    view.set_object_assets(SimpleNamespace())
+    scene.uploads_pending = False
+    view._sync_objects(*FRAME)                  # announced for the first map
+    view.set_document(_map_document())
+    assert not any(value is first for value in vars(view).values())
+    view._objects = None
+    view.close()
+
+
+def test_the_previous_maps_uploads_never_end_the_next_maps_arrival(app):
+    """The previous map's assets stay set after an open until the new map's
+    arrive; their uploads running out then must not count as the new map's
+   . Only the assets delivered
+    for the open map end its arrival."""
+    from tededit.ui import d3d_view
+    view = D3DTerrainView()
+    scene = view._objects = _UploadScene()
+    view.set_document(_map_document())
+    view.set_object_assets(SimpleNamespace())
+    scene.uploads_pending = False
+    view._sync_objects(*FRAME)                  # the first map's objects are up
+    view.set_document(_map_document())
+    scene.uploads_pending = True                # the old assets re-placed on the new map
+    view._sync_objects(*FRAME)
+    scene.uploads_pending = False
+    view._sync_objects(*FRAME)                  # ...and their uploads run out
+    view.set_object_assets(SimpleNamespace())   # the new map's own assets
+    scene.uploads_pending = True
+    del scene.budgets[:]
+    view._sync_objects(*FRAME)
+    assert scene.budgets == [d3d_view.ARRIVAL_UPLOAD_BUDGET]
+    scene.uploads_pending = False
+    view._sync_objects(*FRAME)
+    scene.uploads_pending = True                # an edit afterwards
+    view._sync_objects(*FRAME)
+    assert scene.budgets[-1] < d3d_view.ARRIVAL_UPLOAD_BUDGET
+    view._objects = None
+    view.close()

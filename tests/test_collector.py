@@ -347,3 +347,36 @@ def test_a_settle_that_may_not_sweep_leaves_the_opening_sweep_pending(collector_
     assert collector.idle_sweep() and dead() is None   # the window's overdue sweep
     assert collector.delay_ms() == collector.SETTLE_MS and not collector.sweep_due()
     assert collector.settle(may_sweep=False) is True    # a plain freeze needs no guard
+
+
+def test_an_opening_map_freezes_the_heap_until_its_sweep(collector_state, monkeypatch):
+    """Before the first settle nothing was frozen, so the full collections a
+    first open's own allocations trigger rescanned the whole startup heap
+    (the XML catalogue: 0.2-0.3 s of a 1.5 s open on the real map).
+    ``opening`` freezes it as the open starts; what died frozen waits for
+    the open's sweep, the first settle after it."""
+    now = [100.]
+    monkeypatch.setattr(collector, "_clock", lambda: now[0])
+    startup, live = Node(), Node()
+    live.self = live
+    ref = weakref.ref(live)
+    assert tracked(startup) and gc.get_freeze_count() == 0
+    collector.opening()
+    assert not tracked(startup) and gc.get_freeze_count() > 0
+    del live                                 # the previous map's cycles die frozen
+    gc.collect()
+    assert ref() is not None
+    assert collector.sweep_due() and collector.delay_ms() == collector.SWEEP_MS
+    assert collector.overdue_in_ms() == collector.SWEEP_CAP_MS   # a failed open still sweeps
+    young = Node()
+    collector.retain()                       # the open's parses extend the frozen heap
+    assert not tracked(young)
+    assert collector.settle() is True        # the open's settle sweeps
+    assert ref() is None and gc.get_freeze_count() > 0 and not collector.sweep_due()
+
+
+def test_opening_does_nothing_while_freezing_is_off(collector_state, monkeypatch):
+    monkeypatch.setattr(collector, "freezing", False)
+    startup = Node()
+    collector.opening()
+    assert tracked(startup) and gc.get_freeze_count() == 0

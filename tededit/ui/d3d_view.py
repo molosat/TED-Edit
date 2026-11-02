@@ -49,6 +49,10 @@ IDLE_PERIOD = 1. / 30.
 IDLE_COST_SHARE = .5
 MAX_IDLE_GAP = .033
 INTERACTION_HOLD = .5
+# Object material uploads per frame (seconds) while a newly opened map's
+# objects first arrive: the real map's 70 materials took four frames at the
+# editing budget (objects_scene.BUDGET), ~0.3 s more before any showed.
+ARRIVAL_UPLOAD_BUDGET = .1
 # The longest frame cost the particle worker's deadline assumes (seconds).
 MAX_FRAME_ESTIMATE = .1
 _INPUT_EVENTS = frozenset((QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
@@ -561,6 +565,12 @@ class D3DTerrainView(D3DView):
         self._reference = None          # the reference image's (rgba, vertices, quads, opacity) (X8)
         self._object_assets = None
         self._uploads_announced = True
+        # Maps by generation, not by reference (a replaced document must not
+        # stay reachable): the open map's, and the one whose objects' uploads
+        # last ran out.
+        self._document_generation = 0
+        self._uploaded_generation = 0     # no map: nothing arriving
+        self._assets_generation = None   # the map the current object assets were delivered for
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
         self._clock = monotonic()
@@ -604,6 +614,7 @@ class D3DTerrainView(D3DView):
         if document is self._document:
             return
         self._document = document
+        self._document_generation += 1
         # The editor's scene clock starts when a map opens (DECOMPILED
         # FUN_140122400 / FUN_140122e20, pass49): sky, water and clouds.
         self._clock = monotonic()
@@ -1201,6 +1212,8 @@ class D3DTerrainView(D3DView):
         """Object types, ALOs and texture bytes from the background loader."""
         self._object_assets = assets
         self._uploads_announced = assets is None
+        if assets is not None:
+            self._assets_generation = self._document_generation
         if self._objects is not None:
             self._objects.set_assets(assets)
         if self._particles is not None:
@@ -1218,6 +1231,9 @@ class D3DTerrainView(D3DView):
             self._uploads_announced = False
         elif not self._uploads_announced:
             self._uploads_announced = True
+            # Only uploads of assets delivered for this map end its arrival:
+            # the previous map's, still set after an open, never do.
+            self._uploaded_generation = self._assets_generation
             self.objects_uploaded.emit()
 
     def set_show_light(self, show):
@@ -1361,7 +1377,13 @@ class D3DTerrainView(D3DView):
             has_terrain = self._model is not None and self._model.heights is not None
             self._objects.set_lighting(self._scene.lighting if has_terrain else None)
             self._objects.set_shadows(self._shadows_drawn())
-            self._objects.sync(camera, *size, monotonic() - self._clock)
+            # A newly opened map's objects upload faster until they first
+            # run out; an edit's new materials keep the per-frame budget.
+            arriving = self._object_assets is not None and self._uploaded_generation != self._document_generation
+            if arriving:
+                self._objects.sync(camera, *size, monotonic() - self._clock, budget=ARRIVAL_UPLOAD_BUDGET)
+            else:
+                self._objects.sync(camera, *size, monotonic() - self._clock)
             self._announce_uploads()
             return list(self._objects.status) + self._sync_shadows()
         except WindowLostError:

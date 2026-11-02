@@ -147,7 +147,10 @@ MAP_LOAD_TASKS = ("textures", "object_assets", "particle_assets", "feature_textu
 # feature previews are a second of background Python on a big map, and
 # the view's placement and uploads are Python on the GUI thread; run
 # together they share the GIL and the objects appear later.
-HELD_TASKS = ("feature_textures",)
+HELD_TASKS = ("feature_textures", "slot_thumbnails")
+# Map-load tasks that go to the lane as they are requested, behind the
+# terrain prep, rather than after the quiet period: the objects wait on them.
+LANE_AT_ONCE = ("textures", "object_assets")
 _load_pool = None
 
 
@@ -1554,6 +1557,7 @@ class MainWindow(QMainWindow):
         self._end_stroke()
         if not self._confirm_unsaved():
             return False
+        self._opening()
         try:
             document = MapDocument.open(path)
         except Exception as exc:
@@ -1566,6 +1570,14 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"{self.controllers.view.notice} Some layers are unavailable. {details}")
         return True
 
+    def _opening(self):
+        """Freeze the heap before a parse (collector.opening): the open's
+        own collections skip what was built before it. The settle that
+        sweeps it is armed now, so an open whose parse fails still reclaims
+        what died frozen; a successful open restarts it."""
+        collector.opening()
+        self._settle_timer.start(collector.delay_ms())
+
     def revert_map(self, *_):
         """Reload the current map from disk, discarding edits and Undo history."""
         doc = self.document
@@ -1577,6 +1589,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
             return False
+        self._opening()
         try:
             document = MapDocument.open(doc.path)
         except Exception as exc:
@@ -1628,6 +1641,14 @@ class MainWindow(QMainWindow):
         return True, ""
 
     def show_document(self, document):
+        # Every controller the open reconfigures signals a change, and each
+        # change re-synced every bound control (76 full binder passes,
+        # 0.35 s of the real map's open): the passes collect and run once
+        # at the end, which leaves the controls as the separate passes did.
+        with self.binder.batched() if self.shell is not None else nullcontext():
+            self._show_document(document)
+
+    def _show_document(self, document):
         self.controllers.end_stroke()
         self._detach_document()
         # The previous map was saved, unchanged or discarded on the way here.
@@ -3981,7 +4002,7 @@ class MainWindow(QMainWindow):
         self._tasks[key] = task
         task.signals.finished.connect(self._task_finished)
         self._update_progress()
-        if at_once:
+        if at_once or key[0] in LANE_AT_ONCE:
             # Work the GUI thread's own open overlaps with (its numpy and Qt
             # parts release the GIL): on the map-load lane, ahead of the
             # asset tasks the quiet period queues.

@@ -20,7 +20,9 @@ objects. On the real map that was half of a zone stroke and of a save
   frozen: unfrozen, the collections the open itself triggers would rescan
   the whole earlier heap. A sweep is a full collection, 0.3-1 s on the GUI
   thread on the real map, so that one waits for a longer quiet spell
-  (``delay_ms``).
+  (``delay_ms``). ``opening`` freezes the heap as an open starts, so the
+  open's own collections skip everything built before it (the first open
+  otherwise rescans the whole startup heap); that sweep is then due.
 - The frozen dead cycles of ``SWEEP_EVERY`` later freezes (settles, and
   ``retain`` calls between them) are swept by ``idle_sweep``, which the
   window runs after ``IDLE_SWEEP_MS`` with no edit and no input, or when it
@@ -213,6 +215,26 @@ def sweep_soon():
     while frozen the pending sweep is due (``sweep_due``)."""
     global _settles
     _settles = 0
+    _note_due()
+
+
+def opening():
+    """A map is opening: freeze the heap now and make the next settle a
+    sweep (``sweep_soon``).
+
+    Before the first settle nothing is frozen, so the full collections that
+    an open's own allocations trigger rescan the whole startup heap (the XML
+    catalogue and Qt's wrappers: 0.2-0.3 s of the first open on the real
+    map, 2026-11-02). Frozen, they scan only what the open builds. The
+    previous map's dead cycles, frozen with the rest, wait for that sweep;
+    an open that fails leaves the sweep due, so the idle or overdue sweep
+    still reclaims them."""
+    global _settled
+    if not freezing:
+        return
+    sweep_soon()
+    gc.freeze()
+    _settled = True
     _note_due()
 
 

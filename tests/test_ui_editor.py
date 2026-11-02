@@ -367,7 +367,9 @@ def test_the_heap_freezes_once_edits_settle_and_thaws_on_open_and_close(window, 
     frozen = lambda: gc.get_freeze_count() > 10000   # noqa: E731
     try:
         doc, raw = open_land(window, make_map)
-        assert window._settle_timer.isActive() and not frozen()
+        # The open froze the startup heap (collector.opening), so its own
+        # collections skip it; its settle still sweeps first.
+        assert window._settle_timer.isActive() and frozen()
         assert window._settle_timer.interval() == collector.SWEEP_MS   # the first settle sweeps
         QTest.qWait(window._settle_timer.interval() + 100)
         assert frozen()

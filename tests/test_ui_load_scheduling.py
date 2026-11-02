@@ -182,6 +182,46 @@ def test_the_feature_previews_wait_for_the_objects(make_window, monkeypatch):
     window.terrain_view = None
 
 
+def test_the_objects_load_tasks_go_to_the_lane_at_once(make_window, monkeypatch):
+    """The terrain textures and the object assets go to the one-worker lane
+    as they are requested, behind the terrain prep: the quiet period had
+    them wait ~0.25 s after the open on the real map. The other tasks keep
+    the quiet period."""
+    window = make_window()
+    lane = []
+    monkeypatch.setattr(main_window, "map_load_pool", lambda: SimpleNamespace(start=lane.append))
+    generation = window._game_generation, window._map_generation
+    for name in ("textures", "object_assets", "particle_assets", "feature_textures"):
+        window._start_task((name, *generation, ()), lambda: None)
+    assert [task.key[0] for task in lane] == ["textures", "object_assets"]
+    assert [task.key[0] for task in window._queued_tasks] == ["particle_assets", "feature_textures"]
+    window._tasks.clear()
+    window._queued_tasks.clear()
+
+
+def test_the_slot_thumbnails_wait_for_the_objects(make_window, monkeypatch):
+    """Slot thumbnails are seconds of background Python on a big map: run
+    beside the object load and the view's uploads they share the GIL and the
+    objects appear later, so they wait as the feature previews do."""
+    window = make_window()
+    started = []
+    monkeypatch.setattr(main_window, "map_load_pool", lambda: SimpleNamespace(start=started.append))
+    monkeypatch.setattr(main_window, "QThreadPool", SimpleNamespace(globalInstance=lambda: SimpleNamespace(start=started.append)))
+    pending = [True]
+    window.terrain_view = SimpleNamespace(uploads_pending=lambda: pending[0])
+    window.view_host.tabs.setCurrentIndex(1)
+    key = ("slot_thumbnails", window._game_generation, window._map_generation, ("slot",))
+    window._start_task(key, lambda: None)
+    window._start_queued_tasks()
+    assert not started and [task.key for task in window._queued_tasks] == [key]
+    pending[0] = False
+    window._objects_uploaded()
+    window._start_queued_tasks()
+    assert [task.key for task in started] == [key] and not window._queued_tasks
+    window._tasks.clear()
+    window.terrain_view = None
+
+
 def test_a_held_task_never_delays_the_other_tasks(make_window, monkeypatch):
     # The hold's fallback has its own timer: a task queued meanwhile starts at the next quiet turn.
     window = make_window()
@@ -228,3 +268,86 @@ def test_the_hold_timer_itself_ends_the_hold(make_window, monkeypatch):
     assert not started and window._task_hold_timer.isActive()
     window._hold_expired()   # the clock has not reached 10 s, the timer has fired
     assert [task.key for task in started] == [key] and window._tasks_held_since is None
+
+
+def test_an_open_freezes_the_heap_before_it_parses(make_window, make_map, monkeypatch):
+    """The first open's own allocations trigger full collections; frozen
+    first (collector.opening), they skip the startup heap. Revert too."""
+    window = make_window()
+    doc, _ = make_map(14, 14, lighting=True)
+    order = []
+    monkeypatch.setattr(collector, "opening", lambda: order.append("opening"))
+    parse = main_window.MapDocument.open.__func__
+
+    def opened(cls, path, *args, **kwargs):
+        order.append("parse")
+        return parse(cls, path, *args, **kwargs)
+    monkeypatch.setattr(main_window.MapDocument, "open", classmethod(opened))
+    assert window.open_map(doc.path)
+    assert order[:2] == ["opening", "parse"]
+    del order[:]
+    assert window.revert_map()
+    assert order[:2] == ["opening", "parse"]
+
+
+def bound_state(binder):
+    """Every bound control's and command trigger's visible state."""
+    from PySide6.QtWidgets import QComboBox
+    rows = []
+    for binding in binder._bindings:
+        widget = binding.widget
+        items = tuple(widget.itemText(i) for i in range(widget.count())) if isinstance(widget, QComboBox) else ()
+        rows.append((binding.key, widget.isEnabled(), widget.toolTip(), repr(binding.read()), items))
+    rows += [(command.id, trigger.objectName(), trigger.text(), trigger.isEnabled(), trigger.toolTip())
+             for trigger, _, command in binder._commands]
+    return rows
+
+
+def test_an_open_refreshes_the_bound_controls_once_to_the_same_state(make_window, make_map, monkeypatch):
+    """Each controller an open reconfigures signals a change, and each
+    change re-synced every bound control (76 full passes, 0.35 s of the
+    real map's open). They now collect into one pass at the end, which
+    must leave every control as the separate passes did."""
+    from contextlib import nullcontext
+    from tededit.ui import bindings
+    window = make_window()
+    binder = window.binder
+    window.show_document(make_map(14, 14, lighting=True)[0])
+    passes = []
+    refresh = bindings.Binder.refresh
+
+    def counted(self, *args):
+        passes.append(self)
+        return refresh(self, *args)
+    monkeypatch.setattr(bindings.Binder, "refresh", counted)
+    binder.batched = lambda: nullcontext()      # as before: a pass per change
+    try:
+        window.show_document(make_map(14, 14, lighting=True)[0])
+    finally:
+        del binder.batched
+    separate = bound_state(binder)
+    assert passes.count(binder) > 10
+    del passes[:]
+    window.show_document(make_map(14, 14, lighting=True)[0])
+    assert passes.count(binder) == 1
+    assert bound_state(binder) == separate
+
+
+def test_a_failed_open_still_schedules_the_sweep_of_the_frozen_heap(make_window, make_map, monkeypatch):
+    """collector.opening freezes the heap before the parse; an open (or a
+    revert) whose parse fails must still arm the settle that sweeps it, or
+    the cycles frozen with it outlive the session."""
+    from PySide6.QtWidgets import QMessageBox
+    window = make_window()
+    doc, _ = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: None)
+
+    def broken(cls, path, *args, **kwargs):
+        raise ValueError("unreadable map")
+    monkeypatch.setattr(main_window.MapDocument, "open", classmethod(broken))
+    for attempt in (lambda: window.open_map(doc.path), window.revert_map):
+        window._settle_timer.stop()
+        assert not attempt()
+        assert window._settle_timer.isActive()
+        assert window._settle_timer.interval() == collector.delay_ms()

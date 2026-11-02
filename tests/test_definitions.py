@@ -160,3 +160,31 @@ def test_catalogue_still_fails_on_a_missing_listed_file(tmp_path, meg):
     root = install(tmp_path, meg, game_files=b"<Root><File>Absent.xml</File></Root>")
     with pytest.raises(FileNotFoundError):
         build_xml_catalogue(root)
+
+
+class _View:
+    """A minimal install view with an identity; ``during`` runs while the
+    identity is being worked out (a stale warm-up task mid-flight)."""
+    def __init__(self, key, during=None):
+        self.key, self.during = key, during
+
+    def _cache_key(self):
+        if self.during is not None:
+            self.during()
+        return self.key
+
+    def list(self, pattern):
+        return []
+
+    def read(self, path):
+        raise FileNotFoundError(path)
+
+
+def test_a_parse_begun_before_a_forget_is_never_cached(monkeypatch):
+    """A game switch forgets every parse; a warm-up task of the old game
+    still working out its identity must not put its parse back (a review
+    lr2 #4). Its caller still gets the parse; later calls are cached."""
+    stale = defs.parsed_xml(_View("old-game", during=defs.forget_parsed_xml))
+    assert stale.definitions == {} and "old-game" not in defs._ENTRIES
+    fresh = defs.parsed_xml(_View("new-game"))
+    assert defs.parsed_xml(_View("new-game")) is fresh and "new-game" in defs._ENTRIES
