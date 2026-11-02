@@ -121,6 +121,11 @@ def field_operations(field, document, objectids, value=MIXED):
         if field.key in BEHAVIOUR_FIELDS or field.key == "vertical_offset":
             obj = document.object(oid)
             if field.key == "vertical_offset":
+                if value is not MIXED and space_props.layer_depth(document, obj.type_crc) is None:
+                    # An absolute offset sits on the type's Layer_Z_Adjust: an
+                    # unknown one is refused, never taken as 0 (the plan is
+                    # built before anything is staged, so nothing changes).
+                    raise kernel.WriteRefusal("unknown-layer-z", f"Object {oid}: {UNKNOWN_LAYER_Z}")
                 offset = stored_value(obj, field, document) if value is MIXED else float(value)
                 z = _offset_base(document, obj) + offset
                 operations.append(kernel.ObjectOperation("move", oid, (*obj.position[:2], z)))

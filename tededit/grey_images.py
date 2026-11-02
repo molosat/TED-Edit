@@ -157,18 +157,23 @@ def read_png(path) -> GreyImage:
     return GreyImage(red.copy(), 8, path.name)
 
 
+def _check_r16_size(size):
+    if not size:
+        raise ImageRefused("The R16 file is empty")
+    if size % 2:
+        raise ImageRefused(f"The R16 file has an odd byte count ({size}): it is not 16-bit samples")
+    if size // 2 > MAX_PIXELS:
+        raise ImageRefused(f"The R16 file is too large: at most {MAX_PIXELS} samples")
+
+
 def read_r16(path) -> R16Samples:
     path = Path(path)
     try:
+        _check_r16_size(path.stat().st_size)      # before the read: a huge file is never loaded
         data = path.read_bytes()
     except OSError as error:
         raise ImageRefused(f"The file could not be read: {error.strerror or error}") from None
-    if not data:
-        raise ImageRefused("The R16 file is empty")
-    if len(data) % 2:
-        raise ImageRefused(f"The R16 file has an odd byte count ({len(data)}): it is not 16-bit samples")
-    if len(data) // 2 > MAX_PIXELS:
-        raise ImageRefused(f"The R16 file is too large: at most {MAX_PIXELS} samples")
+    _check_r16_size(len(data))                    # what was read, should the file have changed
     return R16Samples(np.frombuffer(data, dtype="<u2").astype(np.uint16), path.name)
 
 

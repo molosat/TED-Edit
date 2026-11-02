@@ -633,8 +633,8 @@ EMPTY_TAGS = b"""<Objects>
 def test_an_empty_layer_z_adjust_is_unknown():
     """``<Layer_Z_Adjust/>`` (or only spaces) gives no
     value, so it reads as unknown (None, as a type the catalogue lacks), never
-    raises and is never guessed as 0; unset and unparseable text keep their
-    pre-M9 0. An empty buildables list is no list. Every reader of the value
+    raises and is never guessed as 0; unparseable text is unknown too (step-3
+    row 30), and only an unset value is 0. An empty buildables list is no list. Every reader of the value
     (the Vertical Offset field, C2, the space facts) already takes None as
     "unknown"."""
     from tededit import space_props
@@ -652,7 +652,7 @@ def test_an_empty_layer_z_adjust_is_unknown():
     cat = XmlCatalogue(definitions, ["Rebel", "Empire", "Neutral"], tuple(definitions), {"land": (), "space": ()})
     got = {name: layer_z_adjust(cat, name) for name in definitions}
     assert got == {"PROP_EMPTY": None, "PROP_BLANK": None, "PROP_EMPTY_VARIANT": None, "PROP_SET": 4.0,
-                   "PROP_UNSET": 0.0, "PROP_JUNK": 0.0, "PAD_EMPTY": 0.0, "PROP_NONE": None, "PAD_NONE": 0.0}
+                   "PROP_UNSET": 0.0, "PROP_JUNK": None, "PAD_EMPTY": 0.0, "PROP_NONE": None, "PAD_NONE": 0.0}
     assert buildables_for(cat, "PAD_EMPTY", 0) == () and buildables_for(cat, "PAD_NONE", 0) == ()
     assert space_props.read(cat, "PROP_EMPTY") is None            # its space facts are unknown
     # The Vertical Offset field is gated for it, saying the type's value is unknown.
@@ -663,3 +663,33 @@ def test_an_empty_layer_z_adjust_is_unknown():
     from tededit.object_fields import UNKNOWN_LAYER_Z
     assert hub.objects.field_state("vertical_offset")[:2] == (False, UNKNOWN_LAYER_Z)
     assert UNKNOWN_LAYER_Z != NO_CATALOGUE and "unknown" in UNKNOWN_LAYER_Z
+
+
+@pytest.mark.parametrize("kind", ["land", "space"])
+def test_an_absolute_vertical_offset_on_an_unknown_depth_is_refused(app, tmp_path, kind):
+    """the direct setters (the document's and the
+    controller's, which do not ask field_gate) refuse an absolute Vertical
+    Offset when the type's Layer_Z_Adjust is unknown (junk XML text reads
+    None), never sitting it on 0; no byte, history entry or dirty flag
+    changes."""
+    import numpy as np
+    from editing_helpers import make_editable_map
+    from tededit.object_fields import UNKNOWN_LAYER_Z
+    if kind == "land":
+        doc = make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16), objects=(
+            fx.modern_object_record(11, 123, (320, 320, 0), (0, 0, 0)),
+            fx.modern_object_record(12, 123, (330, 320, 75), (0, 0, 0))))
+    else:
+        doc = object_map("space")
+    doc.layer_z_adjust = lambda type_crc: None
+    hub = hub_for(doc); hub.objects.select([11, 12])
+    statuses = []
+    hub.objects.status.connect(lambda level, text: statuses.append((level, text)))
+    before = (doc.preview_bytes, doc.objects, doc.history.labels, doc.dirty)
+    with pytest.raises(kernel.WriteRefusal, match="Layer_Z_Adjust is unknown") as refused:
+        doc.set_object_fields([11, 12], "vertical_offset", 2)
+    assert refused.value.error_class == "unknown-layer-z"
+    assert (doc.preview_bytes, doc.objects, doc.history.labels, doc.dirty) == before
+    assert not hub.objects.set_field("vertical_offset", 2)
+    assert (doc.preview_bytes, doc.objects, doc.history.labels, doc.dirty) == before
+    assert statuses == [("warning", f"Object edit refused: unknown-layer-z: Object 11: {UNKNOWN_LAYER_Z}")]

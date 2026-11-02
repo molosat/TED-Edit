@@ -291,11 +291,8 @@ class BackdropController(ToolController):
         try:
             backdrop, (x, y, z), heading = self.placement_for(values)
             provider = self._provider()
-            by_name = {}
-            if getattr(provider, "xml", None) is None:
-                for choice in provider.choices():
-                    by_name.setdefault(choice.name.upper(), choice)
-            choice = choice_for(provider, backdrop.name, by_name)
+            # reason() refused without the game XML, so the XML's choice is the one.
+            choice = choice_for(provider, backdrop.name, {})
             if choice is None:
                 raise space_backdrop.BackdropRefusal(f"{backdrop.name} has no template")
             oid = doc.place_object(provider, choice, x, y, heading=heading, z=z, label=LABEL)

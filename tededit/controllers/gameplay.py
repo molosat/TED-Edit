@@ -160,9 +160,7 @@ class GameplayController(ToolController):
         self.hub.session_controller.changed.connect(self._session_setting_changed)
         # The arrival lines follow every report change and the layer's toggle at idle.
         self.report_stale.connect(self._schedule_arrival)
-        view = getattr(self.hub, "view", None)
-        if view is not None:
-            view.changed.connect(self._view_setting_changed)
+        self.hub.view.changed.connect(self._view_setting_changed)
 
     # Inputs.
     def _document_edited(self, kind, document):
@@ -329,9 +327,8 @@ class GameplayController(ToolController):
     # The arrival guide lines (M9 Decision 3).
     def _arrival_wanted(self):
         doc = self.session.map_document
-        view = getattr(self.hub, "view", None)
-        return (doc is not None and getattr(doc, "kind", "land") == "space" and view is not None
-                and bool(view.get("arrival_visible")))
+        return (doc is not None and getattr(doc, "kind", "land") == "space"
+                and bool(self.hub.view.get("arrival_visible")))
 
     def arrival_overlay(self):
         """The arrival lines the views draw: ``space_guides.overlay`` of the

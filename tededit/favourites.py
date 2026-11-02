@@ -113,8 +113,15 @@ def pinned(fav: Favourites, kind, name) -> Favourites:
 
 
 def unpinned(fav: Favourites, kind, name) -> Favourites:
-    """``fav`` without ``name`` (ignoring case); ``fav`` itself when absent."""
+    """``fav`` without ``name`` (ignoring case); ``fav`` itself when absent.
+    A case duplicate of it kept verbatim goes too, else it would be shown
+    again on the next read."""
     if not is_pinned(fav, kind, name):
         return fav
     folded = str(name).casefold()
-    return replace(fav, **{kind: tuple(item for item in names(fav, kind) if item.casefold() != folded)})
+
+    def duplicate(item):
+        value = json.loads(item[1])
+        return item[0] == kind and isinstance(value, str) and value.casefold() == folded
+    return replace(fav, **{kind: tuple(item for item in names(fav, kind) if item.casefold() != folded)},
+                   kept=tuple(item for item in fav.kept if not duplicate(item)))

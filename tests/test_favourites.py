@@ -74,3 +74,16 @@ def test_casefold_duplicates():
     assert favourites.unpinned(fav, "land", "BAR") is fav
     with pytest.raises(ValueError):
         favourites.pinned(fav, "texture", "X")
+
+
+def test_unpin_also_drops_a_case_duplicate_kept_verbatim(tmp_path):
+    """Step-3 row 25: a case duplicate is kept verbatim (never shown), so
+    Unpin of the shown name drops it too; else it comes back on reload."""
+    path = tmp_path / favourites.FILE_NAME
+    raw = {"format": 1, "land": ["PROP_A", "prop_a", 7, "PROP_B"], "space": ["prop_a"]}
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    loaded, _messages = favourites.load(path)
+    favourites.save(favourites.unpinned(loaded, "land", "Prop_A"), path)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["land"] == ["PROP_B", 7] and written["space"] == ["prop_a"]
+    assert not favourites.is_pinned(favourites.load(path)[0], "land", "PROP_A")

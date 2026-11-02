@@ -209,6 +209,8 @@ def section_reason(key, value):
     version = value.get("format") if isinstance(value, dict) else None
     if _is_int(version) and version > own:
         return f"{key} format {version} is newer than this editor reads; kept but not used"
+    if _is_int(version) and version < 1:
+        return f"{key} format {version} is not a format this editor reads; kept but not used"
     if (not isinstance(value, dict) or not _is_int(version) or not isinstance(value.get("items"), list)
             or not set(value) <= keys or not isinstance(value.get("automatic", []), list)
             or not (value.get("map") is None or _is_proof(value["map"]))):

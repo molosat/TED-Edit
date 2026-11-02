@@ -243,3 +243,37 @@ def test_a_proof_proves_only_a_member_of_its_own_section():
     assert kept.groups[0].members == (11, 12)
     assert kept.layers[0].members == () and unproven == 2
     assert object_layers.layer_filter(_Doc(kept, roster)).locked == frozenset()
+
+
+@pytest.mark.parametrize("key", ["groups", "layers"])
+@pytest.mark.parametrize("version", [0, -1])
+def test_a_format_below_one_is_refused_and_kept_verbatim(key, version, tmp_path):
+    """Step-3 row 18: a section format of 0 or less is no format this editor
+    knows, so it is refused with its own message (never read as format 1)
+    and written back with the same JSON value, byte-stable across saves."""
+    data = json.loads(json.dumps(sidecar.to_json(FULL)))
+    original = {"format": version, "items": data[key]["items"]}
+    data[key] = original
+    value, messages = sidecar.from_json(data)
+    assert object_layers.unreadable(value, key) and getattr(value, key) == ()
+    assert messages == (f"{key} format {version} is not a format this editor reads; kept but not used",)
+    assert sidecar.to_json(value)[key] == original
+    # The saved file. A kept section is held as canonical JSON (sorted keys,
+    # sidecar.Sidecar.extra), so the first save writes its value in the
+    # writer's own form; from then on every save is byte-identical: the file
+    # the editor wrote, read and saved again, is the same bytes, and its
+    # refused section is the canonical bytes of the input's value.
+    first, second = tmp_path / "first.ted.sidecar", tmp_path / "second.ted.sidecar"
+    source = tmp_path / "in.ted.sidecar"
+    source.write_bytes((json.dumps(data, indent=1) + "\n").encode("utf-8"))
+    read, read_messages = sidecar.read(source)
+    assert read == value and len(read_messages) == 1 and "kept but not used" in read_messages[0]
+    sidecar.write(first, read)
+    again, _messages = sidecar.read(first)
+    assert again == value
+    sidecar.write(second, again)
+    assert second.read_bytes() == first.read_bytes()
+    section = (f'"{key}": '.encode("utf-8")
+               + json.dumps(original, indent=1, sort_keys=True).replace("\n", "\n ").encode("utf-8"))
+    assert first.read_bytes().count(section) == 1
+    assert json.loads(first.read_bytes())[key] == original

@@ -209,6 +209,8 @@ ODD_XML = b"""<?xml version="1.0"?>
   <SpaceProp Name="NaN_Depth_Rock"><Layer_Z_Adjust>nan</Layer_Z_Adjust></SpaceProp>
   <SpaceProp Name="Inf_Depth_Rock"><Layer_Z_Adjust>-inf</Layer_Z_Adjust></SpaceProp>
   <SpaceProp Name="Word_Depth_Rock"><Layer_Z_Adjust>deep</Layer_Z_Adjust></SpaceProp>
+  <SpaceProp Name="Underscore_Depth_Rock"><Layer_Z_Adjust>1_0</Layer_Z_Adjust></SpaceProp>
+  <SpaceProp Name="Plain_Depth_Rock"><Layer_Z_Adjust> -2.5e3 </Layer_Z_Adjust></SpaceProp>
 </GameObjectFiles>"""
 
 
@@ -219,10 +221,12 @@ def test_odd_numbers_are_unknown():
     assert props.radius is None and props.radius_unreadable and props.scale_factor is None
     assert hazard(props) == "unknown"
     # A non-finite Layer_Z_Adjust is one the catalogue cannot give (None), so
-    # the type's space facts are unknown; unparseable text keeps the
-    # pre-M9 0.0 that land relies on.
+    # the type's space facts are unknown; so is unparseable text or a
+    # number that is not a plain decimal (step-3 row 30: never guessed as 0).
     assert templates.layer_z_adjust(odd, "NaN_Depth_Rock") is None
     assert templates.layer_z_adjust(odd, "Inf_Depth_Rock") is None
-    assert templates.layer_z_adjust(odd, "Word_Depth_Rock") == 0.0
-    assert read(odd, "NaN_Depth_Rock") is None and read(odd, "Inf_Depth_Rock") is None
-    assert read(odd, "Word_Depth_Rock").layer_z_adjust == 0.0
+    assert templates.layer_z_adjust(odd, "Word_Depth_Rock") is None
+    assert templates.layer_z_adjust(odd, "Underscore_Depth_Rock") is None
+    assert templates.layer_z_adjust(odd, "Plain_Depth_Rock") == -2.5e3
+    for name in ("NaN_Depth_Rock", "Inf_Depth_Rock", "Word_Depth_Rock", "Underscore_Depth_Rock"):
+        assert read(odd, name) is None

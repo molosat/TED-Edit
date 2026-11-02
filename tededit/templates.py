@@ -10,6 +10,7 @@ validated, and mixed legacy/upgraded maps survived editor and game checks.
 
 from dataclasses import dataclass, field
 import math
+import re
 
 from . import kernel
 # Module level: an import statement inside the per-type calls below costs
@@ -76,13 +77,20 @@ def buildables_for(catalogue, type_name, owner) -> tuple[str, ...] | None:
     return tuple(names)
 
 
+# A plain decimal with an optional exponent (as space_props reads numbers):
+# no "1_000", "nan", "inf" or hex.
+_PLAIN_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+
+
 def layer_z_adjust(catalogue, type_name) -> float | None:
     """The type's Layer_Z_Adjust along its variant chain, 0 when unset, None
     when the type is not in the catalogue, the element is empty
     (``<Layer_Z_Adjust/>`` or only spaces: no value is given, so it is
-    unknown, never guessed as 0) or the value is not finite (pass54 §3: the
-    editor adds it to every object's z). Unparseable text stays 0 (pre-M9;
-    land relies on it)."""
+    unknown, never guessed as 0), the text is not a plain decimal number
+    (``deep``, ``1_0``: unknown, never guessed as 0 either) or the value is
+    not finite (pass54 §3: the editor adds it to every object's z). Every
+    reader takes None as unknown: the Vertical Offset field says so, C2
+    notes it and the space facts are unknown."""
     synth, chain = _type_chain(catalogue, type_name)
     if chain is None:
         return None
@@ -92,10 +100,9 @@ def layer_z_adjust(catalogue, type_name) -> float | None:
     text = (node.text or "").strip()
     if not text:
         return None
-    try:
-        value = float(text)
-    except ValueError:
-        return 0.
+    if not _PLAIN_NUMBER.fullmatch(text):
+        return None
+    value = float(text)
     return value if math.isfinite(value) else None
 
 

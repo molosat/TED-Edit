@@ -201,3 +201,23 @@ def test_module_source_imports_no_qt(source):
     names = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
     names += [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
     assert not [name for name in names if name.startswith("PySide6") or name in ("base", "schema")]
+
+
+def test_r16_size_is_checked_before_the_read(tmp_path, monkeypatch):
+    """Step-3 row 23: an R16 file over the limit is refused from its size,
+    before a byte is read; a valid one still reads."""
+    monkeypatch.setattr(grey_images, "MAX_PIXELS", 4)
+    big = _write(tmp_path, "big.r16", bytes(10))
+    small = _write(tmp_path, "small.r16", bytes(8))
+    odd = _write(tmp_path, "odd.r16", bytes(3))
+
+    def no_read(self):
+        raise AssertionError("read before the size check")
+    monkeypatch.setattr(Path, "read_bytes", no_read)
+    with pytest.raises(ImageRefused, match="too large"):
+        grey_images.read_r16(big)
+    with pytest.raises(ImageRefused, match="odd"):
+        grey_images.read_r16(odd)
+    monkeypatch.undo()
+    monkeypatch.setattr(grey_images, "MAX_PIXELS", 4)
+    assert grey_images.read_r16(small).count == 4
