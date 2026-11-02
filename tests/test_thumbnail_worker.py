@@ -839,3 +839,22 @@ def test_thumbnail_start_failure_never_breaks_game_load(monkeypatch):
     window._launch_thumbnails = lambda generation, sources: MainWindow._launch_thumbnails(window, generation, sources)
     MainWindow._apply_task_result(window, ('thumbnail_sources', 0, 3), (object(), object(), []))
     assert shown == ['stop', 'Thumbnails unavailable. synthetic thumbnail start failure']
+
+
+@pytest.mark.parametrize('preset, expected', [(None, 'fake'), ('d3d', 'd3d')])
+def test_suite_defaults_windows_to_the_fake_thumbnail_backend(preset, expected):
+    """Without TEDEDIT_THUMBNAIL_BACKEND the windows tests build used to start
+    the D3D9 worker, which refuses every job under the offscreen platform (and
+    without tedrender.dll), so every test waiting for a card timed out after 15 s.
+    tests/conftest.py now defaults it to fake and keeps a value already set."""
+    environment = dict(os.environ)
+    environment.pop('TEDEDIT_THUMBNAIL_BACKEND', None)
+    if preset is not None:
+        environment['TEDEDIT_THUMBNAIL_BACKEND'] = preset
+    tests = Path(__file__).resolve().parent
+    environment['PYTHONPATH'] = os.pathsep.join(filter(None, (str(tests.parent), str(tests))))
+    child = subprocess.run(
+        [sys.executable, '-c', 'import os, conftest; print(os.environ["TEDEDIT_THUMBNAIL_BACKEND"])'],
+        cwd=tests.parent, env=environment, capture_output=True, text=True, timeout=120)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == expected

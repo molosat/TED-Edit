@@ -14,6 +14,17 @@ import worker_deaths
 # in the real profile, and the comparison only reads them.
 _PROFILE = os.environ.get("LOCALAPPDATA")
 
+# Windows the tests build start the thumbnail worker with this backend
+# (main_window reads it, default "d3d"). The real D3D9 backend cannot serve the
+# suite: under QT_QPA_PLATFORM=offscreen, which every tests/test_ui_*.py module
+# sets, and wherever tededit/native/tedrender.dll is not built (any fresh
+# worktree), the worker answers each job "Thumbnails need the Direct3D 9
+# renderer" (tededit/thumbnails/worker.py, D3DBackend), and the generated
+# installs' textures are not DDS anyway. Tests that wait for a card then time
+# out after 15 s. So the suite defaults to the fake backend, as
+# tools/run_natives.py does; tests of the real backend name it explicitly.
+os.environ.setdefault("TEDEDIT_THUMBNAIL_BACKEND", "fake")
+
 
 @pytest.fixture
 def space_object_fields(monkeypatch):

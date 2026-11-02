@@ -307,19 +307,24 @@ def test_load_or_build_uses_builder_then_cache(install):
     assert first == game_templates.load_or_build(gamedata.GameData(install), NAMES)
 
 
-@pytest.mark.parametrize("failure, script, message", [
+# The worker time-out covers the child's whole life, interpreter start included,
+# and workers start at below-normal priority. Only the hang case is about the
+# time-out; the crash and garbage cases get one long enough that a starved or
+# paging machine still reaches the failure under test (a missed failure would
+# surface as "timed out", not as the expected message).
+@pytest.mark.parametrize("failure, script, timeout, message", [
     ("crash", "import sys; sys.stdin.read(); print('boom', file=sys.stderr); raise SystemExit(3)",
-     "exited with status 3: boom"),
-    ("garbage", "import sys; sys.stdin.read(); print('not json')", "bad output"),
-    ("hang", "import sys, time; sys.stdin.read(); time.sleep(60)", "timed out after 1 s"),
+     15, "exited with status 3: boom"),
+    ("garbage", "import sys; sys.stdin.read(); print('not json')", 15, "bad output"),
+    ("hang", "import sys, time; sys.stdin.read(); time.sleep(60)", 1, "timed out after 1 s"),
 ])
-def test_worker_failures_raise_and_leave_no_child(install, monkeypatch, failure, script, message):
+def test_worker_failures_raise_and_leave_no_child(install, monkeypatch, failure, script, timeout, message):
     worker_script(monkeypatch, script)
     started = time.monotonic()
     with pytest.raises(RuntimeError, match=message):
         game_templates.load_or_build(gamedata.GameData(install), NAMES,
                                      builder=lambda data, names: game_templates.build_in_subprocess(
-                                         data, names, workers=2, timeout=1))
+                                         data, names, workers=2, timeout=timeout))
     assert time.monotonic() - started < 20
     assert not game_templates._children
     assert not list((install.parent / "cache").glob("templates-*"))
@@ -440,7 +445,18 @@ def test_worker_count_caps_by_cores_memory_and_override(monkeypatch):
     budget = game_templates.WORKER_MEMORY_BUDGET
     assert game_templates.worker_count(cpus=16, available=2 * budget + 1) == 2
     assert game_templates.worker_count(cpus=16, available=0) == 1
-    assert game_templates.worker_count(cpus=16, available=None) == 4
+    # available=None means "read the machine", so the reading is injected: the
+    # call used to read real free memory and fail on a machine with < 2 GB free.
+    readings = []
+    with monkeypatch.context() as patch:
+        patch.setattr(game_templates, "available_memory_bytes", lambda: readings.pop())
+        readings.append(None)  # memory cannot be read: cores alone decide
+        assert game_templates.worker_count(cpus=16) == 4
+        readings.append(budget - 1)  # under memory pressure: one worker, never none
+        assert game_templates.worker_count(cpus=16) == 1
+        readings.append(3 * budget)
+        assert game_templates.worker_count(cpus=16) == 3
+        assert not readings
     assert game_templates.worker_count() >= 1  # the real machine
     assert game_templates.available_memory_bytes() is None or game_templates.available_memory_bytes() > 0
     monkeypatch.setenv("TEDEDIT_TEMPLATES_WORKERS", "3")
