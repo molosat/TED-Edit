@@ -234,6 +234,7 @@ def _release_window(window):
         manager.shutdown()
     if getattr(window, "_closed", True) or not hasattr(window, "renderer_recovery"):
         return
+    window.idle_verifier.detach()   # a running idle check stops yielding (its switch interval)
     window._detach_tasks()          # running workers drop their results, as a close does
     window._detach_document()
 
@@ -260,7 +261,28 @@ def dispose_windows(windows):
 
 
 @pytest.fixture(autouse=True)
-def no_window_outlives_its_test(isolated_session_state):
+def no_watched_run_outlives_its_test():
+    """Fail the test that leaves an idle check's run watched (its switch
+    interval lowered: tededit.ui.idle_verify._switch), after every window it
+    left is released, and put the interval back. Otherwise the next test of
+    the xdist worker inherited the 1 ms interval and test_ui_idle_yield's
+    switch-interval test failed there instead (a window deleted mid-check
+    without its close's idle_verifier.detach())."""
+    yield
+    idle_verify = sys.modules.get("tededit.ui.idle_verify")
+    if idle_verify is None:
+        return
+    with idle_verify._switch_lock:
+        left = list(idle_verify._switch)
+        if left[0]:
+            sys.setswitchinterval(left[1])
+            idle_verify._switch[:] = [0, None]
+    if left[0]:
+        pytest.fail(f"a watched idle check outlived the test: {left[0]} run(s), interval was {left[1]}")
+
+
+@pytest.fixture(autouse=True)
+def no_window_outlives_its_test(isolated_session_state, no_watched_run_outlives_its_test):
     """Delete every editor window a test leaves behind (built directly and
     never closed, or left by a failed assertion), after its own fixtures'
     teardown. Nothing else frees such a window (gc.collect() does not): it

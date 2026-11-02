@@ -319,3 +319,19 @@ def test_quit_checks_a_pending_map_before_the_unsaved_prompt(make_window, app, o
         assert prompts[1][0] == "Map check failed"
     else:
         assert not window.isVisible() and doc.path.read_bytes() != before
+
+
+def test_a_window_torn_down_mid_check_restores_the_switch_interval(make_window, app, object_map, checks):
+    """The test ends with a run watched: make_window's teardown releases it
+    as a close does (idle_verifier.detach), or the conftest's
+    no_watched_run_outlives_its_test fails this test."""
+    window, doc = edited_window(make_window, app, object_map)
+    entered, real = threading.Event(), checks.real
+
+    def slow(after, tree, **kwargs):
+        entered.set()
+        time.sleep(0.3)                              # still running when the test returns
+        return real(after, tree, **kwargs)
+    checks.real = slow
+    assert run_until(entered.is_set)
+    assert window.idle_verifier.running and idle_verify._switch[0] == 1

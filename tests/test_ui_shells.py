@@ -140,6 +140,7 @@ def make_window(app, monkeypatch, fake_3d, isolated_session_state):   # the conf
         return window
     yield make
     for window in windows:
+        window.idle_verifier.detach()   # as a close does: a running check stops yielding
         window._detach_document()
         window.autosave.close()
         window.deleteLater()
