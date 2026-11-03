@@ -14,10 +14,12 @@ Classification (spec W6), in this order:
 - Team family: any other ``Team_NN_<kind>`` type, grouped under team NN.
 - Reinforcement point: the name starts ``REINFORCEMENT_POINT`` (every one of
   the kernel's ``TEAM_ASSIGNABLE_CLASSES`` reinforcement classes does).
-  OBSERVED in game for a Rebel player (E4): the generic and Plus2_Cap points
-  are capturable, a placed faction point is not, and the Team marker is the
-  team's own point at start; the drop radius, the population and the other
-  factions are THEORY.
+  OBSERVED in game (E4): the generic and Plus2_Cap points are capturable, a
+  placed faction point is not, and the Team marker is the team's own point at
+  start for Rebel, Empire and Consortium players; an enemy team's point did
+  not change hands with six squads on it for 60 s. The 250 drop radius and
+  the population added are THEORY (skirmish showed no drop and its Unit
+  Capacity read 0/9 before and after captures).
 - Build pad: the record carries a Starting Object leaf (0x476).
 - Capture point: the type's behaviours (game XML) contain ``CAPTURE_POINT``.
 
@@ -116,8 +118,8 @@ KIND_LABELS = {Kind.START: "Start", Kind.TEAM: "Team family", Kind.REINFORCEMENT
                Kind.SLOT: "Planet structure slot", Kind.MINING: "Mining facility"}
 # The spec's tag for each rule (W6 classification table; E12 for space).
 KIND_CONFIDENCE = {Kind.START: "OBSERVED (kernel)", Kind.TEAM: "OBSERVED",
-                   Kind.REINFORCEMENT: ("OBSERVED; capture and Team ownership at start OBSERVED for Rebel (E4); "
-                                        "the drop radius, population and other factions THEORY"),
+                   Kind.REINFORCEMENT: ("OBSERVED; capture, and Team ownership at start for Rebel, Empire and "
+                                        "Consortium, OBSERVED (E4); the drop radius and population THEORY"),
                    Kind.PAD: "OBSERVED", Kind.CAPTURE: "OBSERVED",
                    Kind.SPAWN: "OBSERVED (E12); arrival THEORY", Kind.DEFENDER: "OBSERVED (E12)",
                    Kind.SLOT: "OBSERVED (E12)", Kind.MINING: "OBSERVED (E12)"}
@@ -132,12 +134,14 @@ WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "p
                       "faction-start-object": "OBSERVED (E2 b)"}
 # E2 a was run on land: on space the Team owner warnings are THEORY.
 SPACE_OWNER_CONFIDENCE = "THEORY on space (E2 a was run on land)"
-# E2 a made every spawn marker of the team non-Neutral; a team with some Neutral ones was not run.
-MIXED_SPAWN_CONFIDENCE = "THEORY (E2 a ran with every spawn marker non-Neutral)"
-# E2 a owned the markers by the other side (Empire on a Rebel team); the team's own faction is THEORY.
-OWNER_SPLIT = "OBSERVED (E2 a) when owned by another faction than the team's player; THEORY for its own faction"
-OWNER_SPLIT_SAID = ("OBSERVED, E2 a, when the marker is owned by another faction than the team's player; "
-                    "THEORY when owned by its own faction")
+# E2 a made every spawn marker of the team non-Neutral; session 1 (2026-11-02) ran one Empire and two
+# Neutral: the team still got starting units.
+MIXED_SPAWN_CONFIDENCE = ("partly OBSERVED (E2, session 1: the team still gets starting units; whether the "
+                          "non-Neutral markers are used is THEORY)")
+# E2 a owned the markers by the other side (Empire on a Rebel team); session 1 (2026-11-02) by the team's
+# own faction (Rebel), with the same result.
+OWNER_SPLIT = "OBSERVED (E2 a), whichever faction owns it"
+OWNER_SPLIT_SAID = "OBSERVED, E2 a, whichever faction owns it"
 # E2 ran on skirmish maps: on a FoC-layout campaign map the owner warnings are THEORY.
 CAMPAIGN_OWNER_CONFIDENCE = "THEORY on a campaign map (E2 was run on skirmish maps)"
 # E2 b: the faction-owned skirmish build pad's area was fogged; reinforcement points and the bunker pad were seen.
@@ -603,10 +607,17 @@ def _owner_warnings(rows, factions, neutral, space, warnings, campaign=False):
                        f"({theory_said or OWNER_SPLIT_SAID})")
             confidence = theory or OWNER_SPLIT
         else:
-            message = (f"Team_{team:02d}: {len(unused)} of {len(markers)} spawn markers "
-                       f"{'is' if len(unused) == 1 else 'are'} owned by {owners}, not Neutral: with every spawn "
-                       f"marker non-Neutral the game used none (OBSERVED, E2 a); with some Neutral, which ones it "
-                       f"uses is THEORY")
+            head = (f"Team_{team:02d}: {len(unused)} of {len(markers)} spawn markers "
+                    f"{'is' if len(unused) == 1 else 'are'} owned by {owners}, not Neutral: ")
+            if theory_said:
+                # Both observations are FoC land skirmish ones; here they are not claimed.
+                message = (f"{head}on FoC land skirmish maps the game used none with every spawn marker "
+                           f"non-Neutral, and the team still got its starting units with some Neutral "
+                           f"({theory_said})")
+            else:
+                message = (f"{head}with every spawn marker non-Neutral the game used none (OBSERVED, E2 a); with "
+                           f"some Neutral the team still got its starting units (OBSERVED, E2, session 1); "
+                           f"whether the non-Neutral ones are used is THEORY")
             confidence = theory or MIXED_SPAWN_CONFIDENCE
         warnings.append(Warning("team-spawn-owner", message, tuple(row.objectid for row in unused), confidence))
     if space:

@@ -271,7 +271,7 @@ MAP_CAMERA = "OBSERVED (E9 a, E2 a)"
 NEUTRAL = FACTIONS.index("Neutral")
 
 
-CAMERA_OWNED = "OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; THEORY for its own faction"
+CAMERA_OWNED = "OBSERVED (E2 a), whichever faction owns them"
 
 
 def _at_camera(opening, label, note, confidence=MAP_CAMERA):
@@ -297,9 +297,9 @@ def test_no_usable_spawn_opens_at_the_map_camera():
     owned = [base(0, 10, 100, 100, owner=NEUTRAL), spawn(0, 13, 120, 90, owner=1), spawn(0, 14, 130, 80, owner=0)]
     document = gameplay_map(owned, camera=CAMERA)
     [opening] = openings(document, LAND_BUILTIN, FACTIONS)
-    # Ruling (2026-11-01): OBSERVED for another faction's owner, THEORY for the team's own.
+    # Session 1 (2026-11-02): OBSERVED whichever faction owns the spawn markers.
     _at_camera(opening, "Team 00: map camera (no Neutral spawn marker)",
-               "Team 00 has no Neutral spawn marker: the team gets no starting units (OBSERVED, E2 a, when they are owned by another faction than the team's player; THEORY for its own faction)",
+               "Team 00 has no Neutral spawn marker: the team gets no starting units (OBSERVED, E2 a, whichever faction owns them)",
                CAMERA_OWNED)
     # R1: without a faction list no owner is judged, so the last spawn marker anchors as before.
     [opening] = openings(document, LAND_BUILTIN)
@@ -331,7 +331,7 @@ def test_no_map_camera_falls_back_to_the_base_marker():
     assert opening.confidence == ("THEORY (E9: no Neutral spawn marker and no stored map camera, base marker used)")
     assert opening.label == "Team 00: base marker 10 (THEORY)"
     assert opening.units_note == ("Team 00 has no Neutral spawn marker: the team gets no starting units "
-                                  "(OBSERVED, E2 a, when they are owned by another faction than the team's player; THEORY for its own faction)")
+                                  "(OBSERVED, E2 a, whichever faction owns them)")
     assert opening.units_confidence == CAMERA_OWNED
     assert tactical.map_target(gameplay_map()) is None
     assert tactical.map_target(gameplay_map(camera=(NAN, 1., 0.))) is None

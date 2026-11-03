@@ -70,10 +70,10 @@ def test_measured_objects_and_the_load_advisory():
     lines = result.tooltip.split("\n")
     assert lines[0] == ("Objects: 6 (largest shipped map: 5,957); FoC land loaded and played at 96,000 objects "
                         "(measured, E7)")
-    assert "Lights: 12 (largest shipped map: 2,060)" in lines
+    assert "Lights: 12 (largest shipped map: 2,060); FoC land loaded and played at 8,004 lights (measured, E7)" in lines
     assert budget.REFERENCE_NOTE == ("Each reference is the largest count in a shipped map, not a measured limit. "
-                                     "Only objects on FoC land are measured (E7); the other kinds, space and EaW "
-                                     "are THEORY")
+                                     "FoC loaded and played maps far past every reference (measured, E7) and no "
+                                     "limit was reached; EaW is THEORY")
     assert budget.SLOW_LOAD_NOTE not in result.tooltip
     assert budget.SLOW_LOAD_OBJECTS == 40000
     for value, slow in ((39999, False), (40000, True), (96000, True)):
@@ -89,7 +89,25 @@ def test_measured_objects_and_the_load_advisory():
     # Review M5: FoC land facts; a space map shows neither.
     space = budget.count(object_map("space"), None)
     assert not space.land and "96,000" not in space.tooltip
+    assert space.tooltip.split("\n")[0].endswith("; FoC space loaded and played at 16,000 objects (measured, E7)")
     assert budget.SLOW_LOAD_NOTE not in budget.Budget((budget.Count("objects", 48000),), land=False).tooltip
+
+
+def test_session1_measured_kinds():
+    """In-game session 1 (2026-11-02): each other land kind, and objects on
+    space, loaded and played at one count with no failure: the tooltip gives
+    that count per kind; the references and "!" are unchanged."""
+    assert budget.REFERENCE == {"objects": 5957, "decals": 65, "zones": 183, "tracks": 231, "lights": 2060}
+    shown = budget.Budget(tuple(budget.Count(k, 1) for k in ("decals", "zones", "tracks", "lights")))
+    lines = shown.tooltip.split("\n")
+    assert lines[0] == "Decals: 1 (largest shipped map: 65); FoC land loaded and played at 4,000 decals (measured, E7)"
+    assert lines[1] == "AI zones: 1 (largest shipped map: 183); FoC land loaded and played at 784 AI zones (measured, E7)"
+    assert lines[2] == "Tracks: 1 (largest shipped map: 231); FoC land loaded and played at 4,000 tracks (measured, E7)"
+    assert lines[3] == ("Lights: 1 (largest shipped map: 2,060); FoC land loaded and played at 8,004 lights "
+                        "(measured, E7)")
+    space = budget.Budget((budget.Count("objects", 1), budget.Count("decals", 1)), land=False)
+    assert "16,000 objects" in space.tooltip and "4,000 decals" not in space.tooltip
+    assert budget.Budget((budget.Count("decals", 66),)).text == "66! decals"
 
 
 def test_hidden_objects_are_counted():

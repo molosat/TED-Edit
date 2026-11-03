@@ -310,6 +310,16 @@ def object_map_space():
     return object_map("space").preview_bytes
 
 
+def test_keep_walkable_tooltip_carries_e1():
+    """In-game session 1 (2026-11-02): infantry climbed Clear ramps up to 60
+    degrees and not a Steep one; vehicles and hover units stay THEORY."""
+    from tededit.controllers.shaping import ShapeController
+    setting = next(s for s in ShapeController.SETTINGS if s.name == "keep_walkable")
+    assert setting.tooltip == ("Mark or avoid vertices Steep by the editor's Reset slope rule. In game infantry "
+                               "climbed Clear ramps up to 60 degrees and not a Steep one (OBSERVED, E1); vehicles "
+                               "and hover units are untested (THEORY)")
+
+
 @pytest.mark.parametrize("shell", ["legacy", "modern"])
 def test_keep_walkable_warn_marks_steep_vertices(shape_window, cliff_map):
     window, doc, shape = shape_window, cliff_map, shape_window.controllers.shape

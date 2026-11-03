@@ -33,8 +33,8 @@ def test_kind_values_and_labels():
     # M9 Decision 1: the enum grows with the space kinds; the land kinds are the pinned fact.
     assert [k.value for k in gameplay.LAND_KINDS] == ["start", "team", "reinforcement", "pad", "capture"]
     reinforcement = gameplay.KIND_CONFIDENCE[Kind.REINFORCEMENT]
-    assert reinforcement == ("OBSERVED; capture and Team ownership at start OBSERVED for Rebel (E4); "
-                             "the drop radius, population and other factions THEORY")
+    assert reinforcement == ("OBSERVED; capture, and Team ownership at start for Rebel, Empire and "
+                             "Consortium, OBSERVED (E4); the drop radius and population THEORY")
     assert set(gameplay.KIND_LABELS) == set(Kind)
 
 
@@ -256,16 +256,16 @@ def test_owner_warnings_invert_c4():
                             "every Team marker Neutral, and in game a faction-owned Team structure marker still "
                             "served its team (OBSERVED, E2 a)")
     every, some = found["team-spawn-owner"]
-    # Ruling (2026-11-01): OBSERVED for another faction's owner, THEORY for the team's own.
+    # Session 1 (2026-11-02): OBSERVED for the team's own faction too.
     assert every.objectids == (3,) and every.confidence == SPLIT
     assert every.message == ("Team_00: its spawn marker is owned by Empire, not Neutral: the game does not use a "
                              "non-Neutral spawn marker, so the team gets no starting units "
-                             "(OBSERVED, E2 a, when the marker is owned by another faction than the team's player; THEORY when owned by its own faction)")
-    # Review I1: the mixed case was not run, so it is THEORY.
-    assert some.objectids == (5,) and some.confidence == "THEORY (E2 a ran with every spawn marker non-Neutral)"
+                             "(OBSERVED, E2 a, whichever faction owns it)")
+    # Session 1 (2026-11-02): with some Neutral the team still got its starting units.
+    assert some.objectids == (5,) and some.confidence == "partly OBSERVED (E2, session 1: the team still gets starting units; whether the non-Neutral markers are used is THEORY)"
     assert some.message == ("Team_01: 1 of 3 spawn markers is owned by Rebel, not Neutral: with every spawn marker "
-                            "non-Neutral the game used none (OBSERVED, E2 a); with some Neutral, which ones it uses "
-                            "is THEORY")
+                            "non-Neutral the game used none (OBSERVED, E2 a); with some Neutral the team still got its "
+                            "starting units (OBSERVED, E2, session 1); whether the non-Neutral ones are used is THEORY")
     starts = found["faction-start-object"]
     assert [w.objectids for w in starts] == [(8,), (9,), (10,)]
     # Ruling: reinforcement points and the bunker pad OBSERVED; the build pad THEORY (fogged).
@@ -326,6 +326,23 @@ def test_owner_warnings_on_space_are_theory():
     assert found["team-spawn-owner"][0].message.endswith("(THEORY on space: E2 a was run on land)")
 
 
+def test_mixed_spawn_owner_warning_on_space_claims_nothing():
+    """a team with some Neutral spawn markers
+    states the FoC land skirmish observations as such on space, not as
+    OBSERVED."""
+    from gameplay_helpers import space_gameplay_map, space_provider_for
+    doc = space_gameplay_map([
+        record(1, "Team_00_Base_Position_Marker", (-1000., -1000., 0.), owner=NEUTRAL),
+        record(2, "Team_00_Spawn_Point_Marker", (-900., -1000., 0.), owner=1),
+        record(3, "Team_00_Spawn_Point_Marker", (-800., -1000., 0.), owner=NEUTRAL)])
+    found = _owner_warnings(marker_report(doc, space_provider_for(doc)))
+    (warning,) = found["team-spawn-owner"]
+    assert warning.confidence == E2A_SPACE and "OBSERVED" not in warning.message
+    assert warning.message == ("Team_00: 1 of 2 spawn markers is owned by Empire, not Neutral: on FoC land skirmish "
+                               "maps the game used none with every spawn marker non-Neutral, and the team still "
+                               "got its starting units with some Neutral (THEORY on space: E2 a was run on land)")
+
+
 
 def test_spawn_owner_warning_agrees_with_the_opening():
     """Review M2: only finite spawn markers count, as for the openings.
@@ -341,11 +358,11 @@ def test_spawn_owner_warning_agrees_with_the_opening():
     assert first.objectids == (3,) and first.message.startswith("Team_00: its spawn marker is owned by Empire")
     assert first.confidence == SPLIT
     assert second.objectids == (4,)
-    assert second.message.endswith("so the team gets no starting units (OBSERVED, E2 a, when the marker is owned by another faction than the team's player; THEORY when owned by its own faction)")
+    assert second.message.endswith("so the team gets no starting units (OBSERVED, E2 a, whichever faction owns it)")
 
 
-SPLIT = "OBSERVED (E2 a) when owned by another faction than the team's player; THEORY for its own faction"
-SPLIT_SAID = "OBSERVED, E2 a, when the marker is owned by another faction than the team's player; THEORY when owned by its own faction"
+SPLIT = "OBSERVED (E2 a), whichever faction owns it"
+SPLIT_SAID = "OBSERVED, E2 a, whichever faction owns it"
 
 
 def test_owner_warnings_on_a_campaign_map_are_theory():
@@ -360,7 +377,7 @@ def test_owner_warnings_on_a_campaign_map_are_theory():
     for warnings in found.values():
         for warning in warnings:
             assert warning.confidence == campaign, warning
-            assert "OBSERVED" not in warning.message or "used none (OBSERVED, E2 a)" in warning.message
+            assert "OBSERVED" not in warning.message, warning
     assert found["team-owner"][0].message.endswith("(THEORY on a campaign map: E2 was run on skirmish maps)")
 
 

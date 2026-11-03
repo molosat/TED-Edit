@@ -707,11 +707,11 @@ def test_openings_follow_the_faction_list(make_window, app):
     app.processEvents()
     assert tac._factions() == tuple(FACTIONS)
     [opening] = tac.openings()
-    assert (opening.anchor_role, opening.confidence) == ("camera", "OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; THEORY for its own faction")
+    assert (opening.anchor_role, opening.confidence) == ("camera", "OBSERVED (E2 a), whichever faction owns them")
     seen = statuses(hub)
     assert tac.show_opening("team:00")
     assert (tac._state.x, tac._state.y, tac._state.yaw_deg, tac._state.zoom) == pytest.approx((300., 310., 0., 1.))
     assert seen[-1][1].startswith("Opening camera, Team 00: map camera (no Neutral spawn marker): distance 460, "
-                                  "pitch 55, yaw 0 (OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; THEORY for its own faction); ")
+                                  "pitch 55, yaw 0 (OBSERVED (E2 a), whichever faction owns them); ")
     assert tac.toggle()
     assert doc_state(doc) == before

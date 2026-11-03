@@ -265,9 +265,8 @@ _NOUNS = {"spawn": "spawn marker", "base": "base marker", "starbase": "starbase"
 MAP_CAMERA = "OBSERVED (E9 a, E2 a)"
 MAP_CAMERA_SPACE = "THEORY on space (E9 a and E2 a were run on land)"
 MAP_CAMERA_CAMPAIGN = "THEORY on a campaign map (E9 a and E2 a were run on skirmish maps)"
-# E2 a owned the spawn markers by the other side; the team's own faction as owner is THEORY (ruling).
-MAP_CAMERA_OWNED = ("OBSERVED (E2 a) when the spawn markers are owned by another faction than the team's player; "
-                    "THEORY for its own faction")
+# E2 a owned the spawn markers by the other side; session 1 (2026-11-02) by the team's own faction: the same.
+MAP_CAMERA_OWNED = "OBSERVED (E2 a), whichever faction owns them"
 
 
 def _finite(marker):
@@ -326,8 +325,7 @@ def openings(document, table, factions=None) -> tuple:
                 said = "THEORY on a campaign map: E9 a and E2 a were run on skirmish maps"
                 units_confidence = MAP_CAMERA_CAMPAIGN
             elif unused:
-                said = ("OBSERVED, E2 a, when they are owned by another faction than the team's player; THEORY "
-                        "for its own faction")
+                said = "OBSERVED, E2 a, whichever faction owns them"
                 units_confidence = MAP_CAMERA_OWNED
             else:
                 said, units_confidence = "OBSERVED, E9 a, E2 a", MAP_CAMERA

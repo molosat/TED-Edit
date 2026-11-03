@@ -5,7 +5,10 @@ of that kind in a shipped map.
 Each reference is the largest count in a shipped map, not a measured
 limit. Objects on FoC land are measured (E7, ruling G5): a map of
 96,000 loaded and played, and from 40,000 the load is slow, which the
-tooltip says; every other kind, space and EaW stay THEORY. An unknown count
+tooltip says. In-game session 1 (2026-11-02) measured the other land kinds
+and objects on FoC space the same way: each loaded and played at the count
+its tooltip line gives, with no failure found, so no limit is known. EaW
+stays THEORY. An unknown count
 shows "?" and a partial one "+", never 0; hidden objects are counted
 (P8-D11). "Lights" are the ALO lights of the placed objects' models, known
 only for the models already loaded."""
@@ -21,12 +24,19 @@ LABELS = {"objects": "Objects", "decals": "Decals", "zones": "AI zones", "tracks
 # the M13 E-fact pass's count of the models' lights (FoC GC Rattatak 01, an
 # outlier; ruling G5, 2026-11-01); budget_scan reads no models.
 REFERENCE: dict[str, int | None] = {"objects": 5957, "decals": 65, "zones": 183, "tracks": 231, "lights": 2060}
-REFERENCE_NOTE = ("Each reference is the largest count in a shipped map, not a measured limit. Only objects on "
-                  "FoC land are measured (E7); the other kinds, space and EaW are THEORY")
+REFERENCE_NOTE = ("Each reference is the largest count in a shipped map, not a measured limit. FoC loaded and "
+                  "played maps far past every reference (measured, E7) and no limit was reached; EaW is THEORY")
 # E7, measured in game on 2026-11-01 (the design notes): a FoC land skirmish loaded
 # and played 60 s at each of 6,000 to 96,000 objects; control after about 11 s up to 24,000, 53 s at
-# 48,000 and 323 s at 96,000.
-MEASURED = {"objects": "FoC land loaded and played at 96,000 objects (measured, E7)"}
+# 48,000 and 323 s at 96,000. In-game session 1 (2026-11-02, the design notes): one FoC
+# skirmish each, loaded and played 60 s with control after 13 s (lights, decals, zones), 18 s (tracks)
+# and 26 s (space objects); no failure, so these are floors, not limits.
+MEASURED = {"objects": "FoC land loaded and played at 96,000 objects (measured, E7)",
+            "decals": "FoC land loaded and played at 4,000 decals (measured, E7)",
+            "zones": "FoC land loaded and played at 784 AI zones (measured, E7)",
+            "tracks": "FoC land loaded and played at 4,000 tracks (measured, E7)",
+            "lights": "FoC land loaded and played at 8,004 lights (measured, E7)"}
+MEASURED_SPACE = {"objects": "FoC space loaded and played at 16,000 objects (measured, E7)"}
 SLOW_LOAD_OBJECTS = 40000
 SLOW_LOAD_NOTE = ("Load time: maps of 40,000 objects or more may load slowly. In testing a map loaded in about "
                   "11 s at 24,000 objects, 53 s at 48,000 and about 5 min at 96,000 (FoC land, E7); 40,000 is an "
@@ -46,7 +56,7 @@ class Count:
 @dataclass(frozen=True)
 class Budget:
     counts: tuple = ()
-    # The measured objects note and the load advisory are FoC land facts (E7): shown on land maps only.
+    # MEASURED and the load advisory are FoC land facts (E7), MEASURED_SPACE FoC space ones.
     land: bool = True
 
     def _over(self, count):
@@ -78,8 +88,9 @@ class Budget:
             value = "?" if c.value is None else f"{c.value:,}" + ("+" if c.partial else "")
             against = "(no reference)" if reference is None else f"(largest shipped map: {reference:,})"
             line = f"{LABELS[c.kind]}: {value} {against}"
-            if self.land and c.kind in MEASURED:
-                line += f"; {MEASURED[c.kind]}"
+            measured = MEASURED if self.land else MEASURED_SPACE
+            if c.kind in measured:
+                line += f"; {measured[c.kind]}"
             if c.reason:
                 line += f"; {c.reason}"
             lines.append(line)

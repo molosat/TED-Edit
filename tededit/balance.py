@@ -17,8 +17,10 @@ start, a target's own cells are a region the search may enter and move
 within, but never leave, so no other path runs through them.
 
 Every figure is labelled with its class and "by the measured passability
-matrix": whether units have a stricter slope limit than the passability
-codes say is E1 (THEORY).
+matrix". E1 (in-game session 1, 2026-11-02): infantry climbed Clear ramps of
+20 to 60 degrees and stopped at a Steep 45-degree one, so for infantry the
+code decides (OBSERVED); whether vehicles and hover units have a stricter
+slope limit is THEORY.
 """
 
 from dataclasses import dataclass, field, replace
