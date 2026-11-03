@@ -4136,6 +4136,7 @@ class MainWindow(QMainWindow):
         self._particle_assets_requested = None
         self._feature_textures_requested = None
         self._slot_thumbnails_requested = None
+        self.controllers.texture.clear_thumbnails()   # read from the previous install (QOL 2.5)
         self.view.set_feature_textures(None, {})
         self.controllers.decals.set_atlas(None)
         self.controllers.tracks.set_texture_images({})

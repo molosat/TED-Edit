@@ -534,6 +534,60 @@ FIELD_KEYS = ("objects.scatter_shape", "objects.scatter_ring_inner", "objects.sc
 FIELD_COMMANDS = ("objects.field_apply", "objects.field_cancel")
 
 
+class SlotSearch(QLineEdit):
+    """Legacy's slot search (QOL 2.5): typing part of a slot's number or name
+    lists every match of the Texture slot list (as Modern's slot picker
+    does), and choosing one picks it in that list, which commits as a
+    choice made there. The list itself stays a plain combo."""
+
+    def __init__(self, combo, parent=None):
+        from PySide6.QtWidgets import QCompleter
+        super().__init__(parent)
+        self.combo = combo
+        self.setObjectName("texture.slot_search")
+        self.setPlaceholderText("Search slots…")
+        self.setToolTip("Type part of a slot's number or name, then choose a match")
+        self.setClearButtonEnabled(True)
+        completer = QCompleter(combo.model(), self)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.setCompleter(completer)
+        completer.activated[str].connect(self.choose)
+        self.returnPressed.connect(self._return_pressed)
+        combo.installEventFilter(self)
+        self.setEnabled(combo.isEnabled())
+
+    def eventFilter(self, watched, event):
+        from PySide6.QtCore import QEvent
+        if watched is self.combo and event.type() == QEvent.Type.EnabledChange:
+            self.setEnabled(self.combo.isEnabled())
+        return super().eventFilter(watched, event)
+
+    def _return_pressed(self):
+        completer = self.completer()
+        completer.setCompletionPrefix(self.text())
+        if self.text() and completer.completionCount():
+            self.choose(completer.currentCompletion())
+
+    def choose(self, text):
+        """Pick the slot labelled ``text`` in the list; False when there is
+        none, or it is disabled."""
+        row = self.combo.findText(text, Qt.MatchFlag.MatchExactly)
+        item = self.combo.model().item(row) if row >= 0 else None
+        if item is None or not item.isEnabled() or not self.combo.isEnabled():
+            return False
+        self.combo.setCurrentIndex(row)
+        # The completer writes the chosen text after this signal: clear the
+        # search once it has (no context singleShot; timers.call_later).
+        from .timers import call_later
+        call_later(0, self, self._cleared)
+        return True
+
+    def _cleared(self):
+        self.clear()
+
+
 class ToolsDock(QDockWidget):
     changed = Signal()
     TOOLS = TOOL_NAMES
@@ -596,6 +650,9 @@ class ToolsDock(QDockWidget):
             form.addRow(label, control)
             if key not in ("height.shape", "height.radius", "height.strength", "height.falloff"):
                 self.binder.bind(control, key)
+        # Slot search (QOL 2.5) under the Texture slot list.
+        self.texture_search = SlotSearch(self.texture, body)
+        form.insertRow(form.getWidgetPosition(self.texture)[0] + 1, "Find slot", self.texture_search)
         self._brush_scope = None
         self._brush_family = None
         self._bind_brush()
@@ -1703,7 +1760,12 @@ class PlacementDock(QDockWidget):
         """Make the type list show ``choices``, replacing only the rows that
         differ (a placement or its undo changes one type of a few thousand;
         a rebuild of the list cost about 10 ms)."""
-        rows = [(choice.label, choice.value, choice.enabled, "" if choice.enabled else choice.reason)
+        # An enabled row's tooltip names where its definition was read from
+        # (QOL 3.11; kept on the catalogue, so no disk read); a disabled row's says why.
+        origin = getattr(self.provider, "definition_source", None)
+        rows = [(choice.label, choice.value, choice.enabled,
+                 choice.reason if not choice.enabled
+                 else (f"Defined by: {source}" if origin is not None and (source := origin(choice.value.name)) else ""))
                 for choice in choices]
         shown = getattr(self, "_rows", None)
         if shown is None or len(shown) != self.types.count():
@@ -1723,12 +1785,13 @@ class PlacementDock(QDockWidget):
         if removed:
             self.types.model().removeRows(start, removed)
         items = []
-        for label, value, enabled, reason in rows[start:len(rows) - end]:
+        for label, value, enabled, tooltip in rows[start:len(rows) - end]:
             item = QStandardItem(label)                  # as QComboBox.insertItem(index, label, value) makes it
             item.setData(value, Qt.ItemDataRole.UserRole)
             if not enabled:
                 item.setEnabled(False)
-                item.setToolTip(reason)
+            if tooltip:
+                item.setToolTip(tooltip)
             items.append(item)
         if items:
             self.types.model().invisibleRootItem().insertRows(start, items)

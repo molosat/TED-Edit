@@ -31,15 +31,20 @@ def build_xml_catalogue(root, mods=()):
             root, _warnings = parser.parse_bytes(game.read(path))
         return root
 
+    # NAME -> the registered file whose definition the engine keeps: files
+    # in GAMEOBJECTFILES.XML <File> order, nodes in document order, the first
+    # registration of a name winning (a unique-key insert; an unlisted file
+    # defines no GameObject). The source-mod badge (QOL 3.11) names its layer.
     names = {}
     for entry in tree("DATA/XML/GAMEOBJECTFILES.XML").children:
         if entry.tag.upper() != "FILE":
             continue
-        file_root = tree("DATA/XML/" + entry.text.strip().replace("\\", "/"))
+        path = "DATA/XML/" + entry.text.strip().replace("\\", "/")
+        file_root = tree(path)
         for child in file_root.children:
             name = next((value for key, value in child.attrib.items() if key.upper() == "NAME"), None)
             if name:
-                names.setdefault(name.upper(), None)
+                names.setdefault(name.upper(), path)
     offered = {}
     for kind in ("land", "space"):
         kind_names = []
@@ -53,4 +58,33 @@ def build_xml_catalogue(root, mods=()):
         offered[kind] = tuple(kind_names)
     from .object_categories import editor_category
     return XmlCatalogue(definitions, factions, tuple(names), offered,
-                        {name: editor_category(definitions, name) for name in names})
+                        {name: editor_category(definitions, name) for name in names},
+                        definition_sources(game, names))
+
+
+def layer_label(game, layer) -> str:
+    """A layer of ``game`` as the type browser's badge names it: a mod's
+    folder name, "Expansion" (Forces of Corruption over the base game) or
+    "Base game"."""
+    if layer in game.mods:
+        return layer.name
+    if layer == game.root and game.root.name.casefold() == "corruption":
+        return "Expansion"
+    return "Base game"
+
+
+def definition_sources(game, origins) -> dict:
+    """NAME -> layer_label of the layer supplying the registered file that
+    holds the name's winning registration (``origins``: NAME -> virtual
+    path), one layer lookup per file. Empty for a reader without layers
+    (tests' fakes)."""
+    if not hasattr(game, "source_layer"):
+        return {}
+    labels, sources = {}, {}
+    for name, path in origins.items():
+        if path not in labels:
+            layer = game.source_layer(path)
+            labels[path] = layer_label(game, layer) if layer is not None else ""
+        if labels[path]:
+            sources[name] = labels[path]
+    return sources

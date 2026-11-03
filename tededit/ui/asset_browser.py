@@ -3,7 +3,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRunnable, QSize,
+from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRunnable, QSize,
                             QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
@@ -25,6 +25,12 @@ class AssetCard:
     path: str = ""
     failure: str = ""
     feature: object = None   # a decal card's (column, row) or a track card's texture name
+    origin: str = ""         # where the type's XML definition was read from (QOL 3.11); "" unknown
+
+
+def origin_text(card):
+    """The tooltip line naming where a type's definition comes from."""
+    return f"Defined by: {card.origin}" if card.origin else ""
 
 
 def _pixmap(pixels):
@@ -168,7 +174,8 @@ class AssetModel(QAbstractListModel):
         if role == Qt.UserRole:
             return card
         if role == Qt.ToolTipRole:
-            return "\n".join(filter(None, (card.name, card.category, card.source, card.failure)))
+            return "\n".join(filter(None, (card.name, card.category, card.source, origin_text(card),
+                                             card.failure)))
         if role == Qt.DecorationRole:
             return self.load_image(card)
         return None
@@ -245,9 +252,13 @@ class AssetModel(QAbstractListModel):
             self.dataChanged.emit(self.index(start), self.index(previous), roles)
 
 
+def _no_origin(_name):
+    return ""
+
+
 def _card_fields(card):
     return (card.name, card.kind, card.choice, card.category, card.source, card.chip, card.path,
-            card.failure, card.feature)
+            card.failure, card.feature, card.origin)
 
 
 FAVOURITES = "Favourites"      # the chip of the pinned types (Phase 8 X8)
@@ -305,13 +316,39 @@ class _AssetDelegate(QStyledItemDelegate):
         if self.browser.list_mode:
             painter.drawPixmap(r.x(), r.y(), 24, 24, image)
             text = f"{card.name}   ·   {card.category}   ·   {card.source}"
+            if card.origin:
+                text += f"   ·   {card.origin}"
             r.adjust(32, 0, 0, 0)
         else:
             painter.drawPixmap(r.x(), r.y(), 96, 96, image)
+            if card.origin:
+                self._badge(painter, r.x(), r.y(), 96, card.origin)
             r.adjust(0, 98, 0, 0)
             text = card.name
         painter.drawText(r, Qt.AlignVCenter, painter.fontMetrics().elidedText(text, Qt.ElideRight, r.width()))
         painter.restore()
+
+    @staticmethod
+    def _badge(painter, x, y, width, text):
+        """The source-mod badge (QOL 3.11): the origin, elided, on a dark
+        strip along the thumbnail's top edge."""
+        font = painter.font()
+        font.setPointSizeF(max(6.0, font.pointSizeF() * .8))
+        painter.save()
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        label = metrics.elidedText(text, Qt.ElideRight, width - 6)
+        strip = QRect(x, y, min(width, metrics.horizontalAdvance(label) + 6), metrics.height() + 2)
+        painter.fillRect(strip, QColor(20, 26, 34, 200))
+        painter.setPen(QColor("#e4ebf3"))
+        painter.drawText(strip, Qt.AlignCenter, label)
+        painter.restore()
+
+
+def _describe(card):
+    """The preview's description: the name, then the category, catalogue
+    source and (when known) where the definition was read from."""
+    return f"{card.name}\n" + " · ".join(filter(None, (card.category, card.source, card.origin)))
 
 
 class AssetPreview(QDialog):
@@ -339,7 +376,7 @@ class AssetPreview(QDialog):
 
     def present(self, card):
         self.card, self.yaw = card, 0
-        self.description.setText(f"{card.name}\n{card.category} · {card.source}")
+        self.description.setText(_describe(card))
         texture = card.chip == "Textures"
         self.layer_picker.setVisible(texture)
         self.assign.setVisible(texture)
@@ -600,8 +637,12 @@ class AssetBrowser(QWidget):
             values = list(choices.values())
             meta = provider.categories_and_chips(values)
             kind = doc.kind
+            # Where each definition was read from (QOL 3.11): kept on the
+            # catalogue, built on its worker, so no disk read here.
+            origin = getattr(provider, "definition_source", None) or _no_origin
             cards = [card(c.name, kind, c, category, c.source, chip,
-                          str(manager.path(c.name, kind) or ""), failures.get((c.name, kind), ""))
+                          str(manager.path(c.name, kind) or ""), failures.get((c.name, kind), ""),
+                          origin=origin(c.name))
                      for c, (category, chip) in zip(values, meta)]
         if doc.kind == "land":
             cards.extend(self._feature_cards(card))
@@ -657,15 +698,15 @@ class AssetBrowser(QWidget):
         shown, rows = self.model.cards, self.model.rows
 
         def card(name, kind, choice=None, category="Unknown", source="", chip="Props", path="", failure="",
-                 feature=None):
+                 feature=None, origin=""):
             row = rows.get((name, kind))
             if row is not None and (keep_features or feature is None):
                 old = shown[row]
                 if (old.name == name and old.kind == kind and old.choice == choice and old.category == category
                         and old.source == source and old.chip == chip and old.path == path
-                        and old.failure == failure and old.feature == feature):
+                        and old.failure == failure and old.feature == feature and old.origin == origin):
                     return old
-            return AssetCard(name, kind, choice, category, source, chip, path, failure, feature)
+            return AssetCard(name, kind, choice, category, source, chip, path, failure, feature, origin)
         return card
 
     def _restore_cards(self):
@@ -683,8 +724,7 @@ class AssetBrowser(QWidget):
                 self.preview.image.clear()
                 self.preview.description.setText("Asset is unavailable while the catalogue refreshes")
             elif self.preview.isVisible():
-                self.preview.description.setText(
-                    f"{self.preview.card.name}\n{self.preview.card.category} · {self.preview.card.source}")
+                self.preview.description.setText(_describe(self.preview.card))
                 self.preview.draw_still()
 
     def refilter(self, *_):

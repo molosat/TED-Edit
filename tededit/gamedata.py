@@ -320,6 +320,7 @@ class GameData:
         # Mods are whole layers above both installs; the last mod wins, including
         # its packed files over lower layers' loose files.
         roots.extend(self.mods)
+        self.layer_roots = tuple(roots)     # parallel to _layers, lowest first
         for layer in roots:
             data = _child(layer, "Data")
             if data is None or not data.is_dir():
@@ -419,6 +420,15 @@ class GameData:
                 entry = self._archive_index(meg).get(key)
                 if entry is not None:
                     return meg, entry
+        return None
+
+    def source_layer(self, path: str) -> Path | None:
+        """The install or mod folder whose files supply ``path`` (the winning
+        layer: a loose file or one of its MEGs), or None when none has it."""
+        key = _path(path)
+        for root, (loose, megs) in zip(reversed(self.layer_roots), reversed(self._layers)):
+            if key in loose or any(key in self._archive_index(meg) for meg in megs):
+                return root
         return None
 
     def exists(self, path: str) -> bool:

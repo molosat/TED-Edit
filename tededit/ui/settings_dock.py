@@ -11,8 +11,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFileDialog,
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
-from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending,
-                       display_matches, values_equal, prepare_record_edit)
+from .bindings import (THUMBNAIL_ICON, ForwardingDock, Links, PendingIdentity, _swatch, decoration_generation,
+                       dock_context, document_edit, read_pending, display_matches, values_equal, prepare_record_edit)
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
 from .timers import call_later
 from .command_dispatch import CommandDispatcher
@@ -318,6 +318,9 @@ class EnvironmentEditor(QWidget):
         self._links.connect(self.controller.status, self._status)
         self._links.connect(self.controller.changed, self._controller_changed)
         self._links.connect(self.controllers.texture.changed, self._texture_changed)
+        # Slot thumbnails (QOL 2.5): the texture controller refreshes when they arrive or are cleared.
+        self._links.connect(self.controllers.texture.availability_changed, self._redecorate_slots)
+        self._slot_decoration = None
         self._links.connect(self.controllers.water.changed, self._water_changed)
         self.water_labels = {}   # water setting name -> the row's QLabel (relabelled per Render Mode)
         self._follow_map, self._stale = follow_map, False
@@ -469,6 +472,9 @@ class EnvironmentEditor(QWidget):
                 selector = QComboBox()
                 self.selectors[group] = selector
                 caption = "Layer slot" if group == "Layer materials" else "Environment index"
+                if group == "Layer materials":
+                    selector.setObjectName("layerSlotSelector")
+                    selector.setIconSize(THUMBNAIL_ICON)    # the colour swatch, then the thumbnail
                 selector.setToolTip(f"{caption} the fields below edit")
                 form.addRow(caption, selector)
                 selector.currentIndexChanged.connect(lambda *_, g=group, s=selector: self._target_chosen(g, s))
@@ -591,12 +597,21 @@ class EnvironmentEditor(QWidget):
                 specs = [editor.spec for editor in self.editors.values() if editor.spec.group == group]
                 targets = specs[0].targets
                 blocked = selector.blockSignals(True)
+                slots = group == "Layer materials"
+                texture = self.controllers.texture
                 try:
                     selector.clear()
                     for target in targets:
                         label = (f"{target['slot']}: {current.get('terrain.layer_color', target).value or '(unset)'}"
-                                 if group == "Layer materials" else str(target["env"]))
-                        selector.addItem(label, target)
+                                 if slots else str(target["env"]))
+                        if slots:
+                            # The swatch alone (the placeholder) until the slot's
+                            # thumbnail for its current name has arrived (QOL 2.5).
+                            selector.addItem(_swatch(target["slot"], texture), label, target)
+                        else:
+                            selector.addItem(label, target)
+                    if slots:
+                        self._slot_decoration = decoration_generation(texture)
                     selector.setCurrentIndex(selector.findData(selected))
                     selector.setEnabled(self.document.settings_editable and bool(targets))
                 finally:
@@ -642,6 +657,20 @@ class EnvironmentEditor(QWidget):
     def _controller_changed(self, name):
         if name == "targets":
             self.refresh()
+
+    def _redecorate_slots(self):
+        """Re-draw the Layer slot icons when the slot thumbnails changed (they
+        were decoded and downscaled on a worker; this only paints icons)."""
+        selector = self.selectors.get("Layer materials")
+        texture = self.controllers.texture
+        generation = decoration_generation(texture)
+        if selector is None or self._loading or generation == self._slot_decoration:
+            return
+        self._slot_decoration = generation
+        for index in range(selector.count()):
+            target = selector.itemData(index)
+            if target is not None:
+                selector.setItemIcon(index, _swatch(target["slot"], texture))
 
     def _texture_changed(self, name):
         selector = self.selectors.get("Layer materials")

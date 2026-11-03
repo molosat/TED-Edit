@@ -1419,9 +1419,17 @@ and fills. The status bar reports the vertices changed, or why nothing was.
 #### Thumbnails and search
 
 Once game data has loaded, the slot picker's list shows each slot's texture
-as a small thumbnail beside its colour swatch. The three quick-pick slot
-buttons keep their colours. In Modern, type into the slot picker to search:
-it matches any part of the slot's number or texture name.
+as a small thumbnail beside its colour swatch. The **Layer slot** list in
+**Settings > Layer materials** shows them too. The three quick-pick slot
+buttons keep their colours. A slot shows its colour swatch alone until its
+thumbnail is ready, and again after its texture name changes, until the new
+texture's thumbnail is ready. Switching the game folder clears the thumbnails
+until the new game's are ready.
+
+In Modern, type into the slot picker to search: it matches any part of the
+slot's number or texture name. In Legacy, type into **Find slot** under
+**Texture slot** in the Tools dock: it lists the same matches, and choosing
+one (or pressing `Enter` for the first) selects that slot.
 
 ### Material sets (.tem)
 
@@ -1911,6 +1919,24 @@ list shows it as a disabled row with `Not in this game or map`; Modern's
 that offers it. The recent types (the **Add List**) are
 unchanged. A favourites file that cannot be read, or that a newer TED-Edit
 wrote, is never rewritten; pinning is disabled and says why.
+
+### Where a type is defined
+
+Once game data has loaded, each type shows where its XML definition was
+read from: the mod folder whose files supply it, **Expansion** (Forces of
+Corruption) or **Base game**. As in the game, only the files listed in
+`GameObjectFiles.xml` count, and when several of them define a type, the
+first one listed is named. A mod that replaces a file under the same name
+supplies every type in it.
+
+- In Modern, the asset browser's card shows it as a badge on the thumbnail,
+  at the end of the row in list mode, in the card's tooltip and in the
+  preview.
+- In Legacy, hover over a type in the **Place type** list: the tooltip says
+  `Defined by: ...`.
+
+A type that no game XML defines, such as one known only from the map,
+shows nothing.
 
 ### Placing along a spline
 

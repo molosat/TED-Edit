@@ -157,3 +157,108 @@ def test_out_of_order_deliveries_keep_the_latest_request(make_window, material_m
     generation = texture.thumbnail_generation
     window._apply_task_result(first, ({2: old}, []))
     assert texture.thumbnail(2) is new and texture.thumbnail_generation == generation
+
+
+# -- Settings > Layer materials and Legacy's slot search (QOL 2.5) ------------
+
+def _layer_selector(window, app):
+    dock = window.settings_dock
+    dock.show()
+    dock.raise_()
+    app.processEvents()
+    return dock.selectors["Layer materials"]
+
+
+def _selector_width(selector, slot):
+    index = selector.findData({"slot": slot})
+    return max(size.width() for size in selector.itemIcon(index).availableSizes())
+
+
+def test_layer_materials_selector_shows_thumbnails(make_window, material_map, app):
+    """The Layer slot selector shows the swatch (the placeholder) until the
+    slot's thumbnail arrives, then the thumbnail; renaming the slot (a
+    material change) drops it back to the placeholder."""
+    doc, _ = material_map
+    window = make_window()
+    window.show_document(doc)
+    app.processEvents()
+    selector = _layer_selector(window, app)
+    assert selector.iconSize().width() == 32
+    assert _selector_width(selector, 2) == 16
+    labels = [selector.itemText(i) for i in range(selector.count())]
+    window.controllers.texture.set_thumbnails(doc.layer_names, {2: quadrants(16)})
+    app.processEvents()
+    assert _selector_width(selector, 2) == 32 and _selector_width(selector, 3) == 16
+    assert [selector.itemText(i) for i in range(selector.count())] == labels
+    assert doc.set_field("terrain.layer_color", {"slot": 2}, "other")
+    app.processEvents()
+    assert _selector_width(selector, 2) == 16
+
+
+def test_game_switch_drops_pending_and_shown_thumbnails(make_window, material_map, monkeypatch, app):
+    """A thumbnail read from the previous install is never shown: a pending
+    result is dropped and the stored ones are cleared."""
+    doc, _ = material_map
+    window = make_window()
+    keys = []
+    monkeypatch.setattr(window, "_start_task", lambda key, operation, **_: keys.append(key))
+    window.game_data = SimpleNamespace(root=Path("game"), list=lambda pattern: [])
+    window.show_document(doc)
+    app.processEvents()
+    key = [key for key in keys if key[0] == "slot_thumbnails"][-1]
+    texture = window.controllers.texture
+    window._apply_task_result(key, ({2: quadrants(16)}, []))
+    assert texture.thumbnail(2) is not None
+    selector = _layer_selector(window, app)
+    assert _selector_width(selector, 2) == 32
+    window.set_game_folder(None)
+    app.processEvents()
+    assert texture.thumbnail(2) is None
+    assert _selector_width(selector, 2) == 16
+    window._apply_task_result(key, ({2: quadrants(16)}, []))     # delivered late, for the old game
+    assert texture.thumbnail(2) is None
+
+
+def test_legacy_slot_search(legacy_window, two_layer_map, app):
+    from tededit.ui.docks import SlotSearch
+    window = legacy_window
+    hub = window.controllers
+    hub.session_controller.set("tool", "Paint texture")
+    app.processEvents()
+    dock = window.tools_dock
+    search = dock.texture_search
+    combo = dock.texture
+    assert isinstance(search, SlotSearch) and search.isEnabled() == combo.isEnabled()
+    completer = search.completer()
+    assert completer.filterMode() == Qt.MatchContains
+    search.setFocus()
+    QTest.keyClicks(search, "02")
+    model = completer.completionModel()
+    found = [model.index(row, 0).data() for row in range(model.rowCount())]
+    expected = [combo.itemText(i) for i in range(combo.count()) if "02" in combo.itemText(i)]
+    assert found == expected and found
+    # Return in the box picks the first match.
+    slot = combo.itemData(combo.findText(found[0]))
+    assert hub.texture.get("slot") != slot
+    QTest.keyClick(search, Qt.Key_Return)
+    app.processEvents()
+    assert hub.texture.get("slot") == slot and combo.currentData() == slot
+    assert search.text() == ""
+    # Choosing a match in the completer's popup picks it.
+    hub.texture.set("slot", combo.itemData(0))
+    app.processEvents()
+    QTest.keyClicks(search, "02")
+    popup = completer.popup()
+    assert popup.isVisible()
+    last = model.rowCount() - 1
+    target = combo.itemData(combo.findText(model.index(last, 0).data()))
+    popup.setCurrentIndex(model.index(last, 0))
+    QTest.keyClick(popup, Qt.Key_Return)
+    app.processEvents()
+    assert hub.texture.get("slot") == target and combo.currentData() == target
+    assert search.text() == ""
+    assert not search.choose("no such slot")
+    combo.setEnabled(False)
+    assert not search.isEnabled()
+    combo.setEnabled(True)
+    assert search.isEnabled()

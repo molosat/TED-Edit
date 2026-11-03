@@ -962,6 +962,14 @@ class TextureController(TerrainController):
         self.thumbnail_generation += 1
         self.request_refresh()
 
+    def clear_thumbnails(self):
+        """Forget every thumbnail (a game switch: the next install's textures
+        may differ under the same names); the pickers show their swatches."""
+        if self._thumbnails:
+            self._thumbnails = {}
+            self.thumbnail_generation += 1
+            self.request_refresh()
+
     def thumbnail(self, slot):
         """The slot's thumbnail while its name is still the one it was loaded for."""
         stored = self._thumbnails.get(slot)

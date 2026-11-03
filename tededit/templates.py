@@ -36,6 +36,9 @@ class XmlCatalogue:
     names: tuple[str, ...]
     offered: dict[str, tuple[str, ...]]
     categories: dict[str, str] = field(default_factory=dict)
+    # NAME -> where its winning definition was read from: a mod folder's
+    # name, "Expansion" or "Base game" (the source-mod badge, QOL 3.11).
+    sources: dict[str, str] = field(default_factory=dict)
 
 
 def _type_chain(catalogue, type_name):
@@ -158,6 +161,14 @@ class TemplateProvider:
             choices.extend(TemplateChoice(name, "xml") for name in self.xml.offered[kind]
                            if name not in seen)
         return sorted(choices, key=lambda choice: (choice.name, choice.source))
+
+    def definition_source(self, name) -> str:
+        """Where the type's XML definition was read from (a mod's folder
+        name, "Expansion" or "Base game"); "" when no catalogue knows it."""
+        xml = self.xml
+        if not xml:
+            return ""
+        return getattr(xml, "sources", {}).get(name.upper(), "")
 
     def category(self, choice) -> str:
         """The type's editor category tag. Kept per name for the catalogue
