@@ -169,6 +169,9 @@ def test_selection_and_view_in_scope(rig):
     assert result.ok and not result.changed and doc.history.labels == labels
     assert hub.objects.selected_ids() == (FREE_ID,)
     assert ("warning", "2 objects not selected (locked, hidden or missing)") in rig.statuses
+    rig.statuses.clear()
+    result = ctrl.run_console(f"select([{FREE_ID}, {LOCKED_ID}])")
+    assert result.ok and ("warning", "1 object not selected (locked, hidden or missing)") in rig.statuses
 
 
 

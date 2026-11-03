@@ -42,7 +42,7 @@ NO_SNIPPET = "No snippet named {name}"
 NO_NAME = "A snippet needs a name"
 LONG_NAME = "A snippet name has at most {cap} characters"
 LONG_CODE = "A snippet has at most {cap} characters"
-NOT_SELECTED = "{n} objects not selected (locked, hidden or missing)"
+NOT_SELECTED = "{n} object{s} not selected (locked, hidden or missing)"
 NOT_SAVED = "The snippet library was not saved: {error}"
 UNREADABLE_LIBRARY = "{name} could not be read; fix or move it to save snippets"
 BATCH_DONE = "Batch done: {written} written, {unchanged} unchanged, {failed} failed"
@@ -220,7 +220,7 @@ class ScriptController(ToolController):
         objects.select(pickable, mode="replace")
         dropped = len(wanted) - len(pickable)
         if dropped:
-            self.report("warning", NOT_SELECTED.format(n=dropped))
+            self.report("warning", NOT_SELECTED.format(n=dropped, s="" if dropped == 1 else "s"))
 
     # -- the output log --------------------------------------------------------------------
 

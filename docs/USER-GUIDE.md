@@ -2939,7 +2939,8 @@ previous run.
   [Protect regions](#protect-regions) keep their vertices.
 - `select(ids)`: selects those objects when the run ends without an error.
   Locked, hidden and filtered-out objects are left out, and the status bar
-  says `<n> objects not selected (locked, hidden or missing)`.
+  says `<n> objects not selected (locked, hidden or missing)` (`1 object` for
+  one).
 - `print(...)` writes to the output log. `input()` is not available: it
   fails with `input() is not available in scripts`.
 - `np` (numpy), `math`, and TED-Edit's own modules `arrange`, `masking`,
