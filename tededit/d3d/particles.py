@@ -79,6 +79,8 @@ WEATHER_WIND = 5.            # DAT_140bd3af4
 WIND_FACTOR = .5
 TAIL_AHEAD = 100.            # DAT_140bd3b08
 GROUND_REACH = 1.1           # DAT_140be09a4
+DET_EPSILON = 1e-4           # DAT_140bd3abc: the ray tests' parallel cutoff
+CELL_TOUCH = 1e-9            # cell units: a piece on a grid line touches the cells on both sides
 
 
 # --- random stream --------------------------------------------------------
@@ -317,7 +319,8 @@ class EmitterState:
         self.angle = np.zeros(total)
         self.reverse = np.zeros(total, dtype=bool)
         self.stuck = np.zeros(total, dtype=bool)
-        # FUN_140137c50: with the detail factor and ParticleDetail at 1 every slot is enabled.
+        # FUN_140137c50: with the group's detail parameter and ParticleDetail at 1 every slot
+        # is enabled (OBSERVED Q15: both 1 in the running editor, no slot disabled).
         self.enabled = np.ones(total, dtype=bool)
         # LIFO free lists (FUN_140139b90 fills slot order, FUN_1401405a0 pushes, the spawn round pops the back).
         self.free = np.tile(np.arange(n, dtype=np.int64), (instances, 1))
@@ -453,13 +456,29 @@ BUMP_COLOURS = _bump_colours()
 
 
 def ground_collider(heights, level=None, cell=20.):
-    """The ground particles collide with (FUN_14013d120's scene collider):
-    the terrain's triangles (two per cell, split from (x+1, y) to (x, y+1) as
-    the terrain mesh is) raised to the water table where the map has water,
-    lava or ice. OBSERVED (pass53, trace_lava): P_LAVA_HEAT's plooms die and
-    spawn their splats at the lava surface (z -15.3 over terrain at -33 to
-    -49, table height -16). THEORY: a segment only hits on its way down
-    (the editor's ray test is not decompiled).
+    """The ground particles collide with: DECOMPILED (Q15). FUN_14013d120
+    tests the segment p0 -> p1 against the scene's collider (+0x260 =
+    FUN_1400e5c70, the scene; its +200 slot FUN_140122bb0 hands it to the
+    terrain, FUN_1400b6920 -> alD3dTerrainRender FUN_1400fd280):
+
+    - every terrain triangle, two per cell split from (x, y) to (x + 1, y + 1)
+      as the editor's terrain chunks are (FUN_1401307d0), by a two-sided
+      Moller-Trumbore test (FUN_140177420: |det| >= 1e-4, 0 < t < the
+      nearest hit so far); no terrain off the grid;
+    - then the water plane z = table, when the map has water, lava or ice
+      (and the water flag DAT_140f08d21, on by default), also two-sided
+      (FUN_140177190), kept only when strictly nearer.
+
+    The segment hits on its way up as well as down. The normal is the
+    triangle's (e1 x e2, upward) or (0, 0, 1) on the water. OBSERVED
+    (pass53, trace_lava): P_LAVA_HEAT's plooms die and spawn their splats at
+    the lava surface.
+
+    The editor tests the triangles of every patch whose box overlaps the
+    segment's; this tests those of every cell the segment touches (it is
+    clipped to the grid, then cut at cell columns and rows; each piece takes
+    every cell whose closed rectangle it touches, both sides of a grid line
+    and all four around a vertex), each by the editor's test.
 
     Returns callable(p0, p1) -> (hit, point, normal) for (n, 3) segments,
     or None without heights or water."""
@@ -472,43 +491,114 @@ def ground_collider(heights, level=None, cell=20.):
         return None
     level = None if level is None else float(level)
 
-    def surface(p, normals=True):
-        n = len(p)
-        if z is None:
-            return np.full(n, level), (np.tile((0., 0., 1.), (n, 1)) if normals else None)
-        h, w = z.shape
-        gx = np.clip(p[:, 0] / cell, 0., w - 1.)
-        gy = np.clip(p[:, 1] / cell, 0., h - 1.)
-        ix = np.minimum(gx.astype(np.int64), w - 2)
-        iy = np.minimum(gy.astype(np.int64), h - 2)
-        tx, ty = gx - ix, gy - iy
-        h00, h10, h01, h11 = z[iy, ix], z[iy, ix + 1], z[iy + 1, ix], z[iy + 1, ix + 1]
-        lower = tx + ty <= 1.
-        height = np.where(lower, h00 + tx * (h10 - h00) + ty * (h01 - h00),
-                          h11 + (1. - tx) * (h01 - h11) + (1. - ty) * (h10 - h11))
-        if not normals:
-            return (height if level is None else np.where(level > height, level, height)), None
-        nx = np.where(lower, h00 - h10, h01 - h11) / cell
-        ny = np.where(lower, h00 - h01, h10 - h11) / cell
-        normal = np.stack((nx, ny, np.ones(n)), axis=1)
-        normal /= np.linalg.norm(normal, axis=1, keepdims=True)
-        if level is not None:
-            water = level > height
-            height = np.where(water, level, height)
-            normal[water] = (0., 0., 1.)
-        return height, normal
+    def terrain(p0, p1, best, normal):
+        rows, cols = z.shape
+        a, d = p0[:, :2] / cell, (p1[:, :2] - p0[:, :2]) / cell
+        # Clip each segment's xy to the grid [0, cols - 1] x [0, rows - 1]
+        # (closed, and widened by CELL_TOUCH: a segment touching the grid's
+        # edge or corner keeps that point despite the rounding of the clip).
+        lo, hi = np.zeros(len(p0)), np.ones(len(p0))
+        for k, size in ((0, cols - 1.), (1, rows - 1.)):
+            start, delta = a[:, k], d[:, k]
+            moving = delta != 0.
+            safe = np.where(moving, delta, 1.)
+            ta, tb = (-CELL_TOUCH - start) / safe, (size + CELL_TOUCH - start) / safe
+            inside = (start >= -CELL_TOUCH) & (start <= size + CELL_TOUCH)
+            lo = np.where(moving, np.maximum(lo, np.minimum(ta, tb)), np.where(inside, lo, 2.))
+            hi = np.where(moving, np.minimum(hi, np.maximum(ta, tb)), hi)
+        segs = np.flatnonzero(lo <= hi)
+        if not len(segs):
+            return
+        n = len(segs)
+        lo, hi = lo[segs], hi[segs]
+        start2, end2 = a[segs] + d[segs] * lo[:, None], a[segs] + d[segs] * hi[:, None]
+        ids, ts = [np.arange(n), np.arange(n)], [lo, hi]
+        for k in (0, 1):
+            start, end = start2[:, k], end2[:, k]
+            delta = d[segs, k]
+            first = np.floor(np.minimum(start, end)) + 1.
+            count = np.maximum(np.ceil(np.maximum(start, end)) - first, 0.).astype(np.intp)
+            count[delta == 0.] = 0
+            seg = np.repeat(np.arange(n), count)
+            if not len(seg):
+                continue
+            offset = np.arange(len(seg)) - np.repeat(np.cumsum(count) - count, count)
+            line = first[seg] + offset
+            ids.append(seg)
+            ts.append(np.clip((line - a[segs[seg], k]) / delta[seg], lo[seg], hi[seg]))
+        ids, ts = np.concatenate(ids), np.concatenate(ts)
+        order = np.lexsort((ts, ids))
+        ids, ts = ids[order], ts[order]
+        # Every cell whose closed rectangle a piece (between consecutive cuts;
+        # a segment clipped to a point is one piece) touches: both sides of a
+        # grid line it runs along, all four around a vertex it meets. The
+        # editor tests every patch whose box overlaps the segment, so a few
+        # extra cells change nothing; a missing one loses a hit.
+        same = ids[1:] == ids[:-1]
+        piece_ids = ids[:-1][same]
+        base, step = a[segs[piece_ids]], d[segs[piece_ids]]
+        ends = (base + step * ts[:-1][same][:, None], base + step * ts[1:][same][:, None])
+        low, high = np.minimum(*ends) - CELL_TOUCH, np.maximum(*ends) + CELL_TOUCH
+        first = np.clip(np.ceil(low).astype(np.intp) - 1, 0, (cols - 2, rows - 2))
+        last = np.clip(np.floor(high).astype(np.intp), 0, (cols - 2, rows - 2))
+        pairs = []
+        for dx in range(3):
+            for dy in range(3):
+                cx, cy = first[:, 0] + dx, first[:, 1] + dy
+                keep = (cx <= last[:, 0]) & (cy <= last[:, 1])
+                pairs.append(np.stack((segs[piece_ids][keep], cy[keep] * (cols - 1) + cx[keep]), axis=1))
+        pairs = np.unique(np.concatenate(pairs), axis=0)
+        seg, flat = pairs[:, 0], pairs[:, 1]
+        cy, cx = flat // (cols - 1), flat % (cols - 1)
+
+        def vertex(dx, dy):
+            return np.stack(((cx + dx) * cell, (cy + dy) * cell, z[cy + dy, cx + dx]), axis=1)
+
+        v00, v10, v11, v01 = vertex(0, 0), vertex(1, 0), vertex(1, 1), vertex(0, 1)
+        origin, direction = p0[seg], p1[seg] - p0[seg]
+        found_t, found_n, found_seg = [], [], []
+        for b, c in ((v10, v11), (v11, v01)):
+            # FUN_140177420: Moller-Trumbore on the segment's delta, two-sided
+            # (|det| >= 1e-4, DAT_140bd3abc), u, v >= 0, u + v <= 1, 0 < t < 1.
+            e1, e2 = b - v00, c - v00
+            pvec = np.cross(direction, e2)
+            det = (pvec * e1).sum(axis=1)
+            ok = np.abs(det) >= DET_EPSILON
+            inv = 1. / np.where(ok, det, 1.)
+            tvec = origin - v00
+            u = (tvec * pvec).sum(axis=1) * inv
+            qvec = np.cross(tvec, e1)
+            v = (direction * qvec).sum(axis=1) * inv
+            t = (e2 * qvec).sum(axis=1) * inv
+            hit = ok & (u >= 0.) & (u <= 1.) & (v >= 0.) & (u + v <= 1.) & (t > 0.) & (t < 1.)
+            found_t.append(t[hit])
+            found_n.append(np.cross(e1, e2)[hit])
+            found_seg.append(seg[hit])
+        t, nrm, seg = np.concatenate(found_t), np.concatenate(found_n), np.concatenate(found_seg)
+        if not len(t):
+            return
+        order = np.lexsort((t, seg))
+        first = order[np.r_[True, seg[order][1:] != seg[order][:-1]]]
+        target = seg[first]
+        best[target] = t[first]
+        normal[target] = nrm[first] / np.linalg.norm(nrm[first], axis=1, keepdims=True)
 
     def collide(p0, p1):
-        p0 = np.asarray(p0, dtype=np.float64)
-        p1 = np.asarray(p1, dtype=np.float64)
-        ends, _ = surface(np.concatenate((p0, p1)), normals=False)
-        h0, h1 = ends[:len(p0)], ends[len(p0):]
-        f0, f1 = p0[:, 2] - h0, p1[:, 2] - h1
-        hit = (f0 >= 0.) & (f1 < 0.)
-        t = np.where(hit, f0 / np.where(hit, f0 - f1, 1.), 0.)
-        point = p0 + (p1 - p0) * t[:, None]
-        height, normal = surface(point)
-        point[hit, 2] = height[hit]
+        p0 = np.asarray(p0, dtype=np.float64).reshape(-1, 3)
+        p1 = np.asarray(p1, dtype=np.float64).reshape(-1, 3)
+        best = np.full(len(p0), np.inf)
+        normal = np.tile((0., 0., 1.), (len(p0), 1))
+        if z is not None and len(p0):
+            terrain(p0, p1, best, normal)
+        if level is not None:
+            dz = p1[:, 2] - p0[:, 2]
+            ok = np.abs(dz) >= DET_EPSILON
+            t = np.where(ok, (level - p0[:, 2]) / np.where(ok, dz, 1.), np.inf)
+            water = ok & (t > 0.) & (t < 1.) & (t < best)
+            best[water] = t[water]
+            normal[water] = (0., 0., 1.)
+        hit = np.isfinite(best)
+        point = p0 + (p1 - p0) * np.where(hit, best, 0.)[:, None]
         return hit, point, normal
 
     return collide
@@ -891,10 +981,10 @@ class SystemBatch:
             self._life_children(state, slots, before, dts)
 
     def _ground(self, state, slots, dts):
-        """FUN_14013d120: a segment 1.1 x v x dt ahead against the ground;
-        DISAPPEAR kills, BOUNCE reflects by (bounciness + 1), STICK freezes the
-        particle on the hit. THEORY: the editor's collider is the scene's
-        (+0x260, vtable +200)."""
+        """FUN_14013d120: a segment 1.1 x v x dt ahead against the scene's
+        ground (ground_collider); DISAPPEAR kills, BOUNCE reflects by
+        (bounciness + 1), STICK freezes the particle with its centre at
+        least its size (FUN_14013e2f0) above the hit."""
         d = state.d
         p0 = self.world_points(state, slots)
         p1 = p0 + state.velocity[slots] * dts[:, None] * GROUND_REACH
@@ -911,8 +1001,9 @@ class SystemBatch:
             state.base_velocity[idx] = v - n * dot * (d.bounciness + 1.)
         elif d.ground == GROUND_STICK:
             state.stuck[idx] = True
-            z = point[hit][:, 2]
-            state.pos[idx, 2] = np.maximum(state.pos[idx, 2], z)
+            points = track_points(state.age[idx] / state.life[idx] * 31.)
+            size = np.maximum(.5 * sample_float(d.tracks[4].table, None, points) * (1. + state.random_scale[idx]), 0.)
+            state.pos[idx, 2] = np.maximum(state.pos[idx, 2], point[hit][:, 2] + size)
 
     def _life_children(self, state, slots, before, dts):
         """FUN_14013d470's tail: the life child (not bursting) spawns along each
@@ -1148,8 +1239,12 @@ def _boxes(centres, inst, reach):
 
 
 def _visible(low, high, view_projection):
-    """Whether each box (low, high) is in the view. THEORY (pass53): the
-    editor culls a particle task by its group's box."""
+    """Whether each box (low, high) is in the view. THEORY (Q15): the
+    editor's group keeps the box of its emitters' particles (FUN_140147730,
+    +0x28c into the render object's +0x98) and draws without a test of its
+    own (FUN_1401488a0); whoever culls by that box is not decompiled, and the
+    editor draws systems off screen and behind the eye (OBSERVED pass53), so
+    the frustum here only saves work."""
     corners = np.where(_BOX_CORNERS[None], high[:, None, :], low[:, None, :])     # (boxes, 8, 3)
     clip = corners @ view_projection[:3] + view_projection[3]
     w = clip[..., 3]
@@ -1200,8 +1295,12 @@ def _frame_group(items, snapshots, members, nv, camera, view_projection, out):
             local = wrap_cube(data["positions"] - centre, d.position.side)
             centres = centre + local
             if d.weather_fade_length != 0.:
-                # THEORY (pass53): the near fade by the distance from the eye.
-                dist = np.linalg.norm(centres - eye, axis=1)
+                # The near fade's distance (FUN_14013e890, DECOMPILED Q15) is
+                # |(eye - D forward) - (local - centre)| = |2 centre - local|,
+                # not the distance from the eye: thousands on a map away from
+                # the world origin, so the editor draws no fade there
+                # (OBSERVED, the render_q15 snow trace).
+                dist = np.linalg.norm(2. * centre - local, axis=1)
                 fade = np.clip((dist - d.weather_fade_start) / d.weather_fade_length, 0., 1.)
                 channels = data["channels"].copy()
                 if d.blend in (1, 4):

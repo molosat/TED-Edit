@@ -7,7 +7,7 @@ import pytest
 
 from tededit.d3d import particles as P
 from tededit.d3d.particle_scene import WeatherScenario, WeatherTimeline
-from tededit.particle_alo import GROUND_DISAPPEAR, GROUP_BOX, GROUP_CUBE, GROUP_EXACT, parse_particle_alo
+from tededit.particle_alo import GROUND_DISAPPEAR, GROUND_STICK, GROUP_BOX, GROUP_CUBE, GROUP_EXACT, parse_particle_alo
 from test_particle_alo import emitter, f32, group, system, track, u32
 
 # A camera 50 units behind the origin along -y, looking +y, z up.
@@ -51,13 +51,15 @@ def test_bump_colours_match_the_float32_table():
 def test_ground_collider_terrain_and_water():
     heights = np.full((3, 3), 10.)
     collide = P.ground_collider(heights)
-    p0 = np.array(((15., 15., 11.), (15., 15., 9.), (15., 15., 12.)))
-    p1 = np.array(((15., 15., 9.), (15., 15., 11.), (15., 15., 11.)))
+    p0 = np.array(((15., 15., 11.), (15., 15., 9.), (15., 15., 12.), (15., 15., 10.)))
+    p1 = np.array(((15., 15., 9.), (15., 15., 11.), (15., 15., 11.), (15., 15., 12.)))
     hit, point, normal = collide(p0, p1)
-    assert hit.tolist() == [True, False, False]       # down through it only
-    assert point[0] == pytest.approx((15., 15., 10.))
-    assert normal[0] == pytest.approx((0., 0., 1.))
-    # A slope: the cell's lower triangle (x + y <= 1 in cell units).
+    # Q15 (FUN_140177420): two-sided, 0 < t < 1 (a segment starting on the
+    # surface does not hit it).
+    assert hit.tolist() == [True, True, False, False]
+    assert point[0] == pytest.approx((15., 15., 10.)) and point[1] == pytest.approx((15., 15., 10.))
+    assert normal[0] == pytest.approx((0., 0., 1.)) and normal[1] == pytest.approx((0., 0., 1.))
+    # A slope: the cell's triangle below its (0, 0)-(1, 1) diagonal.
     sloped = np.array(((0., 20., 40.), (0., 20., 40.), (0., 20., 40.)))
     hit, point, normal = P.ground_collider(sloped)(np.array(((5., 5., 50.),)), np.array(((5., 5., -50.),)))
     assert hit[0] and point[0, 2] == pytest.approx(5.)
@@ -69,6 +71,194 @@ def test_ground_collider_terrain_and_water():
     assert P.ground_collider(None) is None
 
 
+def test_ground_collider_splits_cells_on_the_editors_diagonal():
+    """FUN_1401307d0: triangles (x, y) (x+1, y) (x+1, y+1) and (x, y)
+    (x+1, y+1) (x, y+1), the D3D9 terrain chunks' split."""
+    heights = np.zeros((2, 2))
+    heights[1, 1] = 40.                      # (x+1, y+1) raised
+    collide = P.ground_collider(heights)
+    # (15, 5) is fx 0.75, fy 0.25: below the diagonal, height 0.25 x 40.
+    hit, point, normal = collide(np.array(((15., 5., 30.),)), np.array(((15., 5., -30.),)))
+    assert hit[0] and point[0, 2] == pytest.approx(10.)
+    assert normal[0] == pytest.approx(np.array((0., -40., 20.)) / math.hypot(40., 20.))
+    # (5, 15): above it, height 0.25 x 40 again, normal along -x.
+    hit, point, normal = collide(np.array(((5., 15., 30.),)), np.array(((5., 15., -30.),)))
+    assert hit[0] and point[0, 2] == pytest.approx(10.)
+    assert normal[0] == pytest.approx(np.array((-40., 0., 20.)) / math.hypot(40., 20.))
+
+
+def test_ground_collider_crosses_a_ridge_between_the_ends():
+    """A segment whose ends are both above the ground still hits a ridge it
+    passes through on the way (the editor tests every triangle)."""
+    heights = np.zeros((3, 3))
+    heights[:, 1] = 50.
+    collide = P.ground_collider(heights)
+    hit, point, _ = collide(np.array(((2., 10., 30.),)), np.array(((38., 10., 30.),)))
+    assert hit[0] and point[0, 0] == pytest.approx(12.) and point[0, 2] == pytest.approx(30.)
+
+
+def test_ground_collider_off_the_grid_and_under_water():
+    heights = np.full((3, 3), -20.)
+    # No terrain off the grid; the water plane is everywhere.
+    assert not P.ground_collider(heights)(np.array(((-5., 10., 0.),)), np.array(((-5., 10., -40.),)))[0][0]
+    hit, point, _ = P.ground_collider(heights, level=0.)(np.array(((-5., 10., 5.),)), np.array(((-5., 10., -5.),)))
+    assert hit[0] and point[0, 2] == pytest.approx(0.)
+    # Under the water table the terrain still collides (FUN_1400fd280 tests
+    # the triangles first, the plane only when nearer), and rising
+    # particles hit the water from below.
+    collide = P.ground_collider(heights, level=0.)
+    hit, point, _ = collide(np.array(((10., 10., -5.), (10., 10., -5.))), np.array(((10., 10., -30.), (10., 10., 5.))))
+    assert hit.tolist() == [True, True]
+    assert point[0, 2] == pytest.approx(-20.) and point[1, 2] == pytest.approx(0.)
+
+
+def test_ground_collider_applies_the_editors_determinant_cutoff():
+    """FUN_140177420 rejects |det| < 1e-4 (DAT_140bd3abc): a segment
+    crossing flat ground at a grazing angle does not hit."""
+    collide = P.ground_collider(np.zeros((2, 2)))
+    hit, _, _ = collide(np.array(((2., 5., 1e-8),)), np.array(((18., 5., -1e-8),)))
+    assert not hit[0]
+    hit, _, _ = collide(np.array(((2., 5., 1e-3),)), np.array(((18., 5., -1e-3),)))
+    assert hit[0]          # |det| = 2e-3 x 20 x 20, above the cutoff
+
+
+def test_ground_collider_hits_a_contact_on_the_grids_corner():
+    """A segment touching the grid only at a vertex hits the triangle there
+    (the test's u, v bounds are inclusive)."""
+    hit, point, _ = P.ground_collider(np.zeros((2, 2)))(np.array(((-10., 10., 1.),)), np.array(((10., -10., -1.),)))
+    assert hit[0] and point[0] == pytest.approx((0., 0., 0.))
+
+
+def test_ground_collider_ignores_long_segments_off_the_grid_cheaply():
+    """Segments wholly off the grid are clipped away before any cell is
+    listed (no terrain there); the water plane still takes the whole one."""
+    p0 = np.tile((-1e6, 5., 1.), (100, 1))
+    p1 = np.tile((-2e6, 5., -1.), (100, 1))
+    assert not P.ground_collider(np.zeros((2, 2)))(p0, p1)[0].any()
+    hit, point, _ = P.ground_collider(np.zeros((2, 2)), level=0.)(p0, p1)
+    assert hit.all() and point[:, 0] == pytest.approx(np.full(100, -1.5e6))
+
+
+def test_ground_collider_tests_every_cell_a_piece_touches():
+    """A segment crossing the grid diagonally meets cell (0, 0) only at its
+    corner (20, 20); the hit is there (the cells it passes through hold the
+    segment in a plane of their edges and reject it)."""
+    heights = np.array(((10., 0., -1.), (1., 0., -1.), (1., 0., -1.)))
+    hit, point, _ = P.ground_collider(heights)(np.array(((0., 40., 1.),)), np.array(((40., 0., -1.),)))
+    assert hit[0] and point[0] == pytest.approx((20., 20., 0.))
+
+
+def _direct_ground_hit(z, a, b, cell=20., slack=0.):
+    """The editor's per-triangle test over every cell (FUN_1401307d0,
+    FUN_140177420): the nearest t, or None. ``slack`` widens (> 0) or
+    narrows (< 0) the triangle's u, v bounds, to bracket contacts that lie
+    on an edge within rounding."""
+    rows, cols = z.shape
+    d, best, found = b - a, 1., False
+    for y in range(rows - 1):
+        for x in range(cols - 1):
+            def vertex(i, j):
+                return np.array(((x + i) * cell, (y + j) * cell, z[y + j, x + i]))
+            for v1, v2 in ((vertex(1, 0), vertex(1, 1)), (vertex(1, 1), vertex(0, 1))):
+                e1, e2 = v1 - vertex(0, 0), v2 - vertex(0, 0)
+                pvec = np.cross(d, e2)
+                det = pvec @ e1
+                if abs(det) < 1e-4:
+                    continue
+                tvec = a - vertex(0, 0)
+                u = tvec @ pvec / det
+                qvec = np.cross(tvec, e1)
+                v = d @ qvec / det
+                t = e2 @ qvec / det
+                if -slack <= u <= 1. + slack and v >= -slack and u + v <= 1. + slack and 0. < t < best:
+                    best, found = t, True
+    return best if found else None
+
+
+def _check_against_direct(z, p0, p1):
+    """The collider's hit lies between the direct test's with its bounds
+    narrowed and widened by 1e-9 (equal unless a contact is on an edge)."""
+    hit, point, _ = P.ground_collider(z)(p0, p1)
+    for i in range(len(p0)):
+        strict = _direct_ground_hit(z, p0[i], p1[i], slack=-1e-9)
+        loose = _direct_ground_hit(z, p0[i], p1[i], slack=1e-9)
+        if strict is not None:
+            assert hit[i], (z, p0[i], p1[i])
+        if not hit[i]:
+            assert strict is None, (z, p0[i], p1[i])
+            continue
+        assert loose is not None, (z, p0[i], p1[i])
+        d = p1[i] - p0[i]
+        t = float(np.dot(point[i] - p0[i], d) / np.dot(d, d))
+        assert loose - 1e-9 <= t <= (strict if strict is not None else 1.) + 1e-9, (z, p0[i], p1[i])
+
+
+def test_ground_collider_matches_the_direct_triangle_test():
+    """Random non-square grids and segments, on and off the grid, against
+    the direct per-triangle test over every cell."""
+    rng = np.random.default_rng(5)
+    for _ in range(60):
+        rows, cols = rng.integers(2, 6, 2)
+        z = rng.normal(0., 20., (rows, cols))
+        p0 = np.column_stack((rng.uniform(-30., cols * 20. + 10., 5), rng.uniform(-30., rows * 20. + 10., 5),
+                              rng.uniform(-40., 40., 5)))
+        _check_against_direct(z, p0, p0 + rng.normal(0., 40., (5, 3)))
+
+
+def test_ground_collider_matches_the_direct_test_on_grid_lines_and_vertices():
+    """Segments between vertices, along grid rows and columns, vertical on a
+    vertex, and through a vertex from off it, over integer-step heights
+    (coplanar edges, where a neighbouring cell may hold the only hit)."""
+    rng = np.random.default_rng(11)
+    for _ in range(80):
+        rows, cols = rng.integers(2, 6, 2)
+        z = rng.integers(-3, 4, (rows, cols)).astype(float) * rng.choice((1., 10.))
+        n = 8
+        x = rng.integers(0, cols, (n, 2)) * 20.
+        y = rng.integers(0, rows, (n, 2)) * 20.
+        kind = np.arange(n) % 5
+        p0 = np.column_stack((x[:, 0], y[:, 0], rng.uniform(-40., 40., n)))
+        p1 = np.column_stack((x[:, 1], y[:, 1], rng.uniform(-40., 40., n)))
+        p1[kind == 1, 1] = p0[kind == 1, 1]            # along a row line
+        p1[kind == 2, 0] = p0[kind == 2, 0]            # along a column line
+        p1[kind == 3, :2] = p0[kind == 3, :2]          # vertical on a vertex
+        off = rng.normal(0., 25., (n, 2))
+        through = kind == 4                             # through a vertex from off it
+        p1[through, :2] = p0[through, :2] + off[through]
+        p0[through, :2] -= off[through]
+        _check_against_direct(z, p0, p1)
+
+
+def test_ground_collider_finds_every_vertex_contact():
+    """Segments whose midpoint is a grid vertex on the ground (exact in
+    float64: integer coordinates and heights): through it from off it,
+    along a grid row or column, or vertical on it. Every one must hit by
+    t = 0.5, however the cells it passes through are oriented."""
+    rng = np.random.default_rng(23)
+    for _ in range(150):
+        rows, cols = rng.integers(2, 6, 2)
+        z = rng.integers(-3, 4, (rows, cols)).astype(float) * rng.choice((1., 10.))
+        n = 8
+        ix, iy = rng.integers(0, cols, n), rng.integers(0, rows, n)
+        vertex = np.column_stack((ix * 20., iy * 20., z[iy, ix]))
+        off = np.column_stack((rng.integers(-40, 41, (n, 2)).astype(float), rng.integers(1, 21, n).astype(float)))
+        kind = np.arange(n) % 4
+        off[kind == 1, 1] = 0.                          # along a row line
+        off[kind == 2, 0] = 0.                          # along a column line
+        off[kind == 3, :2] = 0.                         # vertical on the vertex
+        off[:, :2] *= rng.choice((-1., 1.), (n, 1))
+        flip = rng.random(n) < .5                       # rising as well as falling
+        off[flip, 2] *= -1.
+        p0, p1 = vertex + off, vertex - off
+        hit, point, _ = P.ground_collider(z)(p0, p1)
+        for i in range(n):
+            d = p1[i] - p0[i]
+            assert hit[i], (z, p0[i], p1[i])
+            t = float(np.dot(point[i] - p0[i], d) / np.dot(d, d))
+            loose = _direct_ground_hit(z, p0[i], p1[i], slack=1e-9)
+            assert loose is not None and loose - 1e-9 <= t <= .5 + 1e-9, (z, p0[i], p1[i], t, loose)
+
+
 def test_ground_disappear_kills_on_the_surface():
     b = batch(emitter(props={0x2F: u32(GROUND_DISAPPEAR), 0x0C: f32(100.), 0x0F: f32(10.), 0x2A: u32(10)},
                       life=group(GROUP_EXACT, value=(10., 0., 0.)), position=group(value=(15., 15., 30.))))
@@ -78,6 +268,18 @@ def test_ground_disappear_kills_on_the_surface():
     state = b.emitters[0]
     alive = state.age >= 0.
     assert alive.any() and np.all(state.pos[alive, 2] >= -1e-6)
+
+
+def test_ground_stick_rests_the_particle_its_size_above_the_hit():
+    """FUN_14013d120: STICK sets z = max(z, hit z + size), size 0.5 x 20 here."""
+    b = batch(emitter(props={0x2F: u32(GROUND_STICK), 0x0C: f32(100.), 0x0F: f32(10.), 0x2A: u32(10)},
+                      life=group(GROUP_EXACT, value=(10., 0., 0.)), position=group(value=(15., 15., 30.))))
+    b.ground = P.ground_collider(np.zeros((3, 3)))
+    for _ in range(120):
+        b.advance(1 / 60)
+    state = b.emitters[0]
+    stuck = state.stuck & (state.age >= 0.)
+    assert stuck.any() and np.all(state.pos[stuck, 2] >= 10. - 1e-6)
 
 
 def weather_batch(rate=10):
@@ -98,6 +300,28 @@ def test_weather_intensity_enables_slots_in_slot_order():
     assert state.enabled.tolist() == [True, True] + [False] * 3 + [True] * 5
     b.set_intensity(1.)
     assert state.enabled.all()
+
+
+def test_weather_near_fade_is_by_twice_the_centre_less_the_local_position():
+    """FUN_14013e890 (Q15): the fade's distance is |2 centre - local|. Near
+    the world origin it fades; away from it (any real map) it does not, as
+    the editor's snow trace shows."""
+    snow = emitter(props={0x04: u32(1), 0x3D: b"\x01", 0x2A: u32(50), 0x0F: f32(1.), 0x3F: f32(0.),
+                          0x40: f32(300.), 0x47: f32(40.)},
+                   life=group(GROUP_EXACT, value=(1., 0., 0.)), position=group(GROUP_CUBE, side=30.))
+    b = batch(snow)
+    b.advance(.05)
+    state = b.emitters[0]
+    near = P.batch_vertices(b, state, CAMERA)[0]
+    centre = P.weather_centre(CAMERA, state.d)
+    local = P.wrap_cube(state.pos[state.age >= 0.] - centre, 30.)
+    fade = np.clip(np.linalg.norm(2. * centre - local, axis=1) / 300., 0., 1.)
+    assert fade.max() < 1.
+    assert sorted((near.vertices["colour"][::4] >> 16) & 255) == sorted(np.floor(255. * fade).astype(int))
+    far = P.Camera(CAMERA.eye + np.array((3000., 2000., 400.)), CAMERA.right, CAMERA.up, CAMERA.forward,
+                   CAMERA.sx, CAMERA.sy)
+    out = P.batch_vertices(b, state, far)[0]
+    assert np.all(out.vertices["colour"] == 0xFFFFFFFF)
 
 
 def test_weather_timeline_phases_and_ease():
@@ -346,7 +570,7 @@ def _reference_vertices(system, state, camera, view_projection=None):
         centre = P.weather_centre(camera, d)
         centres = centre + P.wrap_cube(state.pos[alive] - centre, d.position.side)
         if d.weather_fade_length != 0.:
-            dist = np.linalg.norm(centres - camera.eye, axis=1)
+            dist = np.linalg.norm(2. * centre - (centres - centre), axis=1)
             fade = np.clip((dist - d.weather_fade_start) / d.weather_fade_length, 0., 1.)
     else:
         centres = system.world_points(state, alive)

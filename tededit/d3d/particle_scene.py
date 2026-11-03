@@ -528,8 +528,10 @@ class ParticleSystems:
 
     def set_wind(self, wind):
         """The scene wind (wind_speed x (cos, sin)(heading), as the objects'),
-        which wind-affected emitters take: THEORY (pass53) that the editor's
-        particle group +0x21c is the same scene wind."""
+        which wind-affected emitters take. DECOMPILED and OBSERVED (Q15): each
+        update copies the scene's +0x1ac (FUN_1401e94f0 sets it from the
+        environment; the grass reads it too) into the group's +0x21c
+        (FUN_140147730)."""
         self.flush()
         self._wind = np.asarray(wind, dtype=np.float64).copy()
         for group in self.groups:
