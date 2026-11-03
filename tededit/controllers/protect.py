@@ -51,6 +51,7 @@ class ProtectController(ToolController):
         self._masked = ()
         self._hover_key = None
         self._outlines = ((), True, ())
+        self._mask_outline = (None, ())
         self._shown_regions = None
         self._selected = None       # the list's row: view state, not a setting
 
@@ -58,6 +59,10 @@ class ProtectController(ToolController):
         self.hub.view.changed.connect(self._view_changed)
         self.session.document_edited.connect(self._document_changed)
         self.session.document_replaced.connect(self._document_changed)
+        # The active family's mask polygon outline (row 1.7).
+        self.hub.session_controller.changed.connect(self._mask_tool_changed)
+        for family in FAMILIES:
+            self.hub.by_id(family).changed.connect(self._mask_setting_changed)
 
     # -- regions -------------------------------------------------------------
 
@@ -166,6 +171,26 @@ class ProtectController(ToolController):
             lines = tuple(tuple(r.polygon) + (r.polygon[0],) for r in regions if r.polygon) if visible else ()
             self._outlines = (*key, lines)
         return self._outlines[2]
+
+    def mask_outlines(self):
+        """The closed outline of the mask polygon of the family whose mask
+        the current tool uses (row 1.7); empty when it has none."""
+        from .terrain import _mask_tools
+        tool = self.hub.tool()
+        family = next((f for f in FAMILIES if tool in _mask_tools(f)), None)
+        polygon = self.hub.by_id(family).get("mask_polygon") if family is not None else ()
+        if self._mask_outline[0] != polygon:
+            self._mask_outline = (polygon, (tuple(polygon) + (polygon[0],),) if polygon else ())
+        return self._mask_outline[1]
+
+    def _mask_tool_changed(self, name):
+        if name == "tool" and any(self.hub.by_id(f).get("mask_polygon") for f in FAMILIES):
+            self.overlay_changed.emit()
+
+    def _mask_setting_changed(self, name):
+        if name == "mask_polygon":
+            self._hover_key = None
+            self.overlay_changed.emit()
 
     def _view_changed(self, name):
         if name == "protect_visible":

@@ -4,7 +4,7 @@ codes. Each is a binder control: ``binding_value`` reads the setting's value,
 ``committed`` sets it."""
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ..scatter import CODE_NAMES
 from .theme import apply_theme
@@ -149,6 +149,25 @@ class ChoiceChecklist(_Control, QWidget):
             check.blockSignals(blocked)
 
 
+class PolygonSummary(_Control, QLabel):
+    """The mask polygon's state (row 1.7), read-only: "None" or its corner
+    count. Draw mask polygon and Clear mask polygon change it."""
+    edited = Signal()
+    committed = Signal()
+    cancelled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__("None", parent)
+        self._value = ()
+
+    def binding_value(self):
+        return self._value
+
+    def set_binding_value(self, value):
+        self._value = tuple(value or ())
+        self.setText(f"{len(self._value)} corners" if self._value else "None")
+
+
 def _bespoke(make):
     def build(scope, key, setting, parent):
         control = make(setting, parent)
@@ -158,8 +177,16 @@ def _bespoke(make):
     return build
 
 
-optional_number = _bespoke(lambda setting, parent: OptionalNumber("On", parent))
+def _optional_number(setting, parent):
+    """The setting's own range when it gives one (Fixed height, the mask
+    height bounds), else the scatter's +-5000."""
+    low, high = setting.range if isinstance(setting.range, tuple) else (-5000.0, 5000.0)
+    return OptionalNumber("On", parent, low=low, high=high)
+
+
+optional_number = _bespoke(_optional_number)
 passability_codes = _bespoke(lambda setting, parent: CodeChecklist(parent))
+mask_polygon = _bespoke(lambda setting, parent: PolygonSummary(parent))
 
 
 def _choice_set(scope, key, setting, parent):

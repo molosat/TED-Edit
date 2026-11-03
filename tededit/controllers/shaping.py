@@ -17,7 +17,8 @@ from .. import brushes, kernel, masking, shaping, slope_rule, symmetry
 from ..shaping import PlateauSpec, RampSpec, ShapeOverlay
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
-from .terrain import GESTURE_SHAPE_TOOLS, POLYGON_FILLS, SHAPE_CONTROLLER_TOOLS, _height_bounds, view_tool
+from .terrain import (GESTURE_SHAPE_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS, SHAPE_CONTROLLER_TOOLS, _height_bounds,
+                      view_tool)
 
 PROFILES = {"Linear": "linear", "S-curve": "s-curve"}
 PLATEAU_MODES = {"Raise and lower": "both", "Raise only": "raise", "Lower only": "lower"}
@@ -52,12 +53,13 @@ def _typed_target(c):
 
 # Polygon fill (X2): the pseudo-tool's family, plane and value setting.
 FILLS = {"Fill texture": ("texture", "layers", "slot"), "Fill passability": ("passability", "passability", "code")}
-POLYGON_TOOLS = ("Plateau", "Protect", *FILLS)     # closed polygons: corners or a lasso
-OUTLINE_TOOLS = ("Protect", *FILLS)                # closed outline, no predicted surface
+POLYGON_TOOLS = ("Plateau", "Protect", *FILLS, MASK_POLYGON_TOOL)     # closed polygons: corners or a lasso
+OUTLINE_TOOLS = ("Protect", *FILLS, MASK_POLYGON_TOOL)                # closed outline, no predicted surface
+MASK_TIP = "Mask polygon: click corners or Shift+drag a lasso, then Enter; Esc cancels"
 
 
 def _pending(c):
-    return Applicability.when(_editable(c) and c.tool() is not None and bool(c.points),
+    return Applicability.when(_editable(c) and c.tool() is not None and c.pending(),
                               "Click on the terrain to start a Ramp, Plateau, protect region or fill polygon")
 
 
@@ -129,6 +131,7 @@ class ShapeController(ToolController):
         self._surface = None       # (key, PredictedSurface): the 3D preview, rebuilt per spec
         self._applying = False     # inside apply(): its own edit does not rebuild the preview
         self._edits = 0            # map edits seen, so the surface follows the terrain
+        self.mask_family = None    # the family whose mask polygon is being drawn (row 1.7)
 
     def attached(self):
         self.hub.session_controller.changed.connect(self._session_changed)
@@ -143,7 +146,8 @@ class ShapeController(ToolController):
     # -- state ---------------------------------------------------------------
 
     def pending(self):
-        return bool(self.points)
+        """A shape is pending, or a mask polygon is being drawn (Esc ends it)."""
+        return bool(self.points) or self.mask_family is not None
 
     def tool(self):
         tool = view_tool(self.hub)
@@ -159,16 +163,66 @@ class ShapeController(ToolController):
 
     def _session_changed(self, name):
         if name == "tool":
-            self._tool_changed()
+            # Choosing any tool ends a mask polygon being drawn, as it cancels a shape.
+            if not self._end_mask():
+                self._tool_changed()
         elif name == "mirror" and self.points and self.dragging is None and not self.lasso:
             self._update()    # the mirrored outlines and predicted surface follow the mode
 
     def _tool_changed(self):
         tool = self.tool()
         if tool != self._tool:
-            self.cancel(quiet=True)
+            self.cancel(quiet=True, keep_mask=True)
             self._tool = tool
         self.request_refresh()
+
+    # -- the mask polygon (row 1.7) ------------------------------------------
+
+    def begin_mask(self, family):
+        """Route the mask polygon gesture for ``family`` (its Draw mask
+        polygon command): the session tool stays, the views take corners or
+        a lasso, Enter stores the polygon in the family's mask_polygon."""
+        if self._document() is None:
+            self.report("warning", "Open an editable land map to draw a mask polygon")
+            return False
+        from .terrain import _mask_tools
+        if self.hub.tool() not in _mask_tools(family):
+            self.report("warning", f"Choose a {family} tool to draw its mask polygon")
+            return False
+        if self.mask_family == family:
+            return True
+        self._end_mask()
+        self.mask_family = family
+        self._tool_changed()
+        self.hub.by_id(family).changed.emit("mask_draw")     # the views route the gesture
+        self.report("info", MASK_TIP)
+        return True
+
+    def _end_mask(self):
+        """Stop drawing a mask polygon; True when one was being drawn."""
+        family, self.mask_family = self.mask_family, None
+        if family is None:
+            return False
+        self._tool_changed()
+        self.hub.by_id(family).changed.emit("mask_draw")
+        return True
+
+    def _apply_mask(self, doc):
+        """Store the pending polygon as the family's mask polygon: a setting,
+        not a map edit, so no undo entry."""
+        from .. import masking
+        points = tuple(shaping._distinct(self.points))
+        if not masking.polygon_valid(points):
+            self.report("warning", "Mask polygon not set: a polygon needs at least three distinct corners")
+            return False
+        family = self.mask_family
+        controller = self.hub.by_id(family)
+        count = int(masking.polygon_plane(points, doc.heights.shape).sum())
+        controller.set("mask_polygon", points)
+        controller.mask_document = doc
+        self.cancel(quiet=True)
+        self.report("info", f"{controller.title} mask polygon set ({count} vertices inside)")
+        return True
 
     def _family_changed(self, name):
         if name == "mode":
@@ -202,8 +256,8 @@ class ShapeController(ToolController):
         already cover every image (_steep_points judges the combined window
         on the terrain each image lands on)."""
         mode, doc = self.mirror(), self.session.map_document
-        if overlay is None or mode == "Off" or doc is None or self.tool() == "Protect":
-            return overlay        # live mirror does not apply to Protect
+        if overlay is None or mode == "Off" or doc is None or self.tool() in ("Protect", MASK_POLYGON_TOOL):
+            return overlay        # live mirror does not apply to Protect or the mask polygon
         images = symmetry.image_points(mode, overlay.outline, doc.width, doc.height) if overlay.outline else ()
         return replace(overlay, images=images)
 
@@ -353,7 +407,7 @@ class ShapeController(ToolController):
             self.lasso = False
             self._update()
 
-    def cancel(self, quiet=False):
+    def cancel(self, quiet=False, keep_mask=False):
         had = bool(self.points) or self._preview is not None
         self.points, self.ends = [], []
         self.picked, self.lasso, self.dragging, self.hover_handle = None, False, None, None
@@ -361,11 +415,12 @@ class ShapeController(ToolController):
         if self._preview is not None:
             self._preview = None
             self.preview_changed.emit()
-        if had:
+        masked = False if keep_mask else self._end_mask()
+        if had or masked:
             self.request_refresh()
             if not quiet:
-                self.report("info", "Shape cancelled")
-        return had
+                self.report("info", "Mask polygon cancelled" if masked else "Shape cancelled")
+        return had or masked
 
     # -- specs and preview ---------------------------------------------------
 
@@ -586,6 +641,8 @@ class ShapeController(ToolController):
             return False
         if tool == "Protect":
             return self._apply_protect(doc)
+        if tool == MASK_POLYGON_TOOL:
+            return self._apply_mask(doc)
         if tool in FILLS:
             return self._apply_fill(doc, tool)
         window, reason = self._window(doc)

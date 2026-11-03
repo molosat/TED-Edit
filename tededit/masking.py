@@ -2,7 +2,8 @@
 
 The height, texture and passability brushes, Ramp, Plateau and the texture
 fill share the density scatter's filter set (``scatter.Filters``): height
-range, slope range, texture slot, passability code, AI zone, and an Invert
+range, slope range, texture slot, passability code, AI zone, a polygon
+(world corners, even-odd inside as the protect regions), and an Invert
 switch. A vertex the mask refuses gets weight 0, as a protected one does.
 """
 
@@ -12,7 +13,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import scatter, slope_rule
+from . import scatter, shaping, slope_rule
 from .scatter import Filters
 
 MASK_OFF = Filters(codes=None, skip_occupied=False)
@@ -25,7 +26,46 @@ def active(filters) -> bool:
     return bool((filters.max_slope and filters.max_slope > 0)
                 or (filters.slope_min and filters.slope_min > 0)
                 or filters.height_min is not None or filters.height_max is not None
-                or filters.codes is not None or filters.slots is not None or filters.zones is not None)
+                or filters.codes is not None or filters.slots is not None or filters.zones is not None
+                or bool(getattr(filters, "polygon", None)))
+
+
+def polygon_valid(points) -> bool:
+    """Three or more distinct finite corners."""
+    import math
+    try:
+        distinct = shaping._distinct(points)
+    except (TypeError, ValueError, IndexError):
+        return False
+    return len(set(distinct)) >= 3 and all(math.isfinite(x) and math.isfinite(y) for x, y in distinct)
+
+
+_polygon_cache = {}
+POLYGON_CACHE_SIZE = 3          # one polygon per family
+
+
+def polygon_plane(polygon, shape) -> np.ndarray:
+    """bool per vertex: inside ``polygon`` by the even-odd rule (the protect
+    regions' test), rasterised once over its bounding box and kept for the
+    last few (polygon, shape) pairs, so a stamp only slices it."""
+    key = (tuple(polygon), tuple(shape))
+    plane = _polygon_cache.get(key)
+    if plane is not None:
+        return plane
+    plane = np.zeros(shape, dtype=bool)
+    points = shaping._distinct(polygon)
+    if len(set(points)) >= 3:
+        xs, ys = zip(*points)
+        box = shaping._box(min(xs), max(xs), min(ys), max(ys), tuple(shape))
+        if box is not None:
+            rows, cols = box
+            x, y = shaping._grid(rows, cols)
+            plane[rows, cols] = shaping.inside_polygon(points, x, y)
+    plane.setflags(write=False)
+    if len(_polygon_cache) >= POLYGON_CACHE_SIZE:
+        _polygon_cache.pop(next(iter(_polygon_cache)))
+    _polygon_cache[key] = plane
+    return plane
 
 
 _zone_cache = None
@@ -55,8 +95,9 @@ def zone_plane(zones, shape) -> np.ndarray:
 
 def window_mask(document, rows, cols, filters) -> np.ndarray:
     """True where the vertex may change: the filters judged on the window
-    (height in world units, slope in degrees, codes, slots, zones), then
-    inverted when ``invert``; all True when no criterion is set."""
+    (height in world units, slope in degrees, codes, slots, zones, inside
+    the polygon), then inverted when ``invert``; all True when no criterion
+    is set."""
     heights = document.heights
     shape = (len(range(*rows.indices(heights.shape[0]))), len(range(*cols.indices(heights.shape[1]))))
     if not active(filters):
@@ -74,6 +115,9 @@ def window_mask(document, rows, cols, filters) -> np.ndarray:
         zones = zone_plane(document.zones, heights.shape)[rows, cols]
     mask = np.broadcast_to(scatter.judge(filters, height=height, slope=slope, codes=codes,
                                          slots=slots, zones=zones), shape)
+    polygon = getattr(filters, "polygon", None)
+    if polygon:
+        mask = mask & polygon_plane(polygon, heights.shape)[rows, cols]
     return ~mask if filters.invert else mask.copy()
 
 

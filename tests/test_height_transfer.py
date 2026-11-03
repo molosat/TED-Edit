@@ -210,6 +210,21 @@ def test_plateau_target_needs_the_captured_polygon(flat_map, host, tmp_path, app
     assert doc.history.labels == () and raster_import.NO_POLYGON in found[-1][1]
 
 
+def test_mask_corners_are_not_the_import_plateau(flat_map, host, tmp_path, app):
+    """Height import's Plateau scope ignores a height mask polygon being
+    drawn under the Plateau tool (QoL row 1.7 review)."""
+    doc = flat_map
+    hub = make_hub(doc, host)
+    found = collect(hub)
+    hub.session_controller.set("tool", "Plateau")
+    assert hub.height.mask_polygon_draw()
+    for point in ((100.0, 100.0), (400.0, 100.0), (400.0, 400.0)):
+        hub.shape.add_point(*point)
+    start(hub, host, write_png16(tmp_path / "h.png", RAMP), HeightImportOptions(0.0, 100.0, "Plateau polygon"))
+    drain(host)
+    assert doc.history.labels == () and raster_import.NO_POLYGON in found[-1][1]
+
+
 def _export(hub, host, path, fmt="png"):
     hub.prompts.paths.append(str(path))
     return hub.transfer.export_heights(fmt)

@@ -11,6 +11,9 @@ type's footprint and default interval) into retained inputs: at idle in the
 Spline mode and after the game data or the template catalogue changes, when
 a type is chosen and after each map edit. ``_preview`` generates the plan
 and the overlay from those alone.
+Fixed height (the wall mode, QoL backlog row 3.1a) places every object at
+one world z, the typed Height or else the terrain under the first control
+point, instead of the terrain under each object; on land only.
 Random choices (jitter, random headings, palette types) come from
 ``seeded.rng_for(spline_seed, gesture)``, the gesture numbered when the
 first point is placed, so the preview is exactly what Enter places.
@@ -48,8 +51,9 @@ class SplinePlan:
     status reports."""
 
     def __init__(self, positions=(), headings=(), choices=(), dropped=0, skipped=0, step=None,
-                 fallback=False, missing=0, mirrored=0, team=0, refusal=""):
+                 fallback=False, missing=0, mirrored=0, team=0, refusal="", z=None):
         self.refusal = refusal     # why Skip occupied cannot judge the cells (an unknown footprint)
+        self.z = z                 # Fixed height: every object's world z; None follows the terrain
         self.positions, self.headings, self.choices = tuple(positions), tuple(headings), tuple(choices)
         self.dropped, self.skipped, self.missing = dropped, skipped, missing
         self.step, self.fallback = step, fallback
@@ -381,9 +385,22 @@ class SplineTool:
         if skip and inputs["refusal"]:
             return SplinePlan(step=interval, fallback=fallback, refusal=inputs["refusal"])
         try:
-            return self._plan_positions(doc, inputs, raw, choices, skip, interval, fallback, missing)
+            plan = self._plan_positions(doc, inputs, raw, choices, skip, interval, fallback, missing)
         except kernel.WriteRefusal as exc:       # a placed type's footprint is unknown
             return SplinePlan(step=interval, fallback=fallback, refusal=kernel.error_message(exc))
+        plan.z = self._fixed_height(inputs)
+        return plan
+
+    def _fixed_height(self, inputs):
+        """The Fixed height z (row 3.1a): the typed Height, else the terrain
+        under the first control point, as binary32; None when off or on space."""
+        c = self.c
+        if not c.get("spline_fixed_height") or not inputs["land"] or not self.points:
+            return None
+        height = c.get("spline_height")
+        if height is None:
+            height = float(self._ground(inputs, self.points[:1])[0])
+        return float(np.float32(height))
 
     def _plan_positions(self, doc, inputs, raw, choices, skip, interval, fallback, missing):
         c = self.c
@@ -494,7 +511,8 @@ class SplineTool:
         curve = splines.catmull_rom(self.points, CURVE_SAMPLES)
         z_points = self._ground(inputs, points) + LIFT
         z_curve = self._ground(inputs, curve) + LIFT
-        ground = self._ground(inputs, plan.positions)
+        ground = (np.full(len(plan.positions), plan.z) if plan.z is not None
+                  else self._ground(inputs, plan.positions))
         ghosts = tuple((type_crc(choice), tuple(float(np.float32(v)) for v in (x, y, z)),
                         float(np.float32(heading)))
                        for (x, y), z, heading, choice in zip(plan.positions, ground, plan.headings, plan.choices))
@@ -513,6 +531,8 @@ class SplineTool:
         text = f"Spline: {len(plan.positions)} objects"
         if plan.step is not None:
             text += f" every {plan.step:.1f} units"
+        if plan.z is not None:
+            text += f" at height {plan.z:.1f}"
         if plan.dropped:
             text += f"; {plan.dropped} off the map dropped"
         if plan.skipped:
@@ -573,7 +593,8 @@ class SplineTool:
         self.applying = True
         try:
             ids = c._edit(lambda: doc.place_objects(c.provider, plan.choices[0], plan.positions,
-                                                    headings=plan.headings, choices=plan.choices, label=LABEL))
+                                                    headings=plan.headings, choices=plan.choices, label=LABEL,
+                                                    z=plan.z))
             if ids:
                 c.select(ids)
                 self.cancel(quiet=True)
@@ -584,6 +605,8 @@ class SplineTool:
         if not ids:
             return False
         text = f"Placed {len(ids)} objects along the spline"
+        if plan.z is not None:
+            text += f" at height {plan.z:.1f}"
         if plan.dropped:
             text += f"; {plan.dropped} off the map dropped"
         if plan.skipped:

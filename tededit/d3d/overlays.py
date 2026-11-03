@@ -682,6 +682,7 @@ FIELD = 0xFF80FF40         # a pending Ring or Polygon density field's outline (
 ORANGE = 0xFFFF9020        # the live mirror axes (W4)
 GREY = 0xFFB0B0B0          # the playable bounds' own centre, when not symmetric (W4); masked vertices (X1)
 PROTECT = 0xFFFFB000       # protect region outlines (X1)
+MASK_POLYGON = 0xFF40A0FF  # the active family's mask polygon (row 1.7)
 PATH_START = 0xFFFF60D0    # balance report: start-to-start paths (W6)
 PATH_PAD = 0xFF60FFB0      # balance report: each start's path to its nearest pad (W6)
 PATH_CURVE = 0xFF40FFA0    # a stored or pending path's curve (X4)
@@ -917,6 +918,8 @@ def feature_overlay_lines(state, geometry=None, surface=terrain_surface.D3D):
             parts.append(draped_polyline(path, heights, PATH_PAD, surface=surface))
     for outline in getattr(state, "protect", ()):
         parts.append(draped_polyline(outline, heights, PROTECT, surface=surface))
+    for outline in getattr(state, "mask_polygon", ()):
+        parts.append(draped_polyline(outline, heights, MASK_POLYGON, surface=surface))
     masked = getattr(state, "masked", ())
     if masked:
         parts.append(_crosses(masked, heights, 3, GREY, surface))

@@ -402,9 +402,10 @@ class MainWindow(QMainWindow):
         session = self.controllers.session_controller
         session.changed.connect(self._session_setting_changed)
         self._tool_view_keys = {}
-        for name, keys in (("height", (*BRUSH_SETTINGS, *TIP_VIEW_KEYS)),
-                           ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
-                           ("passability", ("shape", "radius", "code", "mode"))):
+        # "mask_draw": a family's mask polygon gesture starts or ends (row 1.7).
+        for name, keys in (("height", (*BRUSH_SETTINGS, *TIP_VIEW_KEYS, "mask_draw")),
+                           ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode", "mask_draw")),
+                           ("passability", ("shape", "radius", "code", "mode", "mask_draw"))):
             controller = getattr(self.controllers, name)
             self._tool_view_keys[controller] = keys
             controller.changed.connect(self._tool_view_setting_changed)
@@ -2739,11 +2740,11 @@ class MainWindow(QMainWindow):
         if view is None or not hasattr(view, "set_tool"):
             return
         from ..features import TOOLS
-        from ..controllers.terrain import POLYGON_FILLS, view_tool
+        from ..controllers.terrain import MASK_POLYGON_TOOL, POLYGON_FILLS, view_tool
         tool = view_tool(self.controllers)
         if self.shell is not None and self.shell.name == "modern":
             from ..controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
-            if tool not in (*HEIGHT_TOOLS, *SHAPE_TOOLS, *POLYGON_FILLS.values(), "Measure", "Paint texture", "Paint passability", "Water", "Select", "Place",
+            if tool not in (*HEIGHT_TOOLS, *SHAPE_TOOLS, *POLYGON_FILLS.values(), MASK_POLYGON_TOOL, "Measure", "Paint texture", "Paint passability", "Water", "Select", "Place",
                             "Decals", "Tracks", "AI Zones", "Cinematics"):
                 tool = None
         editable = self.document is not None and self.document.editable

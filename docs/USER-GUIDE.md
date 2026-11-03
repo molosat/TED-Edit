@@ -1076,11 +1076,26 @@ each keep their own mask.
 - **Slope at least** and **Slope at most**, in degrees (0 and 90 are off).
 - **Texture slots**, **Passability** and **AI zones**: tick the values to
   allow; none ticked allows any.
+- **Mask polygon**: only vertices inside the polygon. **Draw mask polygon**
+  takes the Protect tool's gesture without leaving the brush: click three or
+  more corners or `Shift`+drag a lasso, then press `Enter` or double-click
+  (`Esc`, or choosing a tool, cancels and keeps the old polygon).
+  **Clear mask polygon** removes it. The group shows its corner count, and
+  the polygon is outlined in blue dots in the 2D map and the 3D view while a
+  tool of its family is chosen.
 - **Invert mask** changes only the vertices the mask refuses.
 
-While a mask is active, the vertices under the brush it refuses are drawn as
-grey dots in the 2D map and the 3D view. A stroke that changes nothing makes
-no undo entry.
+The filters combine: a vertex must pass every one that is set, and Invert
+flips the result. While a mask is active, the vertices under the brush it
+refuses are drawn as grey dots in the 2D map and the 3D view. A stroke that
+changes nothing makes no undo entry.
+
+Mask filters are settings of this session, not part of the map: they are not
+saved with it and Undo does not change them. The mask polygon belongs to the
+map it was drawn on: opening another map clears it, and so do **Shift map**
+and **Rotate map**, which move the ground under it (the status bar says so).
+**Resize map** and a height map load keep its coordinates, as they keep the
+protect regions'.
 
 ### Protect regions
 
@@ -1929,14 +1944,23 @@ also discards it. A spline needs two different points.
   Snap's free-cell test (Clear or unset, inside the playable bounds, not under
   an obstacle); each placed object blocks the ones after it. Spline objects
   are not snapped to cells.
+- **Fixed height** (land maps): every object gets one height instead of the
+  terrain height under it, for a wall or a bridge rail along the curve.
+  **Height** is that world height; with it off, the height is the terrain
+  under the first point. The ghosts show it, and it can be changed until the
+  spline is placed.
 - **Seed**: the jitter, random headings and palette types are drawn from this
   seed and the spline's number since the map was opened, so the ghosts are
   exactly what `Enter` places and repeating the same steps after opening the
   map gives the same result. **Re-roll spline seed** picks a new seed.
 
-Objects take their height from the terrain and their owner from the usual
-placement rule. A spline is not stored: once placed, its objects are ordinary
-objects.
+Without Fixed height, objects take their height from the terrain. They take
+their owner from the usual placement rule. A spline is not stored: once
+placed, its objects are ordinary objects, and a later terrain edit under them
+reseats them keeping their height above the ground, as it does any object.
+The .ted record stores each object's height, Petroglyph's editor writes it
+(its Vertical Offset) and shipped maps use it; that the game keeps a land
+object at a height off the terrain has not been checked in game.
 
 ### Scattering
 

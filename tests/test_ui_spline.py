@@ -651,6 +651,165 @@ def test_space_map_spline(app):
     assert len(doc.objects) == 6 + count and doc.history.labels == (LABEL,)
 
 
+def sloped_objects():
+    """object_map's six props on terrain rising along x (vertex column i at
+    i * 40 raw), so the ground differs under every spline position."""
+    from pathlib import Path
+    from editing_helpers import fx, selected_record
+    records = [selected_record(11 + i, crc("PROP_A"), (40 + i * 20, 60, 0), (3, 4, 15), 0) for i in range(6)]
+    cells = [(i % 33) * 40 for i in range(1089)]
+    raw = fx.land_map(*records, grid=fx.height_grid(33, 33, cells=cells, layers=fx.layer_list(fx.retail_like_names())),
+                      extra_terrain=fx.passability_chunk([1] * 1089))
+    doc = MapDocument.from_bytes(raw, Path("sloped.ted"))
+    hub = Controllers(Session())
+    hub.session.set_document("map", doc)
+    hub.objects.provider = fake_provider(doc)
+    objects = hub.objects
+    objects.set("placement_type", choice(objects, "PROP_A"))
+    objects.set("mode", "Spline")
+    objects.set("spline_interval", 50.0)
+    objects.set("spline_skip_occupied", False)
+    return hub, doc, objects
+
+
+def ground(doc, x, y):
+    from tededit.terrain import sample_height
+    return float(np.float32(sample_height(doc.heights.astype(np.float32) * doc.height_scale, x, y)))
+
+
+def test_fixed_height_places_every_object_at_one_height(app):
+    """Fixed height (QoL row 3.1a): every ghost and placed object at the
+    terrain height under the first point, in one undo entry."""
+    hub, doc, objects = sloped_objects()
+    reports = statuses(objects)
+    assert objects.set("spline_fixed_height", True)
+    points = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
+    for point in points:
+        assert objects.spline_add_point(*point)
+    plan = objects.spline.plan()
+    start = ground(doc, *points[0])
+    assert plan.z == start and len(plan.positions) >= 8
+    assert {ghost[1][2] for ghost in objects.spline.overlay().ghosts} == {start}
+    assert f"at height {start:.1f}" in reports[-1][1]
+    assert objects.spline_apply()
+    placed = doc.objects[6:]
+    assert len(placed) == len(plan.positions) and doc.history.labels == (LABEL,)
+    assert {float(o.position[2]) for o in placed} == {start}
+    assert any(abs(ground(doc, *o.position[:2]) - start) > 10 for o in placed)    # not on the terrain
+    assert doc.undo() and len(doc.objects) == 6
+
+
+def test_typed_height_is_editable_until_commit(app):
+    hub, doc, objects = sloped_objects()
+    objects.set("spline_fixed_height", True)
+    for point in ((100.0, 320.0), (520.0, 320.0)):
+        objects.spline_add_point(*point)
+    assert objects.set("spline_height", 75.5)
+    assert objects.spline.plan().z == 75.5
+    assert {ghost[1][2] for ghost in objects.spline.overlay().ghosts} == {75.5}
+    assert objects.set("spline_height", 12.0)
+    assert not objects.set("spline_height", float("nan"))
+    assert objects.spline_apply()
+    assert {float(o.position[2]) for o in doc.objects[6:]} == {12.0}
+    assert doc.history.labels == (LABEL,)
+
+
+def test_fixed_height_off_follows_the_terrain(app):
+    hub, doc, objects = sloped_objects()
+    assert objects.get("spline_fixed_height") is False
+    objects.set("spline_height", 75.5)          # ignored while Fixed height is off
+    for point in ((100.0, 320.0), (520.0, 320.0)):
+        objects.spline_add_point(*point)
+    assert objects.spline.plan().z is None
+    assert objects.spline_apply()
+    for obj in doc.objects[6:]:
+        assert float(obj.position[2]) == pytest.approx(ground(doc, *obj.position[:2]), abs=1e-3)
+
+
+def test_fixed_height_survives_save_reopen_and_redo(app, tmp_path):
+    hub, doc, objects = sloped_objects()
+    objects.set("spline_fixed_height", True)
+    objects.set("spline_height", 33.25)
+    for point in ((100.0, 320.0), (520.0, 320.0)):
+        objects.spline_add_point(*point)
+    assert objects.spline_apply()
+    count = len(doc.objects) - 6
+    assert doc.undo() and len(doc.objects) == 6
+    assert doc.redo() and len(doc.objects) == 6 + count
+    assert {float(o.position[2]) for o in doc.objects[6:]} == {33.25}
+    path = tmp_path / "wall.ted"
+    doc.save(path, backup=False)
+    reopened = MapDocument.open(path)
+    assert len(reopened.objects) == 6 + count
+    assert {float(o.position[2]) for o in reopened.objects[6:]} == {33.25}
+
+
+def test_fixed_height_is_absolute_with_a_layer_z_adjust(app):
+    """Fixed height is the world z: a type's Layer_Z_Adjust is not added,
+    so its Vertical Offset reads z - terrain - adjust."""
+    from tededit.object_fields import FIELDS, stored_value
+    hub, doc, objects = sloped_objects()
+    doc.layer_z_adjust = lambda type_crc: 7.0
+    objects.set("spline_fixed_height", True)
+    objects.set("spline_height", 40.0)
+    for point in ((100.0, 320.0), (520.0, 320.0)):
+        objects.spline_add_point(*point)
+    assert objects.spline_apply()
+    field = next(f for f in FIELDS if f.key == "vertical_offset")
+    for obj in doc.objects[6:]:
+        assert float(obj.position[2]) == 40.0
+        assert stored_value(obj, field, doc) == pytest.approx(40.0 - ground(doc, *obj.position[:2]) - 7.0, abs=1e-3)
+
+
+def test_fixed_height_applies_to_mirror_images(app):
+    hub, doc, objects = sloped_objects()
+    hub.session_controller.set("mirror", "X")
+    objects.set("spline_fixed_height", True)
+    for point in ((100.0, 320.0), (220.0, 400.0)):
+        objects.spline_add_point(*point)
+    plan = objects.spline.plan()
+    assert plan.mirrored > 0
+    start = ground(doc, 100.0, 320.0)
+    assert {ghost[1][2] for ghost in objects.spline.overlay().ghosts} == {start}
+    assert objects.spline_apply()
+    placed = doc.objects[6:]
+    assert len(placed) == len(plan.positions) and any(o.position[0] > 320.0 for o in placed)
+    assert {float(o.position[2]) for o in placed} == {start}
+
+
+def test_fixed_height_is_land_only(app):
+    hub, doc, objects = hub_objects("space")
+    assert not objects.setting("spline_fixed_height").applies(objects).enabled
+    objects.set("spline_fixed_height", True)
+    for point in ((-300.0, 0.0), (300.0, 50.0)):
+        objects.spline_add_point(*point)
+    assert objects.spline.plan().z is None
+
+
+@pytest.mark.parametrize("shell", ["legacy"])
+def test_fixed_height_range_survives_a_switch_to_modern(spline_window, app):
+    """Both shells' Height editors take the setting's full range: 6000 typed
+    in Legacy shows in Modern and an edit there keeps the large value."""
+    from tededit.ui.scatter_editors import OptionalNumber
+    window, objects = spline_window, spline_window.controllers.objects
+    assert objects.set("spline_fixed_height", True)
+    legacy = window.placement_dock.spline_height
+    legacy.check.setChecked(True)
+    legacy.spin.setValue(6000.0)
+    app.processEvents()
+    assert objects.get("spline_height") == 6000.0
+    assert switch(window, app, "modern") == (True, "")
+    panel = window.shell.right_panel
+    panel.focus_details("objects")
+    app.processEvents()
+    editor = panel.controls["objects.spline_height"]
+    assert isinstance(editor, OptionalNumber)
+    assert editor.spin.value() == 6000.0
+    editor.spin.setValue(-7000.5)
+    app.processEvents()
+    assert objects.get("spline_height") == -7000.5
+
+
 def test_settings_and_commands_reachable_in_both_shells(spline_window, app):
     from PySide6.QtWidgets import QWidget
     from test_ui_shells import PHASE7_OBJECT_KEYS

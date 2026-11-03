@@ -1,6 +1,6 @@
 """Renderer-independent section 3.1 inventory; routers consume operation_id."""
 from .schema import GestureEntry
-from .terrain import GESTURE_SHAPE_TOOLS, HEIGHT_TOOLS, POLYGON_FILLS
+from .terrain import GESTURE_SHAPE_TOOLS, HEIGHT_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS
 
 
 def register_gestures(registry):
@@ -63,7 +63,8 @@ def register_gestures(registry):
     # while a shape is pending (Decision 4a), never as command shortcuts.
     row("shape.point", GESTURE_SHAPE_TOOLS, ("LMB",), ignored=())
     row("shape.pick_target", ("Plateau",), ("LMB",), ("Ctrl",), ignored=())
-    row("shape.lasso", ("Plateau", "Protect", *POLYGON_FILLS.values()), ("LMB",), ("Shift",), ignored=())
+    row("shape.lasso", ("Plateau", "Protect", *POLYGON_FILLS.values(), MASK_POLYGON_TOOL), ("LMB",), ("Shift",),
+        ignored=())
     row("shape.handle", ("Ramp",), ("LMB",), ignored=(), priority=30)
     row("shape.commit", GESTURE_SHAPE_TOOLS, ("LMB",), ignored=(), trigger="double-click")
     # The Path tool (X4): clicks add points; a press on a point drags it and

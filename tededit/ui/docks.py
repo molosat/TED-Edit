@@ -764,7 +764,7 @@ class ToolsDock(QDockWidget):
 
     def _mask_controls(self, family, parent):
         """The family's mask filters (X1), bound to ``<family>.mask_*``."""
-        from .scatter_editors import ChoiceChecklist, CodeChecklist, OptionalNumber
+        from .scatter_editors import ChoiceChecklist, CodeChecklist, OptionalNumber, PolygonSummary
         controller = getattr(self.controllers, family)
         group = QGroupBox(f"{family.capitalize()} mask", parent)
         group.setObjectName(f"{family}MaskGroup")
@@ -774,6 +774,7 @@ class ToolsDock(QDockWidget):
                              ("mask_slope_min", QDoubleSpinBox(group)), ("mask_slope_max", QDoubleSpinBox(group)),
                              ("mask_slots", ChoiceChecklist((), group)), ("mask_codes", CodeChecklist(group)),
                              ("mask_zones", ChoiceChecklist((), group)),
+                             ("mask_polygon", PolygonSummary(group)),
                              ("mask_invert", QCheckBox("Invert mask", group))):
             key = f"{family}.{name}"
             setting = controller.setting(name)
@@ -784,6 +785,14 @@ class ToolsDock(QDockWidget):
                 form.addWidget(QLabel(setting.label, group))
             form.addWidget(widget)
             self.binder.bind(widget, key)
+            if name == "mask_polygon":
+                # Draw and Clear (row 1.7) under the polygon's state.
+                for cid in (f"{family}.mask_polygon_draw", f"{family}.mask_polygon_clear"):
+                    _controller, command = self.controllers.registry.command(cid)
+                    button = QPushButton(command.label, group)
+                    button.setObjectName(cid)
+                    self.binder.bind_command(button, cid)
+                    form.addWidget(button)
         return group
 
     def _presets_setting_changed(self, family, name):
@@ -1517,6 +1526,8 @@ class PlacementDock(QDockWidget):
     def _spline_controls(self, body):
         """The Spline mode's settings and commands (W3), shown while the
         mode is Spline."""
+        from .scatter_editors import OptionalNumber
+        height_range = self.controller.setting("spline_height").range
         group = QGroupBox("Spline", body)
         group.setObjectName("splineGroup")
         form = QVBoxLayout(group)
@@ -1525,6 +1536,9 @@ class PlacementDock(QDockWidget):
                             ("spline_jitter_across", QDoubleSpinBox(group)),
                             ("spline_heading", QComboBox(group)), ("spline_heading_offset", QDoubleSpinBox(group)),
                             ("spline_skip_occupied", QCheckBox("Skip occupied", group)),
+                            ("spline_fixed_height", QCheckBox("Fixed height", group)),
+                            ("spline_height", OptionalNumber("On", group, low=height_range[0],
+                                                             high=height_range[1])),
                             ("spline_seed", QSpinBox(group))):
             widget.setObjectName("objects." + key)
             if not isinstance(widget, QCheckBox):

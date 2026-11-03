@@ -56,6 +56,7 @@ class FeatureOverlays:
     balance: object = None               # the balance report's BalanceOverlay (W6), equal by identity
     protect: tuple = ()                  # closed world outlines of the protect regions (X1)
     masked: tuple = ()                   # world (x, y) of brush vertices the mask or a region keeps (X1)
+    mask_polygon: tuple = ()             # the active family's closed mask polygon outline (row 1.7)
     footprint_selection: tuple = ()      # world (x, y) centres of the selected objects' footprint cells (X3)
     path: object = None                  # the Path tool's PathOverlay (X4), equal by identity
     bounds: object = None                # the playable-bounds handles' BoundsOverlay (X6)
@@ -916,8 +917,10 @@ class ViewportInput(QObject):
         protect = self.controllers.protect
         outlines = getattr(protect, "outlines", tuple)()
         masked = protect.masked_points()
-        if outlines != self._feature_overlays.protect or masked != self._feature_overlays.masked:
-            self._push_features(protect=outlines, masked=masked)
+        polygon = getattr(protect, "mask_outlines", tuple)()
+        if (outlines != self._feature_overlays.protect or masked != self._feature_overlays.masked
+                or polygon != self._feature_overlays.mask_polygon):
+            self._push_features(protect=outlines, masked=masked, mask_polygon=polygon)
 
     def _push_footprint_selection(self):
         """The selected objects' footprint cells (X3), while the layer shows."""

@@ -62,8 +62,9 @@ class Filters:
     allows none, None any); ``slots`` and ``zones`` the allowed texture
     slots and AI zone indexes (None any); ``skip_occupied`` refuses cells
     an object's footprint occupies. ``invert`` is the brush masks' switch
-    (``masking``); the scatter never sets it. Terrain filters do not apply
-    on space maps."""
+    (``masking``) and ``polygon`` the brush masks' polygon filter (world
+    (x, y) corners, None off); the scatter never sets either. Terrain
+    filters do not apply on space maps."""
     max_slope: float = 0.0
     height_min: float | None = None
     height_max: float | None = None
@@ -73,6 +74,7 @@ class Filters:
     slots: frozenset | None = None
     zones: frozenset | None = None
     invert: bool = False
+    polygon: tuple | None = None
 
 
 def _allowed(values, allowed):

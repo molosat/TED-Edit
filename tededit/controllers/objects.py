@@ -92,6 +92,30 @@ def _spline(c):
     return Applicability.when(c.get("mode") == SPLINE, SPLINE_REASON)
 
 
+def _spline_land(c):
+    doc = c.session.map_document
+    land = getattr(doc, "kind", None) == "land" and getattr(doc, "heights", None) is not None
+    return Applicability.when(c.get("mode") == SPLINE and land,
+                              SPLINE_REASON if c.get("mode") != SPLINE else "Space maps have no terrain height")
+
+
+def _spline_fixed(c):
+    applies = _spline_land(c)
+    if not applies.enabled:
+        return applies
+    return Applicability.when(c.get("spline_fixed_height"), "Used when Fixed height is on")
+
+
+SPLINE_HEIGHT_RANGE = (-100000.0, 100000.0)    # both shells' Height editors (row 3.1a)
+
+
+def _spline_height(c, value):
+    if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)
+                         and math.isfinite(value) and abs(value) <= 100000):
+        return ""
+    return "Expected a world height, or off"
+
+
 def _spline_pending(c):
     return Applicability.when(c.get("mode") == SPLINE and c.spline.pending() and c.capabilities()[0],
                               "Click on the map to start a spline in the Spline mode")
@@ -381,6 +405,12 @@ class ObjectsController(ToolController):
                 tooltip="Along tangent: degrees added to the curve's heading; Fixed: the heading"),
         Setting("spline_skip_occupied", bool, True, "Skip occupied", "Spline", 15, applicability=_spline,
                 tooltip="Skip positions that fail Cell Snap's free-cell test; earlier objects block later ones"),
+        # The fixed-height wall mode (QoL backlog row 3.1a).
+        Setting("spline_fixed_height", bool, False, "Fixed height", "Spline", 15, applicability=_spline_land,
+                tooltip="Place every object at one height (a wall along the curve) instead of on the terrain"),
+        Setting("spline_height", float, None, "Height", "Spline", 15, editor_id="optional_number",
+                range=SPLINE_HEIGHT_RANGE, applicability=_spline_fixed, validation=_spline_height,
+                tooltip="The objects' world height; off: the terrain height under the spline's first point"),
         Setting("spline_seed", int, 1, "Seed", "Spline", 16, range=(0, 2**31 - 1), applicability=_spline,
                 commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="The seed of the jitter, random headings and palette types"),
@@ -715,7 +745,7 @@ class ObjectsController(ToolController):
     # The Spline mode (W3).
     SPLINE_INPUTS = ("spline_types", "spline_interval", "spline_jitter_along", "spline_jitter_across",
                      "spline_heading", "spline_heading_offset", "spline_skip_occupied", "spline_seed",
-                     "palette", "placement_type", "spacing")
+                     "spline_fixed_height", "spline_height", "palette", "placement_type", "spacing")
 
     def _spline_setting_changed(self, name):
         if name in self.SPLINE_INPUTS and self.spline.pending():

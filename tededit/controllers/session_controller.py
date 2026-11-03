@@ -481,7 +481,9 @@ class SessionController(ToolController):
         self.report("info", "Lighting recomputed; it is written at the next save")
         return True
 
-    def _transform(self, operation, message, confirm=None):
+    def _transform(self, operation, message, confirm=None, *, moves=False):
+        doc = self.session.map_document
+        revision = getattr(doc, "revision", None)
         try:
             result = operation()
         except Exception as exc:
@@ -494,14 +496,32 @@ class SessionController(ToolController):
         doc = self.session.map_document
         for text in getattr(doc, "sidecar_messages", ()) if doc is not None else ():
             self.report("warning", text)
+        if moves and doc is not None and getattr(doc, "revision", None) != revision:
+            self._drop_mask_polygons()
         return result
+
+    def _drop_mask_polygons(self):
+        """Shift and Rotate move the ground under the families' mask polygons
+        (row 1.7). The polygons are session settings outside the undo
+        history, so they cannot follow an undo of the move: they are cleared.
+        Resize and a height map load keep the coordinates, as they keep the
+        protect regions'."""
+        from .terrain import FAMILIES
+        cleared = 0
+        for family in FAMILIES:
+            controller = self.hub.by_id(family)
+            if controller.get("mask_polygon"):
+                cleared += bool(controller.set("mask_polygon", ()))
+        if cleared:
+            self.report("warning", f"{_count(cleared, 'mask polygon', 'mask polygons')} cleared: the map moved "
+                                   "under it")
 
     def shift(self, dx, dy, move_tracks=False, move_decals=False):
         doc = _doc(self)
         confirm = protection_confirm(self.prompts, "Shift map", True)
         return self._transform(lambda: doc.shift_map(dx, dy, move_tracks=move_tracks, move_decals=move_decals,
                                                      confirm=confirm),
-                               lambda changed: "Map shifted" if changed else "Map unchanged", confirm)
+                               lambda changed: "Map shifted" if changed else "Map unchanged", confirm, moves=True)
 
     def resize(self, width_patches, height_patches):
         doc = _doc(self)
@@ -516,7 +536,7 @@ class SessionController(ToolController):
             noun = "object" if len(deleted) == 1 else "objects"
             return f"Map rotated; {len(deleted)} {noun} deleted"
         confirm = protection_confirm(self.prompts, "Rotate map", True)
-        return self._transform(lambda: doc.rotate_map(angle, confirm=confirm), message, confirm)
+        return self._transform(lambda: doc.rotate_map(angle, confirm=confirm), message, confirm, moves=True)
 
     def mirror_half(self, mode, source, seam, renumber, progress=None):
         """Mirror map half (W4) with the window's template provider; reports

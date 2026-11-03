@@ -36,6 +36,7 @@ class FeaturePixmapItem(QGraphicsPixmapItem):
 # map's marker build (2000 markers: 62 -> 17 ms).
 MARKER_PEN = QPen(QColor("#20252d"), 1.5)
 PROTECT_COLOUR = "#ffb000"     # protect region outlines (X1)
+MASK_POLYGON_COLOUR = "#40a0ff"   # the active family's mask polygon (row 1.7)
 FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells (X3)
 
 
@@ -369,7 +370,8 @@ class MapView(QGraphicsView):
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
                 or overlays.balance is not old.balance or overlays.protect != old.protect
-                or overlays.masked != old.masked or overlays.footprint_selection != old.footprint_selection
+                or overlays.masked != old.masked or overlays.mask_polygon != old.mask_polygon
+                or overlays.footprint_selection != old.footprint_selection
                 or overlays.path is not old.path or overlays.bounds != old.bounds
                 or overlays.arrival is not old.arrival):
             self.viewport().update()
@@ -706,12 +708,13 @@ class MapView(QGraphicsView):
         shape, measured = self._feature_overlays.shape, self._feature_overlays.measure
         mirror, paths = self._feature_overlays.mirror, self._feature_overlays.balance
         protect, masked = self._feature_overlays.protect, self._feature_overlays.masked
+        polygon = self._feature_overlays.mask_polygon
         selected = self._feature_overlays.footprint_selection
         curve = self._feature_overlays.path
         handles = self._feature_overlays.bounds
         arrival = self._feature_overlays.arrival
         if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
-                and not selected and curve is None and handles is None and arrival is None):
+                and not polygon and not selected and curve is None and handles is None and arrival is None):
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
@@ -740,6 +743,14 @@ class MapView(QGraphicsView):
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             for outline in protect:
+                painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y in outline])
+        if polygon:
+            # The mask polygon (row 1.7): a dotted outline.
+            pen = QPen(QColor(MASK_POLYGON_COLOUR), 2, Qt.PenStyle.DotLine)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for outline in polygon:
                 painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y in outline])
         if masked:
             # The brush's masked or protected vertices (X1): grey dots.

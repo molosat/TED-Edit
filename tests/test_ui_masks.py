@@ -22,7 +22,7 @@ from test_mirror_strokes import hub_for, stroke
 
 FAMILIES = ("height", "texture", "passability")
 NAMES = ("mask_height_min", "mask_height_max", "mask_slope_min", "mask_slope_max", "mask_slots",
-         "mask_codes", "mask_zones", "mask_invert")
+         "mask_codes", "mask_zones", "mask_polygon", "mask_invert", "mask_polygon_draw", "mask_polygon_clear")
 
 
 def colours(rows):
@@ -38,6 +38,40 @@ def test_mask_settings_reachable_in_both_shells(shape_window, flat_map, app, she
         reachable = window.shell.reachable()
         missing = {f"{family}.{name}" for name in NAMES} - reachable
         assert not missing, (shell, missing)
+
+
+def test_mask_polygon_drawn_in_2d_and_3d(shape_window, flat_map, app):
+    """Draw mask polygon routes the gesture to both views; the stored
+    polygon is outlined in 2D and 3D for its family's tools (row 1.7)."""
+    from tededit.controllers.terrain import MASK_POLYGON_TOOL
+    window = shape_window
+    hub = window.controllers
+    assert hub.session_controller.set("tool", "Raise")
+    app.processEvents()
+    assert hub.height.mask_polygon_draw()
+    app.processEvents()
+    assert window.view.object_tool == MASK_POLYGON_TOOL
+    assert window.terrain_view._tool == MASK_POLYGON_TOOL
+    square = ((100.0, 100.0), (400.0, 100.0), (400.0, 400.0), (100.0, 400.0))
+    for point in square:
+        hub.shape.add_point(*point)
+    assert hub.shape.apply()
+    app.processEvents()
+    assert window.view.object_tool == "Raise"
+    outline = (square + (square[0],),)
+    assert window.view._feature_overlays.mask_polygon == outline
+    assert window.terrain_view._feature_overlays.mask_polygon == outline
+    rows = overlays.feature_overlay_lines(window.terrain_view._feature_overlays)
+    assert (colours(rows) == overlays.MASK_POLYGON).any()
+    assert hub.session_controller.set("tool", "Paint texture")      # another family's mask: no outline
+    app.processEvents()
+    assert window.view._feature_overlays.mask_polygon == ()
+    assert hub.session_controller.set("tool", "Plateau")             # the height mask serves Plateau
+    app.processEvents()
+    assert window.view._feature_overlays.mask_polygon == outline
+    assert hub.height.mask_polygon_clear()
+    app.processEvents()
+    assert window.view._feature_overlays.mask_polygon == ()
 
 
 @pytest.mark.parametrize("shell", ["legacy"])

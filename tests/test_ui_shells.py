@@ -702,6 +702,7 @@ DEFERRED_G16 = {"vertical_offset": "Layer_Z_Adjust needs the game XML",
 PHASE7_OBJECT_KEYS = {"objects.spline_types", "objects.spline_interval", "objects.spline_jitter_along",
                       "objects.spline_jitter_across", "objects.spline_heading", "objects.spline_heading_offset",
                       "objects.spline_skip_occupied", "objects.spline_seed", "objects.palette",
+                      "objects.spline_fixed_height", "objects.spline_height",
                       "objects.spline_apply", "objects.spline_cancel", "objects.spline_reroll",
                       "objects.palette_add", "objects.palette_remove", "objects.palette_clear"}
 # Phase 7 M4's Density fill: its coverage decision is

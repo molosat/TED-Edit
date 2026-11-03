@@ -34,14 +34,22 @@ FAMILIES = {"height": HEIGHT_TOOLS, "texture": ("Paint texture",),
 # Polygon fill (X2): a paint tool in its Polygon mode routes this pseudo-tool
 # to the views; the session tool stays the paint tool.
 POLYGON_FILLS = {"Paint texture": "Fill texture", "Paint passability": "Fill passability"}
-GESTURE_SHAPE_TOOLS = (*SHAPE_CONTROLLER_TOOLS, *POLYGON_FILLS.values())
+# The mask polygon (row 1.7): a family's "Draw mask polygon" routes this
+# pseudo-tool to the views while the session tool stays the brush, as a fill
+# polygon does; Enter stores the polygon in the family's mask_polygon.
+MASK_POLYGON_TOOL = "Mask polygon"
+GESTURE_SHAPE_TOOLS = (*SHAPE_CONTROLLER_TOOLS, *POLYGON_FILLS.values(), MASK_POLYGON_TOOL)
 POLYGON_TIP = "Polygon: click corners or Shift+drag a lasso, then Enter fills with the slot (or code); Esc cancels"
 
 
 def view_tool(hub):
-    """The tool the views route: a paint tool's fill pseudo-tool while its
-    controller's mode is Polygon, otherwise the session tool."""
+    """The tool the views route: the mask polygon while a family's polygon
+    is being drawn under one of its tools, a paint tool's fill pseudo-tool
+    while its controller's mode is Polygon, otherwise the session tool."""
     tool = hub.tool()
+    drawing = getattr(getattr(hub, "shape", None), "mask_family", None)
+    if drawing is not None and tool in _mask_tools(drawing):
+        return MASK_POLYGON_TOOL
     fill = POLYGON_FILLS.get(tool)
     if fill is not None and hub.by_id(family_of(tool)).get("mode") == "Polygon":
         return fill
@@ -229,6 +237,54 @@ def _for_mask(family):
                                         f"Used by {MASK_SHARED[family]}")
 
 
+def _mask_draw(family):
+    tools = _mask_tools(family)
+
+    def state(c):
+        doc = c.map_document
+        if (not getattr(doc, "editable", False) or getattr(doc, "kind", None) != "land"
+                or getattr(doc, "heights", None) is None):
+            return Applicability.when(False, "Open an editable land map")
+        return Applicability.when(c.hub.tool() in tools, f"Used by {MASK_SHARED[family]}")
+    return state
+
+
+def _mask_clear(family):
+    draw = _mask_draw(family)
+
+    def state(c):
+        applies = draw(c)
+        if not applies.enabled:
+            return applies
+        return Applicability.when(bool(c.get("mask_polygon")), "No mask polygon is set")
+    return state
+
+
+def _mask_polygon(c, value):
+    from ..masking import polygon_valid
+    if isinstance(value, tuple) and (not value or polygon_valid(value)):
+        return ""
+    return "Expected three or more distinct corners, or none"
+
+
+def mask_commands(family):
+    """The family's mask polygon commands (row 1.7): Draw enters the polygon
+    gesture (corners or a Shift+drag lasso, Enter stores it, Esc cancels)
+    and Clear removes it."""
+    return (
+        Command(f"{family}.mask_polygon_draw", "Draw mask polygon", "mask_polygon_draw",
+                availability=_mask_draw(family), transaction_boundary="none",
+                tooltip="Click corners or Shift+drag a lasso, then Enter: the brush changes only vertices "
+                        "inside it (outside with Invert); Esc cancels"),
+        Command(f"{family}.mask_polygon_clear", "Clear mask polygon", "mask_polygon_clear",
+                availability=_mask_clear(family), transaction_boundary="none",
+                tooltip="Remove the mask polygon"),
+    )
+
+
+MASK_HEIGHT_RANGE = (-100000.0, 100000.0)      # both shells' editors and the validation
+
+
 def _mask_height(c, value):
     if value is None or (isinstance(value, (int, float)) and abs(value) <= 100000):
         return ""
@@ -254,10 +310,10 @@ def mask_settings(family):
     tip = f" (shared by {shared})"
     return (
         Setting("mask_height_min", float, None, "Height at least", "Mask", 40, editor_id="optional_number",
-                applicability=applies, validation=_mask_height,
+                range=MASK_HEIGHT_RANGE, applicability=applies, validation=_mask_height,
                 tooltip="Change only vertices at least this high, in world units" + tip),
         Setting("mask_height_max", float, None, "Height at most", "Mask", 41, editor_id="optional_number",
-                applicability=applies, validation=_mask_height,
+                range=MASK_HEIGHT_RANGE, applicability=applies, validation=_mask_height,
                 tooltip="Change only vertices at most this high, in world units" + tip),
         Setting("mask_slope_min", float, 0.0, "Slope at least", "Mask", 42, range=(0.0, 90.0), decimals=1,
                 applicability=applies, commit_policy=CommitPolicy.EDITING_FINISHED,
@@ -274,7 +330,10 @@ def mask_settings(family):
         Setting("mask_zones", object, frozenset(), "AI zones", "Mask", 46, editor_id="choice_set",
                 choices=_zone_choices, applicability=applies, validation=_int_set,
                 tooltip="Change only vertices in these AI zones (none ticked = any)" + tip),
-        Setting("mask_invert", bool, False, "Invert mask", "Mask", 47, applicability=applies,
+        Setting("mask_polygon", object, (), "Mask polygon", "Mask", 47, editor_id="mask_polygon",
+                applicability=applies, validation=_mask_polygon,
+                tooltip="Change only vertices inside this polygon (Draw mask polygon; none = anywhere)" + tip),
+        Setting("mask_invert", bool, False, "Invert mask", "Mask", 48, applicability=applies,
                 tooltip="Change only the vertices the mask refuses" + tip),
     )
 
@@ -316,8 +375,22 @@ def _slot_choices(controller):
 class TerrainController(ToolController):
     """Shared by the terrain tools: refresh when the active tool changes."""
 
+    _mask_document = None       # a weak reference to the map the mask polygon was drawn on (row 1.7)
+
+    @property
+    def mask_document(self):
+        ref = self._mask_document
+        return ref() if ref is not None else None
+
+    @mask_document.setter
+    def mask_document(self, document):
+        import weakref
+        self._mask_document = None if document is None else weakref.ref(document)
+
     def attached(self):
         self.hub.session_controller.changed.connect(self._session_changed)
+        if "mask_polygon" in self._settings:
+            self.session.document_replaced.connect(self._mask_document_replaced)
         presets = getattr(self.hub, "presets", None)
         if presets is not None and "preset" in self._settings:
             presets.library_changed.connect(self._presets_changed)
@@ -471,7 +544,32 @@ class TerrainController(ToolController):
             height_min=self.get("mask_height_min"), height_max=self.get("mask_height_max"),
             codes=frozenset(self.get("mask_codes")) or None, slots=frozenset(self.get("mask_slots")) or None,
             zones=frozenset(self.get("mask_zones")) or None, skip_occupied=False,
-            invert=bool(self.get("mask_invert")))
+            invert=bool(self.get("mask_invert")), polygon=tuple(self.get("mask_polygon")) or None)
+
+    # -- the mask polygon (row 1.7) --------------------------------------------
+
+    def mask_polygon_draw(self):
+        """Start drawing this family's mask polygon (the Protect gesture)."""
+        if "mask_polygon" not in self._settings:
+            return False
+        return self.hub.shape.begin_mask(self.id)
+
+    def _mask_document_replaced(self, kind, document):
+        """Another map: the polygon's world corners belong to the old one.
+        The other mask filters are values, not places, and stay."""
+        if kind != "map" or document is self.mask_document:
+            return
+        self.mask_document = None
+        if self.get("mask_polygon"):
+            self.set("mask_polygon", ())
+
+    def mask_polygon_clear(self):
+        if "mask_polygon" not in self._settings or not self.get("mask_polygon"):
+            return False
+        changed = self.set("mask_polygon", ())
+        if changed:
+            self.report("info", f"{self.title} mask polygon cleared")
+        return changed
 
 
 class HeightController(TerrainController):
@@ -561,6 +659,7 @@ class HeightController(TerrainController):
                 tooltip="Load a greyscale PNG as the height brushes' image (for this session)"),
         Command("height.terrace_reroll", "Re-roll", "terrace_reroll", availability=_for_tool("Terrace"),
                 transaction_boundary="none", tooltip="A new Terrace seed (new jittered levels)"),
+        *mask_commands("height"),
         Command("brush.smaller", "Smaller brush", "smaller", target_document="none", shortcut=("[",),
                 transaction_boundary="none", scope="viewport"),
         Command("brush.larger", "Larger brush", "larger", target_document="none", shortcut=("]",),
@@ -623,9 +722,11 @@ class HeightController(TerrainController):
         return True
 
     def pending_plateau(self):
-        """The pending Plateau polygon (at least three distinct corners), else None."""
+        """The pending Plateau polygon (at least three distinct corners), else
+        None. The shape's own tool decides: a mask polygon drawn under the
+        Plateau tool (row 1.7) is never a Plateau."""
         shape = getattr(self.hub, "shape", None)
-        if shape is None or self.hub.tool() != "Plateau" or len(set(shape.points)) < 3:
+        if shape is None or shape.tool() != "Plateau" or len(set(shape.points)) < 3:
             return None
         return tuple(shape.points)
 
@@ -843,6 +944,7 @@ class TextureController(TerrainController):
                 tooltip="Trade the cells of the two slots; their materials stay"),
         Command("texture.clear_unused", "Clear unused slots...", "clear_unused", availability=_slots_available,
                 tooltip="Empty the names of the slots no cell uses, after a confirmation"),
+        *mask_commands("texture"),
     )
 
     def attached(self):
@@ -1129,6 +1231,7 @@ class PassabilityController(TerrainController):
                 tooltip="Apply the Reset rule to Clear and Steep vertices only; painted codes "
                         "and protect regions are kept"),
         Command("passability.reset", "Reset Passability", "reset", availability=_passability_edit),
+        *mask_commands("passability"),
     )
 
     def __init__(self, hub):
