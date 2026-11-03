@@ -3,7 +3,7 @@ visibility and opacity and elevation colours. Persisted in settings; it
 edits no document."""
 
 from PySide6.QtCore import Signal
-from .. import balance, footprints, openness, symmetry_check
+from .. import balance, drop_zones, footprints, openness, symmetry_check
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -45,11 +45,13 @@ LAYER_LABELS = {
     "reference": "Reference image",
     # Phase 8 M9 (X9, E10): each spawn or entry point's line to the playable centre (space, 2D and 3D).
     "arrival": "Arrival guide lines",
+    # In-game session 2 (E4, E12): reinforcement drop rings on land, no-arrival circles on space (2D and 3D).
+    "drop_zones": "Reinforcement zones",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
                       "ranges", "particles", "protect", "slope", "footprints", "openness", "symmetry",
-                      "reference", "arrival")
+                      "reference", "arrival", "drop_zones")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -70,7 +72,8 @@ LAYER_TOOLTIPS = {"footprints": footprints.NOTE, "openness": openness.NOTE, "sym
                                 "terrain (View > Reference image); hiding it changes nothing in the map"),
                   "arrival": ("Lines from each spawn and entry point to the playable centre; fields they cross are "
                               "red (impassable by XML) or amber (asteroid field: damaging, THEORY until E10); grey where "
-                              "some objects' asteroid flags are unknown")}
+                              "some objects' asteroid flags are unknown"),
+                  "drop_zones": drop_zones.NOTE}
 # Why a layer this map kind cannot show is unavailable (else "Unavailable").
 LAYER_UNAVAILABLE = {"arrival": "Space maps only"}
 
@@ -136,7 +139,7 @@ def layer_data(model):
             "footprints": None if space else model.objects,
             "openness": None if space or model.heights is None else model.passability,
             "symmetry": None if space else model.heights, "reference": None if space else model.heights,
-            "arrival": model.objects if space else None}
+            "arrival": model.objects if space else None, "drop_zones": model.objects}
 
 
 class ViewController(ToolController):

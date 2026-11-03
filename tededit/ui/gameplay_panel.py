@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDockWidget, QFormL
                                QLabel, QListWidget, QListWidgetItem, QPushButton, QTableView,
                                QTreeView, QVBoxLayout, QWidget)
 
-from .. import balance, gameplay
+from .. import balance, drop_zones, gameplay
 from .bindings import dock_context
 from .timers import call_later
 
@@ -272,6 +272,13 @@ class GameplayPanel(QWidget):
         self.arrival_check.hide()
         self.scope.bind(self.arrival_check, "view.arrival_visible")
         layout.addWidget(self.arrival_check)
+        # The reinforcement zones' layer (view.drop_zones_visible): drop rings on land (E4),
+        # no-arrival circles on space (E12).
+        self.zones_check = QCheckBox("Reinforcement zones", self)
+        self.zones_check.setObjectName("zonesCheck")
+        self.zones_check.setToolTip(drop_zones.NOTE)
+        self.scope.bind(self.zones_check, "view.drop_zones_visible")
+        layout.addWidget(self.zones_check)
         self._build_balance(layout)
         self._build_bounds(layout)
         self.scope._links.connect(self.controller.report_stale, self.report_stale)

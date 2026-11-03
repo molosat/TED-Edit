@@ -171,6 +171,7 @@ class MapView(QGraphicsView):
         self._footprint_image = None
         self._footprint_squares = None   # (selection, QPainterPath) of the highlighted cells
         self._arrival_paths = None       # (ArrivalOverlay, {colour: QPainterPath} lines, circles) (M9)
+        self._zone_paths = None          # (ZoneOverlay, {colour: QPainterPath}) (E4, E12)
         self._tint_items = {}            # X6: key -> QGraphicsPixmapItem (TINT_LAYERS)
         self._bounds_item = None         # X6: the playable rectangle
         self._view_footprint_item = None  # M11: the tactical preview's view footprint
@@ -366,6 +367,8 @@ class MapView(QGraphicsView):
         self._feature_overlays = overlays
         if overlays.arrival is None:
             self._arrival_paths = None      # no paths kept for a hidden or absent layer
+        if overlays.drop_zones is None:
+            self._zone_paths = None
         if overlays.mirror != old.mirror:
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
@@ -373,7 +376,7 @@ class MapView(QGraphicsView):
                 or overlays.masked != old.masked or overlays.mask_polygon != old.mask_polygon
                 or overlays.footprint_selection != old.footprint_selection
                 or overlays.path is not old.path or overlays.bounds != old.bounds
-                or overlays.arrival is not old.arrival):
+                or overlays.arrival is not old.arrival or overlays.drop_zones is not old.drop_zones):
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -713,8 +716,10 @@ class MapView(QGraphicsView):
         curve = self._feature_overlays.path
         handles = self._feature_overlays.bounds
         arrival = self._feature_overlays.arrival
+        drop_zones = self._feature_overlays.drop_zones
         if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
-                and not polygon and not selected and curve is None and handles is None and arrival is None):
+                and not polygon and not selected and curve is None and handles is None and arrival is None
+                and drop_zones is None):
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
@@ -772,6 +777,8 @@ class MapView(QGraphicsView):
                 painter.setPen(pen)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawPath(drawn)
+        if drop_zones is not None:
+            self._draw_zones(painter, drop_zones)
         if arrival is not None:
             self._draw_arrival(painter, arrival)
         if mirror is not None:
@@ -840,6 +847,25 @@ class MapView(QGraphicsView):
                 pen.setCosmetic(True)
                 painter.setPen(pen)
                 painter.drawPath(drawn)
+
+    def _draw_zones(self, painter, overlay):
+        """The reinforcement zones (E4, E12): cosmetic 1.5 px circles, green
+        drop rings on land and magenta no-arrival circles on space, built
+        once per overlay."""
+        from ..drop_zones import COLOURS
+        cached = self._zone_paths
+        if cached is None or cached[0] is not overlay:
+            circles = {}
+            for zone in overlay.zones:
+                path = circles.setdefault(COLOURS[zone.kind], QPainterPath())
+                path.addEllipse(QPointF(zone.x / 20, -zone.y / 20), zone.radius / 20, zone.radius / 20)
+            cached = self._zone_paths = (overlay, circles)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for colour, drawn in cached[1].items():
+            pen = QPen(QColor(colour), 1.5)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawPath(drawn)
 
     @staticmethod
     def _draw_path(painter, path, scale):

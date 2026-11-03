@@ -259,16 +259,29 @@ def _c3(ctx):
     return out
 
 
+# The owner warnings the marker report gives without a faction list.
+FACTION_FREE_OWNER_CODES = ("eaw-player-0",)
+
+
 def _c4(ctx):
     """An owner past the faction list (error), then the marker classifier's
     owner warnings (ruling G1: a non-Neutral Team marker, a
     non-Neutral Team spawn marker, a faction-owned reinforcement point or
-    pad on a FoC land map), each with its own confidence."""
+    pad on a FoC land map; E2 c: an EaW-layout start whose owner owns no
+    Player_0 spawn marker), each with its own confidence. Without the game
+    XML the faction checks are Skipped; the EaW warning, which needs no
+    faction list, is still listed."""
     factions = ctx.types.factions
-    if factions is None:
-        return [_skipped("C4", "no game XML is loaded, so the faction list is unknown")]
     marker = ctx.marker
     by_id = {obj.objectid: obj for obj in ctx.document.objects}
+    if factions is None:
+        # The EaW-layout warning needs no faction list (start_markers matches by type CRC): kept.
+        out = [_skipped("C4", "no game XML is loaded, so the faction list is unknown")]
+        for warning in marker.warnings:
+            if warning.code in FACTION_FREE_OWNER_CODES:
+                objects = [by_id[oid] for oid in warning.objectids if oid in by_id]
+                out.append(_object_finding("C4", "warning", warning.confidence, warning.message, objects))
+        return out
     out = []
     for row in marker.rows:
         obj = by_id.get(row.objectid)
@@ -598,8 +611,9 @@ def _c11(ctx):
 def _c12(ctx):
     """Each start's opening view (E9) at CHECK_SIZE under the game camera
     (E8): a warning when less than MIN_INSIDE of it lies inside the playable
-    bounds. A team the opening says gets no starting units (ruling
-    G2: no usable spawn marker) has an info note first, bounds or not.
+    bounds. A start the opening says gets no starting units (ruling
+    G2: no usable spawn marker; E2 c: an EaW start with no Player_0 marker)
+    has an info note first, bounds or not.
     Silent without starts (C5 reports them)."""
     document, table = ctx.document, ctx.tactical_table
     found = tactical.openings(document, ctx.types.factions)

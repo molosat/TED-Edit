@@ -11,7 +11,7 @@ import math
 
 import numpy as np
 
-from .. import space_guides, terrain_surface
+from .. import drop_zones, space_guides, terrain_surface
 
 
 def marquee_quad(rect):
@@ -691,6 +691,8 @@ BOUNDS_DRAFT = 0xFFFFFFFF  # a playable-bounds drag's draft rectangle (X6)
 OUTSIDE = 0xFFFF2828       # an object outside the playable bounds while the handles are on (X6)
 # The space arrival lines (M9): space_guides.COLOURS as ARGB, by guide state or hazard kind.
 ARRIVAL = {key: 0xFF000000 | int(value[1:], 16) for key, value in space_guides.COLOURS.items()}
+# The reinforcement zones (E4, E12): drop_zones.COLOURS as ARGB, by zone kind.
+ZONES = {key: 0xFF000000 | int(value[1:], 16) for key, value in drop_zones.COLOURS.items()}
 SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
 # Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
 # dark-red target paths, the orange Move destination.
@@ -952,6 +954,11 @@ def feature_overlay_lines(state, geometry=None, surface=terrain_surface.D3D):
                                          surface=surface))
         for hazard in arrival.crossed:
             parts.append(draped_polyline(space_guides.circle(hazard), heights, ARRIVAL[hazard.kind], surface=surface))
+    zones = getattr(state, "drop_zones", None)
+    if zones is not None:
+        # The reinforcement zones (E4, E12): each circle draped (flat on space).
+        for zone in zones.zones:
+            parts.append(draped_polyline(space_guides.circle(zone), heights, ZONES[zone.kind], surface=surface))
     handles = getattr(state, "bounds", None)
     if handles is not None:
         # The playable-bounds handles (X6): crosses at the edge midpoints,

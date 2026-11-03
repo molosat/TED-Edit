@@ -260,7 +260,8 @@ class Opening:
     units_confidence: str = ""
 
 
-_NOUNS = {"spawn": "spawn marker", "base": "base marker", "starbase": "starbase", "camera": "map camera"}
+_NOUNS = {"spawn": "spawn marker", "base": "base marker", "starbase": "starbase", "camera": "map camera",
+          "point": "reinforcement point"}
 # Ruling G2 (2026-11-01): E9 a (no spawn marker) and E2 a (only non-Neutral ones), FoC land.
 MAP_CAMERA = "OBSERVED (E9 a, E2 a)"
 MAP_CAMERA_SPACE = "THEORY on space (E9 a and E2 a were run on land)"
@@ -270,6 +271,14 @@ MAP_CAMERA_OWNED = "OBSERVED (E2 a), whichever faction owns them"
 # In-game session 2 (2026-11-02): EaW space Hoth opened at the Rebel Player_0 marker (E9 b); on EaW land a
 # faction's first player used only the Player_0 markers its faction owns, the last in file order (E2 c).
 EAW_PLAYER_0 = "OBSERVED (E9 b, E2 c)"
+# Ruling (2026-11-03): on EaW land E2 c saw the starting units arrive at the owner's last Player_0
+# marker, not a human player's camera; the camera there is extrapolated from E9 b on space.
+EAW_PLAYER_0_LAND = ("partly OBSERVED (E2 c: the starting units arrive at the owner's last Player_0 marker; "
+                     "the camera there THEORY, from E9 b on space)")
+# In-game session 2 (E2 c, EaW land skirmish): a start whose owner owns no Player_0 marker got no starting
+# units and opened at the stored map camera; space, campaign maps and corrupt markers are THEORY
+# (gameplay.eaw_no_units, the rule the eaw-player-0 warning shares).
+EAW_MAP_CAMERA = "OBSERVED (E2 c)"
 
 
 def _finite(marker):
@@ -296,12 +305,17 @@ def openings(document, factions=None) -> tuple:
     list's Neutral, E2 a); a team start with none opens at the map's stored
     camera target (ruling G2: OBSERVED, E9 a and E2 a, on FoC land)
     and notes that the team gets no starting units; without a stored camera,
-    the base marker (THEORY). The EaW layout opens at the last
-    Player_0 spawn marker its starbase's owner owns (in-game
-    session 2: OBSERVED, E9 b on EaW space skirmish and E2 c on EaW land),
-    else its starbase (THEORY). Every case not seen in game is THEORY and
-    says why. The opening needs no camera table: starts are grouped by owner
-    and Player_N index only, never by a camera value.
+    the base marker (THEORY). The EaW layout opens at the last Player_0
+    spawn marker its owner owns (in-game session 2: the camera OBSERVED on
+    EaW space skirmish, E9 b; on EaW land the starting units' arrival there
+    OBSERVED, E2 c, the camera THEORY); with none, at the stored camera
+    target with the note that the player gets no starting units (OBSERVED,
+    E2 c, on EaW land skirmish; THEORY on space and for non-finite
+    markers), else its starbase or start object (THEORY), by
+    ``gameplay.eaw_no_units``, which the eaw-player-0 warning shares. Every
+    case not seen in game is THEORY and says why.
+    The opening needs no camera table: starts are grouped by owner and
+    Player_N index only, never by a camera value.
     A marker whose position is not finite is skipped (a corrupt map never
     raises in a UI slot); a start left with nothing finite has no opening."""
     from . import gameplay
@@ -310,7 +324,7 @@ def openings(document, factions=None) -> tuple:
     target = None
     target_read = False
     found = []
-    for entry in gameplay.start_markers(document):
+    for entry in gameplay.start_markers(document, factions):
         team = entry.layout == "team"
         finite = [marker for marker in entry.spawns if _finite(marker)]
         usable = [marker for marker in finite if not team or gameplay.spawn_usable(marker.owner, neutral)]
@@ -323,46 +337,57 @@ def openings(document, factions=None) -> tuple:
             if unused:
                 # E2 a made every spawn marker non-Neutral: a team with some Neutral ones was not run.
                 reasons.append("some spawn markers not Neutral, last Neutral one used")
-        elif team:
-            why = ("no Neutral spawn marker" if unused
-                   else "no finite spawn marker" if len(finite) < len(entry.spawns) else "no spawn marker")
-            if space:
-                said, units_confidence = "THEORY on space: E9 a and E2 a were run on land", MAP_CAMERA_SPACE
-            elif entry.campaign:
-                said = "THEORY on a campaign map: E9 a and E2 a were run on skirmish maps"
-                units_confidence = MAP_CAMERA_CAMPAIGN
-            elif unused:
-                said = "OBSERVED, E2 a, whichever faction owns them"
-                units_confidence = MAP_CAMERA_OWNED
-            else:
-                said, units_confidence = "OBSERVED, E9 a, E2 a", MAP_CAMERA
-            units_note = f"{entry.label} has {why}: the team gets no starting units ({said})"
+        else:
+            if team:
+                why = ("no Neutral spawn marker" if unused
+                       else "no finite spawn marker" if len(finite) < len(entry.spawns) else "no spawn marker")
+                if space:
+                    said, units_confidence = "THEORY on space: E9 a and E2 a were run on land", MAP_CAMERA_SPACE
+                elif entry.campaign:
+                    said = "THEORY on a campaign map: E9 a and E2 a were run on skirmish maps"
+                    units_confidence = MAP_CAMERA_CAMPAIGN
+                elif unused:
+                    said = "OBSERVED, E2 a, whichever faction owns them"
+                    units_confidence = MAP_CAMERA_OWNED
+                else:
+                    said, units_confidence = "OBSERVED, E9 a, E2 a", MAP_CAMERA
             if not target_read:
                 target, target_read = map_target(document), True
-            if target is not None:
-                anchor, role = None, "camera"
-                if space:
-                    reasons.append("map camera tested on land only")
-            elif _finite(entry.start):
-                anchor, role = entry.start, "base"
-                reasons.append(f"{why} and no stored map camera, base marker used")
+            if team:
+                units_note = f"{entry.label} has {why}: the team gets no starting units ({said})"
+                if target is not None:
+                    anchor, role = None, "camera"
+                    if space:
+                        reasons.append("map camera tested on land only")
+                elif _finite(entry.start):
+                    anchor, role = entry.start, "base"
+                    reasons.append(f"{why} and no stored map camera, base marker used")
+                else:
+                    continue
             else:
-                continue
-        elif _finite(entry.start):
-            anchor, role = entry.start, "starbase"
-            reasons.append("no Player_0 spawn marker, starbase used")
-        else:
-            continue
+                # The one EaW fallback rule, shared with the eaw-player-0 warning.
+                fallback = gameplay.eaw_no_units(entry, space=space, has_camera=target is not None)
+                why, said, units_confidence = fallback.why, fallback.said, fallback.confidence
+                reasons.extend(fallback.placement_theory)
+                units_note = f"{entry.label} has {why}: the player gets no starting units ({said})"
+                if fallback.placement == "camera":
+                    anchor, role = None, "camera"
+                elif fallback.placement:
+                    anchor, role = entry.start, fallback.placement
+                else:
+                    continue
         if entry.layout == "eaw" and (reasons or entry.campaign):
             reasons.append("EaW layout")
         if entry.campaign:
             reasons.append("campaign map")
         if reasons:
             confidence = f"THEORY (E9: {'; '.join(reasons)})"
+        elif role == "camera" and not team:
+            confidence = EAW_MAP_CAMERA
         elif role == "camera":
             confidence = MAP_CAMERA_OWNED if unused else MAP_CAMERA
         elif entry.layout == "eaw":
-            confidence = EAW_PLAYER_0
+            confidence = EAW_PLAYER_0 if space else EAW_PLAYER_0_LAND
         else:
             confidence = "OBSERVED (E9)"
         if anchor is None:

@@ -380,3 +380,27 @@ def test_a_held_systems_changes_show_when_its_work_is_done():
     assert sim.version == version and batch_.held
     sim._finish(batch_, False)                  # then work that changed nothing
     assert sim.version == version + 1 and not batch_.held
+
+
+def test_hidden_water_leaves_the_particles_ground(monkeypatch):
+    """pass53 section 14 (DECOMPILED): the editor's water flag also gates
+    the water plane in the particles' ground test. Hiding the Water layer
+    gives the systems a ground without it at the next frame, and showing it
+    again brings it back, without restarting the systems."""
+    monkeypatch.setattr(S, "water_table", lambda document: 12.5)
+    levels = []
+    monkeypatch.setattr(S, "ground_collider", lambda heights, level=None: levels.append(level) or ("ground", level))
+    scene = scene_with([place("one", "P_A.ALO")], assets(**{"P_A.ALO": system(spread())}))
+    scene.sync(CAMERA, 640, 480, .1)
+    assert levels == [12.5] and scene.sim._ground == ("ground", 12.5)
+    sim = scene.sim
+    scene.set_water_visible(True)            # unchanged: no new ground
+    scene.sync(CAMERA, 640, 480, .1)
+    assert levels == [12.5]
+    scene.set_water_visible(False)
+    assert scene.water_level() is None
+    scene.sync(CAMERA, 640, 480, .1)
+    assert levels == [12.5, None] and scene.sim._ground == ("ground", None) and scene.sim is sim
+    scene.set_water_visible(True)
+    scene.sync(CAMERA, 640, 480, .1)
+    assert levels == [12.5, None, 12.5] and scene.sim is sim

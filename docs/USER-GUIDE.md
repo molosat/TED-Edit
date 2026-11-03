@@ -711,9 +711,16 @@ The opening camera follows E9, OBSERVED in game on FoC skirmish maps: it
 centres on the team's last `Team_NN_Spawn_Point_Marker` in the map's object
 order (not the highest id or the largest x), at yaw 0 looking toward +y,
 zoomed fully out: land 460 at pitch 55, space 1900 at pitch 50. A start is a
-team's `Team_NN_Base_Position_Marker`, or on an EaW-layout space map (one
-with no `Team_NN_Base_Position_Marker`) a skirmish starbase. Markers are matched by type, so the list works without
-the game data or the catalogue.
+team's `Team_NN_Base_Position_Marker`; on an EaW-layout map (one with no
+`Team_NN_Base_Position_Marker`) it is an owner: on space each skirmish
+starbase's owner, on land each owner of a `Player_0_Spawn_Point_Marker` or of
+a faction reinforcement point (`Reinforcement_Point_Rebel`, `_Empire` or
+`_Underworld`, plain or PlusN). Every shipped EaW land skirmish map places
+one of each per side, and no Galactic Conquest or story land map places
+either; faction-owned build pads do not make a start (they lie on GC maps,
+and Pirates own some). With the game data's faction list the owner named
+Neutral makes no start. Markers are matched by type, so the list works
+without the game data or the catalogue.
 
 A team with no spawn marker gets no starting units, and its opening camera is
 the map's stored camera target, at yaw 0 and zoomed fully out (OBSERVED in game
@@ -733,26 +740,42 @@ status line says why:
 - a team with no usable spawn marker on a map with no stored camera uses its
   base-position marker;
 - the map-camera opening on a space map (E9 a was run on land);
-- an EaW-layout start with no `Player_0_Spawn_Point_Marker` of its owner
-  uses the starbase itself;
+- an EaW-layout start with no `Player_0_Spawn_Point_Marker` of its owner on
+  a map with no stored camera uses its starbase, or on land its faction
+  reinforcement point (else its first Player_0 marker);
+- the map-camera opening of an EaW-layout space start (E2 c was run on EaW
+  land);
 - a campaign map (one with an `Attacker Entry Position` or a `Defending
   Forces Position`).
 
 A team with spawn markers but no base-position marker is not a start.
 
 On the EaW layout a start opens at the last `Player_0_Spawn_Point_Marker`
-owned by its starbase's owner, in file order (OBSERVED in in-game session 2:
-on EaW space Hoth the Rebel player opened at its Player_0 marker, not at the
-last of its seven markers, E9 b; on EaW land a faction's first player used
-only the Player_0 markers its faction owns, E2 c). A faction-owned
-`Player_1`..`Player_7` marker or one with no owner belongs to no start.
+its owner owns, in file order. On space the camera there is OBSERVED (in-game
+session 2, E9 b: on EaW space Hoth the Rebel player opened at its Player_0
+marker, not at the last of its seven markers). On land it is partly OBSERVED:
+the starting units arrive at the owner's last Player_0 marker (E2 c: the
+Empire AI's units came at the last Empire-owned one), but a human player's
+camera there was not seen, so the camera placement is THEORY, carried over
+from E9 b. A faction-owned `Player_1`..`Player_7` marker or one with no owner
+belongs to no start. A start whose owner owns no Player_0 marker opens at the
+map's stored camera target, and its player gets no starting units (OBSERVED
+on EaW land skirmish, E2 c: with both Rebel markers Neutral, or the Rebel
+Player_0 marker owned by Empire, the Rebel player held its base, pads and
+reinforcement point but got no units, and the camera opened at the stored
+target); the menu lists it as "map camera (no Player_0 spawn marker)". With
+no stored camera it opens at the start object (THEORY). Player_0 markers
+whose positions are not finite (a corrupt record) count as none, and that
+case is THEORY: it was never tested in game.
 
 Check map's rule **C12** warns about each start whose opening view lies less
-than half inside the playable bounds. For a team with no usable spawn marker
-it also adds an info finding: the team gets no starting units. It is OBSERVED
-on a FoC land skirmish for a team with no spawn marker (E9 a) and for spawn
+than half inside the playable bounds. For a team with no usable spawn marker,
+or an EaW-layout start whose owner owns no Player_0 marker, it also adds an
+info finding: the team (player) gets no starting units. It is OBSERVED on a
+FoC land skirmish for a team with no spawn marker (E9 a) and for spawn
 markers owned by any faction, the team's own included (E2 a and in-game
-session 1), and THEORY on space and on a campaign map; the finding says which. It
+session 1), OBSERVED on an EaW land skirmish for the EaW layout (E2 c), and
+THEORY on space and on a campaign map; the finding says which. It
 measures a 16:9 view, since the
 player's screen size varies (THEORY). The warning gives the share, the
 distance and the pitch. C12 uses the loaded game's camera values. Without
@@ -824,6 +847,10 @@ The **Layers** dock has visibility checkboxes and opacity sliders for:
   lines from each spawn and entry point to the playable centre, described
   under the Gameplay panel. On land maps the row is disabled ("Space maps
   only").
+- **Reinforcement zones** (off by default, a checkbox only): drop rings round
+  reinforcement points on land and no-arrival circles round stations and
+  merchant docks on space, in the 2D map and both 3D views, described under
+  the Gameplay panel.
 
 **Elevation colours** adds a height colour ramp to the 2D terrain.
 The texture legend associates slot colours with texture names.
@@ -2589,7 +2616,18 @@ The panel lists the map's gameplay objects, grouped by player: each Team
   starts, spawn markers and pads by faction, and in game those start held
   (OBSERVED, E2 c, in-game session 2 on EaW land: the Rebel bases, pads,
   walls and reinforcement point were the player's), so they get no owner
-  warning. On space maps the Team
+  warning for those. One warning is theirs instead:
+  - an EaW-layout start (see Opening cameras) whose owner owns no
+    `Player_0_Spawn_Point_Marker`: its player gets no starting units
+    (OBSERVED, E2 c, on EaW land skirmish; THEORY on space, on a campaign map
+    and when its Player_0 markers' positions are not finite). The warning
+    also says where the opening goes, by the same rule as the opening
+    camera: the stored map camera, or on a map with no stored camera its
+    start object (THEORY). It needs no faction list: without the game data
+    C4 still lists it beside its Skipped note. On an EaW land map the panel's
+    notes also list its starts by owner.
+
+  On space maps the Team
   warnings are THEORY (E2 a was run on land), and on a campaign map (one
   with an `Attacker Entry Position` or a `Defending Forces Position`) every
   owner warning is THEORY (E2 was run on skirmish maps).
@@ -2639,6 +2677,31 @@ warning: "num_players is n but the map has k space starts (THEORY on space:
 ...)". k is the consecutive Team base markers, or, on a map without them, the
 number of starbase owners. A map with no space start (a Galactic Conquest or
 story map) gets no note.
+
+**Reinforcement zones.** The panel's **Reinforcement zones** checkbox (the
+same switch as the Layers row; off by default, land and space) draws, in the
+2D map and on the 3D views:
+
+- on land, a green ring round each reinforcement point, its type's
+  `Reinforcement_Enabling_Radius` (250 on every shipped point). In game a
+  unit dragged from the reinforcement palette lands only inside the ring of a
+  point the player owns (OBSERVED, E4, in-game session 2: a hero dropped at
+  the edge landed about 245 from the point; only a Rebel player dropped);
+- on space, a magenta circle round each object whose type has a
+  `Reinforcement_Prevention_Radius`: 2000 round the starbases and the
+  `Team_NN_Space_Station` markers (which take their starbases' radius), 800
+  round `Skirmish_Merchant_Dock`, and others round asteroid bases and the
+  gravity-well station. In game space reinforcements were refused inside
+  about 1750 to 1850 of an enemy station marker and 745 to 815 of a merchant
+  dock (OBSERVED, E12, one FoC space skirmish); the other types are THEORY.
+
+The game draws only the rings of the player's own points and refuses arrival
+only near enemy stations; the layer draws every zone, whoever owns it. A
+marker type the game replaces takes the first type its
+`Marker_For_Specific_Object_Type` list names that has the radius. A type
+whose radius the game XML does not give (or without the game data) has no
+zone; none is guessed. Ground base shields also carry a prevention radius on
+land; they are not drawn (not tested in game).
 
 **Arrival guide lines.** On a space map the panel has an **Arrival guide
 lines** checkbox (the same switch as the Layers row; off by default). It
@@ -2711,7 +2774,7 @@ finding to select its objects and centre both views on it.
 | C1 | an object outside the playable bounds (warning) | OBSERVED (geometry); effect THEORY |
 | C2 | a land object more than the **Buried tolerance** (5 units) below the ground plus its type's `Layer_Z_Adjust` (warning), or more than 50 above (info) | THEORY |
 | C3 | a type the loaded game XML does not define (warning) | OBSERVED; load effect OBSERVED for one prop type, other classes THEORY (E6): the game loaded a skirmish with an unknown prop type without crashing (one case, 2026-10-23) |
-| C4 | a gameplay object owned past the faction list (error); the Gameplay panel's owner warnings: a `Team_NN_` marker or spawn marker that is not Neutral, and on land a faction-owned reinforcement point or pad (warnings) | OBSERVED; the owner warnings OBSERVED (E2 a, b) on FoC land skirmish maps as each warning says, own-faction spawn owners included (a build pad THEORY), THEORY on space and campaign maps |
+| C4 | a gameplay object owned past the faction list (error); the Gameplay panel's owner warnings: a `Team_NN_` marker or spawn marker that is not Neutral, on land a faction-owned reinforcement point or pad, and an EaW-layout start whose owner owns no `Player_0_Spawn_Point_Marker` (warnings) | OBSERVED; the owner warnings OBSERVED (E2 a, b) on FoC land skirmish maps as each warning says, own-faction spawn owners included (a build pad THEORY), the EaW one OBSERVED (E2 c) on EaW land skirmish maps, THEORY on space and campaign maps |
 | C5 | the Gameplay panel's start and player-count warnings; on space maps also its layout and arrival-line warnings | as the panel |
 | C6 | a start, pad or capture point that start 0 (Team_00's base marker) cannot reach, for ground vehicles (warning) | OBSERVED (graph) |
 | C7 | an AI zone with no connections (warning) | OBSERVED |
@@ -2719,10 +2782,11 @@ finding to select its objects and centre both views on it.
 | C9 | the lighting bake is stale (warning) | OBSERVED |
 | C10 | no lobby preview at `<mod>/Data/Art/Textures/<map file name>.DDS` (info) | OBSERVED |
 | C11 | under the live mirror mode, an object with no counterpart of its type within the **Symmetry tolerance** (warning), and each 16 by 16 vertex patch whose heights or slots differ from their mirror image (warning, at most 50, then one info line) | OBSERVED (geometry) |
-| C12 | a start whose opening view (16:9, see Opening cameras and C12) lies less than half inside the playable bounds (warning); a team with no usable spawn marker gets no starting units (info) | OBSERVED (E8, E9) for a FoC skirmish team with a spawn marker; on FoC land, at the map camera with no starting units for a team with no spawn marker (E9 a) or whose spawn markers are all owned by a faction, its own included (E2 a, in-game session 1); the EaW layout at its owner's last Player_0 spawn marker (E9 b, E2 c, in-game session 2); each other start (some Neutral spawn markers, the map camera on space, an EaW starbase fallback, campaign maps) THEORY, as its finding says |
+| C12 | a start whose opening view (16:9, see Opening cameras and C12) lies less than half inside the playable bounds (warning); a team with no usable spawn marker, or an EaW-layout start with no Player_0 marker of its owner, gets no starting units (info) | OBSERVED (E8, E9) for a FoC skirmish team with a spawn marker; on FoC land, at the map camera with no starting units for a team with no spawn marker (E9 a) or whose spawn markers are all owned by a faction, its own included (E2 a, in-game session 1); the EaW layout at its owner's last Player_0 spawn marker (the camera OBSERVED on space, E9 b; on land the units' arrival OBSERVED, E2 c, the camera there THEORY), and on EaW land at the map camera with no starting units without one (E2 c); each other start (some Neutral spawn markers, the map camera on space, an EaW starbase or start-object fallback, campaign maps) THEORY, as its finding says |
 
 A rule that cannot run says so in an info finding starting "Skipped" with the
-reason: C3 and C4 need the game folder's XML, C10 a mod folder (**Settings >
+reason: C3 and C4's faction checks need the game folder's XML (C4 still lists
+the EaW Player_0 warning without it), C10 a mod folder (**Settings >
 Choose mod folder…**), C6 Team_00's base marker, C7 a readable AI zone list
 and C8 a land map with passability and readable tracks, and C12 playable
 bounds (and, for each start, an opening view it can compute). C11 adds nothing

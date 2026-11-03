@@ -15,7 +15,7 @@ import pytest
 
 from tededit import gameplay, templates
 from tededit.gameplay import Kind, classify, marker_report
-from gameplay_helpers import (crc, gameplay_map, provider_for, record, space_gameplay_map,
+from gameplay_helpers import (FACTIONS, crc, gameplay_map, provider_for, record, space_gameplay_map,
                               space_provider_for)
 import test_gameplay
 
@@ -207,10 +207,12 @@ def test_space_player_count_is_theory():
                record(2, "Skirmish_Empire_Star_Base_1", (1500, 1500, 0), owner=1)]
     doc, provider = _space(objects, num_players=2)
     report = marker_report(doc, provider)
-    assert report.warnings == () and not any("space start" in note for note in report.notes)
+    # The starbases have no Player_0 marker: only the EaW-layout warning (THEORY on space).
+    assert {w.code for w in report.warnings} == {"eaw-player-0"}
+    assert not any("space start" in note for note in report.notes)
     doc, provider = _space(objects, num_players=3)
     report = marker_report(doc, provider)
-    assert "player-count" not in _codes(report) and report.warnings == ()
+    assert "player-count" not in _codes(report) and {w.code for w in report.warnings} == {"eaw-player-0"}
     assert SPACE_COUNT_NOTE in report.notes
     doc, provider = _space(objects[:1], num_players=3)
     assert any(note.startswith("num_players is 3 but the map has 1 space start (THEORY")
@@ -339,3 +341,85 @@ def test_balance_prepare_skips_space_starbases():
     assert inputs.notes == ("This map has no passability grid (space maps have none)",)
     doc, provider = _space([make() for make in EAW], num_players=1)
     assert balance.prepare(doc, provider, balance.DEFAULT_CLASS).starts == ()
+
+
+def test_eaw_player_0_warning():
+    """E2 c (in-game session 2): an EaW-layout start whose owner owns no
+    Player_0 spawn marker warns that its player gets no starting units:
+    OBSERVED on EaW land skirmish, THEORY on space and on a campaign map.
+    C4 reports it (an owner code); land notes its EaW starts."""
+    assert "eaw-player-0" in gameplay.OWNER_CODES
+    assert gameplay.WARNING_CONFIDENCE["eaw-player-0"] == "OBSERVED (E2 c)"
+    doc = gameplay_map(EAW_OBJECTS, camera=EAW_CAMERA)
+    report = marker_report(doc, provider_for(doc, names=EAW_NAMES))
+    (warning,) = [w for w in report.warnings if w.code == "eaw-player-0"]
+    assert warning.objectids == (80,) and warning.confidence == "OBSERVED (E2 c)"
+    assert warning.message == ("Owner 0 (Rebel) has no Player_0 spawn marker of its own: on the EaW layout its "
+                               "player gets no starting units (OBSERVED, E2 c); the game opens at the stored map "
+                               "camera")
+    assert ("EaW layout (no Team base marker): 2 starts by owner, from Player_0 spawn markers and faction "
+            "reinforcement points: Owner 0 (Rebel), Owner 1 (Empire)") in report.notes
+    campaign = gameplay_map(EAW_OBJECTS + [record(43, "Attacker Entry Position", (0., 0., 0.))])
+    report = marker_report(campaign, provider_for(campaign, names=EAW_NAMES))
+    (warning,) = [w for w in report.warnings if w.code == "eaw-player-0"]
+    assert warning.confidence == "THEORY on a campaign map (E2 c was run on skirmish maps)"
+    # The team layout gets none.
+    team = gameplay_map(EAW_OBJECTS + [record(90, "Team_00_Base_Position_Marker", (0., 0., 0.))])
+    assert "eaw-player-0" not in _codes(marker_report(team, provider_for(team, names=EAW_NAMES)))
+
+
+EAW_NAMES = ["Reinforcement_Point_Rebel", "Reinforcement_Point_Empire", "Player_0_Spawn_Point_Marker",
+             "Attacker Entry Position"]
+EAW_OBJECTS = [record(80, "Reinforcement_Point_Rebel", (500., 500., 0.), owner=0),
+               record(81, "Reinforcement_Point_Empire", (300., 300., 0.), owner=1),
+               record(82, "Player_0_Spawn_Point_Marker", (310., 310., 0.), owner=1),
+               record(83, "Player_0_Spawn_Point_Marker", (100., 100., 0.), owner=2)]   # Neutral: no start
+EAW_CAMERA = (1768.3, 1319.3, 0.)
+
+
+@pytest.mark.parametrize("camera", [EAW_CAMERA, None])
+def test_eaw_warning_and_c12_share_the_fallback(camera):
+    """Review: the warning's placement follows the same
+    fallback as the opening (the stored camera, else the start object,
+    THEORY); C4 and C12 agree on it."""
+    from tededit import lint, tactical
+    doc = gameplay_map(EAW_OBJECTS, camera=camera)
+    findings = lint.check_map(doc, provider_for(doc, names=EAW_NAMES), rules=("C4", "C12"))
+    c4 = [f for f in findings if f.rule == "C4"]
+    [opening] = [o for o in tactical.openings(doc, FACTIONS) if o.key == "owner:0"]
+    assert len(c4) == 1 and c4[0].objectids == (80,)
+    assert any(f.rule == "C12" and f.message == opening.units_note for f in findings)
+    if camera is None:
+        assert opening.anchor_role == "point" and opening.confidence.startswith("THEORY")
+        assert c4[0].message.endswith("(OBSERVED, E2 c); the map stores no camera, so the opening is placed at its "
+                                      "reinforcement point (THEORY)")
+    else:
+        assert opening.anchor_role == "camera" and opening.confidence == "OBSERVED (E2 c)"
+        assert c4[0].message.endswith("(OBSERVED, E2 c); the game opens at the stored map camera")
+
+
+def test_c4_keeps_the_eaw_warning_without_game_xml():
+    """Review: the EaW warning needs no faction list, so C4
+    lists it beside its Skipped note when no game XML is loaded."""
+    from tededit import lint
+    doc = gameplay_map(EAW_OBJECTS[:2], camera=EAW_CAMERA)
+    findings = lint.check_map(doc, provider_for(doc, xml=False, names=EAW_NAMES), rules=("C4",))
+    assert [f.severity for f in findings] == ["info", "warning", "warning"]
+    assert findings[0].message.startswith("Skipped")
+    assert [(f.message.split(" has ")[0], f.objectids) for f in findings[1:]] == [("Owner 0", (80,)),
+                                                                              ("Owner 1", (81,))]
+    assert findings[1].message.startswith("Owner 0 has no Player_0 spawn marker of its own")
+
+
+def test_eaw_warning_for_non_finite_markers_is_theory():
+    """Review: Player_0 markers at non-finite positions were
+    never tested in game: THEORY with the reason."""
+    nan = float("nan")
+    doc = gameplay_map(EAW_OBJECTS[:1] + [record(84, "Player_0_Spawn_Point_Marker", (nan, 5., 0.), owner=0)],
+                       camera=EAW_CAMERA)
+    report = marker_report(doc, provider_for(doc, names=EAW_NAMES))
+    (warning,) = [w for w in report.warnings if w.code == "eaw-player-0"]
+    assert warning.confidence == gameplay.EAW_CORRUPT_CONFIDENCE
+    assert warning.message == ("Owner 0 (Rebel) has no finite Player_0 spawn marker of its own: on the EaW layout "
+                               "its player gets no starting units (THEORY: its Player_0 markers' positions are not "
+                               "finite, never tested in game); the game opens at the stored map camera")

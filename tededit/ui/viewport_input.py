@@ -61,6 +61,7 @@ class FeatureOverlays:
     path: object = None                  # the Path tool's PathOverlay (X4), equal by identity
     bounds: object = None                # the playable-bounds handles' BoundsOverlay (X6)
     arrival: object = None               # the space arrival lines' ArrivalOverlay (M9), equal by identity
+    drop_zones: object = None            # the reinforcement zones' ZoneOverlay (E4, E12), equal by identity
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
@@ -906,11 +907,13 @@ class ViewportInput(QObject):
             self._push_features(balance=overlay)
 
     def _push_arrival(self):
-        """The space arrival lines (M9): the overlay the controller's idle
-        push announced (no report is read here)."""
+        """The space arrival lines (M9) and the reinforcement zones (E4,
+        E12): the overlays the controller's idle push announced (no report
+        is read here)."""
         overlay = self.controllers.gameplay.shown_arrival()
-        if overlay is not self._feature_overlays.arrival:
-            self._push_features(arrival=overlay)
+        zones = self.controllers.gameplay.shown_zones()
+        if overlay is not self._feature_overlays.arrival or zones is not self._feature_overlays.drop_zones:
+            self._push_features(arrival=overlay, drop_zones=zones)
 
     def _push_protect(self):
         """The protect regions' outlines and the masked-vertex preview (X1)."""

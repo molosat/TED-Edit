@@ -35,7 +35,7 @@ import threading
 
 from PySide6.QtCore import Signal
 
-from .. import balance, gameplay, kernel, lint, space_guides, symmetry_check
+from .. import balance, drop_zones, gameplay, kernel, lint, space_guides, symmetry_check
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
 
@@ -146,6 +146,8 @@ class GameplayController(ToolController):
         self._arrival_state = None     # the catalogue state the shown overlay was read under
         self._arrival_pending = False  # an idle push is scheduled
         self._arrival_failure = ""     # the last refresh failure reported ("" after a success)
+        self._zones = (None, None)     # (the marker report, its drop_zones.ZoneOverlay)
+        self._zones_shown = None       # the zone overlay the last overlay_changed announced
         self.findings = None       # the Check map findings shown (sorted)
         self.check_stale = False
         self.check_state = "idle"
@@ -158,7 +160,8 @@ class GameplayController(ToolController):
         self.hub.session_controller.map_configured.connect(self._map_configured)
         self.changed.connect(self._setting_changed)
         self.hub.session_controller.changed.connect(self._session_setting_changed)
-        # The arrival lines follow every report change and the layer's toggle at idle.
+        # The arrival lines and the reinforcement zones follow every report change and their
+        # layers' toggles at idle.
         self.report_stale.connect(self._schedule_arrival)
         self.hub.view.changed.connect(self._view_setting_changed)
 
@@ -206,7 +209,8 @@ class GameplayController(ToolController):
     def catalogue_changed(self):
         """Names, templates or the XML catalogue arrived or changed (a game
         switch arrives here too, with the old game's catalogue gone)."""
-        if self._arrival_shown is not None and not self._same(self._arrival_state, self._catalogue_state()):
+        if ((self._arrival_shown is not None or self._zones_shown is not None)
+                and not self._same(self._arrival_state, self._catalogue_state())):
             self._drop_arrival()           # read under another catalogue: dropped now, read again at idle
         if self._report_key is not None and not self._same(self._report_key[2], self._catalogue_state()):
             self.report_stale.emit()
@@ -346,15 +350,37 @@ class GameplayController(ToolController):
         views draw (they never compute the report themselves)."""
         return self._arrival_shown
 
+    # The reinforcement zones (in-game session 2: E4 drop rings, E12 no-arrival circles).
+    def _zones_wanted(self):
+        return self.session.map_document is not None and bool(self.hub.view.get("drop_zones_visible"))
+
+    def zones_overlay(self):
+        """The reinforcement zones the views draw: ``drop_zones.overlay`` of
+        the current map while the layer is on (None otherwise; nothing is
+        computed then), kept per marker report object (a report follows
+        every edit and catalogue change)."""
+        if not self._zones_wanted():
+            return None
+        report = self.marker_report()
+        if self._zones[0] is not report:
+            doc = self.session.map_document
+            self._zones = (report, drop_zones.overlay(doc, self.type_table(doc)))
+        return self._zones[1]
+
+    def shown_zones(self):
+        """The zone overlay the last overlay_changed announced."""
+        return self._zones_shown
+
     def _view_setting_changed(self, name):
-        if name == "arrival_visible":
+        if name in ("arrival_visible", "drop_zones_visible"):
             self._schedule_arrival()
 
     def _schedule_arrival(self):
         """One idle push per turn after a report change, a catalogue change
         or the layer's toggle; none while the layer is off with nothing shown.
         Never held for a stroke."""
-        if self._arrival_pending or (self._arrival_shown is None and not self._arrival_wanted()):
+        if self._arrival_pending or (self._arrival_shown is None and self._zones_shown is None
+                                     and not self._arrival_wanted() and not self._zones_wanted()):
             return
         self._arrival_pending = True
         from ..ui.timers import call_later
@@ -363,34 +389,37 @@ class GameplayController(ToolController):
     def _drop_arrival(self):
         """An invalidation (a replaced map, another catalogue or game): the
         shown lines go at once; the idle push reads the new inputs."""
-        self._arrival = (None, None)
+        self._arrival = self._zones = (None, None)
         self._arrival_failure = ""         # a failure on the new inputs is reported again
         self._show_arrival(None, None)
 
-    def _show_arrival(self, overlay, state):
+    def _show_arrival(self, overlay, state, zones=None):
         self._arrival_state = state
-        if overlay is not self._arrival_shown:
-            self._arrival_shown = overlay
+        if overlay is not self._arrival_shown or zones is not self._zones_shown:
+            self._arrival_shown, self._zones_shown = overlay, zones
             self.overlay_changed.emit()
 
     def _push_arrival_idle(self):
-        """The idle push. A failed read shows no lines (never the previous
-        ones) and reports why once per distinct failure; it never raises out
-        of the idle callback."""
+        """The idle push of the arrival lines and the reinforcement zones.
+        A failed read shows none of that layer (never the previous ones) and
+        reports why once per distinct failure; it never raises out of the
+        idle callback."""
         self._arrival_pending = False
         state = self._catalogue_state()
-        try:
-            overlay = self.arrival_overlay()
-        except Exception as exc:
-            self._arrival = (None, None)
-            self._show_arrival(None, None)
-            message = f"Arrival guide lines unavailable: {kernel.error_message(exc)}"
-            if message != self._arrival_failure:
-                self._arrival_failure = message
-                self.report("warning", message)
-            return
-        self._arrival_failure = ""
-        self._show_arrival(overlay, state)
+        shown, failures = [], []
+        for read, cache, label in ((self.arrival_overlay, "_arrival", "Arrival guide lines"),
+                                   (self.zones_overlay, "_zones", "Reinforcement zones")):
+            try:
+                shown.append(read())
+            except Exception as exc:
+                setattr(self, cache, (None, None))
+                shown.append(None)
+                failures.append(f"{label} unavailable: {kernel.error_message(exc)}")
+        message = "; ".join(failures)
+        if message and message != self._arrival_failure:
+            self.report("warning", message)
+        self._arrival_failure = message
+        self._show_arrival(shown[0], state if not failures else None, shown[1])
 
     # The balance report.
     def balance_refusal(self):

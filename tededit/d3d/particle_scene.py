@@ -813,6 +813,7 @@ class ParticleScene:
         self._assets = None
         self._visible = True
         self._objects_visible = True
+        self._water_visible = True     # the View Water flag (the water plane in the ground test)
         self._dirty = True
         # A new model's changes ("model", "heights", "objects") since the last
         # sync, and the wind and water table the systems last took.
@@ -938,6 +939,22 @@ class ParticleScene:
             self._objects_visible = visible
             self._dirty = True
 
+    def set_water_visible(self, visible):
+        """The Water layer: the editor's water flag (DAT_140f08d21, on at
+        start) also gates the water plane in the particles' ground test
+        (DECOMPILED, pass53 section 14), so hiding the water lets particles
+        fall through to the terrain. The systems take the new ground as on a
+        settings change (``_update_model``: set_ground, no restart)."""
+        visible = bool(visible)
+        if visible != self._water_visible:
+            self._water_visible = visible
+            self._changes.add("water")
+
+    def water_level(self):
+        """The water table particles collide with: ``water_table`` while
+        the Water layer shows, else None."""
+        return water_table(self._document) if self._water_visible else None
+
     def set_hidden_objects(self, ids):
         ids = frozenset(ids)
         if ids != getattr(self, "_hidden_objects", frozenset()):
@@ -955,8 +972,8 @@ class ParticleScene:
         return wind_vector(speed, heading)
 
     def ground(self):
-        """The collider of the current terrain and water table."""
-        return ground_collider(getattr(self._model, "heights", None), water_table(self._document))
+        """The collider of the current terrain and the shown water table."""
+        return ground_collider(getattr(self._model, "heights", None), self.water_level())
 
     def sources(self):
         """Every source of the current inputs (objects, sky, weather)."""
@@ -1111,7 +1128,7 @@ class ParticleScene:
             return
         if self._dirty:
             self._set_sources(force=True)
-            self._wind, self._table = self.wind(), water_table(self._document)
+            self._wind, self._table = self.wind(), self.water_level()
             self.sim.set_wind(self._wind)
             self.sim.set_ground(self.ground())
             scenario = self._assets.scenario if self._assets is not None else None
@@ -1135,7 +1152,8 @@ class ParticleScene:
     def _update_model(self):
         """A new model of the same map: the sources follow its objects and
         heights (the sky domes stand on the terrain), the ground its
-        heights, and the wind and water table its settings."""
+        heights, and the wind and water table its settings and the Water
+        layer."""
         changes, self._changes = self._changes, set()
         if changes & {"heights", "objects"}:
             self._set_sources()
@@ -1143,7 +1161,7 @@ class ParticleScene:
         if self._wind is None or not np.array_equal(wind, self._wind):
             self._wind = wind
             self.sim.set_wind(wind)
-        table = water_table(self._document)
+        table = self.water_level()
         if "heights" in changes or table != self._table:
             self._table = table
             self.sim.set_ground(self.ground())
@@ -1164,7 +1182,7 @@ class ParticleScene:
         systems step at once, worker or not."""
         self._replace_sim(ParticleSystems().set_sources(self.sources(), self._assets) if self._visible
                           else ParticleSystems(), worker=False)
-        self._wind, self._table = self.wind(), water_table(self._document)
+        self._wind, self._table = self.wind(), self.water_level()
         self.sim.set_wind(self._wind)
         self.sim.set_ground(self.ground())
         self._dirty = False

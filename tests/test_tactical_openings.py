@@ -16,6 +16,9 @@ from tededit.tactical import LAND_BUILTIN, SPACE_BUILTIN, Opening, TacticalState
 ROOT = Path(__file__).resolve().parents[1]
 OBSERVED = "OBSERVED (E9)"
 EAW_OBSERVED = "OBSERVED (E9 b, E2 c)"
+# Ruling (2026-11-03): on EaW land the units' arrival is OBSERVED (E2 c), the camera there THEORY.
+EAW_LAND_SPAWN = ("partly OBSERVED (E2 c: the starting units arrive at the owner's last Player_0 marker; "
+                  "the camera there THEORY, from E9 b on space)")
 
 
 def base(nn, objectid, x, y, **kw):
@@ -113,7 +116,8 @@ FALLBACKS = {
                     ("owner:1", 514, "spawn", EAW_OBSERVED)]),
     "eaw starbase only": (space_gameplay_map, [record(500, "Skirmish_Underworld_Star_Base_1", (0., 0., 0.), owner=2),
                                                record(501, "Skirmish_Rebel_Star_Base_1", (9., 9., 0.))],
-                          [("owner:2", 500, "starbase", "THEORY (E9: no Player_0 spawn marker, starbase used; EaW layout)")]),
+                          [("owner:2", 500, "starbase", "THEORY (E9: no Player_0 spawn marker and no stored map camera, "
+                                                           "starbase used; EaW layout)")]),
     "campaign map": (gameplay_map, [base(0, 40, 100, 100), spawn(0, 41, 120, 90), base(1, 42, 500, 500),
                                     record(43, "Attacker Entry Position", (300., 300., 0.))],
                      [("team:00", 41, "spawn", "THEORY (E9: campaign map)"),
@@ -346,7 +350,8 @@ def test_no_map_camera_falls_back_to_the_base_marker():
 
 def test_map_camera_on_space_and_the_eaw_layout(monkeypatch):
     """R4: on space the map-camera fallback and its no-units note are
-    THEORY; the EaW layout keeps its starbase fallback and no note."""
+    THEORY; so are the EaW layout's (E2 c was run on EaW land), which
+    follows the stored camera as on land."""
     monkeypatch.setattr(tactical, "map_target", lambda document: (5., 6.))
     space = space_gameplay_map([base(0, 10, -1000, -1000), spawn(0, 11, -900, -1000, owner=1)])
     [opening] = openings(space, FACTIONS)
@@ -358,7 +363,11 @@ def test_map_camera_on_space_and_the_eaw_layout(monkeypatch):
     assert opening.units_confidence == "THEORY on space (E9 a and E2 a were run on land)"
     eaw = space_gameplay_map([record(500, "Skirmish_Underworld_Star_Base_1", (0., 0., 0.), owner=2)])
     [opening] = openings(eaw, FACTIONS)
-    assert (opening.anchor_role, opening.units_note, opening.start_objectid) == ("starbase", "", 500)
+    assert (opening.anchor_role, opening.start_objectid, opening.state.x, opening.state.y) == ("camera", 500, 5., 6.)
+    assert opening.confidence == "THEORY (E9: map camera tested on land only; EaW layout)"
+    assert opening.units_note == ("Owner 2 (Skirmish_Underworld_Star_Base_1) has no Player_0 spawn marker: the player "
+                                  "gets no starting units (THEORY on space: E2 c was run on EaW land)")
+    assert opening.units_confidence == "THEORY on space (E2 c was run on EaW land)"
     # A campaign map keeps its THEORY reason beside the map camera.
     land = gameplay_map([base(0, 10, 100, 100), record(43, "Attacker Entry Position", (300., 300., 0.))])
     [opening] = openings(land, FACTIONS)
@@ -400,3 +409,97 @@ def test_eaw_layout_opens_at_the_owners_last_player_0_marker():
     import inspect
     assert list(inspect.signature(openings).parameters) == ["document", "factions"]
 
+
+
+# In-game session 2 (E2 c, EaW land skirmish): the EaW land layout's starts.
+EAW_LAND_CAMERA = "OBSERVED (E2 c)"
+
+
+def eaw_land(extra=(), **kw):
+    """EaW Ryloth's shape: per side a faction reinforcement point and Player_0/Player_1 markers, owned."""
+    return gameplay_map([
+        record(80, "Reinforcement_Point_Rebel", (500., 500., 0.), owner=0),
+        record(81, "Reinforcement_Point_Empire", (2500., 2500., 0.), owner=1),
+        record(82, "Player_0_Spawn_Point_Marker", (2400., 2400., 0.), owner=1),
+        record(83, "Player_0_Spawn_Point_Marker", (1095., 3081., 0.), owner=0),
+        record(85, "Player_1_Spawn_Point_Marker", (3277., 3325., 0.), owner=0),
+        record(86, "Reinforcement_Point", (900., 900., 0.), owner=NEUTRAL),
+        *extra], **kw)
+
+
+def test_eaw_land_starts():
+    """An EaW land start is an owner of Player_0 spawn markers or of a
+    faction reinforcement point; the Neutral owner makes none (with the
+    faction list); it opens at the owner's last Player_0 marker."""
+    document = eaw_land()
+    entries = {entry.key: entry for entry in start_markers(document, FACTIONS)}
+    assert list(entries) == ["owner:0", "owner:1"]
+    rebel = entries["owner:0"]
+    assert (rebel.label, rebel.layout, rebel.start.objectid, rebel.start_role) == ("Owner 0 (Rebel)", "eaw", 80, "point")
+    assert [m.objectid for m in rebel.spawns] == [83]      # the Player_1 marker is not used
+    found = openings(document, FACTIONS)
+    assert [(o.key, o.anchor_objectid, o.anchor_role, o.confidence, o.units_note) for o in found] == [
+        ("owner:0", 83, "spawn", EAW_LAND_SPAWN, ""), ("owner:1", 82, "spawn", EAW_LAND_SPAWN, "")]
+    assert found[0].label == "Owner 0 (Rebel): spawn marker 83" and found[0].start_objectid == 80
+    # Without a faction list the owners are not named and not judged.
+    assert [e.label for e in start_markers(document)] == ["Owner 0", "Owner 1"]
+    # A point alone or Player_0 markers alone make a start; a Neutral or unowned marker makes none.
+    only = gameplay_map([record(1, "Player_0_Spawn_Point_Marker", (10., 10., 0.), owner=1),
+                         record(2, "Player_0_Spawn_Point_Marker", (20., 20., 0.), owner=NEUTRAL),
+                         record(3, "Player_0_Spawn_Point_Marker", (30., 30., 0.)),
+                         record(4, "Reinforcement_Point_Underworld_Plus4_Cap", (40., 40., 0.), owner=0)])
+    entries = start_markers(only, FACTIONS)
+    assert [(e.key, e.start.objectid, e.start_role, [m.objectid for m in e.spawns]) for e in entries] == [
+        ("owner:0", 4, "point", []), ("owner:1", 1, "spawn", [1])]
+    # A Team base marker makes the map team layout: the EaW objects are not starts.
+    team = eaw_land([base(0, 90, 100, 100)])
+    assert [e.key for e in start_markers(team, FACTIONS)] == ["team:00"]
+    # Pads, generic points and a land map with none of the above: no start.
+    assert start_markers(gameplay_map([record(5, "Reinforcement_Point_Plus2_Cap", (0., 0., 0.), owner=0)]),
+                         FACTIONS) == ()
+
+
+def test_eaw_land_start_without_player_0_opens_at_the_map_camera():
+    """E2 c (EaW Tatooine, both Rebel Player_N markers Neutral; EaW Ryloth,
+    the Rebel Player_0 marker owned by Empire): no starting units, the
+    stored map camera; the Empire AI used the last Empire-owned Player_0."""
+    ryloth = gameplay_map([
+        record(80, "Reinforcement_Point_Rebel", (500., 500., 0.), owner=0),
+        record(81, "Reinforcement_Point_Empire", (2500., 2500., 0.), owner=1),
+        record(82, "Player_0_Spawn_Point_Marker", (2400., 2400., 0.), owner=1),
+        record(84, "Player_0_Spawn_Point_Marker", (1095., 3081., 0.), owner=1),
+        record(85, "Player_1_Spawn_Point_Marker", (3277., 3325., 0.), owner=0)], camera=CAMERA)
+    rebel, empire = openings(ryloth, FACTIONS)
+    _at_camera(rebel, "Owner 0 (Rebel): map camera (no Player_0 spawn marker)",
+               "Owner 0 (Rebel) has no Player_0 spawn marker: the player gets no starting units (OBSERVED, E2 c)",
+               EAW_LAND_CAMERA)
+    assert rebel.start_objectid == 80
+    assert (empire.anchor_objectid, empire.confidence) == (84, EAW_LAND_SPAWN)
+    # No stored camera: the start object, THEORY.
+    no_camera = gameplay_map([record(80, "Reinforcement_Point_Rebel", (500., 500., 0.), owner=0)])
+    [opening] = openings(no_camera, FACTIONS)
+    assert (opening.anchor_objectid, opening.anchor_role) == (80, "point")
+    assert opening.confidence == ("THEORY (E9: no Player_0 spawn marker and no stored map camera, reinforcement "
+                                  "point used; EaW layout)")
+    assert opening.label == "Owner 0 (Rebel): reinforcement point 80 (THEORY)"
+    # A campaign map: THEORY.
+    campaign = gameplay_map([record(80, "Reinforcement_Point_Rebel", (500., 500., 0.), owner=0),
+                             record(43, "Attacker Entry Position", (300., 300., 0.))], camera=CAMERA)
+    [opening] = openings(campaign, FACTIONS)
+    assert opening.confidence == "THEORY (E9: EaW layout; campaign map)"
+    assert opening.units_confidence == "THEORY on a campaign map (E2 c was run on skirmish maps)"
+
+
+def test_eaw_corrupt_player_0_markers_are_theory():
+    """Review: a start whose only Player_0 markers have
+    non-finite positions was never tested in game: its no-units note and
+    its map-camera opening are THEORY and say why."""
+    document = gameplay_map([record(80, "Reinforcement_Point_Rebel", (500., 500., 0.), owner=0),
+                             record(83, "Player_0_Spawn_Point_Marker", (NAN, 3081., 0.), owner=0)], camera=CAMERA)
+    [opening] = openings(document, FACTIONS)
+    assert opening.anchor_role == "camera"
+    assert opening.label == "Owner 0 (Rebel): map camera (no finite Player_0 spawn marker) (THEORY)"
+    assert opening.confidence == "THEORY (E9: Player_0 marker positions not finite, untested; EaW layout)"
+    assert opening.units_note == ("Owner 0 (Rebel) has no finite Player_0 spawn marker: the player gets no starting "
+                                  "units (THEORY: its Player_0 markers' positions are not finite, never tested in game)")
+    assert opening.units_confidence == gameplay.EAW_CORRUPT_CONFIDENCE

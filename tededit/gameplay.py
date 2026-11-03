@@ -136,7 +136,10 @@ WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "p
                       "arrival-damaging": "OBSERVED (XML flag); passable OBSERVED, damage THEORY (E10)",
                       # The owner warnings (ruling G1, 2026-11-01): E2 a and b, FoC land skirmish.
                       "team-owner": "OBSERVED (E2 a)", "team-spawn-owner": "OBSERVED (E2 a)",
-                      "faction-start-object": "OBSERVED (E2 b)"}
+                      "faction-start-object": "OBSERVED (E2 b)",
+                      # An EaW-layout start with no Player_0 marker of its owner (E2 c, EaW land skirmish,
+                      # in-game session 2): no starting units, the stored map camera.
+                      "eaw-player-0": "OBSERVED (E2 c)"}
 # E2 a was run on land: on space the Team owner warnings are THEORY.
 SPACE_OWNER_CONFIDENCE = "THEORY on space (E2 a was run on land)"
 # E2 a made every spawn marker of the team non-Neutral; session 1 (2026-11-02) ran one Empire and two
@@ -152,7 +155,67 @@ CAMPAIGN_OWNER_CONFIDENCE = "THEORY on a campaign map (E2 was run on skirmish ma
 # E2 b: the faction-owned skirmish build pad's area was fogged; reinforcement points and the bunker pad were seen.
 BUILD_PAD_CONFIDENCE = "THEORY (E2 b: the faction-owned build pad's area was fogged)"
 BUNKER_PAD_NAME = "BUNKER_PAD"
-OWNER_CODES = ("team-owner", "team-spawn-owner", "faction-start-object")
+OWNER_CODES = ("team-owner", "team-spawn-owner", "faction-start-object", "eaw-player-0")
+# E2 c was run on EaW land skirmish maps: elsewhere the EaW-layout warning is THEORY.
+EAW_SPACE_CONFIDENCE = "THEORY on space (E2 c was run on EaW land)"
+EAW_CAMPAIGN_CONFIDENCE = "THEORY on a campaign map (E2 c was run on skirmish maps)"
+# Session 2 never placed a marker at a non-finite position (a corrupt record).
+EAW_CORRUPT_CONFIDENCE = "THEORY (its Player_0 markers' positions are not finite; never tested in game)"
+# What an EaW start's fallback anchor is, as the messages name it.
+START_NOUNS = {"point": "reinforcement point", "spawn": "spawn marker", "starbase": "starbase", "base": "base marker"}
+
+
+@dataclass(frozen=True)
+class EawNoUnits:
+    """An EaW-layout start whose owner owns no finite Player_0 spawn marker
+    (``eaw_no_units``): ``why`` its reason, ``said`` and ``confidence`` the
+    no-starting-units label, ``placement`` where its opening goes ("camera"
+    for the stored map camera, the start's role for its start object, ""
+    for nowhere) and ``placement_theory`` the THEORY reasons of that place
+    (the one rule the eaw-player-0 warning and ``tactical.openings``
+    share)."""
+
+    why: str
+    said: str
+    confidence: str
+    placement: str
+    placement_theory: tuple
+
+
+def eaw_no_units(entry, *, space, has_camera):
+    """The no-units fallback of an EaW-layout ``entry`` (a StartMarkers),
+    or None when its owner owns a finite Player_0 spawn marker. E2 c
+    (in-game session 2, EaW land skirmish): no starting units and the
+    stored map camera, OBSERVED; THEORY on space, on a campaign map and
+    when the markers exist with non-finite positions (never tested). With no
+    stored camera the opening falls back to the start object (THEORY)."""
+    finite = lambda m: math.isfinite(m.x) and math.isfinite(m.y)  # noqa: E731
+    if any(finite(m) for m in entry.spawns):
+        return None
+    corrupt = bool(entry.spawns)
+    why = "no finite Player_0 spawn marker" if corrupt else "no Player_0 spawn marker"
+    if corrupt:
+        said, confidence = ("THEORY: its Player_0 markers' positions are not finite, never tested in game",
+                            EAW_CORRUPT_CONFIDENCE)
+    elif space:
+        said, confidence = "THEORY on space: E2 c was run on EaW land", EAW_SPACE_CONFIDENCE
+    elif entry.campaign:
+        said, confidence = "THEORY on a campaign map: E2 c was run on skirmish maps", EAW_CAMPAIGN_CONFIDENCE
+    else:
+        said, confidence = "OBSERVED, E2 c", WARNING_CONFIDENCE["eaw-player-0"]
+    theory = []
+    if corrupt:
+        theory.append("Player_0 marker positions not finite, untested")
+    if has_camera:
+        placement = "camera"
+        if space:
+            theory.append("map camera tested on land only")
+    elif finite(entry.start):
+        placement = entry.start_role
+        theory.append(f"{why} and no stored map camera, {START_NOUNS[placement]} used")
+    else:
+        placement = ""
+    return EawNoUnits(why, said, confidence, placement, tuple(theory))
 
 
 def neutral_index(factions):
@@ -291,6 +354,7 @@ class TypeTable:
         self.factions = tuple(self.xml.factions) if self.xml is not None else None
         self._types = {}
         self._space = {}
+        self._zones = {}
         self._reverse = None
 
     def _names(self):
@@ -361,6 +425,19 @@ class TypeTable:
         reads it), read with ``lookup``'s chain walk."""
         return self._entry(type_crc)[2]
 
+    def zone_radius(self, type_crc):
+        """The type's reinforcement zone radius on this map kind
+        (``drop_zones.radius``), cached per CRC; None without the game XML,
+        for an unnamed type or one without a readable radius."""
+        if type_crc not in self._zones:
+            name = self._entry(type_crc)[0]
+            value = None
+            if name and self.xml is not None:
+                from . import drop_zones
+                value = drop_zones.radius(self.xml, name, self.kind)
+            self._zones[type_crc] = value
+        return self._zones[type_crc]
+
     def space(self, type_crc):
         """The type's space facts (``space_props.read``), cached per CRC in
         this table (one table per catalogue state and map kind). None
@@ -424,7 +501,8 @@ def marker_report(document, provider, *, types=None, pads=None, bounds=_UNREAD, 
     num_players = _num_players(document) if num_players is _UNREAD else num_players
     rows = classify_objects(document, types, pads)
     report = build_report(rows, factions=types.factions, bounds=bounds, num_players=num_players,
-                          xml=types.xml is not None, map_kind=kind, campaign=campaign_map(document))
+                          xml=types.xml is not None, map_kind=kind, campaign=campaign_map(document),
+                          starts=start_markers(document, types.factions), has_camera=_has_camera(document))
     if kind == "space":
         report = _arrival(report, document, types, bounds)
     return report
@@ -477,13 +555,22 @@ def _arrival(report, document, types, bounds):
                    hazards=tuple(hazards))
 
 
-def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="land", campaign=False):
+def _has_camera(document):
+    from . import tactical
+    return tactical.map_target(document) is not None
+
+
+def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="land", campaign=False, starts=(),
+                 has_camera=False):
     """The report of classified rows: the teams, start counts and warnings.
     On space the player count is a THEORY note (ruling Q2), and the
     space layout warnings and notes are added. ``campaign`` (the map holds a
-    campaign marker, ``campaign_map``) makes the owner warnings THEORY."""
+    campaign marker, ``campaign_map``) makes the owner warnings THEORY.
+    ``starts`` (``start_markers``'s entries) add the EaW-layout warning and,
+    on land, the note listing the EaW starts; ``has_camera`` (the map stores
+    a camera target) decides where that warning says the opening goes."""
     space = map_kind == "space"
-    rows = tuple(rows)
+    rows, entries = tuple(rows), tuple(starts)
     teams = {}
     for row in rows:
         if row.team is not None:
@@ -543,8 +630,10 @@ def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="lan
         neutral = neutral_index(factions)
         if starts and neutral is not None:
             # The team layout (a Team base marker) is FoC's, as start_markers decides; the EaW
-            # layout's faction-owned pads and points start held (E2 c, EaW land): no owner warning.
+            # layout's faction-owned pads and points start held (E2 c, EaW land): no owner warning
+            # for them; _eaw_starts warns on a start without a Player_0 marker.
             _owner_warnings(rows, tuple(factions), neutral, space, warnings, campaign)
+    _eaw_starts(entries, space, has_camera, warnings, notes)
     if bounds is not None:
         (x0, y0), (x1, y1) = bounds
         outside = tuple(row.objectid for row in rows
@@ -648,6 +737,40 @@ def _owner_warnings(rows, factions, neutral, space, warnings, campaign=False):
                 f"({tag})", (row.objectid,), confidence))
 
 
+def _eaw_starts(entries, space, has_camera, warnings, notes):
+    """The EaW layout (``start_markers``): each start whose owner owns no
+    finite Player_0 spawn marker warns that its player gets no starting
+    units (``eaw_no_units``: E2 c, OBSERVED on EaW land skirmish with both
+    Rebel markers Neutral or the Rebel Player_0 marker owned by Empire;
+    THEORY on space, on a campaign map and for non-finite markers) and where
+    the opening goes, by the same fallback as ``tactical.openings``; an EaW
+    land map notes its starts."""
+    eaw = [entry for entry in entries if entry.layout == "eaw"]
+    if not eaw:
+        return
+    for entry in eaw:
+        fallback = eaw_no_units(entry, space=space, has_camera=has_camera)
+        if fallback is None:
+            continue
+        if fallback.placement == "camera":
+            where = "the game opens at the stored map camera"
+            if space:
+                where += " (THEORY on space)"
+        elif fallback.placement:
+            where = (f"the map stores no camera, so the opening is placed at its "
+                     f"{START_NOUNS[fallback.placement]} (THEORY)")
+        else:
+            where = "no opening can be placed"
+        warnings.append(Warning(
+            "eaw-player-0",
+            f"{entry.label} has {fallback.why} of its own: on the EaW layout its player gets no starting units "
+            f"({fallback.said}); {where}", (entry.start.objectid,), fallback.confidence))
+    if not space:
+        notes.append(f"EaW layout (no Team base marker): {len(eaw)} start{'s' if len(eaw) != 1 else ''} by owner, "
+                     f"from Player_0 spawn markers and faction reinforcement points: "
+                     + ", ".join(entry.label for entry in eaw))
+
+
 def _space_checks(rows, starts, consecutive, num_players, warnings, notes):
     """The space layout warnings (M9 Decision 1) and the player count note."""
     stations = {match.group(1) for row in rows if (match := TEAM_STATION_PATTERN.match(row.name))}
@@ -707,9 +830,11 @@ class MarkerAt:
 @dataclass(frozen=True)
 class StartMarkers:
     """One start: ``key`` "team:NN" or "owner:K", ``layout`` "team" or
-    "eaw", ``start`` its base marker or starbase and ``spawns`` its spawn
-    markers, both in index order; ``campaign`` when the map holds a
-    campaign marker (Attacker Entry Position, Defending Forces Position)."""
+    "eaw", ``start`` its base marker, starbase or (EaW land) start object
+    and ``spawns`` its spawn markers, both in index order; ``campaign`` when
+    the map holds a campaign marker (Attacker Entry Position, Defending
+    Forces Position); ``start_role`` what ``start`` is ("base", "starbase",
+    "point" for a faction reinforcement point or "spawn")."""
 
     key: str
     label: str
@@ -717,15 +842,23 @@ class StartMarkers:
     start: MarkerAt
     spawns: tuple
     campaign: bool
+    start_role: str = "base"
 
 
 _STARBASE_NAMES = ("Skirmish_Rebel_Star_Base_1", "Skirmish_Empire_Star_Base_1", "Skirmish_Underworld_Star_Base_1")
+# The faction reinforcement points (MARKERS.XML: one faction each). Every shipped EaW land skirmish map
+# places one per side, owned by it (Ryloth two for Rebel), and no GC or story land map places one
+# (E4 census; a survey of every shipped land map, 2026-11-03).
+FACTION_POINT_NAMES = tuple(f"Reinforcement_Point_{faction}{plus}"
+                            for faction in ("Rebel", "Empire", "Underworld")
+                            for plus in ("", *(f"_Plus{n}_Cap" for n in (1, 2, 3, 4, 5, 10))))
 
 
 @lru_cache(maxsize=1)
 def _marker_crcs():
     """eaw_crc32 of each canonical marker name -> (role, detail): ("base", NN),
-    ("spawn", NN), ("player", N), ("starbase", name) or ("campaign", name)."""
+    ("spawn", NN), ("player", N), ("starbase", name), ("point", name) or
+    ("campaign", name)."""
     from . import kernel
     crc = kernel.import_kernel_module("crc").eaw_crc32
     table = {}
@@ -736,6 +869,8 @@ def _marker_crcs():
         table[crc(f"Player_{player}_Spawn_Point_Marker")] = ("player", player)
     for name in _STARBASE_NAMES:
         table[crc(name)] = ("starbase", name)
+    for name in FACTION_POINT_NAMES:
+        table[crc(name)] = ("point", name)
     for name in ("Attacker Entry Position", "Defending Forces Position"):
         table[crc(name)] = ("campaign", name)
     return table
@@ -748,22 +883,35 @@ def campaign_map(document) -> bool:
     return any(crcs.get(obj.type_crc, ("",))[0] == "campaign" for obj in document.objects)
 
 
-def start_markers(document) -> tuple:
+def start_markers(document, factions=None) -> tuple:
     """The map's starts for the opening cameras, from one pass over
     ``document.objects``: the team layout (a Team_NN base marker; the first
     in index order is the start), else the EaW layout, the layout of maps
-    with no Team_NN base marker (one entry per starbase owner; its spawn
-    markers are the ``Player_0_Spawn_Point_Marker`` objects with that owner,
-    and a marker with no owner is never claimed): a map holding both lists
-    each start once. A team with spawn markers but no base marker is not a
-    start. In game (E2 c and E9 b, in-game session 2) EaW gives a faction's
-    first player the Player_0 markers its faction owns: a Rebel-owned
-    Player_1 marker or a Neutral one was not used for a Rebel player, the
-    Empire AI's units came at the last Empire-owned Player_0 marker in file
-    order, and space Hoth opened at the Rebel Player_0 marker, not the last
-    of its seven Rebel markers."""
+    with no Team_NN base marker: a map holding both lists each start once.
+    A team with spawn markers but no base marker is not a start. An EaW
+    start's spawn markers are the ``Player_0_Spawn_Point_Marker`` objects
+    its owner owns, in index order; a marker with no owner is never claimed.
+    In game (E2 c and E9 b, in-game session 2) EaW gives a faction's first
+    player the Player_0 markers its faction owns: a Rebel-owned Player_1
+    marker or a Neutral one was not used for a Rebel player, the Empire AI's
+    units came at the last Empire-owned Player_0 marker in file order, and
+    space Hoth opened at the Rebel Player_0 marker, not the last of its
+    seven Rebel markers.
+
+    On space an EaW start is a starbase owner (one entry per owner). On
+    land, which has no starbase, it is an owner of a Player_0 spawn marker
+    or of a faction reinforcement point (``FACTION_POINT_NAMES``): every
+    shipped EaW land skirmish map places one of each per side and no GC or
+    story land map places either, while faction-owned pads lie on GC maps
+    and Pirates own some, so pads make no start. With ``factions`` the
+    owner named Neutral makes no start (E2 c: Neutral Player_N markers gave
+    the Rebel player nothing); without it no owner is judged. The land start
+    object is the owner's first faction point in index order, else its
+    first Player_0 marker. In game (E2 c, EaW Tatooine) a Rebel player with
+    its pads and point but no Rebel Player_0 marker still started, held its
+    base and got no starting units."""
     crcs = _marker_crcs()
-    bases, team_spawns, starbases, player_spawns = {}, {}, {}, {}
+    bases, team_spawns, starbases, player_spawns, points = {}, {}, {}, {}, {}
     campaign = False
     for index, obj in enumerate(document.objects):
         role = crcs.get(obj.type_crc)
@@ -780,15 +928,26 @@ def start_markers(document) -> tuple:
         elif kind == "spawn":
             team_spawns.setdefault(detail, []).append(marker)
         elif obj.owner is None:
-            continue  # an unowned starbase or player spawn belongs to no start
+            continue  # an unowned starbase, faction point or player spawn belongs to no start
         elif kind == "starbase":
             starbases.setdefault(obj.owner, (marker, detail))
+        elif kind == "point":
+            points.setdefault(obj.owner, []).append(marker)
         elif detail == 0:  # a faction's first player uses its Player_0 markers (E2 c, E9 b)
             player_spawns.setdefault(obj.owner, []).append(marker)
     if bases:
         return tuple(StartMarkers(f"team:{nn:02d}", f"Team {nn:02d}", "team", bases[nn],
                                   tuple(team_spawns.get(nn, ())), campaign) for nn in sorted(bases))
-    entries = [StartMarkers(f"owner:{owner}", f"Owner {owner} ({starbases[owner][1]})", "eaw",
-                             starbases[owner][0], tuple(player_spawns.get(owner, ())), campaign)
-                for owner in sorted(starbases)]
+    if getattr(document, "kind", "land") == "space":
+        return tuple(StartMarkers(f"owner:{owner}", f"Owner {owner} ({starbases[owner][1]})", "eaw",
+                                  starbases[owner][0], tuple(player_spawns.get(owner, ())), campaign, "starbase")
+                     for owner in sorted(starbases))
+    neutral = neutral_index(factions)
+    entries = []
+    for owner in sorted((set(player_spawns) | set(points)) - {neutral}):
+        label = (f"Owner {owner} ({factions[owner]})" if factions and 0 <= owner < len(factions)
+                 else f"Owner {owner}")
+        spawns = tuple(player_spawns.get(owner, ()))
+        start, role = (points[owner][0], "point") if owner in points else (spawns[0], "spawn")
+        entries.append(StartMarkers(f"owner:{owner}", label, "eaw", start, spawns, campaign, role))
     return tuple(entries)

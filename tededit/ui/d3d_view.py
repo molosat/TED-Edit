@@ -739,6 +739,10 @@ class D3DTerrainView(D3DView):
         self._show_water = bool(show)
         if self._water is not None:
             self._water.set_visible(self._show_water)
+        if self._particles is not None:
+            # The editor's water flag also takes the water plane out of the
+            # particles' ground test (DECOMPILED, pass53 section 14).
+            self._particles.set_water_visible(self._show_water)
 
     def set_show_fog(self, show):
         """The Layers dock's Fog toggle (the editor's View Fog, on): off turns
@@ -1258,6 +1262,7 @@ class D3DTerrainView(D3DView):
         self._particles.set_worker(True)
         self._particles.set_visible(self._show_particles)
         self._particles.set_objects_visible(self._show_objects)
+        self._particles.set_water_visible(self._show_water)
         self._particles.set_object_assets(self._object_assets)
         self._particles.set_assets(self._particle_assets)
         self._push_terrain_overlay()
