@@ -103,7 +103,7 @@ def gameplay_map(objects=(), *, size=33, num_players=2, bounds=((20., 20.), (620
 
 def catalogue(xml=TYPES_XML, factions=FACTIONS):
     synth = kernel.import_kernel_module("ted_object_synth")
-    definitions = synth.load_definitions(lambda path: xml, lambda: ["DATA/XML/OBJECTS.XML"])
+    definitions = synth.load_definitions(lambda path: xml, lambda: ["DATA/XML/OBJECTS.XML"], registry=None)
     return XmlCatalogue(definitions, list(factions), tuple(definitions), {"land": (), "space": ()})
 
 

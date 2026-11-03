@@ -72,10 +72,12 @@ def test_definitions_index_the_registered_files_once_per_view(tmp_path, meg, par
     root = install(tmp_path, meg, extra=[(r"DATA\XML\ZLater.xml", b'<Root><Type Name="shared"><Scale_Factor>2</Scale_Factor></Type></Root>')])
     synth = import_kernel_module("ted_object_synth")
     game = gd.GameData(root, patches=False)
-    expected = synth.load_definitions(game.read, lambda: ["DATA/XML/TYPES.XML"])
-    assert len(parses) == 1
+    # The kernel follows the registry too (an earlier kernel change): the listing
+    # offers ZLater.xml, but only GAMEOBJECTFILES.XML and Types.xml are read.
+    expected = synth.load_definitions(game.read, lambda: game.list("DATA/XML/*.XML"))
+    assert len(parses) == 2
     shared = defs.definitions(game)
-    assert len(parses) == 3
+    assert len(parses) == 4
     assert list(shared) == list(expected) == ["PROP_A", "SHARED"]
     assert all(canonical(shared[name]) == canonical(expected[name]) for name in expected)
     assert shared["SHARED"].children[0].tag.upper() == "LAND_MODEL_NAME"
@@ -84,7 +86,7 @@ def test_definitions_index_the_registered_files_once_per_view(tmp_path, meg, par
     assert list(parsed.roots) == ["DATA/XML/GAMEOBJECTFILES.XML", "DATA/XML/TYPES.XML"]
     assert parsed.origins == {"PROP_A": "DATA/XML/TYPES.XML", "SHARED": "DATA/XML/TYPES.XML"}
     assert parsed.missing == ()
-    assert len(parses) == 3
+    assert len(parses) == 4
 
 
 def test_views_and_changed_xml_parse_separately(tmp_path, meg, parses):

@@ -132,8 +132,10 @@ KIND_CONFIDENCE = {Kind.START: "OBSERVED (kernel)", Kind.TEAM: "OBSERVED",
 WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "player-count": "OBSERVED (E3)",
                       "owner-past-factions": "OBSERVED", "outside-bounds": "OBSERVED",
                       "team-station": "OBSERVED", "team-spawn": "OBSERVED", "spawn-without-start": "OBSERVED",
-                      "arrival-blocked": "OBSERVED (XML flag); pathing THEORY (E10)",
-                      "arrival-damaging": "OBSERVED (XML flag); passable OBSERVED, damage THEORY (E10)",
+                      "arrival-blocked": ("OBSERVED in FoC (XML flag; ships went round rocks at z 0, "
+                                          "-140, -1140 and a fake field at z 0, E10)"),
+                      "arrival-damaging": ("OBSERVED in FoC (XML flag; passable; damages "
+                                           "ASTEROID_FIELD_DAMAGE ships while they move, E10)"),
                       # The owner warnings (ruling G1, 2026-11-01): E2 a and b, FoC land skirmish.
                       "team-owner": "OBSERVED (E2 a)", "team-spawn-owner": "OBSERVED (E2 a)",
                       "faction-start-object": "OBSERVED (E2 b)",
@@ -535,9 +537,11 @@ def _arrival(report, document, types, bounds):
     for guide in guides:
         for code, ids, what, effect in (
                 ("arrival-blocked", guide.blocking, ("impassable asteroid object", "impassable asteroid objects"),
-                 "impassable by XML; whether pathing goes around is THEORY (E10)"),
+                 "impassable: in FoC, ships went round rocks at z 0, -140 and -1140 and a fake field at z 0, "
+                 "outside the obstacle radius (E10)"),
                 ("arrival-damaging", guide.damaging, ("asteroid field", "asteroid fields"),
-                 "not blocking: a corvette crossed one in game (E10); its damage was not seen")):
+                 "not blocking (a corvette crossed one in FoC); in FoC a Nebulon-B (ASTEROID_FIELD_DAMAGE) lost "
+                 "shield and hull only while moving inside one and was routed round it (E10)")):
             if not ids:
                 continue
             names = ", ".join(dict.fromkeys(by_id[oid].name for oid in ids))

@@ -71,8 +71,9 @@ LAYER_TOOLTIPS = {"footprints": footprints.NOTE, "openness": openness.NOTE, "sym
                   "reference": ("The map's reference image under the objects in 2D and draped on the 3D "
                                 "terrain (View > Reference image); hiding it changes nothing in the map"),
                   "arrival": ("Lines from each spawn and entry point to the playable centre; fields they cross are "
-                              "red (impassable by XML) or amber (asteroid field: damaging, THEORY until E10); grey where "
-                              "some objects' asteroid flags are unknown"),
+                              "red (impassable: in FoC ships went round rocks and a fake field, E10) or amber "
+                              "(asteroid field: passable; in FoC it damaged an ASTEROID_FIELD_DAMAGE ship only "
+                              "while it moved, E10); grey where some objects' asteroid flags are unknown"),
                   "drop_zones": drop_zones.NOTE}
 # Why a layer this map kind cannot show is unavailable (else "Unavailable").
 LAYER_UNAVAILABLE = {"arrival": "Space maps only"}

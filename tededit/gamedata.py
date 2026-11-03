@@ -24,6 +24,7 @@ from time import monotonic
 import xml.etree.ElementTree as ET
 import zlib
 
+from .definitions import parsed_xml
 from .kernel import KernelNotFound, import_kernel_module
 
 DEFAULT_STEAM_ROOT = Path("C:/Program Files (x86)/Steam")
@@ -289,7 +290,8 @@ class GameData:
     Retail patches mount by default; ``patches=False`` gives the editor's view.
     ``mods`` mount above both game installs in list order (last wins), each
     with its own loose tree and ordered MEGs.
-    ``collisions`` records (CRC, first name, other name) from type-name indexing.
+    ``collisions`` records (CRC, kept name, other name) from type-name
+    indexing: two different names with one CRC.
     """
 
     def __init__(self, root: str | Path, *, patches: bool = True, mods=None, cache_root=None):
@@ -526,19 +528,37 @@ def _xml_names(data: bytes) -> list[str]:
     return [child.attrib["Name"] for child in children if "Name" in child.attrib]
 
 
+def _name_attribute(element) -> str:
+    """The element's Name attribute, any case, as the GameObject registry reads it."""
+    return next(value for key, value in element.attrib.items() if key.upper() == "NAME")
+
+
 def _cache_dir() -> Path:
     local = os.environ.get("LOCALAPPDATA")
     return Path(local) / "TED-Edit/cache" if local else Path.home() / ".cache/tededit"
 
 
+# Bumped when the index's rule changes, so an older cache is never reused.
+_TYPE_NAMES_VERSION = 2
+
+
 def type_names(gamedata: GameData) -> dict[int, str]:
-    """Index winning XML definitions, retaining the first name for each CRC.
+    """CRC -> type name for map objects, a CRC's first name kept.
+
+    The names come in the engine's registration order (definitions.py):
+    every name the shared registry parse registers, the first registration
+    of a name winning, so a CRC two registered names share resolves as the
+    engine's registry does. Then the names only unlisted DATA/XML files
+    define, in listing order: the engine never registers them, but a map
+    object of such a type still shows its name (lint C3 reports the type as
+    unknown). ``gamedata.collisions`` records (CRC, kept name, other name)
+    for two different names with one CRC.
 
     Only metadata and derived names are cached, never XML or texture payloads.
     An unavailable/unwritable cache does not prevent reading the install.
     """
     cache = getattr(gamedata, "cache_root", None) or _cache_dir()
-    cache = Path(cache) / f"types-{gamedata._cache_key()}.json"
+    cache = Path(cache) / f"types-{gamedata._cache_key()}-v{_TYPE_NAMES_VERSION}.json"
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
         names = {int(crc): name for crc, name in saved["names"].items()}
@@ -550,22 +570,47 @@ def type_names(gamedata: GameData) -> dict[int, str]:
         return names
     names = {}
     gamedata.collisions = []
+
+    def index(name, path):
+        try:
+            crc = type_crc(name)
+        except UnicodeEncodeError:
+            _LOG.warning("Non-latin1 game type name in %s: %s", path, name)
+            return
+        first = names.setdefault(crc, name)
+        if first.upper() != name.upper():
+            gamedata.collisions.append((crc, first, name))
+            _LOG.warning("Type CRC %08X collision: %s / %s", crc, first, name)
+
+    try:
+        parsed = parsed_xml(gamedata)
+    except Exception:
+        # Without the registry parse (no kernel, an unreadable registered
+        # file) every file is indexed as an unlisted one.
+        _LOG.warning("Cannot read the GameObject registry; indexing every XML file", exc_info=True)
+        registered = None
+    else:
+        registered = set()
+        for path in parsed.roots:
+            try:
+                registered.add(_path(path))     # as the listing spells it
+            except ValueError:
+                pass                            # no listed file has that path
+        for key, element in parsed.definitions.items():
+            index(_name_attribute(element), parsed.origins[key])
     for path in gamedata.list("DATA/XML/*.XML"):
+        if registered is not None and path in registered:
+            continue
         try:
             candidates = _xml_names(gamedata.read(path))
         except (ET.ParseError, ValueError) as exc:
             _LOG.warning("Cannot index %s: %s", path, exc)
             continue
         for name in candidates:
-            try:
-                crc = type_crc(name)
-            except UnicodeEncodeError:
-                _LOG.warning("Non-latin1 game type name in %s: %s", path, name)
-                continue
-            first = names.setdefault(crc, name)
-            if first != name:
-                gamedata.collisions.append((crc, first, name))
-                _LOG.warning("Type CRC %08X collision: %s / %s", crc, first, name)
+            index(name, path)
+    if registered is None:
+        # A degraded index is never cached: the next call retries the registry.
+        return names
     temporary = None
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)

@@ -259,8 +259,8 @@ def test_impassable_offset_note(app):
     assert press(objects)
     count = len(doc.objects)
     assert count and all(row[4] == np.float32(-140.0 + 600.0) for row in rows(doc))
-    note = (f"{count} impassable asteroids placed more than 500 units off their layer: whether pathing "
-            "ignores z is untested (E10)")
+    note = (f"{count} impassable asteroids placed more than 500 units off their layer: in FoC a rock 1000 below "
+            "its layer still blocked pathing; other offsets are untested (E10)")
     assert any(note in text for _level, text in found), found
     # A field type with the same offset, and an impassable rock exactly 500
     # off its layer (more than 500 notes), add none.

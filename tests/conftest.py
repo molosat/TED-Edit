@@ -93,7 +93,7 @@ class GameDataSeed:
 
     Only two derived files are carried, both keyed by the install's content
     (gamedata._cache_key) and revalidated by their readers on every read:
-    ``types-<key>.json`` (gamedata.type_names) and ``templates-<key>-v1.json``
+    ``types-<key>-v<n>.json`` (gamedata.type_names) and ``templates-<key>-v1.json``
     (game_templates.load_or_build). Nothing else is: not the thumbnail cards
     or content hashes (test_real_map_thumbnail_heartbeat measures a cold
     thumbnail cache), not the zone or golden caches. The first window of
@@ -104,7 +104,7 @@ class GameDataSeed:
     The seed folder is exported as TEDEDIT_NATIVE_SEED_DIR, so the DPI child
     processes (tests/test_native_editing.py) start from it too."""
 
-    PATTERNS = (re.compile(r"types-[0-9a-f]{64}\.json"), re.compile(r"templates-[0-9a-f]{64}-v1\.json"))
+    PATTERNS = (re.compile(r"types-[0-9a-f]{64}-v\d+\.json"), re.compile(r"templates-[0-9a-f]{64}-v1\.json"))
 
     def __init__(self, folder):
         self.folder = folder

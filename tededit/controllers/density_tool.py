@@ -79,7 +79,8 @@ INPUTS = ("scatter_density", "scatter_spacing", "scatter_random_heading", "scatt
           "scatter_depth", "scatter_z_min", "scatter_z_max", "scatter_shape", "scatter_ring_inner")
 TEAM_NOTE = "Team_NN types are placed once: live mirror skipped their images"
 # The Z spread (M9 Decision 4, E10): an impassable rock this far off its
-# layer is placed, with a note, since whether pathing ignores z is untested.
+# layer is placed, with a note: in FoC a rock 1000 below its layer still
+# blocked pathing (in-game E10 run); other offsets are untested.
 LAYER_DEPTH = "Layer depth"
 IMPASSABLE_OFFSET = 500.0
 DEPTH_UNKNOWN = "Layer depth needs the game XML for: "
@@ -1044,7 +1045,8 @@ class DensityTool:
                       if abs(offset) > IMPASSABLE_OFFSET and self._hazards.get(type_crc(choice)) == "blocking")
             if far:
                 notes.append(f"{far} impassable asteroids placed more than {IMPASSABLE_OFFSET:.0f} units off "
-                             "their layer: whether pathing ignores z is untested (E10)")
+                             "their layer: in FoC a rock 1000 below its layer still blocked pathing; other offsets "
+                             "are untested (E10)")
         c.report("info", f"Scattered {len(ids)} objects" + (f" ({'; '.join(notes)})" if notes else ""))
         return True
 

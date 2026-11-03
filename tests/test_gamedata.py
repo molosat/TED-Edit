@@ -472,6 +472,7 @@ def test_stdlib_fallback_strips_invalid_bytes(monkeypatch, tmp_path):
         raise KernelNotFound("synthetic unavailable kernel")
 
     monkeypatch.setattr(gd, "import_kernel_module", unavailable)
+    monkeypatch.setattr(gd, "parsed_xml", unavailable)     # no registry parse without the kernel
     root = install(tmp_path)
     loose(root, "Data/XML/Broken.xml", b'<Objects>\x01<Unit Name="Repair"/></Objects>')
     assert gd.type_names(gd.GameData(root)) == {gd.type_crc("Repair"): "Repair"}
@@ -482,22 +483,23 @@ def test_cache_reuse_across_instances_without_xml_or_meg_parsing(meg, monkeypatc
     pack(root, meg, "config.meg", [(r"DATA\XML\Units.XML", b'<R><U Name="Cached"/></R>')])
     manifest(root, "config.meg")
     calls = []
-    original = gd._xml_names
+    original = gd.parsed_xml
 
-    def counted(raw):
-        calls.append(raw)
-        return original(raw)
+    def counted(data):
+        calls.append(data)
+        return original(data)
 
-    monkeypatch.setattr(gd, "_xml_names", counted)
+    monkeypatch.setattr(gd, "parsed_xml", counted)
     names = gd.type_names(gd.GameData(root))
     assert len(calls) == 1
     cache = next(gd._cache_dir().glob("types-*.json"))
     assert json.loads(cache.read_text())["names"] == {str(gd.type_crc("Cached")): "Cached"}
 
-    def unexpected(raw):
-        pytest.fail("A cache hit must not parse a MEG")
+    def unexpected(*args):
+        pytest.fail("A cache hit must not parse a MEG or any XML")
 
     monkeypatch.setattr(meg, "parse", unexpected)
+    monkeypatch.setattr(gd, "_xml_names", unexpected)
     assert gd.type_names(gd.GameData(root)) == names
     assert len(calls) == 1
 
@@ -538,6 +540,73 @@ def test_first_name_wins_and_collisions_survive_cache(monkeypatch, tmp_path, cap
     again = gd.GameData(root)
     assert gd.type_names(again) == {123: "First"}
     assert again.collisions == data.collisions
+
+
+def registry(root, *files):
+    xml = "<Game_Object_Files>" + "".join(f"<File>{name}</File>" for name in files) + "</Game_Object_Files>"
+    return loose(root, "Data/XML/GameObjectFiles.xml", xml.encode())
+
+
+def test_type_names_resolve_collisions_in_registration_order(monkeypatch, tmp_path):
+    # The listing reads A before B; the registry registers B first, as the engine does.
+    root = install(tmp_path)
+    registry(root, "B.xml", "Missing.xml", "A.xml")
+    loose(root, "Data/XML/A.xml", b'<R><U Name="First"/></R>')
+    loose(root, "Data/XML/B.xml", b'<R><U Name="Second"/><U Name="SECOND"/></R>')
+    monkeypatch.setattr(gd, "type_crc", lambda name: 123)
+    data = gd.GameData(root)
+    assert gd.type_names(data) == {123: "Second"}
+    assert data.collisions == [(123, "Second", "First")]
+
+
+def test_a_failed_registry_parse_is_not_cached(monkeypatch, tmp_path):
+    root = install(tmp_path)
+    registry(root, "B.xml", "A.xml")
+    loose(root, "Data/XML/A.xml", b'<R><U Name="First"/></R>')
+    loose(root, "Data/XML/B.xml", b'<R><U Name="Second"/></R>')
+    monkeypatch.setattr(gd, "type_crc", lambda name: 123)
+    original = gd.parsed_xml
+
+    def failing(data):
+        raise OSError("synthetic registry read failure")
+
+    monkeypatch.setattr(gd, "parsed_xml", failing)
+    assert gd.type_names(gd.GameData(root)) == {123: "First"}     # every file, listing order
+    assert list(gd._cache_dir().glob("types-*.json")) == []
+    monkeypatch.setattr(gd, "parsed_xml", original)
+    assert gd.type_names(gd.GameData(root)) == {123: "Second"}    # recovered: registry order
+
+
+def test_type_names_add_unlisted_names_after_registered_ones(monkeypatch, tmp_path):
+    root = install(tmp_path)
+    registry(root, "Units.xml")
+    loose(root, "Data/XML/Units.xml", b'<R><U Name="Listed"/><U Name="Shared_Type"/></R>')
+    # AAA lists before Units.xml but defines nothing the engine registers.
+    loose(root, "Data/XML/AAA.xml", b'<R><U Name="SHARED_TYPE"/><U Name="Only_Unlisted"/></R>')
+    data = gd.GameData(root)
+    names = gd.type_names(data)
+    assert names == {gd.type_crc("Listed"): "Listed", gd.type_crc("Shared_Type"): "Shared_Type",
+                     gd.type_crc("Only_Unlisted"): "Only_Unlisted"}
+    assert data.collisions == []    # SHARED_TYPE is the same type spelt in another case
+
+    for cache in gd._cache_dir().glob("types-*.json"):
+        cache.unlink()
+    crc = gd.type_crc
+    monkeypatch.setattr(gd, "type_crc", lambda name: 7 if name.upper() in ("LISTED", "ONLY_UNLISTED") else crc(name))
+    data = gd.GameData(root)
+    assert gd.type_names(data)[7] == "Listed"
+    assert data.collisions == [(7, "Listed", "Only_Unlisted")]
+
+
+def test_type_names_ignore_an_unversioned_cache(tmp_path):
+    root = install(tmp_path)
+    loose(root, "Data/XML/Units.xml", b'<R><U Name="Fresh"/></R>')
+    data = gd.GameData(root)
+    stale = gd._cache_dir() / f"types-{data._cache_key()}.json"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text(json.dumps({"names": {"1": "Stale"}, "collisions": []}))
+    assert gd.type_names(data) == {gd.type_crc("Fresh"): "Fresh"}
+    assert (gd._cache_dir() / f"types-{data._cache_key()}-v{gd._TYPE_NAMES_VERSION}.json").is_file()
 
 
 def test_texture_resolution_dds_tga_and_original_name(meg, tmp_path):

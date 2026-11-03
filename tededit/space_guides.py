@@ -5,12 +5,16 @@ SPAWN rows) to the playable centre, and the asteroid objects it crosses:
 impassable by the XML flag (blocking) or an asteroid field (damaging). The
 hazard kind is `space_props.hazard`'s, read per type through
 `gameplay.TypeTable.space`; the rows are the one classifier's. In game (E10,
-in-game session 2, FoC space): a corvette crossed an asteroid field on a
-straight course, so fields do not block (OBSERVED), but no damage showed on
-its shield or hull bars (THEORY). In one run it passed about 125 from the
-centre of an `Asteroid Huge` 140 below its layer, inside the rock's 280
-`Space_Obstacle_Radius`, so whether rocks block, and whether that ignores z,
-is THEORY. The texts say so.
+FoC space, the design notes): a Nebulon-B and a corvette
+ordered straight through an `Asteroid Huge` went round it, 295 to 400 from
+its centre (outside its 280 `Space_Obstacle_Radius`), at z 0, -140 and -1140,
+so rocks block at those depths (OBSERVED in FoC; other depths untested); a
+`Fake Asteroid Field Large_NonPassable` at z 0 was skirted the same way. An
+asteroid field does not block (a corvette crossed one), but a ship with
+`ASTEROID_FIELD_DAMAGE` (the Nebulon-B) lost shield and hull only while moving
+inside one, none while sitting still, and was routed round it (OBSERVED in FoC
+for the Nebulon-B). The texts say so, and say "in FoC" because the warnings
+also run on EaW maps.
 
 `marker_report` computes the guides on space, so they share its cache key.
 Qt-free (P7-D9).

@@ -2137,8 +2137,8 @@ x, y, types and headings are the same in both modes, and the ghosts' z is
 exactly what Enter or release places. Layer depth needs every palette type's
 depth from the game XML: without it, the fill is refused and names the types.
 When an impassable asteroid type lands more than 500 units off its layer, the
-status bar says how many: whether the game's pathing ignores z is untested
-(E10).
+status bar says how many. In FoC a rock 1000 units below its layer still
+blocked pathing; other offsets are untested (E10).
 
 These rows are hidden on land maps.
 
@@ -2552,7 +2552,7 @@ The ghost and the camera are view state: they change nothing in the map.
 | Ring or Polygon | `Erase uses the Brush shape` | Choose the Brush shape to erase. |
 | Z spread | `Scatter refused: Layer depth needs the game XML for: <types>` | Choose the game folder, remove those types, or use Depth Zero. |
 | Z spread | `Scatter refused: The Z spread is empty (its minimum is above its maximum)` | Lower the minimum or raise the maximum. |
-| Z spread | `Scattered <n> objects (<m> impassable asteroids placed more than 500 units off their layer: whether pathing ignores z is untested (E10))` | A note after placing (with any other notes, separated by `;`); nothing is refused. |
+| Z spread | `Scattered <n> objects (<m> impassable asteroids placed more than 500 units off their layer: in FoC a rock 1000 below its layer still blocked pathing; other offsets are untested (E10))` | A note after placing (with any other notes, separated by `;`); nothing is refused. |
 | Palettes | `Palette <name> loaded (read-only)` | A built-in was loaded. |
 | Palettes | `Built-in palette <name> is read-only: type a new palette name to save your changes` | Type a new palette name to keep your edits. |
 | Backdrops | `Backdrops and planets are space map objects` | Open a space map. |
@@ -2715,12 +2715,17 @@ flat on the play plane in the 3D view. A field the line crosses (its
 `Space_Obstacle_Radius` circle, measured in 2D) is outlined:
 
 - red: the type is `Is_Impassable_Asteroid` in the game XML, and the line is
-  red. Whether the game's pathing goes around it is THEORY (E10): in one
-  run a corvette passed about 125 from an `Asteroid Huge`'s centre, inside
-  its 280 radius;
+  red. Ships path round it (OBSERVED in FoC, E10): a corvette and a
+  Nebulon-B ordered straight through an `Asteroid Huge` kept 295 to 400
+  from its centre, outside its 280 radius, at z 0, -140 and -1140, and
+  skirted a `_NonPassable` fake field at z 0 outside its 700. Other depths,
+  and EaW, are untested;
 - amber: an `Is_Asteroid_Field` that is not impassable, and the line is amber
-  when it crosses no red one. It does not block: a corvette crossed one in
-  game (OBSERVED, E10); its damage was not seen (THEORY);
+  when it crosses no red one. It does not block: a corvette crossed one
+  (OBSERVED in FoC, E10). A Nebulon-B, which takes asteroid damage (its XML
+  has `ASTEROID_FIELD_DAMAGE`; the corvette's has not), lost shield and hull
+  only while moving inside one, none while sitting still, and was routed
+  round it when ordered across (OBSERVED in FoC for the Nebulon-B, E10);
 - blue: the line crosses nothing flagged;
 - grey: the line crosses nothing flagged, but some objects' asteroid flags are
   unknown (no game XML for their type, or a flag that is not yes or no).

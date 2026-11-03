@@ -95,7 +95,7 @@ def test_model_extent_variant_and_unscaled_spacing(window, app, object_map):
     xml = b"""<Objects><Prop Name="BASE"><Land_Model_Name>crate</Land_Model_Name>
         <Space_Model_Name>ship.alo</Space_Model_Name><Scale_Factor>10</Scale_Factor></Prop>
         <Prop Name="PROP_A"><Variant_Of_Existing_Type>BASE</Variant_Of_Existing_Type></Prop></Objects>"""
-    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'])
+    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'], registry=None)
     window.template_provider.xml = XmlCatalogue(definitions, [], ('PROP_A',), {'land':(), 'space':()})
     reads = []
     def read(path):
@@ -136,7 +136,7 @@ def test_xml_obstacle_dims_inheritance_and_units(window, app, object_map, headin
         <Prop Name="PROP_A"><Variant_Of_Existing_Type>BASE</Variant_Of_Existing_Type></Prop>
         <Unit Name="UNIT"><Variant_Of_Existing_Type>BASE</Variant_Of_Existing_Type>
         <Behavior>SELECTABLE, LAND_UNIT</Behavior></Unit></Objects>"""
-    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'])
+    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'], registry=None)
     window.template_provider.xml = XmlCatalogue(definitions, [], ('PROP_A', 'UNIT'), {'land':(), 'space':()})
     def read(path):
         pytest.fail('Explicit obstacle dimensions must not read or scale the model')
@@ -164,7 +164,7 @@ def test_xml_obstacle_alo_fallback_cache(window, app, object_map):
         <Obstacle_Width>99</Obstacle_Width><Obstacle_Height>0</Obstacle_Height>
         <Land_Model_Name>crate</Land_Model_Name><Scale_Factor>2</Scale_Factor></Prop>
         <Prop Name="PROP_A"><Variant_Of_Existing_Type>BASE</Variant_Of_Existing_Type></Prop></Objects>"""
-    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'])
+    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'], registry=None)
     window.template_provider.xml = XmlCatalogue(definitions, [], ('PROP_A',), {'land':(), 'space':()})
     reads = []
     def read(path):

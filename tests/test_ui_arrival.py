@@ -135,9 +135,10 @@ def test_report_flags_blocking_damaging_and_hidden(arrival_window, app):
     blocked = codes["arrival-blocked"]
     assert blocked.objectids == (ENTRY, HUGE, SMALL) and "arrival-damaging" not in codes
     assert blocked.message == ("Spawn or entry point 1's arrival line to the centre crosses 2 impassable asteroid "
-                               "objects (ASTEROID HUGE, ASTEROID SMALL): impassable by XML; whether pathing goes "
-                               "around is THEORY (E10)")
-    assert blocked.confidence == "OBSERVED (XML flag); pathing THEORY (E10)"
+                               "objects (ASTEROID HUGE, ASTEROID SMALL): impassable: in FoC, ships went round rocks at "
+                               "z 0, -140 and -1140 and a fake field at z 0, outside the obstacle radius (E10)")
+    assert blocked.confidence == ("OBSERVED in FoC (XML flag; ships went round rocks at z 0, "
+                                  "-140, -1140 and a fake field at z 0, E10)")
     assert any(text.startswith("Spawn or entry point 1's arrival line") for text in panel.warning_texts())
     # A real 2D drag moves the field onto the line: the next idle push flags it.
     window.tabs.setCurrentIndex(0)
@@ -160,8 +161,10 @@ def test_report_flags_blocking_damaging_and_hidden(arrival_window, app):
     assert shown.guides[0].state == "blocking" and [h.objectid for h in shown.crossed] == [HUGE, FIELD, SMALL]
     damaging = [t for t in panel.warning_texts() if "asteroid field" in t]
     assert damaging == ["Spawn or entry point 1's arrival line to the centre crosses 1 asteroid field (ASTEROID FIELD "
-                        "LARGE): not blocking: a corvette crossed one in game (E10); its damage was not seen "
-                        "[OBSERVED (XML flag); passable OBSERVED, damage THEORY (E10)]"]
+                        "LARGE): not blocking (a corvette crossed one in FoC); in FoC a Nebulon-B "
+                        "(ASTEROID_FIELD_DAMAGE) lost shield and hull only while moving inside one and was "
+                        "routed round it (E10) "
+                        "[OBSERVED in FoC (XML flag; passable; damages ASTEROID_FIELD_DAMAGE ships while they move, E10)]"]
     # Undo returns to the first state.
     window.command_actions["edit.undo"].trigger()
     idle(app)
@@ -375,9 +378,11 @@ def test_c5_lists_arrival_warnings(arrival_window):
     findings = run_check(window)
     (blocked,) = [f for f in findings if "arrival line" in f.message]
     assert blocked.rule == "C5" and blocked.severity == "warning"
-    assert blocked.confidence == "OBSERVED (XML flag); pathing THEORY (E10)"
+    assert blocked.confidence == ("OBSERVED in FoC (XML flag; ships went round rocks at z 0, "
+                                  "-140, -1140 and a fake field at z 0, E10)")
     assert blocked.objectids == (ENTRY, HUGE, SMALL)
-    assert gameplay.WARNING_CONFIDENCE["arrival-damaging"] == "OBSERVED (XML flag); passable OBSERVED, damage THEORY (E10)"
+    assert gameplay.WARNING_CONFIDENCE["arrival-damaging"] == ("OBSERVED in FoC (XML flag; passable; damages "
+                                                               "ASTEROID_FIELD_DAMAGE ships while they move, E10)")
 
 
 @pytest.mark.parametrize("how", ["map", "catalogue", "game"])
