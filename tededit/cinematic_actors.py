@@ -27,36 +27,17 @@ class CinematicActors:
         self._definitions = None
         self.reason = self.bone = self.file = ""
 
-    def _xml(self, path):
-        return import_kernel_module("xml_tolerant").parse_bytes(self.game_data.read(path))[0]
-
     def _index(self):
-        definitions, errors = {}, []
-        listing = getattr(self.game_data, "list", None)
-        paths = (listing("DATA/XML/*.XML") if callable(listing)
-                 else ["DATA/XML/GAMEOBJECTFILES.XML"])
-        pending = list(paths)
-        seen = set()
-        while pending:
-            path = pending.pop(0).replace("\\", "/").upper()
-            if path in seen:
-                continue
-            seen.add(path)
-            try:
-                root = self._xml(path)
-            except Exception as exc:
-                errors.append(f"Cannot read {path}: {type(exc).__name__}")
-                continue
-            for child in root.children:
-                name = next((v for k, v in child.attrib.items() if k.casefold() == "name"), None)
-                if name:
-                    definitions.setdefault(name.casefold(), {
-                        tag.tag.casefold(): tag.text.strip() for tag in child.children if tag.text.strip()})
-                elif not callable(listing) and child.text.strip().upper().endswith(".XML"):
-                    reference = child.text.strip().replace("\\", "/").upper()
-                    pending.append(reference if reference.startswith("DATA/") else "DATA/XML/" + reference)
-        self._definitions = definitions
-        self._index_reason = errors[0] if errors else ""
+        # The engine's GameObject registry, shared with the catalogue and the
+        # object loads: GAMEOBJECTFILES.XML's files, the first registration winning.
+        from .definitions import parsed_xml
+        try:
+            parsed = parsed_xml(self.game_data)
+        except Exception as exc:
+            self._definitions, self._index_reason = {}, f"Cannot read the game XML: {type(exc).__name__}"
+            return
+        self._definitions = parsed.definitions     # NAME -> element; tags read per request
+        self._index_reason = f"Cannot read {parsed.missing[0]}: FileNotFoundError" if parsed.missing else ""
 
     def _tags(self, type_name, visiting=None):
         if self._definitions is None:
@@ -65,9 +46,10 @@ class CinematicActors:
         visiting = set() if visiting is None else visiting
         if name in visiting:
             raise ValueError(f"Cyclic actor type inheritance: {type_name}")
-        tags = self._definitions.get(name)
-        if tags is None:
+        element = self._definitions.get(type_name.upper())
+        if element is None:
             raise ValueError(self._index_reason or f"Actor type not found: {type_name}")
+        tags = {tag.tag.casefold(): tag.text.strip() for tag in element.children if tag.text.strip()}
         visiting.add(name)
         base = tags.get("variant_of_existing_type")
         inherited = self._tags(base, visiting) if base else {}

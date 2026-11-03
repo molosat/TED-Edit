@@ -1959,7 +1959,11 @@ read from: the mod folder whose files supply it, **Expansion** (Forces of
 Corruption) or **Base game**. As in the game, only the files listed in
 `GameObjectFiles.xml` count, and when several of them define a type, the
 first one listed is named. A mod that replaces a file under the same name
-supplies every type in it.
+supplies every type in it. TED-Edit uses that same definition everywhere it
+reads a type (placement, properties, models, categories, thumbnails and the
+3D view's sky domes), so a type defined only in a file the list leaves out is
+unknown to TED-Edit, as it is to the game. A listed file that is missing is
+skipped.
 
 - In Modern, the asset browser's card shows it as a badge on the thumbnail,
   at the end of the row in list mode, in the card's tooltip and in the

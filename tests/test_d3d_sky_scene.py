@@ -13,6 +13,7 @@ from tededit.d3d.renderer import RendererError
 from tededit.d3d.terrain_lighting import terrain_lighting
 from test_d3d_scene import FakeRenderer
 from test_d3d_sky import game_files, settings as make_settings
+from test_settings import settings_map  # noqa: F401  (a map with every land field)
 from test_ui_smoke import synthetic_model
 
 
@@ -284,3 +285,22 @@ def test_a_failed_rebuild_releases_the_sky_and_waits_for_new_inputs(monkeypatch)
     scene.set_texture_bytes({sky.SKY_ASSETS_KEY: sky.load_sky_assets(game_files(), make_settings().request)})
     scene.sync(camera, 640, 480)
     assert len(scene.draws) == 2 and not scene._dirty
+
+
+def test_the_scene_reads_the_document_s_own_sky_settings(settings_map):
+    """No stub: sync reads sky_settings from a real MapDocument, as the 3D
+    view does (a later change broke this path while every scene test patched
+    sky_settings)."""
+    from tededit.d3d.terrain_lighting import current_environment
+    doc, _raw = settings_map
+    env = current_environment(doc)
+    assert doc.set_field("env.skydome_primary", {"env": env}, "EVENING_DESERT_SKY")
+    scene = module.SkyScene(SkyRenderer(), library())
+    scene.set_model(replace(synthetic_model(), heights=np.zeros((20, 30), dtype=np.float32)))
+    scene.set_document(doc)
+    scene.set_lighting(terrain_lighting(doc))
+    request = sky.sky_settings(doc).request
+    scene.set_texture_bytes({sky.SKY_ASSETS_KEY: sky.load_sky_assets(game_files(), request)})
+    scene.sync(EditorCamera((300, 200, 0), 34, 0, 900), 640, 480, 3.)
+    assert scene.settings.names[0] == "EVENING_DESERT_SKY" and scene.settings.env == env
+    assert scene.opaque_draws

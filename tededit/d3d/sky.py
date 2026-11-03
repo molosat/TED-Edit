@@ -159,7 +159,8 @@ def _xml_root(data):
 
 
 def _children(node):
-    return list(getattr(node, "children", None) or list(node))
+    children = getattr(node, "children", None)    # the tolerant reader's nodes
+    return list(children) if children is not None else list(node)
 
 
 def _text(node):
@@ -177,35 +178,58 @@ def _float(text, default):
         return default
 
 
+def _xml_name(node):
+    return next((value for key, value in node.attrib.items() if key.casefold() == "name"), None)
+
+
+def _dome_type(node, category, slot, model_tag):
+    fields = {c.tag.upper(): _text(c) for c in _children(node)}
+    return DomeType(slot, category, _xml_name(node), fields.get(model_tag, ""),
+                    _float(fields.get("SCALE_FACTOR"), 1.), _float(fields.get("LAYER_Z_ADJUST"), 0.),
+                    _bool(fields.get("IN_BACKGROUND", "")), int(_float(fields.get("SORT_ORDER_ADJUST"), 0)))
+
+
 def parse_dome_types(data, category, slot, model_tag):
     """Name (casefold) -> DomeType for every ``category`` entry of one XML file."""
     out = {}
     for child in _children(_xml_root(data)):
-        if child.tag.casefold() != category.casefold() or "Name" not in child.attrib:
-            continue
-        fields = {c.tag.upper(): _text(c) for c in _children(child)}
-        model = fields.get(model_tag, "")
-        out.setdefault(child.attrib["Name"].casefold(), DomeType(
-            slot, category, child.attrib["Name"], model, _float(fields.get("SCALE_FACTOR"), 1.),
-            _float(fields.get("LAYER_Z_ADJUST"), 0.), _bool(fields.get("IN_BACKGROUND", "")),
-            int(_float(fields.get("SORT_ORDER_ADJUST"), 0))))
+        if child.tag.casefold() == category.casefold() and _xml_name(child):
+            out.setdefault(_xml_name(child).casefold(), _dome_type(child, category, slot, model_tag))
     return out
 
 
-def find_dome_type(gamedata, kind, slot, name):
-    """The winning XML entry for a dome name, or None when the category lacks it."""
+def _dome_from(element, kind, slot):
     category = CATEGORIES[kind, slot]
-    canonical = f"DATA/XML/{category.upper()}S.XML"
-    paths = [canonical] if gamedata.exists(canonical) else []
-    tag = b"<" + category.encode("latin-1").lower()
-    for path in paths + [p for p in gamedata.list("DATA/XML/*.XML") if p != canonical]:
-        data = gamedata.read(path)
-        if tag not in data.lower():
-            continue
-        found = parse_dome_types(data, category, slot, MODEL_TAGS[kind]).get(name.casefold())
-        if found is not None:
-            return found
-    return None
+    if element is None or element.tag.casefold() != category.casefold():
+        return None
+    return _dome_type(element, category, slot, MODEL_TAGS[kind])
+
+
+def find_dome_types(gamedata, kind, names):
+    """The dome type the engine makes for each slot's name (None for an
+    empty name or when there is none), in one pass over the registry.
+
+    The editor looks the name up in the GameObject type manager's name map
+    (DECOMPILED FUN_1401e99c0 -> FUN_1402791f0: upper-cased CRC into the map
+    at DAT_141018ed0), and the skydome lists are registered GameObject files
+    (GAMEOBJECTFILES.XML in every shipped game and Workshop mod here), so
+    the dome is the name's first registration: the shared parse's winner
+    (definitions.winners, which reads the registered files only up to the
+    last of them when that parse is not finished). TED-Edit keeps its
+    category check: a winner of another category is no dome (pass43
+    section 2).
+    """
+    from ..definitions import winners
+    found = winners(gamedata, [name for name in names if name])
+    return tuple(_dome_from(found[name.upper()], kind, slot) if name else None
+                 for slot, name in enumerate(names))
+
+
+def find_dome_type(gamedata, kind, slot, name):
+    """The dome type the engine makes for one name in ``slot``, or None."""
+    names = ["", ""]
+    names[slot] = name
+    return find_dome_types(gamedata, kind, names)[slot]
 
 
 def load_sky_assets(gamedata, request):
@@ -214,14 +238,15 @@ def load_sky_assets(gamedata, request):
     types, models, textures, failures = [None, None], {}, {}, []
     if request is None:
         return SkyAssets(request, tuple(types), models, textures, ())
+    try:
+        domes = find_dome_types(gamedata, request.kind, request.names)
+    except Exception as exc:
+        failures.extend(f"Sky dome {name}: XML unreadable ({exc})" for name in request.names if name)
+        return SkyAssets(request, tuple(types), models, textures, tuple(failures))
     for slot, name in enumerate(request.names):
         if not name:
             continue
-        try:
-            dome = find_dome_type(gamedata, request.kind, slot, name)
-        except Exception as exc:
-            failures.append(f"Sky dome {name}: XML unreadable ({exc})")
-            continue
+        dome = domes[slot]
         if dome is None:
             failures.append(f"Sky dome {name} is not a {CATEGORIES[request.kind, slot]}; not drawn")
             continue

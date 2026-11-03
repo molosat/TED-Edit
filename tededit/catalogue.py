@@ -19,32 +19,15 @@ def build_xml_catalogue(root, mods=()):
     # Petroglyph's Add Object tree ignores patches: pass38, section 7.
     game = GameData(root, patches=False, **_mod_options(mods))
     synth = kernel.import_kernel_module("ted_object_synth")
-    parser = kernel.import_kernel_module("xml_tolerant")
     parsed = parsed_xml(game)
     definitions = parsed.definitions
     factions = synth.load_factions(game.read)
 
-    def tree(path):
-        # The shared parse holds every DATA/XML/*.XML; anything else is read as before.
-        root = parsed.roots.get(path.upper())
-        if root is None:
-            root, _warnings = parser.parse_bytes(game.read(path))
-        return root
-
     # NAME -> the registered file whose definition the engine keeps: files
     # in GAMEOBJECTFILES.XML <File> order, nodes in document order, the first
-    # registration of a name winning (a unique-key insert; an unlisted file
-    # defines no GameObject). The source-mod badge (QOL 3.11) names its layer.
-    names = {}
-    for entry in tree("DATA/XML/GAMEOBJECTFILES.XML").children:
-        if entry.tag.upper() != "FILE":
-            continue
-        path = "DATA/XML/" + entry.text.strip().replace("\\", "/")
-        file_root = tree(path)
-        for child in file_root.children:
-            name = next((value for key, value in child.attrib.items() if key.upper() == "NAME"), None)
-            if name:
-                names.setdefault(name.upper(), path)
+    # registration of a name winning (the shared parse, definitions.py). The
+    # source-mod badge (QOL 3.11) names its layer.
+    names = parsed.origins
     offered = {}
     for kind in ("land", "space"):
         kind_names = []

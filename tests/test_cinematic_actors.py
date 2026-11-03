@@ -202,3 +202,18 @@ def test_read_exists_only_data_uses_object_manifest_and_tolerant_xml():
         exists = data.exists
     actors = CinematicActors(ReadExistsOnly())
     assert actors.bone_position("ACTOR", False, 0, (0., 0., 0.), 0.) == (3., 0., 0.)
+
+
+def test_actor_types_follow_the_object_registry():
+    """GAMEOBJECTFILES.XML's files in <File> order, the first registration
+    winning (definitions.parsed_xml): FIRST.XML's ACTOR (the space model on
+    land) beats PROPS.XML's, and a file in no <File> entry defines nothing."""
+    data = actor_data()
+    data.files["DATA/XML/GAMEOBJECTFILES.XML"] = b'<Files><File>FIRST.XML</File><File>PROPS.XML</File></Files>'
+    data.files["DATA/XML/FIRST.XML"] = b'<Objects><Prop Name="ACTOR"><Land_Model_Name>SPACE</Land_Model_Name></Prop></Objects>'
+    data.files["DATA/XML/UNLISTED.XML"] = b'<Objects><Prop Name="LOOSE"><Land_Model_Name>LAND</Land_Model_Name></Prop></Objects>'
+    actors = CinematicActors(data)
+    assert actors.bone_position("ACTOR", False, 0, (0., 0., 0.), 0.) is not None
+    assert actors.file.startswith("DATA/ART/MODELS/SPACE")
+    assert actors.bone_position("LOOSE", False, 0, (0., 0., 0.), 0.) is None
+    assert actors.reason == "Actor type not found: LOOSE"

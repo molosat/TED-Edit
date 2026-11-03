@@ -61,7 +61,10 @@ def test_background_catalogue_order_and_direct_children(catalogue):
     assert catalogue.names == ("XML_ONLY", "PROP_A", "DEFENDING FORCES POSITION",
                                "TEAM_MEMBER", "INDEX_ONLY", "VARIANT", "LAST")
     assert catalogue.factions == ["Rebel", "Empire", "Neutral"]
-    assert "NOT_PLACEABLE" in catalogue.definitions
+    # OTHER.XML is in no <File> entry: the engine never registers its types.
+    assert "NOT_PLACEABLE" not in catalogue.definitions
+    # B.XML is registered before SUB/A.XML, so its XML_ONLY wins.
+    assert catalogue.definitions["XML_ONLY"].children
     assert "NESTED" not in catalogue.definitions
     assert catalogue.offered == {
         "land": ("XML_ONLY", "PROP_A", "TEAM_MEMBER", "INDEX_ONLY", "VARIANT", "LAST"),
@@ -227,7 +230,9 @@ def test_xml_refusal_preserves_other_sources(catalogue, object_map, failure):
     assert not doc.dirty
 
 
-@pytest.mark.parametrize("failure", ["missing", "parse"])
+# A listed file that is missing is skipped now (test_definitions), so the
+# registry itself is the second way the parse fails.
+@pytest.mark.parametrize("failure", ["registry", "parse"])
 def test_background_failure_disables_xml_without_disturbing_harvested(monkeypatch, tmp_path, failure):
     pytest.importorskip("PySide6")
     from PySide6.QtCore import QSettings
@@ -241,8 +246,8 @@ def test_background_failure_disables_xml_without_disturbing_harvested(monkeypatc
     jobs = []
     monkeypatch.setattr(main_window.MainWindow, "_start_task", lambda self, key, operation: jobs.append((key, operation)))
     game = FakeGameData()
-    if failure == "missing":
-        del game.files["DATA/XML/SUB/A.XML"]
+    if failure == "registry":
+        game.files["DATA/XML/GAMEOBJECTFILES.XML"] = b"no XML here"
     else:
         game.files["DATA/XML/B.XML"] = b"no XML here"
     def editor_data(root, *, patches):
