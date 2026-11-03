@@ -187,7 +187,88 @@ def test_loaders_use_virtual_readers_and_faction_file_order():
     defs = S.load_definitions(files.__getitem__, lambda: ["DATA/XML/ONE.XML", "DATA/XML/TWO.XML"])
     factions = S.load_factions(files.__getitem__)
     assert factions == ["Rebel", "Empire", "Neutral"]
-    assert S.type_facts(defs, factions, "A", "land").behaviours == {"HINT"}
+    # No GAMEOBJECTFILES.XML: every listed file counts and the first definition wins.
+    assert S.type_facts(defs, factions, "A", "land").behaviours == {"MARKER"}
+
+
+def prop(name, behaviour):
+    return f'<Prop Name="{name}"><Behavior>{behaviour}</Behavior></Prop>'
+
+
+def objects(*elements):
+    return ("<Objects>" + "".join(elements) + "</Objects>").encode()
+
+
+def registry(*entries):
+    return ("<Game_Object_Files>" + "".join(f"<File>{entry}</File>" for entry in entries)
+            + "<Comment>NOT_A_FILE.XML</Comment></Game_Object_Files>").encode()
+
+
+def behaviour(defs, name):
+    return defs[name].children[0].text
+
+
+def test_definitions_follow_registry_order_and_first_registration_wins():
+    files = {
+        "DATA/XML/GAMEOBJECTFILES.XML": registry("Second.xml", "sub\\First.xml", "SECOND.XML"),
+        "DATA/XML/SECOND.XML": objects(prop("Shared", "SECOND"), prop("OnlySecond", "S"),
+                                       prop("shared", "SECOND_AGAIN")),
+        "DATA/XML/SUB/FIRST.XML": objects(prop("SHARED", "FIRST"), prop("OnlyFirst", "F")),
+        "DATA/XML/UNLISTED.XML": objects(prop("Shared", "UNLISTED"), prop("OnlyUnlisted", "U")),
+    }
+    listed = []
+
+    def list_xml():
+        listed.append(True)
+        return sorted(files)
+
+    defs = S.load_definitions(files.__getitem__, list_xml)
+    assert set(defs) == {"SHARED", "ONLYSECOND", "ONLYFIRST"}
+    assert behaviour(defs, "SHARED") == "SECOND"
+    assert list(defs) == ["SHARED", "ONLYSECOND", "ONLYFIRST"]
+    assert listed == []     # the registry decides; the listing is not consulted
+
+
+def test_definitions_skip_registered_files_no_reader_supplies():
+    files = {
+        "DATA/XML/GAMEOBJECTFILES.XML": registry("Missing.xml", "Present.xml", "Gone.xml"),
+        "DATA/XML/PRESENT.XML": objects(prop("A", "PRESENT")),
+    }
+
+    def read(path):
+        if path == "DATA/XML/GONE.XML":
+            raise FileNotFoundError(path)
+        return files[path]
+
+    defs = S.load_definitions(read, lambda: sorted(files))
+    assert set(defs) == {"A"} and behaviour(defs, "A") == "PRESENT"
+
+
+@pytest.mark.parametrize("missing", [KeyError, FileNotFoundError])
+def test_definitions_fall_back_to_every_listed_file_first_wins(missing):
+    files = {
+        "DATA/XML/B.XML": objects(prop("Shared", "B"), prop("OnlyB", "B")),
+        "DATA/XML/A.XML": objects(prop("Shared", "A")),
+    }
+
+    def read(path):
+        if path not in files:
+            raise missing(path)
+        return files[path]
+
+    defs = S.load_definitions(read, lambda: ["DATA/XML/B.XML", "DATA/XML/A.XML"])
+    assert behaviour(defs, "SHARED") == "B" and set(defs) == {"SHARED", "ONLYB"}
+
+
+def test_definitions_ignore_the_registry_when_asked():
+    files = {
+        "DATA/XML/GAMEOBJECTFILES.XML": registry("A.XML"),
+        "DATA/XML/A.XML": objects(prop("Shared", "A")),
+        "DATA/XML/B.XML": objects(prop("Shared", "B"), prop("OnlyB", "B")),
+    }
+    defs = S.load_definitions(files.__getitem__, lambda: ["DATA/XML/B.XML", "DATA/XML/A.XML"],
+                              registry=None)
+    assert behaviour(defs, "SHARED") == "B" and "ONLYB" in defs
 
 
 def test_invalid_facts_fail_explicitly():

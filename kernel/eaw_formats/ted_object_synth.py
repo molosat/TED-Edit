@@ -206,22 +206,68 @@ def type_facts(definitions: Mapping[str, Node], factions: list[str],
                      name in TEAM_ASSIGNABLE_CLASSES, frozenset(names - _REGISTERED))
 
 
-def load_definitions(read: Callable[[str], bytes],
-                     list_xml: Callable[[], Iterable[str]]) -> dict[str, Node]:
-    """Index named direct root children of DATA/XML/*.XML, in listing order.
+GAME_OBJECT_FILES = "DATA/XML/GAMEOBJECTFILES.XML"
 
-    ``list_xml()`` supplies game paths; for GameData pass
-    ``lambda: game.list('DATA/XML/*.XML')``. Later definitions win.
-    XML dialect repairs use the existing tolerant reader.
+
+def _registered_paths(read: Callable[[str], bytes], registry: str | None) -> list[str] | None:
+    """The paths ``registry`` lists, in ``<File>`` order, or None when it cannot be read."""
+    if registry is None:
+        return None
+    try:
+        data = read(registry)
+    except (FileNotFoundError, KeyError):
+        return None
+    root, _warnings = xml_tolerant.parse_bytes(data)
+    paths = []
+    for entry in root.children:
+        name = (entry.text or "").strip()
+        if entry.tag.upper() == "FILE" and name:
+            paths.append(("DATA/XML/" + name.replace("\\", "/")).upper())
+    return paths
+
+
+def load_definitions(read: Callable[[str], bytes],
+                     list_xml: Callable[[], Iterable[str]], *,
+                     registry: str | None = GAME_OBJECT_FILES) -> dict[str, Node]:
+    """Index named direct root children of the registered GameObject files.
+
+    Follows the engine's GameObject registry, as TED-Edit's shared parse
+    does (tededit/definitions.py): when ``read(registry)`` succeeds, only the
+    files that DATA/XML/GAMEOBJECTFILES.XML lists define types, in ``<File>``
+    order (each entry becomes ``DATA/XML/<entry>``, backslashes as slashes,
+    upper-cased), a file listed twice is read once, and a listed file that
+    ``read`` cannot supply (FileNotFoundError or KeyError) is skipped. An
+    unlisted file defines nothing. When the registry cannot be read, or
+    ``registry`` is None, every path ``list_xml()`` returns counts, in
+    listing order. Either way the first definition of a NAME wins
+    (Variant_Of_Existing_Type included).
+
+    ``list_xml()`` supplies game paths for the fallback; for GameData pass
+    ``lambda: game.list('DATA/XML/*.XML')``. It is not called when the
+    registry is read. XML dialect repairs use the existing tolerant reader.
     """
+    paths = _registered_paths(read, registry)
+    registered = paths is not None
+    if not registered:
+        paths = list(list_xml())
     definitions = {}
-    for path in list_xml():
-        root, _warnings = xml_tolerant.parse_bytes(read(path))
+    seen = set()
+    for path in paths:
+        if path.upper() in seen:
+            continue        # listed again: its names are registered already
+        seen.add(path.upper())
+        try:
+            data = read(path)
+        except (FileNotFoundError, KeyError):
+            if not registered:
+                raise
+            continue        # listed but not supplied: skipped
+        root, _warnings = xml_tolerant.parse_bytes(data)
         for element in root.children:
             name = next((value for key, value in element.attrib.items()
                          if key.upper() == "NAME"), None)
             if name:
-                definitions[name.upper()] = element
+                definitions.setdefault(name.upper(), element)
     return definitions
 
 
