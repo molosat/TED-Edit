@@ -33,8 +33,9 @@ def test_kind_values_and_labels():
     # M9 Decision 1: the enum grows with the space kinds; the land kinds are the pinned fact.
     assert [k.value for k in gameplay.LAND_KINDS] == ["start", "team", "reinforcement", "pad", "capture"]
     reinforcement = gameplay.KIND_CONFIDENCE[Kind.REINFORCEMENT]
-    assert reinforcement == ("OBSERVED; capture, and Team ownership at start for Rebel, Empire and "
-                             "Consortium, OBSERVED (E4); the drop radius and population THEORY")
+    # In-game session 2 (2026-11-02): the 250 drop radius is OBSERVED; the population stays THEORY.
+    assert reinforcement == ("OBSERVED; capture, Team ownership at start for Rebel, Empire and "
+                             "Consortium, and a drop radius of about 250, OBSERVED (E4); the population THEORY")
     assert set(gameplay.KIND_LABELS) == set(Kind)
 
 
@@ -291,7 +292,7 @@ def test_owner_warnings_need_neutral_and_the_team_layout():
                record(8, "Reinforcement_Point_Plus2_Cap", (300, 300, 0), owner=NEUTRAL)]
     doc, provider = _map(neutral)
     assert _owner_warnings(marker_report(doc, provider)) == {}
-    # The EaW layout (no Team base marker): E2 c is THEORY, so no owner warning.
+    # The EaW layout (no Team base marker): its faction-owned pads and points start held (E2 c), so no owner warning.
     doc, provider = _map([o for k, o in enumerate(objects) if k not in (0, 3)])
     assert _owner_warnings(marker_report(doc, provider)) == {}
     # No game XML (no faction list): no owner is judged.

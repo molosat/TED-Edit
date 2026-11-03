@@ -72,7 +72,7 @@ def test_kinds_for_and_labels():
     assert Kind.REINFORCEMENT not in gameplay.SPACE_KINDS
     assert [gameplay.KIND_LABELS[k] for k in (Kind.SPAWN, Kind.DEFENDER, Kind.SLOT, Kind.MINING)] == [
         "Spawn or entry point", "Defender setup", "Planet structure slot", "Mining facility"]
-    assert gameplay.KIND_CONFIDENCE[Kind.SPAWN] == "OBSERVED (E12); arrival THEORY"
+    assert gameplay.KIND_CONFIDENCE[Kind.SPAWN] == "OBSERVED (E12)"  # arrival: in-game session 2
     assert {gameplay.KIND_CONFIDENCE[k] for k in (Kind.DEFENDER, Kind.SLOT, Kind.MINING)} == {"OBSERVED (E12)"}
     assert gameplay.MINING_TEXT_ID == MINING_TEXT
     assert gameplay.SPACE_START_PATTERN.pattern == r"^Skirmish_(Rebel|Empire|Underworld)_Star_Base_1$"
@@ -260,8 +260,9 @@ def test_space_notes_and_no_xml():
                                                          4: Kind.CAPTURE, 5: Kind.PAD}
     assert gameplay.SPACE_REINFORCEMENT_NOTE in report.notes
     assert gameplay.SPACE_REINFORCEMENT_NOTE == (
-        "Space maps have no reinforcement point markers: no shipped space map places one (E12); where space "
-        "reinforcements arrive is THEORY")
+        "Space maps have no reinforcement point markers: no shipped space map places one (E12). The game refused "
+        "arrival within about 2000 of an enemy station and 800 of a merchant dock, and allowed it in open space, "
+        "over an asteroid field and beside a rock (OBSERVED, E12, one FoC space skirmish)")
     assert not any("game XML" in note for note in report.notes)
     # Without the XML only the name rules (and the pad leaf) apply, and the notes say so.
     doc, provider = _space(objects, xml=False, num_players=1)

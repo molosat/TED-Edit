@@ -602,7 +602,7 @@ def _c12(ctx):
     G2: no usable spawn marker) has an info note first, bounds or not.
     Silent without starts (C5 reports them)."""
     document, table = ctx.document, ctx.tactical_table
-    found = tactical.openings(document, table, ctx.types.factions)
+    found = tactical.openings(document, ctx.types.factions)
     if not found:
         return []
     notes = {}

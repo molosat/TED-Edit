@@ -267,6 +267,9 @@ MAP_CAMERA_SPACE = "THEORY on space (E9 a and E2 a were run on land)"
 MAP_CAMERA_CAMPAIGN = "THEORY on a campaign map (E9 a and E2 a were run on skirmish maps)"
 # E2 a owned the spawn markers by the other side; session 1 (2026-11-02) by the team's own faction: the same.
 MAP_CAMERA_OWNED = "OBSERVED (E2 a), whichever faction owns them"
+# In-game session 2 (2026-11-02): EaW space Hoth opened at the Rebel Player_0 marker (E9 b); on EaW land a
+# faction's first player used only the Player_0 markers its faction owns, the last in file order (E2 c).
+EAW_PLAYER_0 = "OBSERVED (E9 b, E2 c)"
 
 
 def _finite(marker):
@@ -286,15 +289,19 @@ def map_target(document):
     return (x, y) if math.isfinite(x) and math.isfinite(y) else None
 
 
-def openings(document, table, factions=None) -> tuple:
-    """Every start's opening (E9), at yaw 0 and zoom 1 (the table's
-    Distance_Max): the last usable spawn marker in object order
-    (``gameplay.spawn_usable`` with the faction list's Neutral, E2 a); a
-    team start with none opens at the map's stored camera target (lead's
-    ruling G2: OBSERVED, E9 a and E2 a, on FoC land) and notes that the team
-    gets no starting units; without a stored camera, the base marker
-    (THEORY). The EaW layout opens at its last spawn marker, else its
-    starbase (THEORY). Every case not seen in game is THEORY and says why.
+def openings(document, factions=None) -> tuple:
+    """Every start's opening (E9), at yaw 0 and zoom 1 (the camera table's
+    Distance_Max, applied where the state is shown): the last usable spawn
+    marker in object order (``gameplay.spawn_usable`` with the faction
+    list's Neutral, E2 a); a team start with none opens at the map's stored
+    camera target (ruling G2: OBSERVED, E9 a and E2 a, on FoC land)
+    and notes that the team gets no starting units; without a stored camera,
+    the base marker (THEORY). The EaW layout opens at the last
+    Player_0 spawn marker its starbase's owner owns (in-game
+    session 2: OBSERVED, E9 b on EaW space skirmish and E2 c on EaW land),
+    else its starbase (THEORY). Every case not seen in game is THEORY and
+    says why. The opening needs no camera table: starts are grouped by owner
+    and Player_N index only, never by a camera value.
     A marker whose position is not finite is skipped (a corrupt map never
     raises in a UI slot); a start left with nothing finite has no opening."""
     from . import gameplay
@@ -343,10 +350,10 @@ def openings(document, table, factions=None) -> tuple:
                 continue
         elif _finite(entry.start):
             anchor, role = entry.start, "starbase"
-            reasons.append("no spawn marker, starbase used")
+            reasons.append("no Player_0 spawn marker, starbase used")
         else:
             continue
-        if entry.layout == "eaw":
+        if entry.layout == "eaw" and (reasons or entry.campaign):
             reasons.append("EaW layout")
         if entry.campaign:
             reasons.append("campaign map")
@@ -354,6 +361,8 @@ def openings(document, table, factions=None) -> tuple:
             confidence = f"THEORY (E9: {'; '.join(reasons)})"
         elif role == "camera":
             confidence = MAP_CAMERA_OWNED if unused else MAP_CAMERA
+        elif entry.layout == "eaw":
+            confidence = EAW_PLAYER_0
         else:
             confidence = "OBSERVED (E9)"
         if anchor is None:

@@ -17,9 +17,11 @@ Classification (spec W6), in this order:
   OBSERVED in game (E4): the generic and Plus2_Cap points are capturable, a
   placed faction point is not, and the Team marker is the team's own point at
   start for Rebel, Empire and Consortium players; an enemy team's point did
-  not change hands with six squads on it for 60 s. The 250 drop radius and
-  the population added are THEORY (skirmish showed no drop and its Unit
-  Capacity read 0/9 before and after captures).
+  not change hands with six squads on it for 60 s. In-game session 2: a unit
+  dragged from the reinforcement palette lands only within about 250 of an
+  owned point (a hero dropped at the edge landed 245 +- 10 from it, OBSERVED);
+  the population added is THEORY (the Unit Capacity cap stayed 9 after the
+  generic and Plus2_Cap points were captured).
 - Build pad: the record carries a Starting Object leaf (0x476).
 - Capture point: the type's behaviours (game XML) contain ``CAPTURE_POINT``.
 
@@ -70,7 +72,9 @@ DEFENDER_NAME = "DEFENDING FORCES POSITION"
 SLOT_NAMES = frozenset(("SPACE STATION POSITION", "ORBITAL SPECIAL STRUCTURE POSITION", "DEATH_STAR_POSITION"))
 TEAM_STATION_PATTERN = re.compile(r"^Team_(\d\d)_Space_Station$", re.IGNORECASE)
 SPACE_REINFORCEMENT_NOTE = ("Space maps have no reinforcement point markers: no shipped space map places one "
-                            "(E12); where space reinforcements arrive is THEORY")
+                            "(E12). The game refused arrival within about 2000 of an enemy station and 800 of "
+                            "a merchant dock, and allowed it in open space, over an asteroid field and beside a "
+                            "rock (OBSERVED, E12, one FoC space skirmish)")
 
 
 def team_of(name):
@@ -118,17 +122,18 @@ KIND_LABELS = {Kind.START: "Start", Kind.TEAM: "Team family", Kind.REINFORCEMENT
                Kind.SLOT: "Planet structure slot", Kind.MINING: "Mining facility"}
 # The spec's tag for each rule (W6 classification table; E12 for space).
 KIND_CONFIDENCE = {Kind.START: "OBSERVED (kernel)", Kind.TEAM: "OBSERVED",
-                   Kind.REINFORCEMENT: ("OBSERVED; capture, and Team ownership at start for Rebel, Empire and "
-                                        "Consortium, OBSERVED (E4); the drop radius and population THEORY"),
+                   Kind.REINFORCEMENT: ("OBSERVED; capture, Team ownership at start for Rebel, Empire and "
+                                        "Consortium, and a drop radius of about 250, OBSERVED (E4); the population "
+                                        "THEORY"),
                    Kind.PAD: "OBSERVED", Kind.CAPTURE: "OBSERVED",
-                   Kind.SPAWN: "OBSERVED (E12); arrival THEORY", Kind.DEFENDER: "OBSERVED (E12)",
+                   Kind.SPAWN: "OBSERVED (E12)", Kind.DEFENDER: "OBSERVED (E12)",
                    Kind.SLOT: "OBSERVED (E12)", Kind.MINING: "OBSERVED (E12)"}
 # Warning codes (Decision 13; M9 Decision 1 for space) and their confidence.
 WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "player-count": "OBSERVED (E3)",
                       "owner-past-factions": "OBSERVED", "outside-bounds": "OBSERVED",
                       "team-station": "OBSERVED", "team-spawn": "OBSERVED", "spawn-without-start": "OBSERVED",
                       "arrival-blocked": "OBSERVED (XML flag); pathing THEORY (E10)",
-                      "arrival-damaging": "OBSERVED (XML flag); effect THEORY (E10)",
+                      "arrival-damaging": "OBSERVED (XML flag); passable OBSERVED, damage THEORY (E10)",
                       # The owner warnings (ruling G1, 2026-11-01): E2 a and b, FoC land skirmish.
                       "team-owner": "OBSERVED (E2 a)", "team-spawn-owner": "OBSERVED (E2 a)",
                       "faction-start-object": "OBSERVED (E2 b)"}
@@ -454,7 +459,7 @@ def _arrival(report, document, types, bounds):
                 ("arrival-blocked", guide.blocking, ("impassable asteroid object", "impassable asteroid objects"),
                  "impassable by XML; whether pathing goes around is THEORY (E10)"),
                 ("arrival-damaging", guide.damaging, ("asteroid field", "asteroid fields"),
-                 "damaging, not blocking, until E10 is checked in game")):
+                 "not blocking: a corvette crossed one in game (E10); its damage was not seen")):
             if not ids:
                 continue
             names = ", ".join(dict.fromkeys(by_id[oid].name for oid in ids))
@@ -538,7 +543,7 @@ def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="lan
         neutral = neutral_index(factions)
         if starts and neutral is not None:
             # The team layout (a Team base marker) is FoC's, as start_markers decides; the EaW
-            # layout keeps its faction-owned starts and pads (E2 c is THEORY).
+            # layout's faction-owned pads and points start held (E2 c, EaW land): no owner warning.
             _owner_warnings(rows, tuple(factions), neutral, space, warnings, campaign)
     if bounds is not None:
         (x0, y0), (x1, y1) = bounds
@@ -747,10 +752,16 @@ def start_markers(document) -> tuple:
     """The map's starts for the opening cameras, from one pass over
     ``document.objects``: the team layout (a Team_NN base marker; the first
     in index order is the start), else the EaW layout, the layout of maps
-    with no Team_NN base marker (one entry per starbase owner; its Player_N
-    spawn markers are those with that owner, and a marker with no owner is
-    never claimed): a map holding both lists each start once. A team with
-    spawn markers but no base marker is not a start."""
+    with no Team_NN base marker (one entry per starbase owner; its spawn
+    markers are the ``Player_0_Spawn_Point_Marker`` objects with that owner,
+    and a marker with no owner is never claimed): a map holding both lists
+    each start once. A team with spawn markers but no base marker is not a
+    start. In game (E2 c and E9 b, in-game session 2) EaW gives a faction's
+    first player the Player_0 markers its faction owns: a Rebel-owned
+    Player_1 marker or a Neutral one was not used for a Rebel player, the
+    Empire AI's units came at the last Empire-owned Player_0 marker in file
+    order, and space Hoth opened at the Rebel Player_0 marker, not the last
+    of its seven Rebel markers."""
     crcs = _marker_crcs()
     bases, team_spawns, starbases, player_spawns = {}, {}, {}, {}
     campaign = False
@@ -772,7 +783,7 @@ def start_markers(document) -> tuple:
             continue  # an unowned starbase or player spawn belongs to no start
         elif kind == "starbase":
             starbases.setdefault(obj.owner, (marker, detail))
-        else:
+        elif detail == 0:  # a faction's first player uses its Player_0 markers (E2 c, E9 b)
             player_spawns.setdefault(obj.owner, []).append(marker)
     if bases:
         return tuple(StartMarkers(f"team:{nn:02d}", f"Team {nn:02d}", "team", bases[nn],

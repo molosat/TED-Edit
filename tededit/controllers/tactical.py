@@ -109,11 +109,10 @@ class TacticalController(ToolController):
         doc = self.map_document
         if doc is None:
             return ()
-        table = self.table()
         factions = self._factions()
-        key = (weakref.ref(doc), doc.revision, table, factions)
+        key = (weakref.ref(doc), doc.revision, factions)
         if self._openings is None or self._openings[0] != key:
-            self._openings = (key, tactical.openings(doc, table, factions))
+            self._openings = (key, tactical.openings(doc, factions))
         return self._openings[1]
 
     def footprint(self):

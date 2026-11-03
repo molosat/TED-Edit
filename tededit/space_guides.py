@@ -4,9 +4,13 @@ One straight line from each spawn or entry point (the marker report's
 SPAWN rows) to the playable centre, and the asteroid objects it crosses:
 impassable by the XML flag (blocking) or an asteroid field (damaging). The
 hazard kind is `space_props.hazard`'s, read per type through
-`gameplay.TypeTable.space`; the rows are the one classifier's. Whether the
-engine's pathing goes around a blocking rock, and what a field does to a
-ship, is THEORY until E10 is checked in game, and the texts say so.
+`gameplay.TypeTable.space`; the rows are the one classifier's. In game (E10,
+in-game session 2, FoC space): a corvette crossed an asteroid field on a
+straight course, so fields do not block (OBSERVED), but no damage showed on
+its shield or hull bars (THEORY). In one run it passed about 125 from the
+centre of an `Asteroid Huge` 140 below its layer, inside the rock's 280
+`Space_Obstacle_Radius`, so whether rocks block, and whether that ignores z,
+is THEORY. The texts say so.
 
 `marker_report` computes the guides on space, so they share its cache key.
 Qt-free (P7-D9).

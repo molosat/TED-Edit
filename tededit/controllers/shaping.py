@@ -90,9 +90,10 @@ class ShapeController(ToolController):
                 applicability=_typed_ends, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("keep_walkable", str, "Off", "Keep walkable", "Ramp", 6, choices=_choices("Off", "Warn", "Lengthen"),
                 applicability=_for("Ramp"), surface="bar",
-                tooltip="Mark or avoid vertices Steep by the editor's Reset slope rule. In game infantry "
-                        "climbed Clear ramps up to 60 degrees and not a Steep one (OBSERVED, E1); vehicles "
-                        "and hover units are untested (THEORY)"),
+                tooltip="Mark or avoid vertices Steep by the editor's Reset slope rule. In game infantry, "
+                        "hover tanks (T2-B) and tracked tanks (MPTL) climbed Clear ramps up to 60 degrees and "
+                        "none climbed a Steep one (OBSERVED, E1, FoC land), and the tanks kept their flat speed on "
+                        "the slope; infantry speed and walkers are untested (THEORY)"),
         Setting("plateau_target_mode", str, "Pick", "Target", "Plateau", 7,
                 choices=_choices("Pick", "Typed", "Pick from selection"), applicability=_for("Plateau"),
                 tooltip="Pick: the terrain under the first corner, or Ctrl+click anywhere; Typed: the value "

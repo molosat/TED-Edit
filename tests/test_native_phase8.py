@@ -4934,7 +4934,7 @@ def _shipped_starts_map(game_root):
                 continue
             if doc.kind != "land" or doc.heights is None:
                 continue
-            starts = len(tactical.openings(doc, tactical.LAND_BUILTIN))
+            starts = len(tactical.openings(doc))
             found.append(dict(path=path, name=name, data=content, grid=list(doc.heights.shape), starts=starts))
         found.sort(key=lambda m: (-m["starts"], -m["grid"][0] * m["grid"][1], m["name"].upper()))
         assert found and found[0]["starts"] > 0, \

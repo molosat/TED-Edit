@@ -17,9 +17,12 @@ start, a target's own cells are a region the search may enter and move
 within, but never leave, so no other path runs through them.
 
 Every figure is labelled with its class and "by the measured passability
-matrix". E1 (in-game session 1, 2026-11-02): infantry climbed Clear ramps of
-20 to 60 degrees and stopped at a Steep 45-degree one, so for infantry the
-code decides (OBSERVED); whether vehicles and hover units have a stricter
+matrix". E1 (in-game sessions 1 and 2, 2026-11-02, FoC land): infantry,
+hover tanks (T2-B) and tracked tanks (MPTL) climbed Clear ramps of 20 to 60
+degrees and stopped at a Steep 45-degree one, so for the infantry, hover
+and tracked classes the code decides (OBSERVED). The tanks kept their flat
+horizontal speed (T2-B on a 20-degree lane, MPTL on a 45-degree one);
+infantry speed was not timed, and whether walkers (AT-ST) have a stricter
 slope limit is THEORY.
 """
 

@@ -72,7 +72,7 @@ def test_flags_below_half(case):
     table = SPACE_BUILTIN if document.kind == "space" else LAND_BUILTIN
     found = views(c12(document))
     by_anchor = {}
-    for op in openings(document, table):
+    for op in openings(document):
         fp = view_footprint(op.state, table, document, CHECK_SIZE)
         by_anchor[op.anchor_objectid] = (op, fp)
         assert (fp.inside < MIN_INSIDE) == expected[op.anchor_objectid]
@@ -247,7 +247,7 @@ def test_rule_cost_guard_offscreen():
         x, y = 300. + team * 1200., 10240. - 100.       # each by the far edge: every start is flagged
         objects += [base(team, 100 + team * 10, x, y), spawn(team, 101 + team * 10, x + 20, y + 20)]
     document = gameplay_map(objects, size=513, bounds=((0., 0.), (10240., 10240.)))
-    assert len(openings(document, LAND_BUILTIN)) == 8
+    assert len(openings(document)) == 8
     runs, spent = 5, 0.0
     for _ in range(runs):
         ctx = lint.Context(document, None)

@@ -15,6 +15,7 @@ from tededit.tactical import LAND_BUILTIN, SPACE_BUILTIN, Opening, TacticalState
 
 ROOT = Path(__file__).resolve().parents[1]
 OBSERVED = "OBSERVED (E9)"
+EAW_OBSERVED = "OBSERVED (E9 b, E2 c)"
 
 
 def base(nn, objectid, x, y, **kw):
@@ -61,7 +62,7 @@ def test_last_spawn_in_file_order(case):
     make, objects, expected = FILE_ORDER[case]
     document = make(objects)
     space = document.kind == "space"
-    found = openings(document, SPACE_BUILTIN if space else LAND_BUILTIN)
+    found = openings(document)
     assert [o.key for o in found] == sorted(expected)
     for opening in found:
         objectid, x, y = expected[opening.key]
@@ -88,10 +89,12 @@ def eaw_space():
         record(500, "Skirmish_Rebel_Star_Base_1", (-1500., -1500., 0.), owner=0),
         record(501, "Skirmish_Empire_Star_Base_1", (1500., 1500., 0.), owner=1),
         record(510, "Player_0_Spawn_Point_Marker", (-1400., -1300., 0.), owner=0),
-        record(511, "Player_1_Spawn_Point_Marker", (1400., 1300., 0.), owner=1),
-        record(512, "Player_1_Spawn_Point_Marker", (-1350., -1250., 0.), owner=0),  # owner, not the name
+        record(511, "Player_0_Spawn_Point_Marker", (1400., 1300., 0.), owner=1),
+        # E2 c / E9 b (in-game session 2): a faction's first player uses only its Player_0 markers,
+        # so a Player_1 marker the faction owns, later in the file, is not its opening.
+        record(512, "Player_1_Spawn_Point_Marker", (-1350., -1250., 0.), owner=0),
         record(513, "Player_0_Spawn_Point_Marker", (0., 0., 0.)),  # no owner: never claimed
-        record(514, "Player_1_Spawn_Point_Marker", (1450., 1350., 0.), owner=1),
+        record(514, "Player_0_Spawn_Point_Marker", (1450., 1350., 0.), owner=1),
     ]
 
 
@@ -106,18 +109,18 @@ FALLBACKS = {
     "spawns without a base": (gameplay_map, [spawn(0, 30, 100, 100), base(1, 31, 500, 500)],
                               [("team:01", 31, "base", THEORY_BASE)]),
     "eaw layout": (space_gameplay_map, eaw_space(),
-                   [("owner:0", 512, "spawn", "THEORY (E9: EaW layout)"),
-                    ("owner:1", 514, "spawn", "THEORY (E9: EaW layout)")]),
+                   [("owner:0", 510, "spawn", EAW_OBSERVED),
+                    ("owner:1", 514, "spawn", EAW_OBSERVED)]),
     "eaw starbase only": (space_gameplay_map, [record(500, "Skirmish_Underworld_Star_Base_1", (0., 0., 0.), owner=2),
                                                record(501, "Skirmish_Rebel_Star_Base_1", (9., 9., 0.))],
-                          [("owner:2", 500, "starbase", "THEORY (E9: no spawn marker, starbase used; EaW layout)")]),
+                          [("owner:2", 500, "starbase", "THEORY (E9: no Player_0 spawn marker, starbase used; EaW layout)")]),
     "campaign map": (gameplay_map, [base(0, 40, 100, 100), spawn(0, 41, 120, 90), base(1, 42, 500, 500),
                                     record(43, "Attacker Entry Position", (300., 300., 0.))],
                      [("team:00", 41, "spawn", "THEORY (E9: campaign map)"),
                       ("team:01", 42, "base", "THEORY (E9: no spawn marker and no stored map camera, base marker "
                                               "used; campaign map)")]),
     "defender marks a campaign": (space_gameplay_map, eaw_space() + [record(44, "Defending Forces Position", (0., 9., 0.))],
-                                  [("owner:0", 512, "spawn", "THEORY (E9: EaW layout; campaign map)"),
+                                  [("owner:0", 510, "spawn", "THEORY (E9: EaW layout; campaign map)"),
                                    ("owner:1", 514, "spawn", "THEORY (E9: EaW layout; campaign map)")]),
     # The EaW layout is the one of maps with no Team_NN base marker: a map
     # holding both lists each start once, by its team markers.
@@ -136,13 +139,13 @@ def test_fallbacks_and_layouts(case):
     """Review Focus 3: every non-FoC-skirmish case is labelled THEORY."""
     make, objects, expected = FALLBACKS[case]
     document = make(objects)
-    found = openings(document, SPACE_BUILTIN if document.kind == "space" else LAND_BUILTIN)
+    found = openings(document)
     assert [(o.key, o.anchor_objectid, o.anchor_role, o.confidence) for o in found] == expected
     assert found == () if not expected else isinstance(found, tuple)
     for opening in found:
         anchor = next(obj for obj in document.objects if obj.objectid == opening.anchor_objectid)
         assert opening.state == TacticalState(float(anchor.position[0]), float(anchor.position[1]), 0.0, 1.0)
-        theory = opening.confidence != OBSERVED
+        theory = opening.confidence.startswith("THEORY")
         if opening.anchor_role == "spawn":
             assert opening.label == (f"{opening.start_label}: spawn marker {opening.anchor_objectid}"
                                      + (" (THEORY)" if theory else ""))
@@ -155,10 +158,10 @@ def test_fallbacks_and_layouts(case):
     if case == "eaw layout":
         assert entries["owner:0"].label == "Owner 0 (Skirmish_Rebel_Star_Base_1)"
         assert entries["owner:1"].label == "Owner 1 (Skirmish_Empire_Star_Base_1)"
-        assert [m.objectid for m in entries["owner:0"].spawns] == [510, 512]
+        assert [m.objectid for m in entries["owner:0"].spawns] == [510]
         assert [m.objectid for m in entries["owner:1"].spawns] == [511, 514]
         claimed = {m.objectid for entry in entries.values() for m in entry.spawns}
-        assert 513 not in claimed
+        assert 512 not in claimed and 513 not in claimed
         assert all(entry.layout == "eaw" for entry in entries.values())
     if case == "both layouts":
         assert list(entries) == ["team:03"] and entries["team:03"].layout == "team"
@@ -178,14 +181,14 @@ def test_non_finite_markers_are_skipped():
     land = gameplay_map([base(0, 1, NAN, 100), spawn(0, 2, 100, 100), spawn(0, 3, INF, 5),
                          base(1, 4, 300, 300), spawn(1, 5, 310, NAN),
                          base(2, 6, NAN, NAN), spawn(2, 7, -INF, 0)])
-    found = openings(land, LAND_BUILTIN)
+    found = openings(land)
     assert [(o.key, o.anchor_objectid, o.anchor_role) for o in found] == [("team:00", 2, "spawn"),
                                                                           ("team:01", 4, "base")]
     assert all(math.isfinite(o.state.x) and math.isfinite(o.state.y) for o in found)
     space = space_gameplay_map([record(500, "Skirmish_Rebel_Star_Base_1", (NAN, 0., 0.), owner=0),
                                 record(501, "Skirmish_Empire_Star_Base_1", (900., 900., 0.), owner=1),
-                                record(510, "Player_1_Spawn_Point_Marker", (INF, 1., 0.), owner=1)])
-    found = openings(space, SPACE_BUILTIN)
+                                record(510, "Player_0_Spawn_Point_Marker", (INF, 1., 0.), owner=1)])
+    found = openings(space)
     assert [(o.key, o.anchor_objectid, o.anchor_role) for o in found] == [("owner:1", 501, "starbase")]
 
 
@@ -257,7 +260,7 @@ def test_camera_on_the_terrain():
 
 def test_opening_record():
     """The opening is frozen and carries its state for the controller."""
-    opening = openings(gameplay_map([base(0, 1, 100, 100)]), LAND_BUILTIN)[0]
+    opening = openings(gameplay_map([base(0, 1, 100, 100)]))[0]
     assert isinstance(opening, Opening)
     with pytest.raises(AttributeError):
         opening.label = "x"
@@ -288,7 +291,7 @@ def test_no_usable_spawn_opens_at_the_map_camera():
     team gets no starting units; the base marker plays no part."""
     document = gameplay_map([base(0, 10, 100, 100, owner=NEUTRAL), base(1, 11, 500, 500, owner=NEUTRAL),
                              spawn(1, 12, 520, 480, owner=NEUTRAL)], camera=CAMERA, camera_yaw=70.)
-    none, kept = openings(document, LAND_BUILTIN, FACTIONS)
+    none, kept = openings(document, FACTIONS)
     _at_camera(none, "Team 00: map camera (no spawn marker)",
                "Team 00 has no spawn marker: the team gets no starting units (OBSERVED, E9 a, E2 a)")
     assert none.start_objectid == 10 and none.key == "team:00" and none.start_label == "Team 00"
@@ -296,18 +299,18 @@ def test_no_usable_spawn_opens_at_the_map_camera():
     assert kept.start_objectid == 11
     owned = [base(0, 10, 100, 100, owner=NEUTRAL), spawn(0, 13, 120, 90, owner=1), spawn(0, 14, 130, 80, owner=0)]
     document = gameplay_map(owned, camera=CAMERA)
-    [opening] = openings(document, LAND_BUILTIN, FACTIONS)
+    [opening] = openings(document, FACTIONS)
     # Session 1 (2026-11-02): OBSERVED whichever faction owns the spawn markers.
     _at_camera(opening, "Team 00: map camera (no Neutral spawn marker)",
                "Team 00 has no Neutral spawn marker: the team gets no starting units (OBSERVED, E2 a, whichever faction owns them)",
                CAMERA_OWNED)
     # R1: without a faction list no owner is judged, so the last spawn marker anchors as before.
-    [opening] = openings(document, LAND_BUILTIN)
+    [opening] = openings(document)
     assert (opening.anchor_objectid, opening.confidence, opening.units_note) == (14, OBSERVED, "")
     # R2: with a Neutral one left, the last usable one anchors (a marker with no owner is usable).
     mixed = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, 120, 90, owner=NEUTRAL), spawn(0, 14, 130, 80),
                           spawn(0, 15, 140, 70, owner=1)], camera=CAMERA)
-    [opening] = openings(mixed, LAND_BUILTIN, FACTIONS)
+    [opening] = openings(mixed, FACTIONS)
     # Review I1: a team with some non-Neutral spawn markers was not run: THEORY.
     assert (opening.anchor_objectid, opening.anchor_role, opening.confidence) == (
         14, "spawn", "THEORY (E9: some spawn markers not Neutral, last Neutral one used)")
@@ -315,10 +318,10 @@ def test_no_usable_spawn_opens_at_the_map_camera():
     # Review M2: a non-finite Neutral marker beside a non-Neutral one: no Neutral spawn marker.
     odd = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, NAN, 90, owner=NEUTRAL), spawn(0, 15, 140, 70, owner=1)],
                        camera=CAMERA)
-    [opening] = openings(odd, LAND_BUILTIN, FACTIONS)
+    [opening] = openings(odd, FACTIONS)
     assert opening.anchor_role == "camera" and opening.label == "Team 00: map camera (no Neutral spawn marker)"
     only_broken = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, NAN, 90, owner=NEUTRAL)], camera=CAMERA)
-    [opening] = openings(only_broken, LAND_BUILTIN, FACTIONS)
+    [opening] = openings(only_broken, FACTIONS)
     assert opening.label == "Team 00: map camera (no finite spawn marker)"
 
 
@@ -326,7 +329,7 @@ def test_no_map_camera_falls_back_to_the_base_marker():
     """R3: no stored camera (or an unreadable or non-finite one): the base
     marker, THEORY, and still no starting units."""
     document = gameplay_map([base(0, 10, 100, 100), spawn(0, 13, 120, 90, owner=1)])
-    [opening] = openings(document, LAND_BUILTIN, FACTIONS)
+    [opening] = openings(document, FACTIONS)
     assert (opening.anchor_objectid, opening.anchor_role) == (10, "base")
     assert opening.confidence == ("THEORY (E9: no Neutral spawn marker and no stored map camera, base marker used)")
     assert opening.label == "Team 00: base marker 10 (THEORY)"
@@ -337,7 +340,7 @@ def test_no_map_camera_falls_back_to_the_base_marker():
     assert tactical.map_target(gameplay_map(camera=(NAN, 1., 0.))) is None
     assert tactical.map_target(gameplay_map(camera=CAMERA)) == pytest.approx(CAMERA[:2])
     # A non-finite stored target is no camera: the base marker again.
-    [opening] = openings(gameplay_map([base(0, 10, 100, 100)], camera=(1., INF, 0.)), LAND_BUILTIN, FACTIONS)
+    [opening] = openings(gameplay_map([base(0, 10, 100, 100)], camera=(1., INF, 0.)), FACTIONS)
     assert opening.anchor_role == "base"
 
 
@@ -346,7 +349,7 @@ def test_map_camera_on_space_and_the_eaw_layout(monkeypatch):
     THEORY; the EaW layout keeps its starbase fallback and no note."""
     monkeypatch.setattr(tactical, "map_target", lambda document: (5., 6.))
     space = space_gameplay_map([base(0, 10, -1000, -1000), spawn(0, 11, -900, -1000, owner=1)])
-    [opening] = openings(space, SPACE_BUILTIN, FACTIONS)
+    [opening] = openings(space, FACTIONS)
     assert (opening.anchor_objectid, opening.anchor_role, opening.state.x, opening.state.y) == (None, "camera", 5., 6.)
     assert opening.confidence == "THEORY (E9: map camera tested on land only)"
     assert opening.label == "Team 00: map camera (no Neutral spawn marker) (THEORY)"
@@ -354,12 +357,46 @@ def test_map_camera_on_space_and_the_eaw_layout(monkeypatch):
                                   "(THEORY on space: E9 a and E2 a were run on land)")
     assert opening.units_confidence == "THEORY on space (E9 a and E2 a were run on land)"
     eaw = space_gameplay_map([record(500, "Skirmish_Underworld_Star_Base_1", (0., 0., 0.), owner=2)])
-    [opening] = openings(eaw, SPACE_BUILTIN, FACTIONS)
+    [opening] = openings(eaw, FACTIONS)
     assert (opening.anchor_role, opening.units_note, opening.start_objectid) == ("starbase", "", 500)
     # A campaign map keeps its THEORY reason beside the map camera.
     land = gameplay_map([base(0, 10, 100, 100), record(43, "Attacker Entry Position", (300., 300., 0.))])
-    [opening] = openings(land, LAND_BUILTIN, FACTIONS)
+    [opening] = openings(land, FACTIONS)
     assert opening.anchor_role == "camera" and opening.confidence == "THEORY (E9: campaign map)"
     # Review M4: the no-units note is THEORY there too.
     assert opening.units_confidence == "THEORY on a campaign map (E9 a and E2 a were run on skirmish maps)"
     assert opening.units_note.endswith("(THEORY on a campaign map: E9 a and E2 a were run on skirmish maps)")
+
+
+def test_eaw_layout_opens_at_the_owners_last_player_0_marker():
+    """E9 b and E2 c (in-game session 2, 2026-11-02): shipped EaW space Hoth
+    opened the Rebel player at its Player_0 marker (3207, -3712), not at the
+    last Rebel-owned marker (Player_6, 4512, -4611); on EaW land the Empire
+    AI's units came at the last Empire-owned Player_0 marker in file order,
+    and a Player_1 or Neutral marker was never used. The opening needs no
+    camera table."""
+    hoth = space_gameplay_map([
+        record(19470, "Skirmish_Rebel_Star_Base_1", (3600., -4000., 0.), owner=0),
+        record(19600, "Skirmish_Empire_Star_Base_1", (-3600., 4000., 0.), owner=1),
+        record(19473, "Player_0_Spawn_Point_Marker", (3207., -3712., 0.), owner=0),
+        record(19603, "Player_0_Spawn_Point_Marker", (-3207., 3712., 0.), owner=1),
+        record(26819, "Player_6_Spawn_Point_Marker", (4512., -4611., 0.), owner=0),
+        record(26826, "Player_6_Spawn_Point_Marker", (-4512., 4611., 0.), owner=1),
+        record(26900, "Player_0_Spawn_Point_Marker", (0., 0., 0.), owner=2),  # a Neutral-side marker, no start
+    ])
+    found = openings(hoth, FACTIONS)
+    assert [(o.key, o.anchor_objectid, o.confidence) for o in found] == [
+        ("owner:0", 19473, EAW_OBSERVED), ("owner:1", 19603, EAW_OBSERVED)]
+    assert found[0].state == TacticalState(3207., -3712., 0., 1.)
+    assert found[0].label == "Owner 0 (Skirmish_Rebel_Star_Base_1): spawn marker 19473"
+    # The last of two Player_0 markers in file order wins (E2 c, EaW Ryloth).
+    two = space_gameplay_map([
+        record(1, "Skirmish_Empire_Star_Base_1", (0., 0., 0.), owner=1),
+        record(82, "Player_0_Spawn_Point_Marker", (100., 100., 0.), owner=1),
+        record(83, "Player_1_Spawn_Point_Marker", (300., 300., 0.), owner=1),
+        record(84, "Player_0_Spawn_Point_Marker", (200., 200., 0.), owner=1)])
+    [opening] = openings(two)
+    assert (opening.anchor_objectid, opening.confidence) == (84, EAW_OBSERVED)
+    import inspect
+    assert list(inspect.signature(openings).parameters) == ["document", "factions"]
+

@@ -160,8 +160,8 @@ def test_report_flags_blocking_damaging_and_hidden(arrival_window, app):
     assert shown.guides[0].state == "blocking" and [h.objectid for h in shown.crossed] == [HUGE, FIELD, SMALL]
     damaging = [t for t in panel.warning_texts() if "asteroid field" in t]
     assert damaging == ["Spawn or entry point 1's arrival line to the centre crosses 1 asteroid field (ASTEROID FIELD "
-                        "LARGE): damaging, not blocking, until E10 is checked in game "
-                        "[OBSERVED (XML flag); effect THEORY (E10)]"]
+                        "LARGE): not blocking: a corvette crossed one in game (E10); its damage was not seen "
+                        "[OBSERVED (XML flag); passable OBSERVED, damage THEORY (E10)]"]
     # Undo returns to the first state.
     window.command_actions["edit.undo"].trigger()
     idle(app)
@@ -377,7 +377,7 @@ def test_c5_lists_arrival_warnings(arrival_window):
     assert blocked.rule == "C5" and blocked.severity == "warning"
     assert blocked.confidence == "OBSERVED (XML flag); pathing THEORY (E10)"
     assert blocked.objectids == (ENTRY, HUGE, SMALL)
-    assert gameplay.WARNING_CONFIDENCE["arrival-damaging"] == "OBSERVED (XML flag); effect THEORY (E10)"
+    assert gameplay.WARNING_CONFIDENCE["arrival-damaging"] == "OBSERVED (XML flag); passable OBSERVED, damage THEORY (E10)"
 
 
 @pytest.mark.parametrize("how", ["map", "catalogue", "game"])
