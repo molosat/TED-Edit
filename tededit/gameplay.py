@@ -19,9 +19,11 @@ Classification (spec W6), in this order:
   start for Rebel, Empire and Consortium players; an enemy team's point did
   not change hands with six squads on it for 60 s. In-game session 2: a unit
   dragged from the reinforcement palette lands only within about 250 of an
-  owned point (a hero dropped at the edge landed 245 +- 10 from it, OBSERVED);
-  the population added is THEORY (the Unit Capacity cap stayed 9 after the
-  generic and Plus2_Cap points were captured).
+  owned point (a hero dropped at the edge landed 245 +- 10 from it, OBSERVED).
+  Session 3: with the generic and Plus2_Cap points both held the Unit
+  Capacity cap stayed 9, and at 9/9 a bought 10th company could not be
+  dropped, so a captured point adds no unit capacity in FoC land skirmish
+  (OBSERVED).
 - Build pad: the record carries a Starting Object leaf (0x476).
 - Capture point: the type's behaviours (game XML) contain ``CAPTURE_POINT``.
 
@@ -123,8 +125,8 @@ KIND_LABELS = {Kind.START: "Start", Kind.TEAM: "Team family", Kind.REINFORCEMENT
 # The spec's tag for each rule (W6 classification table; E12 for space).
 KIND_CONFIDENCE = {Kind.START: "OBSERVED (kernel)", Kind.TEAM: "OBSERVED",
                    Kind.REINFORCEMENT: ("OBSERVED; capture, Team ownership at start for Rebel, Empire and "
-                                        "Consortium, and a drop radius of about 250, OBSERVED (E4); the population "
-                                        "THEORY"),
+                                        "Consortium, and a drop radius of about 250, OBSERVED (E4); no unit capacity "
+                                        "added, OBSERVED (session 3, FoC land)"),
                    Kind.PAD: "OBSERVED", Kind.CAPTURE: "OBSERVED",
                    Kind.SPAWN: "OBSERVED (E12)", Kind.DEFENDER: "OBSERVED (E12)",
                    Kind.SLOT: "OBSERVED (E12)", Kind.MINING: "OBSERVED (E12)"}
@@ -142,12 +144,17 @@ WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "p
                       # An EaW-layout start with no Player_0 marker of its owner (E2 c, EaW land skirmish,
                       # in-game session 2): no starting units, the stored map camera.
                       "eaw-player-0": "OBSERVED (E2 c)"}
-# E2 a was run on land: on space the Team owner warnings are THEORY.
-SPACE_OWNER_CONFIDENCE = "THEORY on space (E2 a was run on land)"
-# E2 a made every spawn marker of the team non-Neutral; session 1 (2026-11-02) ran one Empire and two
-# Neutral: the team still got starting units.
-MIXED_SPAWN_CONFIDENCE = ("partly OBSERVED (E2, session 1: the team still gets starting units; whether the "
-                          "non-Neutral markers are used is THEORY)")
+# E2 a was run on land: on space the Team owner warnings are THEORY. Session 3 (2026-11-03) could not build
+# a space test map: TED-Edit's owner field is land-only, and Replace type refuses because the space marker
+# cannot hold an owner.
+SPACE_OWNER_CONFIDENCE = "THEORY on space (E2 a was run on land; TED-Edit cannot set a space owner to test it)"
+SPACE_OWNER_SAID = "THEORY on space: E2 a was run on land, and TED-Edit cannot set a space owner to test it"
+# E2 a made every spawn marker of the team non-Neutral; sessions 1 (2026-11-02) and 3 (2026-11-03, twice)
+# ran one Empire marker first in file order and two Neutral after it: the team still got starting units,
+# and in session 3 they and the opening camera were at the last Neutral marker, none at the other two.
+MIXED_SPAWN_CONFIDENCE = ("partly OBSERVED (E2, sessions 1 and 3: the team still gets starting units; with an "
+                          "Empire marker first in file order and two Neutral after it they arrived at the last "
+                          "Neutral one and the Empire one went unused; other layouts THEORY)")
 # E2 a owned the markers by the other side (Empire on a Rebel team); session 1 (2026-11-02) by the team's
 # own faction (Rebel), with the same result.
 OWNER_SPLIT = "OBSERVED (E2 a), whichever faction owns it"
@@ -155,11 +162,17 @@ OWNER_SPLIT_SAID = "OBSERVED, E2 a, whichever faction owns it"
 # E2 ran on skirmish maps: on a FoC-layout campaign map the owner warnings are THEORY.
 CAMPAIGN_OWNER_CONFIDENCE = "THEORY on a campaign map (E2 was run on skirmish maps)"
 # E2 b: the faction-owned skirmish build pad's area was fogged; reinforcement points and the bunker pad were seen.
-BUILD_PAD_CONFIDENCE = "THEORY (E2 b: the faction-owned build pad's area was fogged)"
+# Session 3 (2026-11-03): two TED-Edit copies of a shipped Skirmish_Build_Pad, one Rebel-owned and one Neutral,
+# both failed to appear, near the edge of the player's sight (the type hides when fogged); as the Neutral one
+# failed too, the copies or the fog, not the owner, may be at fault.
+BUILD_PAD_CONFIDENCE = ("THEORY (E2 b: the faction-owned build pad's area was fogged; session 3: copied pads at the "
+                        "edge of sight did not appear, Neutral or Rebel-owned)")
 BUNKER_PAD_NAME = "BUNKER_PAD"
 OWNER_CODES = ("team-owner", "team-spawn-owner", "faction-start-object", "eaw-player-0")
-# E2 c was run on EaW land skirmish maps: elsewhere the EaW-layout warning is THEORY.
-EAW_SPACE_CONFIDENCE = "THEORY on space (E2 c was run on EaW land)"
+# E2 c was run on EaW land skirmish maps; session 3 (2026-11-03) on EaW space Hoth with the Rebel Player_0
+# marker deleted: the Rebel station with no starting fleet, the opening at the stored map camera. On a
+# campaign map the EaW-layout warning is THEORY.
+EAW_SPACE_CONFIDENCE = "OBSERVED (E2 c; on space, session 3, EaW space skirmish)"
 EAW_CAMPAIGN_CONFIDENCE = "THEORY on a campaign map (E2 c was run on skirmish maps)"
 # Session 2 never placed a marker at a non-finite position (a corrupt record).
 EAW_CORRUPT_CONFIDENCE = "THEORY (its Player_0 markers' positions are not finite; never tested in game)"
@@ -187,10 +200,11 @@ class EawNoUnits:
 def eaw_no_units(entry, *, space, has_camera):
     """The no-units fallback of an EaW-layout ``entry`` (a StartMarkers),
     or None when its owner owns a finite Player_0 spawn marker. E2 c
-    (in-game session 2, EaW land skirmish): no starting units and the
-    stored map camera, OBSERVED; THEORY on space, on a campaign map and
-    when the markers exist with non-finite positions (never tested). With no
-    stored camera the opening falls back to the start object (THEORY)."""
+    (in-game session 2, EaW land skirmish; session 3, EaW space skirmish):
+    no starting units and the stored map camera, OBSERVED; THEORY on a
+    campaign map, land or space, and when the markers exist with non-finite
+    positions (never tested). With no stored camera the opening falls back
+    to the start object (THEORY)."""
     finite = lambda m: math.isfinite(m.x) and math.isfinite(m.y)  # noqa: E731
     if any(finite(m) for m in entry.spawns):
         return None
@@ -199,10 +213,11 @@ def eaw_no_units(entry, *, space, has_camera):
     if corrupt:
         said, confidence = ("THEORY: its Player_0 markers' positions are not finite, never tested in game",
                             EAW_CORRUPT_CONFIDENCE)
-    elif space:
-        said, confidence = "THEORY on space: E2 c was run on EaW land", EAW_SPACE_CONFIDENCE
     elif entry.campaign:
+        # Before space: E2 c and session 3 both ran skirmish maps, so a space campaign map is THEORY too.
         said, confidence = "THEORY on a campaign map: E2 c was run on skirmish maps", EAW_CAMPAIGN_CONFIDENCE
+    elif space:
+        said, confidence = "OBSERVED, E2 c; on space, session 3", EAW_SPACE_CONFIDENCE
     else:
         said, confidence = "OBSERVED, E2 c", WARNING_CONFIDENCE["eaw-player-0"]
     theory = []
@@ -210,8 +225,6 @@ def eaw_no_units(entry, *, space, has_camera):
         theory.append("Player_0 marker positions not finite, untested")
     if has_camera:
         placement = "camera"
-        if space:
-            theory.append("map camera tested on land only")
     elif finite(entry.start):
         placement = entry.start_role
         theory.append(f"{why} and no stored map camera, {START_NOUNS[placement]} used")
@@ -668,7 +681,7 @@ def _owner_warnings(rows, factions, neutral, space, warnings, campaign=False):
     or rule 3's. Every label is THEORY on space and on a campaign map
     (rulings, 2026-11-01)."""
     if space:
-        theory, theory_said = SPACE_OWNER_CONFIDENCE, "THEORY on space: E2 a was run on land"
+        theory, theory_said = SPACE_OWNER_CONFIDENCE, SPACE_OWNER_SAID
     elif campaign:
         theory, theory_said = CAMPAIGN_OWNER_CONFIDENCE, "THEORY on a campaign map: E2 was run on skirmish maps"
     else:
@@ -714,8 +727,10 @@ def _owner_warnings(rows, factions, neutral, space, warnings, campaign=False):
                            f"({theory_said})")
             else:
                 message = (f"{head}with every spawn marker non-Neutral the game used none (OBSERVED, E2 a); with "
-                           f"some Neutral the team still got its starting units (OBSERVED, E2, session 1); "
-                           f"whether the non-Neutral ones are used is THEORY")
+                           f"some Neutral the team still got its starting units (OBSERVED, E2, sessions 1 and 3); "
+                           f"with an Empire marker first in file order and two Neutral after it they arrived at "
+                           f"the last Neutral one and the Empire one went unused (OBSERVED, session 3); other "
+                           f"layouts THEORY")
             confidence = theory or MIXED_SPAWN_CONFIDENCE
         warnings.append(Warning("team-spawn-owner", message, tuple(row.objectid for row in unused), confidence))
     if space:
@@ -733,7 +748,9 @@ def _owner_warnings(rows, factions, neutral, space, warnings, campaign=False):
             elif seen:
                 confidence, tag = WARNING_CONFIDENCE["faction-start-object"], "OBSERVED, E2 b"
             else:
-                confidence, tag = BUILD_PAD_CONFIDENCE, "THEORY for a build pad: its area was fogged in E2 b"
+                confidence = BUILD_PAD_CONFIDENCE
+                tag = ("THEORY for a build pad: its area was fogged in E2 b, and in session 3 copied pads at the "
+                       "edge of sight did not appear, Neutral or Rebel-owned")
             warnings.append(Warning(
                 "faction-start-object",
                 f"{row.name} ({row.objectid}) is a {what} owned by {_owner_name(factions, row.owner)}, not "
@@ -745,8 +762,9 @@ def _eaw_starts(entries, space, has_camera, warnings, notes):
     """The EaW layout (``start_markers``): each start whose owner owns no
     finite Player_0 spawn marker warns that its player gets no starting
     units (``eaw_no_units``: E2 c, OBSERVED on EaW land skirmish with both
-    Rebel markers Neutral or the Rebel Player_0 marker owned by Empire;
-    THEORY on space, on a campaign map and for non-finite markers) and where
+    Rebel markers Neutral or the Rebel Player_0 marker owned by Empire, and
+    in session 3 on EaW space skirmish with the Rebel Player_0 marker
+    deleted; THEORY on a campaign map and for non-finite markers) and where
     the opening goes, by the same fallback as ``tactical.openings``; an EaW
     land map notes its starts."""
     eaw = [entry for entry in entries if entry.layout == "eaw"]
@@ -758,8 +776,6 @@ def _eaw_starts(entries, space, has_camera, warnings, notes):
             continue
         if fallback.placement == "camera":
             where = "the game opens at the stored map camera"
-            if space:
-                where += " (THEORY on space)"
         elif fallback.placement:
             where = (f"the map stores no camera, so the opening is placed at its "
                      f"{START_NOUNS[fallback.placement]} (THEORY)")

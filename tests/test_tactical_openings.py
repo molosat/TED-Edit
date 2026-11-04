@@ -350,8 +350,9 @@ def test_no_map_camera_falls_back_to_the_base_marker():
 
 def test_map_camera_on_space_and_the_eaw_layout(monkeypatch):
     """R4: on space the map-camera fallback and its no-units note are
-    THEORY; so are the EaW layout's (E2 c was run on EaW land), which
-    follows the stored camera as on land."""
+    THEORY; the EaW layout's follow the stored camera as on land, OBSERVED
+    on space in session 3 (EaW space Hoth with the Rebel Player_0 marker
+    deleted)."""
     monkeypatch.setattr(tactical, "map_target", lambda document: (5., 6.))
     space = space_gameplay_map([base(0, 10, -1000, -1000), spawn(0, 11, -900, -1000, owner=1)])
     [opening] = openings(space, FACTIONS)
@@ -364,10 +365,11 @@ def test_map_camera_on_space_and_the_eaw_layout(monkeypatch):
     eaw = space_gameplay_map([record(500, "Skirmish_Underworld_Star_Base_1", (0., 0., 0.), owner=2)])
     [opening] = openings(eaw, FACTIONS)
     assert (opening.anchor_role, opening.start_objectid, opening.state.x, opening.state.y) == ("camera", 500, 5., 6.)
-    assert opening.confidence == "THEORY (E9: map camera tested on land only; EaW layout)"
+    assert opening.confidence == "OBSERVED (E2 c; on space, session 3, EaW space skirmish)"
+    assert opening.label == "Owner 2 (Skirmish_Underworld_Star_Base_1): map camera (no Player_0 spawn marker)"
     assert opening.units_note == ("Owner 2 (Skirmish_Underworld_Star_Base_1) has no Player_0 spawn marker: the player "
-                                  "gets no starting units (THEORY on space: E2 c was run on EaW land)")
-    assert opening.units_confidence == "THEORY on space (E2 c was run on EaW land)"
+                                  "gets no starting units (OBSERVED, E2 c; on space, session 3)")
+    assert opening.units_confidence == "OBSERVED (E2 c; on space, session 3, EaW space skirmish)"
     # A campaign map keeps its THEORY reason beside the map camera.
     land = gameplay_map([base(0, 10, 100, 100), record(43, "Attacker Entry Position", (300., 300., 0.))])
     [opening] = openings(land, FACTIONS)

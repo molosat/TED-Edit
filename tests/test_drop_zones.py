@@ -95,6 +95,12 @@ def test_layer_off_by_default_drawn_when_on(make_window, app):
     assert controller.zones_overlay() is None and window.view._feature_overlays.drop_zones is None
     check = panel.zones_check
     assert check.isVisible() and not check.isChecked() and check.toolTip() == drop_zones.NOTE
+    # In-game session 3 (2026-11-03): the Hutt base's radius roughly, other types THEORY, and the own-base
+    # observation credited to session 2, pinned independently of NOTE.
+    assert ("a Hutt asteroid base's 1000 roughly, about 1000 to 1300, OBSERVED in session 3; other types "
+            "THEORY)") in check.toolTip()
+    assert check.toolTip().endswith("refuses arrival near enemy stations and neutral structures, not round its "
+                                    "own base (session 2); every zone is drawn here")
     click_box(check)
     assert view.get("drop_zones_visible") is True
     idle(app)

@@ -207,8 +207,10 @@ def test_space_player_count_is_theory():
                record(2, "Skirmish_Empire_Star_Base_1", (1500, 1500, 0), owner=1)]
     doc, provider = _space(objects, num_players=2)
     report = marker_report(doc, provider)
-    # The starbases have no Player_0 marker: only the EaW-layout warning (THEORY on space).
+    # The starbases have no Player_0 marker: only the EaW-layout warning (OBSERVED on space in session 3).
     assert {w.code for w in report.warnings} == {"eaw-player-0"}
+    assert {w.confidence for w in report.warnings} == {"OBSERVED (E2 c; on space, session 3, EaW space skirmish)"}
+    assert all("(OBSERVED, E2 c; on space, session 3)" in w.message for w in report.warnings)
     assert not any("space start" in note for note in report.notes)
     doc, provider = _space(objects, num_players=3)
     report = marker_report(doc, provider)
@@ -346,7 +348,8 @@ def test_balance_prepare_skips_space_starbases():
 def test_eaw_player_0_warning():
     """E2 c (in-game session 2): an EaW-layout start whose owner owns no
     Player_0 spawn marker warns that its player gets no starting units:
-    OBSERVED on EaW land skirmish, THEORY on space and on a campaign map.
+    OBSERVED on EaW land skirmish and (session 3) EaW space skirmish,
+    THEORY on a campaign map.
     C4 reports it (an owner code); land notes its EaW starts."""
     assert "eaw-player-0" in gameplay.OWNER_CODES
     assert gameplay.WARNING_CONFIDENCE["eaw-player-0"] == "OBSERVED (E2 c)"
@@ -366,6 +369,29 @@ def test_eaw_player_0_warning():
     # The team layout gets none.
     team = gameplay_map(EAW_OBJECTS + [record(90, "Team_00_Base_Position_Marker", (0., 0., 0.))])
     assert "eaw-player-0" not in _codes(marker_report(team, provider_for(team, names=EAW_NAMES)))
+
+
+def test_eaw_warning_on_a_space_campaign_map_is_theory(monkeypatch):
+    """E2 c and session 3 ran skirmish maps, so on
+    a space campaign map the eaw-player-0 warning, the C12 no-units note and
+    the opening stay THEORY (campaign wins over space)."""
+    from tededit import lint, tactical
+    monkeypatch.setattr(tactical, "map_target", lambda document: (5., 6.))
+    doc, provider = _space([record(500, "Skirmish_Rebel_Star_Base_1", (-1500., -1500., 0.), owner=0),
+                            record(44, "Defending Forces Position", (0., 9., 0.))])
+    campaign_said = "(THEORY on a campaign map: E2 c was run on skirmish maps)"
+    (warning,) = [w for w in marker_report(doc, provider).warnings if w.code == "eaw-player-0"]
+    assert warning.confidence == gameplay.EAW_CAMPAIGN_CONFIDENCE
+    assert campaign_said in warning.message and "OBSERVED" not in warning.message
+    [opening] = [o for o in tactical.openings(doc, FACTIONS) if o.key == "owner:0"]
+    assert opening.units_confidence == gameplay.EAW_CAMPAIGN_CONFIDENCE
+    assert opening.units_note.endswith(campaign_said)
+    assert opening.anchor_role == "camera" and opening.confidence.startswith("THEORY")
+    assert "campaign map" in opening.confidence
+    c12 = [f for f in lint.check_map(doc, provider, rules=("C12",)) if f.message == opening.units_note]
+    assert len(c12) == 1
+    c4 = [f for f in lint.check_map(doc, provider, rules=("C4",)) if f.objectids == (500,)]
+    assert len(c4) == 1 and campaign_said in c4[0].message
 
 
 EAW_NAMES = ["Reinforcement_Point_Rebel", "Reinforcement_Point_Empire", "Player_0_Spawn_Point_Marker",

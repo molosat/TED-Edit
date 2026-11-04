@@ -5,8 +5,9 @@ station and merchant dock on space. Qt-free.
 The radius is each type's own game XML, read along its variant chain: on
 land ``Reinforcement_Enabling_Radius`` (250 on every shipped reinforcement
 point), on space ``Reinforcement_Prevention_Radius`` (2000 on the
-starbases, 800 on ``Skirmish_Merchant_Dock``, others on asteroid bases and
-the gravity-well station). A marker type the game replaces
+starbases, 800 on ``Skirmish_Merchant_Dock``, 1000 on
+``Skirmish_Hutt_Asteroid_Base``, others on asteroid bases and the
+gravity-well station). A marker type the game replaces
 (``Marker_For_Specific_Object_Type``: ``Team_NN_Space_Station``,
 ``Team_NN_Reinforcement_Point_Plus2_Cap``) takes the first listed type that
 has the radius. A type with no readable radius has no zone: it is never
@@ -16,9 +17,12 @@ In game: a unit dragged from the reinforcement palette landed about 245
 from an owned point (OBSERVED, E4, FoC land; only a Rebel player dropped);
 space arrival was refused within about 1750 to 1850 of an enemy
 ``Team_01_Space_Station`` marker and 745 to 815 of a merchant dock
-(OBSERVED, E12, one FoC space skirmish). The game draws only the rings of
-the player's own points and refuses arrival only near enemy stations; this
-layer draws every zone, whoever owns it.
+(OBSERVED, E12, one FoC space skirmish), and within about 1000 to 1300 of
+a Neutral ``Skirmish_Hutt_Asteroid_Base`` (OBSERVED approximately, session
+3, FoC space). The game draws only the rings of the player's own points and
+refuses arrival near enemy stations and these neutral structures (session
+2 saw no refusal round the player's own base); this layer draws every zone,
+whoever owns it.
 """
 from dataclasses import dataclass
 import math
@@ -32,8 +36,10 @@ COLOURS = {DROP: "#40e060", NO_ARRIVAL: "#e050e0"}
 NOTE = ("Land: each reinforcement point's drop ring, its type's Reinforcement_Enabling_Radius (250 in the shipped "
         "XML; a drop landed about 245 from an owned point, OBSERVED E4). Space: each station's and merchant dock's "
         "no-arrival circle, its type's Reinforcement_Prevention_Radius (2000 and 800 in the shipped XML; arrival "
-        "was refused inside them, OBSERVED E12 on one FoC space skirmish; other types THEORY). The game shows "
-        "only its own points' rings and refuses arrival only near enemy stations; every zone is drawn here")
+        "was refused inside them, OBSERVED E12 on one FoC space skirmish; a Hutt asteroid base's 1000 roughly, "
+        "about 1000 to 1300, OBSERVED in session 3; other types THEORY). The game shows only its own points' "
+        "rings and refuses arrival near enemy stations and neutral structures, not round its own base (session "
+        "2); every zone is drawn here")
 
 
 @dataclass(frozen=True)

@@ -276,7 +276,8 @@ EAW_PLAYER_0 = "OBSERVED (E9 b, E2 c)"
 EAW_PLAYER_0_LAND = ("partly OBSERVED (E2 c: the starting units arrive at the owner's last Player_0 marker; "
                      "the camera there THEORY, from E9 b on space)")
 # In-game session 2 (E2 c, EaW land skirmish): a start whose owner owns no Player_0 marker got no starting
-# units and opened at the stored map camera; space, campaign maps and corrupt markers are THEORY
+# units and opened at the stored map camera; session 3 saw the same on EaW space skirmish (on space the
+# label is gameplay.EAW_SPACE_CONFIDENCE); campaign maps and corrupt markers are THEORY
 # (gameplay.eaw_no_units, the rule the eaw-player-0 warning shares).
 EAW_MAP_CAMERA = "OBSERVED (E2 c)"
 
@@ -310,8 +311,9 @@ def openings(document, factions=None) -> tuple:
     EaW space skirmish, E9 b; on EaW land the starting units' arrival there
     OBSERVED, E2 c, the camera THEORY); with none, at the stored camera
     target with the note that the player gets no starting units (OBSERVED,
-    E2 c, on EaW land skirmish; THEORY on space and for non-finite
-    markers), else its starbase or start object (THEORY), by
+    E2 c, on EaW land skirmish and, in-game session 3, EaW space skirmish;
+    THEORY on campaign maps and for non-finite markers), else its starbase
+    or start object (THEORY), by
     ``gameplay.eaw_no_units``, which the eaw-player-0 warning shares. Every
     case not seen in game is THEORY and says why.
     The opening needs no camera table: starts are grouped by owner and
@@ -335,7 +337,8 @@ def openings(document, factions=None) -> tuple:
         if usable:
             anchor, role = usable[-1], "spawn"
             if unused:
-                # E2 a made every spawn marker non-Neutral: a team with some Neutral ones was not run.
+                # Session 3 saw this in one layout only (an Empire marker first in file order, two Neutral
+                # after it: the camera and units at the last Neutral one); other layouts are not run.
                 reasons.append("some spawn markers not Neutral, last Neutral one used")
         else:
             if team:
@@ -383,7 +386,7 @@ def openings(document, factions=None) -> tuple:
         if reasons:
             confidence = f"THEORY (E9: {'; '.join(reasons)})"
         elif role == "camera" and not team:
-            confidence = EAW_MAP_CAMERA
+            confidence = gameplay.EAW_SPACE_CONFIDENCE if space else EAW_MAP_CAMERA
         elif role == "camera":
             confidence = MAP_CAMERA_OWNED if unused else MAP_CAMERA
         elif entry.layout == "eaw":

@@ -33,9 +33,10 @@ def test_kind_values_and_labels():
     # M9 Decision 1: the enum grows with the space kinds; the land kinds are the pinned fact.
     assert [k.value for k in gameplay.LAND_KINDS] == ["start", "team", "reinforcement", "pad", "capture"]
     reinforcement = gameplay.KIND_CONFIDENCE[Kind.REINFORCEMENT]
-    # In-game session 2 (2026-11-02): the 250 drop radius is OBSERVED; the population stays THEORY.
+    # In-game session 2 (2026-11-02): the 250 drop radius is OBSERVED; session 3 (2026-11-03): no capacity added.
     assert reinforcement == ("OBSERVED; capture, Team ownership at start for Rebel, Empire and "
-                             "Consortium, and a drop radius of about 250, OBSERVED (E4); the population THEORY")
+                             "Consortium, and a drop radius of about 250, OBSERVED (E4); no unit capacity added, "
+                             "OBSERVED (session 3, FoC land)")
     assert set(gameplay.KIND_LABELS) == set(Kind)
 
 
@@ -215,7 +216,7 @@ def test_type_table_reads_each_type_once():
 # G1 (ruling, 2026-11-01; E2 a and b OBSERVED in game): the owner warnings.
 NEUTRAL = FACTIONS.index("Neutral")
 E2A = "OBSERVED (E2 a)"
-E2A_SPACE = "THEORY on space (E2 a was run on land)"
+E2A_SPACE = "THEORY on space (E2 a was run on land; TED-Edit cannot set a space owner to test it)"
 
 
 def _owner_warnings(report):
@@ -262,21 +263,30 @@ def test_owner_warnings_invert_c4():
     assert every.message == ("Team_00: its spawn marker is owned by Empire, not Neutral: the game does not use a "
                              "non-Neutral spawn marker, so the team gets no starting units "
                              "(OBSERVED, E2 a, whichever faction owns it)")
-    # Session 1 (2026-11-02): with some Neutral the team still got its starting units.
-    assert some.objectids == (5,) and some.confidence == "partly OBSERVED (E2, session 1: the team still gets starting units; whether the non-Neutral markers are used is THEORY)"
+    # Sessions 1 and 3 (2026-11-02, 2026-11-03): with some Neutral the team still got its starting units; in
+    # session 3's layout (Empire first, two Neutral after) at the last Neutral marker.
+    assert some.objectids == (5,) and some.confidence == (
+        "partly OBSERVED (E2, sessions 1 and 3: the team still gets starting units; with an Empire marker first in "
+        "file order and two Neutral after it they arrived at the last Neutral one and the Empire one went unused; "
+        "other layouts THEORY)")
     assert some.message == ("Team_01: 1 of 3 spawn markers is owned by Rebel, not Neutral: with every spawn marker "
                             "non-Neutral the game used none (OBSERVED, E2 a); with some Neutral the team still got its "
-                            "starting units (OBSERVED, E2, session 1); whether the non-Neutral ones are used is THEORY")
+                            "starting units (OBSERVED, E2, sessions 1 and 3); with an Empire marker first in file "
+                            "order and two Neutral after it they arrived at the last Neutral one and the Empire one "
+                            "went unused (OBSERVED, session 3); other layouts THEORY")
     starts = found["faction-start-object"]
     assert [w.objectids for w in starts] == [(8,), (9,), (10,)]
-    # Ruling: reinforcement points and the bunker pad OBSERVED; the build pad THEORY (fogged).
+    # Ruling: reinforcement points and the bunker pad OBSERVED; the build pad THEORY (fogged; session 3:
+    # copied pads did not appear whatever their owner).
     assert [w.confidence for w in starts] == ["OBSERVED (E2 b)", "THEORY (E2 b: the faction-owned build pad's "
-                                              "area was fogged)", "OBSERVED (E2 b)"]
+                                              "area was fogged; session 3: copied pads at the edge of sight did "
+                                              "not appear, Neutral or Rebel-owned)", "OBSERVED (E2 b)"]
     assert starts[0].message == ("REINFORCEMENT_POINT_PLUS2_CAP (8) is a reinforcement point owned by Rebel, not "
                                  "Neutral: on a FoC map a faction-owned reinforcement point or pad is not present at "
                                  "game start (OBSERVED, E2 b)")
     assert starts[1].message.startswith("SKIRMISH_BUILD_PAD (9) is a build pad owned by Empire, not Neutral")
-    assert starts[1].message.endswith("(THEORY for a build pad: its area was fogged in E2 b)")
+    assert starts[1].message.endswith("(THEORY for a build pad: its area was fogged in E2 b, and in session 3 copied "
+                                      "pads at the edge of sight did not appear, Neutral or Rebel-owned)")
     assert starts[2].message.startswith("BUNKER_PAD (10) is a bunker pad owned by Rebel")
     assert starts[2].message.endswith("(OBSERVED, E2 b)")
     # The past-factions owner stays its own warning, never also an owner warning.
@@ -324,7 +334,8 @@ def test_owner_warnings_on_space_are_theory():
     found = _owner_warnings(marker_report(doc, space_provider_for(doc)))
     assert sorted(found) == ["team-owner", "team-spawn-owner"]       # no rule 3 on space
     assert all(w.confidence == E2A_SPACE for ws in found.values() for w in ws)
-    assert found["team-spawn-owner"][0].message.endswith("(THEORY on space: E2 a was run on land)")
+    assert found["team-spawn-owner"][0].message.endswith("(THEORY on space: E2 a was run on land, and TED-Edit "
+                                                         "cannot set a space owner to test it)")
 
 
 def test_mixed_spawn_owner_warning_on_space_claims_nothing():
@@ -341,7 +352,8 @@ def test_mixed_spawn_owner_warning_on_space_claims_nothing():
     assert warning.confidence == E2A_SPACE and "OBSERVED" not in warning.message
     assert warning.message == ("Team_00: 1 of 2 spawn markers is owned by Empire, not Neutral: on FoC land skirmish "
                                "maps the game used none with every spawn marker non-Neutral, and the team still "
-                               "got its starting units with some Neutral (THEORY on space: E2 a was run on land)")
+                               "got its starting units with some Neutral (THEORY on space: E2 a was run on land, and "
+                               "TED-Edit cannot set a space owner to test it)")
 
 
 
