@@ -16,7 +16,7 @@ from time import perf_counter
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QScrollBar, QWidget
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import QApplication, QScrollBar, QWidget
 from tededit.ui.shells.modern import BANNER_HEIGHT, BANNER_SEEN_KEY, FirstRunBanner
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for, presents_again  # noqa: F401
 from test_native_tools import RENDERERS, settled, tools_window, use_tool  # noqa: F401
+from test_native_phase7 import quiet
 
 pytestmark = pytest.mark.native_windows
 RESULTS = {}
@@ -139,11 +140,23 @@ def test_native_theme_switch_budget_and_light_pixels(make_window, renderer, game
     dark = {name: round(luminance(widget), 1) for name, widget in chrome.items()}
     saved = session.get("theme")
     try:
+        # The switch as one span, as the other UI-action gates time it: the set,
+        # the layouts it posts and a synchronous repaint of the window and
+        # every visible top-level window (the palette, the hint). A free-running processEvents here also ran the 3D
+        # view's timer-driven frames and particle ticks (45-130 ms of the
+        # old 200-300 ms reading, varying run to run); it now runs after the
+        # span. quiet first: the window's settle timer and background tasks
+        # done, so neither lands inside the span.
+        quiet(window)
         started = perf_counter()
         assert session.set("theme", "light")                  # apply_variant runs inside the set
         applied = (perf_counter() - started) * 1000
-        QApplication.processEvents()                           # the repaint in the new variant
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        for top in QApplication.topLevelWidgets():             # the repaint in the new variant: the window,
+            if top.isVisible():                                # the palette and the hint's own ToolTip window
+                top.repaint()
         elapsed = (perf_counter() - started) * 1000
+        QApplication.processEvents()
         light = {name: round(luminance(widget), 1) for name, widget in chrome.items()}
         assert shell.variant == "light" and window.command_palette.property("tedThemeVariant") == "light"
         assert session.set("theme", "dark")

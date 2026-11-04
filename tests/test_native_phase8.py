@@ -73,6 +73,7 @@ RESULTS = {}
 RADIUS = 100.0
 MOVES = 20
 SLACK_MS = 2.0
+MASK_ROUND = ("plain", "masked")  # each round's order in the masked stamp gate, asserted (rounds: STAMP_ROUNDS)
 SLOPE_BUDGET_S = 1.0             # the computation on the worker, wall time, at the worst run
 SLOPE_DELIVERY_MS = 4.0          # the delivery over the repaint alone, GUI CPU at the median
 SLOPE_RUNS = 5
@@ -124,22 +125,34 @@ def test_masked_and_protected_stamp_budget(make_window, game_root, tmp_path, cas
     over the stroke's second half; each move
     timed as the routed stamp plus the layouts and the window's repaint,
     the 3D frames timed apart and reported. The masked median within the
-    plain median + 2 ms."""
+    plain median + 2 ms.
+
+    As the image stamp gate: after one untimed stroke per side, STAMP_ROUNDS
+    rounds each run a plain stroke and then a masked one (the mask set, or
+    the protect region added, before the masked stroke and gone before the
+    plain one), the order asserted. The gated extra is the median over the
+    rounds of (the masked stroke's median - the same round's plain
+    stroke's median); the pooled medians are reported as diagnostics. One
+    plain stroke against one masked stroke let a single disturbed stroke
+    decide: a full run had a 58-76 ms patch in the mask_wide stroke's first
+    half (masked median 49.25 against plain 43.55 + 2), where earlier runs
+    read 41.8-46.4 against 45.5-50.3. The broken-gate check (the masked side
+    never cheaper than plain by more than _allowance) holds for mask_wide,
+    whose masked stroke writes at least 80% of the plain stroke's vertices;
+    mask writes none (about 9 ms against 44) and protect about half, so
+    their masked side is cheaper by design."""
     window, view, hub = raise_window(make_window, game_root, tmp_path)
     doc = window.document
     rows, cols = doc.heights.shape
     gx, gy = (cols - 1) / 4.0, (rows - 1) / 4.0
     step = RADIUS / 4.0 / 20.0       # the stamp spacing, in vertices
-
-    def timed_stroke():
-        return raise_stroke(window, view, hub, gx, gy, step)
-
-    plain, plain_frames, plain_written = timed_stroke()
+    height = hub.height
+    plain_mask = {key: height.get(key) for key in ("mask_height_min", "mask_slope_max", "mask_codes")}
+    plain_sidecar = doc.sidecar
     if case == "mask":
         world = doc.heights * doc.height_scale
-        assert hub.height.set("mask_height_min", float(world.min()) + 1.0)
-        assert hub.height.set("mask_slope_max", 30.0)
-        assert hub.height.set("mask_codes", frozenset({1}))
+        masked_mask = dict(mask_height_min=float(world.min()) + 1.0, mask_slope_max=30.0,
+                           mask_codes=frozenset({1}))
     elif case == "mask_wide":
         # The stroke's footprint, padded by the radius; a floor at its 10th
         # height percentile admits about 90% of the vertices it writes.
@@ -147,25 +160,75 @@ def test_masked_and_protected_stamp_budget(make_window, game_root, tmp_path, cas
         r0, r1 = int(gy - pad), int(gy + pad) + 1
         c0, c1 = int(gx - pad), int(gx + MOVES * step + pad) + 1
         area = doc.heights[max(r0, 0):r1, max(c0, 0):c1] * doc.height_scale
-        assert hub.height.set("mask_height_min", float(np.percentile(area, 10)))
+        masked_mask = dict(mask_height_min=float(np.percentile(area, 10)))
     else:
+        masked_mask = {}
         x0 = (gx + MOVES * step / 2) * 20.0
         x1 = (gx + MOVES * step) * 20.0 + RADIUS
         y0, y1 = gy * 20.0 - 2 * RADIUS, gy * 20.0 + 2 * RADIUS
-        assert doc.set_sidecar(Sidecar((ProtectRegion("bench", ((x0, y0), (x1, y0), (x1, y1), (x0, y1))),)),
-                               label="Protect region")
-    settled(window)
-    masked, masked_frames, masked_written = timed_stroke()
-    budget = percentile(plain, .5) + SLACK_MS
-    result = dict(case=case, masked=series(masked), plain=series(plain), budget_ms=round(budget, 2),
+        protect = Sidecar((ProtectRegion("bench", ((x0, y0), (x1, y0), (x1, y1), (x0, y1))),))
+
+    def stroke(side):
+        for key, value in plain_mask.items():
+            assert height.set(key, value, force=True), key
+        assert doc.sidecar == plain_sidecar          # the protect region went with the last stroke's undo
+        if side == "masked":
+            for key, value in masked_mask.items():
+                assert height.set(key, value, force=True), key
+            if case == "protect":
+                # One undo entry; raise_stroke's undo loop takes it back
+                # after the stroke, so the next plain stroke has none.
+                assert doc.set_sidecar(protect, label="Protect region")
+        settled(window)
+        return raise_stroke(window, view, hub, gx, gy, step)
+
+    for side in MASK_ROUND:                      # one untimed stroke per side
+        stroke(side)
+    samples = {side: ([], [], []) for side in MASK_ROUND}
+    order, round_extras, round_writes = [], [], []
+    for _ in range(STAMP_ROUNDS):
+        medians, writes = {}, {}
+        for side in MASK_ROUND:
+            stamps, frames, written = stroke(side)
+            order.append(side)
+            medians[side], writes[side] = percentile(stamps, .5), written
+            samples[side][0].extend(stamps)
+            samples[side][1].extend(frames)
+            samples[side][2].append(written)
+        round_extras.append(medians["masked"] - medians["plain"])
+        round_writes.append((writes["plain"], writes["masked"]))
+    assert order == list(MASK_ROUND) * STAMP_ROUNDS, order            # interleaved
+    for key, value in plain_mask.items():
+        assert height.set(key, value, force=True), key
+    plain, plain_frames, plain_written = samples["plain"][0], samples["plain"][1], min(samples["plain"][2])
+    masked, masked_frames, masked_written = samples["masked"][0], samples["masked"][1], min(samples["masked"][2])
+    extra = percentile(round_extras, .5)
+    budget = percentile(plain, .5) + SLACK_MS            # diagnostic only: the pooled view; the gate is the paired extra
+    allowance = _allowance(percentile(plain, .5))
+    result = dict(case=case, masked=series(masked), plain=series(plain), pooled_budget_ms=round(budget, 2),
+                  round_extras=[round(v, 2) for v in round_extras], extra_budget_ms=SLACK_MS,
+                  cpu_extra_ms=round(extra, 2), negative_allowance_ms=round(allowance, 2),
                   masked_frame=series(masked_frames), plain_frame=series(plain_frames), moves=MOVES,
                   written=masked_written, plain_written=plain_written,
-                  written_share=round(masked_written / max(plain_written, 1), 3))
+                  written_share=round(masked_written / max(plain_written, 1), 3),
+                  round_writes=[list(w) for w in round_writes],
+                  rounds=STAMP_ROUNDS, round_order=list(MASK_ROUND), broken_clock="GUI CPU")
     RESULTS[f"masked_stamp_ms[{case}]"] = result
     print(f"PHASE8 masked_stamp {result}", flush=True)
+    # The workload of every timed stroke, so the cases that are cheaper by
+    # design are verified, not only reported: the plain stroke writes; the
+    # mask stroke writes nothing; the protect stroke writes, but fewer
+    # vertices than the same round's plain stroke.
+    assert all(plain_n > 0 for plain_n, _masked_n in round_writes), result
+    if case == "mask":
+        assert all(masked_n == 0 for _plain_n, masked_n in round_writes), result
+    elif case == "protect":
+        assert all(0 < masked_n < plain_n for plain_n, masked_n in round_writes), result
     if case == "mask_wide":
         assert result["written_share"] >= 0.8, result   # the masked stamp really writes
-    assert percentile(masked, .5) <= budget, result
+        held, message = _broken(extra, "the wide-mask stamp", allowance)
+        assert held, (message, result)
+    assert extra <= SLACK_MS, result
 
 
 @pytest.mark.native_timing
@@ -1300,7 +1363,7 @@ HEIGHT_IMPORT_READ_S = 1.0        # read plus plan on the worker, wall time, at 
 HEIGHT_IMPORT_SLACK_MS = 50.0
 MASK_IMPORT_SLACK_MS = 50.0
 TIP_SLACK_MS = 2.0
-STAMP_ROUNDS = 3                 # interleaved plain/image stroke rounds after one untimed stroke per side (M13)
+STAMP_ROUNDS = 5                 # interleaved plain/image stroke rounds after one untimed stroke per side (M13)
 STAMP_ROUND = ("plain", "tip")    # each round's order, asserted
 OBJECT_IMPORT_ROWS = 200
 OBJECT_IMPORT_PARSE_S = 0.5
@@ -1503,7 +1566,15 @@ def test_brush_image_stamp_budget(make_window, game_root, tmp_path):
     alone: tip 53.49 against plain 48.34 ms). The broken-gate check reads
     the GUI CPU medians: the image side is never cheaper than plain by more
     than max(0.5 ms, 10 %) of it. Every measure here is GUI CPU, so there is
-    no wall rule to keep for the over-budget direction."""
+    no wall rule to keep for the over-budget direction.
+
+    The gated extra is paired by round: the median over the rounds of
+    (the image stroke's median - the same round's plain stroke's median).
+    A pooled median let one disturbed stroke decide: in 4 of 7 runs
+    examined one image stroke ran 3.5-5 ms slow on every move (once with its
+    3D frames, which the image does not touch, slow too), and in 2 of them that alone
+    pushed the pooled tip median over plain + 2 ms, while the other rounds'
+    image strokes stayed within 0.5 ms of plain."""
     from PySide6.QtGui import QImage
     window, view, hub = raise_window(make_window, game_root, tmp_path)
     doc = window.document
@@ -1530,21 +1601,25 @@ def test_brush_image_stamp_budget(make_window, game_root, tmp_path):
     for side in STAMP_ROUND:                     # one untimed stroke per side
         stroke(side)
     samples = {side: ([], [], []) for side in STAMP_ROUND}
-    order = []
+    order, round_extras = [], []
     for _ in range(STAMP_ROUNDS):
+        medians = {}
         for side in STAMP_ROUND:
             stamps, frames, written = stroke(side)
             order.append(side)
+            medians[side] = percentile(stamps, .5)
             samples[side][0].extend(stamps)
             samples[side][1].extend(frames)
             samples[side][2].append(written)
+        round_extras.append(medians["tip"] - medians["plain"])
     assert order == list(STAMP_ROUND) * STAMP_ROUNDS, order          # interleaved (M13 Decision 4)
     plain, plain_frames, plain_written = samples["plain"][0], samples["plain"][1], min(samples["plain"][2])
     tipped, tip_frames, tip_written = samples["tip"][0], samples["tip"][1], min(samples["tip"][2])
-    budget = percentile(plain, .5) + TIP_SLACK_MS
-    extra = percentile(tipped, .5) - percentile(plain, .5)
+    extra = percentile(round_extras, .5)
+    budget = percentile(plain, .5) + TIP_SLACK_MS            # diagnostic only: the pooled view; the gate is the paired extra
     allowance = _allowance(percentile(plain, .5))
-    result = dict(tip=series(tipped), plain=series(plain), budget_ms=round(budget, 2),
+    result = dict(tip=series(tipped), plain=series(plain), pooled_budget_ms=round(budget, 2),
+                  round_extras=[round(v, 2) for v in round_extras], extra_budget_ms=TIP_SLACK_MS,
                   tip_frame=series(tip_frames), plain_frame=series(plain_frames), moves=MOVES,
                   written=tip_written, plain_written=plain_written,
                   written_share=round(tip_written / max(plain_written, 1), 3),
@@ -1555,7 +1630,7 @@ def test_brush_image_stamp_budget(make_window, game_root, tmp_path):
     assert result["written_share"] >= 0.8, result
     held, message = _broken(extra, "the image stamp", allowance)
     assert held, (message, result)
-    assert percentile(tipped, .5) <= budget, result
+    assert extra <= TIP_SLACK_MS, result
 
 
 @pytest.mark.native_timing
@@ -2533,7 +2608,10 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
       within 4 ms at the median, the frame and the plain hover over the same
       path reported;
     - the Enter commit (with the layouts and the window's repaint) within a
-      Brush-shape commit of the same objects + 50 ms at the medians: the
+      Brush-shape commit of the same objects + 50 ms at the median of the
+      per-round extras (each round's two sides place the same objects; each
+      side less its kernel synthesis of the same, asserted equal, operations,
+      which is reported apart): the
       Brush side is a held Brush stroke given the field's own placements and
       ghosts, released by the routed mouse release. Both sides get one
       untimed round first and a quiet window before each timed one; each
@@ -2568,6 +2646,27 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
         if self.field_dragging is None:
             previews.append((clock() - started, len(self.c.scatter_ghosts)))
     monkeypatch.setattr(DensityTool, "_idle_replay", timed_replay)
+    # The kernel's object synthesis inside each timed commit, timed apart
+    # (GUI CPU) with the operations it was given. Both sides synthesize the
+    # same operations (asserted per round), so the gated extra leaves this
+    # shared work out: on 31faf5f its CPU for identical operations moved by
+    # 5-10 % between the two sides of a round (580-820 ms per commit), with
+    # a lean that held through a whole process and changed sign between
+    # processes (paired medians -58.5 to +52.5 ms over 4 runs; no parse,
+    # GC or cache difference behind it). The gate is about what the field
+    # commit adds over a Brush commit, and that work is outside it.
+    from tededit import kernel
+    synthesis = dict(ms=0.0, ops=[])
+    original_synthesize = kernel._synthesize_objects
+
+    def timed_synthesize(before, tree, kind, ops):
+        started = clock()
+        try:
+            return original_synthesize(before, tree, kind, ops)
+        finally:
+            synthesis["ms"] += clock() - started
+            synthesis["ops"].extend((op.kind, op.value, getattr(op.template, "type_name", None)) for op in ops)
+    monkeypatch.setattr(kernel, "_synthesize_objects", timed_synthesize)
 
     def field_click(point):
         send_view(view, QEvent.MouseMove, point, N, N)
@@ -2591,20 +2690,37 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
         quiet(window)
         return preview, frame, ghosts
 
+    def cold_record_gates():
+        """The Properties panel's per-record field checks start empty on
+        both sides. The commit selects what it placed and the panel checks
+        each record (ObjectsController._record_gate). That memo is keyed
+        by record identity and, behind it, by record content. The two sides
+        place the same objects, so the side that ran second answered from
+        the first side's content entries (field_state 37-46 ms against
+        55-79), except when the memo's 20000-entry reset fell on it (every
+        third round; then 60-86 ms). A commit of new objects starts cold, so
+        both sides do."""
+        objects._record_gates, objects._record_gate_inputs = {}, None
+        objects._record_gate_contents, objects._record_gate_payloads = {}, {}
+        objects._field_states.clear()
+
     def commit(press, release):
         entries, count = len(doc.history.labels), len(doc.objects)
         press()
+        cold_record_gates()
+        synthesis["ms"], synthesis["ops"] = 0.0, []
         started = clock()
         release()
         settle_ui(window, view, frame=False)
         done = clock()
+        synthesized, ops = synthesis["ms"], tuple(synthesis["ops"])
         view.render()
         frame = clock() - done
         assert len(doc.history.labels) == entries + 1 and doc.history.labels[-1] == LABEL, doc.history.labels
         placed = len(doc.objects) - count
         window.undo()
         quiet(window)
-        return done - started, frame, placed
+        return done - started, frame, placed, synthesized, ops
 
     def field_commit():
         placements, ghosts = list(density.stroke.placements), tuple(objects.scatter_ghosts)
@@ -2636,11 +2752,14 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
     rounds = []
     for n in range(FIELD_RUNS + 1):            # the first round is the warm-up
         preview = ring()
-        (field_ms, field_frame, field_placed), placements, ghosts = field_commit()
-        brush_ms, brush_frame, brush_placed = brush_commit(placements, ghosts)
+        (field_ms, field_frame, field_placed, field_synth, field_ops), placements, ghosts = field_commit()
+        brush_ms, brush_frame, brush_placed, brush_synth, brush_ops = brush_commit(placements, ghosts)
         assert field_placed == brush_placed == len(placements), (field_placed, brush_placed, len(placements))
+        # The shared work really is shared: the same synthesis operations, in order.
+        assert field_ops and field_ops == brush_ops, (len(field_ops), len(brush_ops))
         if n:
-            rounds.append((preview, field_ms, field_frame, brush_ms, brush_frame, field_placed))
+            rounds.append((preview, field_ms, field_frame, brush_ms, brush_frame, field_placed,
+                           field_synth, brush_synth))
     # A handle drag on a pending ring: the edge handle dragged inward, so the
     # fill after the release is a real compute under the 1000 cap.
     ring()
@@ -2682,12 +2801,31 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
     previews_ms = [r[0][0] for r in rounds]
     field = [r[1] for r in rounds]
     brush = [r[3] for r in rounds]
-    budget = percentile(brush, .5) + FIELD_COMMIT_SLACK_MS
+    budget = percentile(brush, .5) + FIELD_COMMIT_SLACK_MS     # diagnostic only: the unpaired view; the gate is the paired extra
+    # The gated extra is paired by round: each round's Brush side commits
+    # that round's field placements, and the rounds' fills differ (860 to
+    # 937 objects, commits 760 to 920 ms, deterministic per round), so the
+    # unpaired medians could take the two sides from different rounds (the
+    # record-gate memo starts cold on both sides: cold_record_gates). The paired
+    # median of the five extras keeps the round's own objects on both sides,
+    # each side less its kernel synthesis of the same operations (timed_synthesize).
+    field_synth = [r[6] for r in rounds]
+    brush_synth = [r[7] for r in rounds]
+    raw_extras = [f - b for f, b in zip(field, brush)]
+    extras = [(f - fs) - (b - bs) for f, b, fs, bs in zip(field, brush, field_synth, brush_synth)]
+    extra = percentile(extras, .5)
+    # The broken-gate rule of the image stamp gate, on the Brush side's
+    # commit less its synthesis (the baseline of the gated extra).
+    allowance = _allowance(percentile([b - bs for b, bs in zip(brush, brush_synth)], .5))
     result = dict(preview=series(previews_ms), preview_frame=series([r[0][1] for r in rounds]),
                   ghosts=[r[0][2] for r in rounds], placed=[r[5] for r in rounds],
                   field_commit=series(field), brush_commit=series(brush),
                   field_frame=series([r[2] for r in rounds]), brush_frame=series([r[4] for r in rounds]),
-                  commit_extra=[round(f - b, 1) for f, b in zip(field, brush)], commit_budget_ms=round(budget, 1),
+                  commit_extra=[round(v, 1) for v in extras], commit_extra_median=round(extra, 1),
+                  field_synthesis=series(field_synth), brush_synthesis=series(brush_synth),
+                  raw_commit_extra=[round(v, 1) for v in raw_extras],     # diagnostic: synthesis included
+                  negative_allowance_ms=round(allowance, 2), broken_clock="GUI CPU",
+                  commit_slack_ms=FIELD_COMMIT_SLACK_MS, unpaired_commit_budget_ms=round(budget, 1),
                   drag=series(moves), drag_frame=series(frames), drag_hover=series(hover[5:]),
                   radius=round(radius, 1), inner=FIELD_INNER, density=FIELD_DENSITY, objects=len(doc.objects),
                   preview_budget_ms=FIELD_PREVIEW_MS, drag_budget_ms=FIELD_DRAG_MS,
@@ -2697,7 +2835,9 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
     assert min(result["ghosts"]) >= FIELD_OBJECTS // 2, result      # the fill really is large
     assert percentile(previews_ms, .5) <= FIELD_PREVIEW_MS, result
     assert percentile(moves, .5) <= FIELD_DRAG_MS, result
-    assert percentile(field, .5) <= budget, result
+    held, message = _broken(extra, "the field commit", allowance)
+    assert held, (message, result)
+    assert extra <= FIELD_COMMIT_SLACK_MS, result
 
 
 @pytest.mark.native_timing

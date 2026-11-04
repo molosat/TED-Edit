@@ -34,7 +34,9 @@ L, N = Qt.LeftButton, Qt.NoButton
 DRAG_PRESS_TO_RELEASE_MS = 66
 DRAG_MOVE_CPU_MS = 4.0
 TICK_CPU_MS = 8.0
-STRIP_REPAINT_MS = 2.0
+STRIP_REPAINT_MS = 2.0               # thread CPU, median of STRIP_SAMPLES after STRIP_WARMUP renders
+STRIP_WARMUP = 3
+STRIP_SAMPLES = 21
 CAPTURE_FRAMES_PER_SECOND = 2.0      # at 1024 x 768 on Direct3D9
 PLAYBACK_FRAMES = 300
 # A marker cross is one 8-connected blob of yellow pixels at least this big:
@@ -366,7 +368,8 @@ def test_native_overlay_pixels_look_through_and_strip(make_window, renderer, gam
     """I3, I6 and I2 pixels and timing on each renderer: the current camera
     marker's yellow cross and the dark-blue camera path appear in the frame
     only once the path exists; look-through at frame 0 renders the terrain,
-    never a white frame; the key strip repaints 200 keys within 2 ms."""
+    never a white frame; the key strip repaints 200 keys within 2 ms of
+    GUI-thread CPU at the median."""
     window, view, tec, middle = cinematic_window(make_window, renderer, game_root, tmp_path, monkeypatch)
     hub = window.controllers
     c = hub.cinematics
@@ -411,14 +414,24 @@ def test_native_overlay_pixels_look_through_and_strip(make_window, renderer, gam
     strip = panel.controls["cinematics.keys"].key_strip
     assert strip.isVisible() and strip.width() > 100
     strip.set_keys(tuple(range(0, 600, 3)), TRACK_COLOURS[0])
-    samples = []
-    for _ in range(5):
+    # Thread CPU of the paint, as Decision 18's other GUI budgets, after
+    # STRIP_WARMUP untimed renders: the first render of the strip costs about
+    # 30 ms (first use) and the second about 1.3 ms, and with five wall
+    # samples that included them and the GIL waits on the renderer's
+    # threads, the median swung from 0.6 to 2.9 ms over a 0.55 ms paint.
+    rate = _cycles_per_ms()
+    samples, walls = [], []
+    for n in range(STRIP_WARMUP + STRIP_SAMPLES):
         image = QImage(strip.size(), QImage.Format.Format_RGB32)
         painter = QPainter(image)
-        started = perf_counter()
+        cycles, started = _thread_cycles(), perf_counter()
         strip.render(painter, QPoint())
-        samples.append((perf_counter() - started) * 1000)
+        cpu, wall = (_thread_cycles() - cycles) / rate, (perf_counter() - started) * 1000
         painter.end()
+        if n >= STRIP_WARMUP:
+            samples.append(cpu)
+            walls.append(wall)
     results["strip_repaint_ms_median"] = round(percentile(samples, .5), 2)
+    results["strip_repaint_wall_ms_median"] = round(percentile(walls, .5), 2)
     results.setdefault("gates", {})["strip_repaint"] = results["strip_repaint_ms_median"] <= STRIP_REPAINT_MS
     assert results["gates"]["strip_repaint"], results
