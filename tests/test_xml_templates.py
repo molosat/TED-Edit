@@ -306,3 +306,109 @@ def test_xml_task_success_reset_and_stale_result(catalogue, monkeypatch, tmp_pat
     assert window.template_provider.xml is None
     assert all(c.source != "xml" for c in window.template_provider.choices())
     window.close()
+
+
+# The FoC faction load order: Rebel 0, Empire 1, Pirates 2, Neutral 3, ... Underworld 6.
+FOC_FACTIONS = ["Rebel", "Empire", "Pirates", "Neutral", "Hostile", "Sarlacc", "Underworld", "Hutts"]
+
+
+@pytest.fixture
+def owner_catalogue():
+    """FoC-shaped types: the Hutt asteroid base and a build pad list Neutral
+    (the pad first, as shipped, with an earlier Affiliation the later one
+    overrides); a variant inherits the pad's; a fighter and a marker do not
+    list Neutral."""
+    parser = kernel.import_kernel_module("xml_tolerant")
+    root, _ = parser.parse_bytes(b"""<Objects>
+      <SecondaryStructure Name="Skirmish_Hutt_Asteroid_Base">
+        <Affiliation>Rebel, Empire, Neutral, Underworld</Affiliation>
+        <Space_Model_Name>base.alo</Space_Model_Name>
+      </SecondaryStructure>
+      <GroundBuildable Name="SKIRMISH_BUILD_PAD">
+        <Affiliation>Rebel</Affiliation>
+        <Affiliation>Neutral, Rebel, Empire, Pirates, Underworld, Hutts</Affiliation>
+        <Land_Model_Name>pad.alo</Land_Model_Name>
+      </GroundBuildable>
+      <GroundBuildable Name="PAD_VARIANT"><Variant_Of_Existing_Type>SKIRMISH_BUILD_PAD</Variant_Of_Existing_Type></GroundBuildable>
+      <SpaceUnit Name="REBEL_FIGHTER">
+        <Affiliation>Rebel, Underworld</Affiliation>
+        <Space_Model_Name>fighter.alo</Space_Model_Name>
+      </SpaceUnit>
+      <SpaceUnit Name="EMPTY_NEUTRAL"><Affiliation>Neutral</Affiliation><Space_Model_Name>m.alo</Space_Model_Name></SpaceUnit>
+      <SpaceUnit Name="HOSTILE_ONLY"><Affiliation>Hostile, Empire</Affiliation><Space_Model_Name>m.alo</Space_Model_Name></SpaceUnit>
+    </Objects>""")
+    definitions = {child.attrib["Name"].upper(): child for child in root.children}
+    return XmlCatalogue(definitions, list(FOC_FACTIONS), tuple(definitions),
+                        {"land": ("SKIRMISH_BUILD_PAD", "PAD_VARIANT"),
+                         "space": ("SKIRMISH_HUTT_ASTEROID_BASE", "REBEL_FIGHTER", "EMPTY_NEUTRAL", "HOSTILE_ONLY")})
+
+
+def _placed_owner(doc):
+    objects = kernel.import_kernel_module("ted_objects")
+    record = objects._object_records(kernel.parse_readonly(doc._object_preview_bytes))[-1]
+    return objects._u32(objects._transform_minis(record), 0x02)
+
+
+@pytest.mark.parametrize("name,kind,mint,owner", [
+    ("SKIRMISH_HUTT_ASTEROID_BASE", "space", 0, 3),     # session 3: Rebel 0 never appeared in game
+    ("SKIRMISH_BUILD_PAD", "land", 0, 3),               # the later Affiliation wins, as the kernel reads it
+    ("PAD_VARIANT", "land", 0, 3),                      # inherited through Variant_Of_Existing_Type
+    ("EMPTY_NEUTRAL", "space", 3, 3),                   # already Neutral
+    ("REBEL_FIGHTER", "space", 0, 0),                   # faction-owned: the mint stands
+    ("HOSTILE_ONLY", "space", 1, 1),                    # no Neutral listed: the load-order mint stands
+])
+def test_xml_types_listing_neutral_are_placed_neutral(owner_catalogue, name, kind, mint, owner):
+    """A new XML-minted object whose Affiliation lists Neutral is placed with
+    the faction list's Neutral owner (the shipped maps' owner for every such
+    type); every other byte is the kernel mint's, and undo removes it."""
+    from tededit.templates import placement_owner
+    assert synth.type_facts(owner_catalogue.definitions, owner_catalogue.factions, name, kind).owner == mint
+    assert placement_owner(owner_catalogue, name, mint) == owner
+    doc = MapDocument.from_bytes(fx.space_map() if kind == "space" else fx.land_map())
+    initial, raw = doc.objects, doc.preview_bytes
+    provider = TemplateProvider(doc)
+    provider.xml = owner_catalogue
+    choice = TemplateChoice(name, "xml")
+    _, template = provider.resolve(choice)
+    facts = synth.type_facts(owner_catalogue.definitions, owner_catalogue.factions, name, kind)
+    assert template.record_bytes == synth.fresh_record(
+        facts.name, owner=owner, abilities=facts.abilities, behaviours=facts.behaviours)
+    assert template.team_entry is facts.team_entry
+    if owner == mint:
+        assert template.record_bytes == synth.fresh_template(
+            owner_catalogue.definitions, owner_catalogue.factions, name, kind).record_bytes
+    oid = doc.place_object(provider, choice, 0, 0)
+    assert doc.object(oid).type_crc == crc(name)
+    assert doc.object(oid).owner == owner and _placed_owner(doc) == owner
+    assert doc.history.labels == ("Place object",)
+    assert doc.undo() and doc.objects == initial and doc.preview_bytes == raw
+    assert doc.redo() and doc.object(oid).owner == owner
+
+
+def test_neutral_owner_needs_a_neutral_in_the_faction_list(owner_catalogue):
+    """Without a faction named Neutral the mint stands (the kernel already
+    found a listed faction for it)."""
+    from tededit.templates import placement_owner
+    factions = [f for f in FOC_FACTIONS if f != "Neutral"]
+    catalogue = XmlCatalogue(owner_catalogue.definitions, factions, owner_catalogue.names, owner_catalogue.offered)
+    assert placement_owner(catalogue, "SKIRMISH_HUTT_ASTEROID_BASE", 0) == 0
+    provider = TemplateProvider(MapDocument.from_bytes(fx.space_map()))
+    provider.xml = catalogue
+    _, template = provider.resolve(TemplateChoice("SKIRMISH_HUTT_ASTEROID_BASE", "xml"))
+    assert template.record_bytes == synth.fresh_template(
+        catalogue.definitions, factions, "SKIRMISH_HUTT_ASTEROID_BASE", "space").record_bytes
+    assert placement_owner(catalogue, "MISSING", 5) == 5
+
+
+def test_neutral_owner_spans_a_multi_type_placement(owner_catalogue):
+    """Spline-style mixed placement resolves each type: the base takes
+    Neutral and the fighter keeps Rebel, in one undo entry."""
+    doc = MapDocument.from_bytes(fx.space_map())
+    initial = doc.objects
+    provider = TemplateProvider(doc)
+    provider.xml = owner_catalogue
+    base, fighter = TemplateChoice("SKIRMISH_HUTT_ASTEROID_BASE", "xml"), TemplateChoice("REBEL_FIGHTER", "xml")
+    ids = doc.place_objects(provider, base, [(0, 0), (100, 0), (200, 0)], choices=(base, fighter, base))
+    assert [doc.object(oid).owner for oid in ids] == [3, 0, 3]
+    assert len(doc.history.labels) == 1
+    assert doc.undo() and doc.objects == initial

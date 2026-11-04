@@ -80,6 +80,47 @@ def buildables_for(catalogue, type_name, owner) -> tuple[str, ...] | None:
     return tuple(names)
 
 
+def placement_owner(catalogue, type_name, minted) -> int:
+    """The owner a newly placed XML type is given: the faction list's Neutral
+    when the type's resolved ``Affiliation`` lists Neutral, else ``minted``
+    (the kernel's mint: the first faction in load order the list names).
+
+    The Petroglyph editor mints the load-order owner (ted-object-synth-spec:
+    SKIRMISH_BUILD_PAD lists Neutral first but gets Rebel 0), and the shipped
+    maps' authors then set these types to Neutral by hand: on the shipped
+    skirmish (_MP_) maps 996 of 998 FoC and 584 of 585 EaW objects of a type
+    whose Affiliation lists Neutral but whose mint is not Neutral are owned
+    by Neutral, and none of those types is a unit (pads, secondary and
+    special structures, reinforcement points, EMPIRE_DOCK, the Hutt asteroid
+    base and merchant dock). A faction-owned copy of such a structure did not
+    appear in a FoC skirmish (session 3, 2026-11-03). Types that do not list
+    Neutral keep the mint."""
+    synth, chain = _type_chain(catalogue, type_name)
+    neutral = next((index for index, name in enumerate(catalogue.factions)
+                    if str(name).upper() == "NEUTRAL"), None)
+    if chain is None or neutral is None:
+        return minted
+    affiliation = synth._nearest(chain, "AFFILIATION")
+    if affiliation is None or "NEUTRAL" not in synth.token_list(affiliation.text or ""):
+        return minted
+    return neutral
+
+
+def fresh_xml_template(catalogue, type_name, kind):
+    """The kernel's fresh template for ``type_name`` with its owner from
+    ``placement_owner``: the record is minted by the kernel either way, so
+    every other byte is the editor mint's."""
+    synth = kernel.import_kernel_module("ted_object_synth")
+    facts = synth.type_facts(catalogue.definitions, catalogue.factions, type_name, kind)
+    owner = placement_owner(catalogue, facts.name, facts.owner)
+    if owner == facts.owner:
+        return synth.fresh_template(catalogue.definitions, catalogue.factions, type_name, kind)
+    templates = kernel.import_kernel_module("ted_templates")
+    record = synth.fresh_record(facts.name, owner=owner, abilities=facts.abilities,
+                                behaviours=facts.behaviours)
+    return templates.Template(facts.name, kind, record, facts.team_entry)
+
+
 # A plain decimal with an optional exponent (as space_props reads numbers):
 # no "1_000", "nan", "inf" or hex.
 _PLAIN_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
@@ -272,11 +313,9 @@ class TemplateProvider:
             kind = getattr(self.document, "kind", None)
             if kind is None and getattr(self.document, "tree", None) is not None:
                 kind = kernel.document_kind(self.document.tree)
-            synth = kernel.import_kernel_module("ted_object_synth")
             templates = kernel.import_kernel_module("ted_templates")
             try:
-                template = synth.fresh_template(
-                    self.xml.definitions, self.xml.factions, choice.name, kind)
+                template = fresh_xml_template(self.xml, choice.name, kind)
                 parsed, record = templates.parse_record(template.record_bytes)
                 build = templates.E2_PROVEN_EDITOR_BUILD
                 templates.validate_template(parsed, record, template.type_name, kind, build, build)
