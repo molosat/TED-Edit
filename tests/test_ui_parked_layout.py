@@ -22,7 +22,7 @@ def test_parked_docks_absent_from_real_popup_and_view_menu(map_window, app):
     toggles = {dock.toggleViewAction() for dock in shell.docks.values()}
     old_popup = window.createPopupMenu()
     assert toggles <= set(old_popup.actions())
-    assert toggles <= set(window.view_menu.actions())
+    assert toggles <= set(window.shell.classic_menus.panels_menu.actions())        # View > Panels (the recorded test results)
     assert switch(window, app, "modern") == (True, "")
     popup = window.createPopupMenu()
     assert popup is None or toggles.isdisjoint(popup.actions())
@@ -32,10 +32,10 @@ def test_parked_docks_absent_from_real_popup_and_view_menu(map_window, app):
         assert not action.isEnabled() and not action.isVisible()
         action.trigger()
     assert all(dock.isHidden() for dock in shell.docks.values())
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     restored = window.createPopupMenu()
     assert toggles <= set(restored.actions())
-    assert toggles <= set(window.view_menu.actions())
+    assert toggles <= set(window.shell.classic_menus.panels_menu.actions())
     assert all(action.isEnabled() and action.isVisible() for action in toggles)
     dock = shell.docks["placement"]
     dock.hide()
@@ -80,7 +80,7 @@ def test_parked_dock_inputs_and_application_shortcuts_do_nothing(map_window, app
     shortcut.activated.emit()
     assert hits == [] and not action.isEnabled() and not shortcut.isEnabled()
     assert (controller.get("cell_snap"), controller.get("spacing"), window.controllers.tool()) == before
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert dock.cell_snap.isChecked() == before[0] and dock.spacing.value() == before[1]
     window.activateWindow()
     settle(window, app)
@@ -113,7 +113,7 @@ def test_restore_state_show_and_tab_activation_cannot_expose_parked_docks(map_wi
     active_tabs = (window.tabs.tabBar(), window.shell.right_panel.tabs.tabBar())
     assert not [bar for bar in window.findChildren(QTabBar)
                 if bar not in active_tabs and bar.isVisible()]
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert floating.isFloating() and floating.isVisible() and floating.isEnabled()
 
 
@@ -123,7 +123,7 @@ def test_parked_modern_chrome_cannot_show_or_act(map_window, app):
     modern = window.shell
     modern.show_entry("Settings")
     renderer = window.controllers.session_controller.get("renderer")
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     for widget in (modern.root, *modern.chrome().values()):
         widget.show()
         assert widget.isHidden() and not widget.isEnabled()
@@ -180,7 +180,7 @@ def test_rearranged_layout_survives_round_trips_and_new_window(make_window, app,
     window = make_window()
     # Rearrange after an initial round trip, as in the review reproduction.
     assert switch(window, app, "modern") == (True, "")
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     docks = window.shell.docks
     if arrangement == "moved":
         window.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, docks["properties"])
@@ -209,7 +209,7 @@ def test_rearranged_layout_survives_round_trips_and_new_window(make_window, app,
     tabs = tab_snapshot(window)
     for _ in range(4):
         assert switch(window, app, "modern") == (True, "")
-        assert switch(window, app, "legacy", workspace=0) == (True, "")
+        assert switch(window, app, "legacy", workspace="2d") == (True, "")
         settle(window, app)
         assert_layout(window, expected)
         assert tab_snapshot(window) == tabs
@@ -228,8 +228,8 @@ def test_rearranged_layout_survives_round_trips_and_new_window(make_window, app,
     restored = make_window()
     # Match the source's initialized 3D tab, whose minimum size differs from
     # the startup placeholder label even while the 2D tab is selected.
-    restored.tabs.setCurrentIndex(1)
-    restored.tabs.setCurrentIndex(0)
+    restored.view_host.show_workspace("3d")
+    restored.view_host.show_workspace("2d")
     restored.resize(window.size())
     settle(restored, app)
     assert restored.layout_restored[1]

@@ -42,8 +42,8 @@ def three_document_session(window):
     hub.height.set("radius", 222.0)
     hub.view.set("water_visible", False)
     hub.decals.set("intensity", 0.5)
-    window.tabs.setCurrentIndex(1)                    # create the 3D view
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("3d")                    # create the 3D view
+    window.view_host.show_workspace("2d")
     view = window.terrain_view
     pose = view.camera
     pose.yaw_deg, pose.distance = 77.0, 640.0
@@ -104,7 +104,7 @@ def test_every_injected_failure_preserves_session_rendering_and_preference(map_w
     # Owners: InterfaceSwitcher._rollback/_finish (verification criteria), RendererRecovery (verification criteria).
     window = map_window
     three_document_session(window)
-    window.tabs.setCurrentIndex(1)                    # a visible, rendering 3D view
+    window.view_host.show_workspace("3d")                    # a visible, rendering 3D view
     view = window.terrain_view
     before = window.session.snapshot()
     for stage in ("construction", "binding", "layout", "initialization"):
@@ -130,8 +130,8 @@ def test_modern_to_legacy_2d_does_not_initialize_3d(map_window, app, fake_3d):
     view = window.terrain_view
     armed, created = view.armed, len(fake_3d.instances)
     fake_3d.present_after_ms = None
-    assert window.interface_switcher.request("legacy", workspace=0)
-    assert window.interface_switcher.pending is None and window.view_host.current_workspace() == 0
+    assert window.interface_switcher.request("legacy", workspace="2d")
+    assert window.interface_switcher.pending is None and window.view_host.current_workspace() == "2d"
     assert view.armed == armed and len(fake_3d.instances) == created
 
 
@@ -146,10 +146,10 @@ def test_modern_to_legacy_2d_without_a_renderer(make_window, app, monkeypatch):
     monkeypatch.setattr(main_window, "create_terrain_view", no_gpu)
     window._replace_shell("modern")                   # 3D fails inside; Modern shows the failure page
     assert window.terrain_view is None and calls == [1]
-    assert window.interface_switcher.request("legacy", workspace=0)
+    assert window.interface_switcher.request("legacy", workspace="2d")
     assert window.interface_switcher.pending is None and window.shell.name == "legacy"
     settle(window, app)
-    assert window.view_host.current_workspace() == 0 and calls == [1]
+    assert window.view_host.current_workspace() == "2d" and calls == [1]
 
 
 def test_round_trip_without_map_and_with_space_map(make_window, make_map, app, tmp_path):
@@ -207,5 +207,5 @@ def test_pending_frame_sort_keeps_the_edited_record_selected(map_window, app, ki
     assert records()[1] is edited and edited.frame == 30
     assert window.session.record(record_key) == 1
     assert window.session.playback[kind] == playback
-    assert switch(window, app, "legacy", workspace=0)
+    assert switch(window, app, "legacy", workspace="2d")
     assert window.session.record(record_key) == 1

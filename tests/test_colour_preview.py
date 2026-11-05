@@ -21,7 +21,7 @@ RGB = (10 / 255, 20 / 255, 30 / 255)
 
 def watch_view(window):
     """The substitute 3D view records every override it is handed."""
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     seen = []
     window.terrain_view.set_colour_override = lambda field, rgb: seen.append((field, rgb))
     return seen

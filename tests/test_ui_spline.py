@@ -41,7 +41,7 @@ def spline_window(make_window, monkeypatch, app, shell):
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     window.show_document(object_map())
     window.set_type_names(NAMES)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -553,7 +553,7 @@ def test_drag_and_remove_control_points(spline_window):
 
 def test_2d_route_reaches_the_spline(spline_window, app):
     window, objects = spline_window, spline_window.controllers.objects
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = window.view
     assert view.object_tool == "Place"

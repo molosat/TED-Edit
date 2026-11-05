@@ -51,8 +51,8 @@ def test_loaded_game_round_trip_does_no_xml_work(make_window, settings_map, app,
     monkeypatch.setattr(window, "_start_task", lambda key, operation: window._task_finished(key, operation()))
     window.show_document(document)
     window.set_game_folder(data.root)
-    window.tabs.setCurrentIndex(1)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("3d")
+    window.view_host.show_workspace("2d")
     assert window.template_provider.xml is not None
     provider, catalogue = window.template_provider, window.template_provider.xml
     actor_provider = window.controllers.cinematics.actor_provider
@@ -73,7 +73,7 @@ def test_loaded_game_round_trip_does_no_xml_work(make_window, settings_map, app,
     monkeypatch.setattr(kernel, "locate_kernel", counted_locate)
     for _ in range(2):
         assert switch(window, app, "modern") == (True, "")
-        assert switch(window, app, "legacy", workspace=0) == (True, "")
+        assert switch(window, app, "legacy", workspace="2d") == (True, "")
         window.binder.refresh()
         assert window.game_data is data
         assert window.template_provider is provider and provider.xml is catalogue
@@ -222,7 +222,7 @@ def test_failed_deferred_install_does_not_lose_or_replay_catalogue(make_window, 
     window = make_window()
     doc, _ = make_map(14, 14, lighting=True)
     window.show_document(doc)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     texture_key = ("textures", window._game_generation, window._map_generation)
     catalog_key = ("xml", window._game_generation)
     window._textures_requested = texture_key

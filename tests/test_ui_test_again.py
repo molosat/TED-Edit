@@ -231,7 +231,9 @@ def test_f5_binding_menu_and_panels(loop_window, app):
     assert len(hub.registry.bindings()["F5"]) == 1 and hub.registry.conflicts() == []
     assert QKeySequence("F5") in window.command_actions["file.test_again"].shortcuts()
     file_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "&File")
-    assert window.command_actions["file.test_again"] in file_menu.actions()
+    # Legacy lists Test again in Tools beside Test in game (the recorded test results, B24).
+    menu = window.tools_menu if window.shell.name == "legacy" else file_menu
+    assert window.command_actions["file.test_again"] in menu.actions()
     assert "file.test_again" in window.shell.reachable()
     panel = game_log_panel(window)
     assert isinstance(panel, GameLogPanel) and panel.objectName() == "gameLogPanel"
@@ -239,7 +241,7 @@ def test_f5_binding_menu_and_panels(loop_window, app):
         dock = window.game_log_dock
         assert isinstance(dock, GameLogDock) and dock.objectName() == "gameLogDock"
         assert not dock.isVisible()                                     # hidden at first
-        assert dock.toggleViewAction() in window.view_menu.actions()
+        assert dock.toggleViewAction() in window.shell.classic_menus.panels_menu.actions()
     else:
         right = window.shell.right_panel
         assert right.tabs.tabText(right.tabs.indexOf(panel)) == "Game Log"

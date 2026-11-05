@@ -51,7 +51,7 @@ def saved(flat_map):
 
 def open_in(window, app, path):
     window.show_document(MapDocument.open(path))
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     return window.document
 

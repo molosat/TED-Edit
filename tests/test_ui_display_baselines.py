@@ -125,7 +125,7 @@ def test_serialized_exceptional_numbers_survive_switch_and_real_edit(
 
     monkeypatch.setattr(type(doc), method, record)
     for interface in ("modern", "legacy"):
-        assert switch(window, app, interface, workspace=0) == (True, "")
+        assert switch(window, app, interface, workspace="2d") == (True, "")
         assert snapshot() == raw and not history() and not doc.dirty and calls == []
     if kind == "map" and not math.isfinite(stored):
         # The map kernel refuses edits whose old payload is non-finite. The
@@ -133,17 +133,17 @@ def test_serialized_exceptional_numbers_survive_switch_and_real_edit(
         # editor is disabled with the kernel's reason, so no draft can exist.
         assert not spin().isEnabled() and "non-finite" in spin().toolTip()
         type_pending(spin(), "25")
-        ok, message = switch(window, app, "modern", workspace=0)
+        ok, message = switch(window, app, "modern", workspace="2d")
         assert ok and message == ""
         assert snapshot() == raw and not history() and not doc.dirty and calls == []
-        assert switch(window, app, "legacy", workspace=0) == (True, "")
+        assert switch(window, app, "legacy", workspace="2d") == (True, "")
         assert snapshot() == raw and not history() and not doc.dirty and calls == []
         return
     type_pending(spin(), "25")
     if finish:
         QTest.keyClick(spin(), Qt.Key.Key_Return)
     for interface in ("modern", "legacy"):
-        assert switch(window, app, interface, workspace=0) == (True, "")
+        assert switch(window, app, interface, workspace="2d") == (True, "")
         assert read() == 25 and len(history()) == 1 and doc.dirty and len(calls) == 1
     assert doc.undo() and snapshot() == raw and not doc.dirty
 

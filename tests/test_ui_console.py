@@ -129,8 +129,12 @@ def cell(dialog, row, column):
 def test_reachable_from_the_tools_menu(rig):
     window = rig.window
     entries = [entry(a) for a in window.tools_menu.actions()]
-    presets = BASE_TOOLS.index("Brush presets") + 1
-    assert entries == [*BASE_TOOLS[:presets], "scripting.console", "Macros", *BASE_TOOLS[presets:]]
+    if rig.shell == "modern":
+        presets = BASE_TOOLS.index("Brush presets") + 1
+        assert entries == [*BASE_TOOLS[:presets], "scripting.console", "Macros", *BASE_TOOLS[presets:]]
+    else:
+        # Legacy's Tools menu ends with Brush presets, Python console, Macros (the recorded test results).
+        assert entries[-3:] == ["Brush presets", "scripting.console", "Macros"]
     assert window.command_actions["scripting.console"].text() == "Python console"
     console(rig)
     if rig.shell == "legacy":
@@ -164,7 +168,7 @@ def test_lazy_and_no_golden_shift(rig):
     else:
         dock = window.console_dock
         assert dock.isHidden() and not dock.toggleViewAction().isChecked()
-        toggles = [a for a in window.view_menu.actions() if a.text() and not a.menu()]
+        toggles = [a for a in window.shell.classic_menus.panels_menu.actions() if a.text() and not a.menu()]
         names = [a.text() for a in toggles]
         assert names[-1] == "Python Console"
         from tededit.ui.shells import legacy

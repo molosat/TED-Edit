@@ -240,7 +240,7 @@ def test_arrow_hold_pans_and_ctrl_orbits_in_both_shells(make_window, monkeypatch
         window.shell.hint.close_hint()
         field = window.shell.right_panel.outliner.search
     else:
-        window.tabs.setCurrentIndex(1)
+        window.view_host.show_workspace("3d")
         field = next(f for f in window.findChildren(QLineEdit)
                      if f.isVisibleTo(window) and f.isEnabled() and not f.objectName().startswith("qt_"))
     app.processEvents()

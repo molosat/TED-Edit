@@ -98,14 +98,14 @@ def test_menu_actions_have_status_tips(make_window, app):
 def test_render_stats_segment(make_window, app):
     window = make_window()
     window.show_document(object_map())
-    window.tabs.setCurrentIndex(1)                         # the Legacy 3D tab creates the substitute view
+    window.view_host.show_workspace("3d")                         # the Legacy 3D tab creates the substitute view
     app.processEvents()
     view = window.terrain_view
     view.frame_stats = lambda: (120, 8.5)
     assert window.render_stats_timer.isActive()
     window._poll_render_stats()
     assert window.render_status.text() == "120 draws · 8.5 ms"
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     assert not window.render_stats_timer.isActive() and window.render_status.text() == ""
     assert switch(window, app, "modern") == (True, "")

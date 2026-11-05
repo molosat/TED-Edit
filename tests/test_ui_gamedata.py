@@ -130,7 +130,7 @@ def test_lazy_texture_decode_and_passability_drape(app, settings, monkeypatch, t
     wait_until(lambda: window.game_data is not None)
     assert window.type_names[type_crc("Synthetic_Type")] == "Synthetic_Type"
     assert decode_threads == [] and window.terrain_view is None
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     wait_until(lambda: set(window.terrain_view.images) == {0, 1})
     view = window.terrain_view
     assert len(decode_threads) == 2 and all(thread != app.thread() for thread in decode_threads)
@@ -148,8 +148,8 @@ def test_lazy_texture_decode_and_passability_drape(app, settings, monkeypatch, t
     assert view.overlay is None
     window.layers_dock.checkboxes["objects"].setChecked(False)
     assert not view.objects_visible
-    window.tabs.setCurrentIndex(0)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("2d")
+    window.view_host.show_workspace("3d")
     assert len(decode_threads) == 2
     window.close()
 
@@ -168,7 +168,7 @@ def test_old_install_and_map_results_are_ignored(app, settings, monkeypatch, tmp
     assert window.type_names == {} and window.game_data is None
     window._task_finished(current, (SimpleNamespace(root=tmp_path / "new", list=lambda pattern: []), {1: "new"}))
     assert window.type_names == {1: "new"}
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     old_texture = jobs[-1]
     window.show_model(synthetic_model())
     new_texture = jobs[-1]
@@ -251,7 +251,7 @@ def test_raw_texture_hook_resolves_mod_layer_zero_without_decoding(app, settings
     window.show_model(synthetic_model())
     window.set_game_folder(root)
     wait_until(lambda: window.game_data is not None)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     wait_until(lambda: bool(window.terrain_view.images))
     assert window.terrain_view.images == {0: b"mod DDS"}
     assert window.terrain_view.data is window.game_data
@@ -281,7 +281,7 @@ def test_raw_hook_loads_all_used_colour_normal_and_cloud_bytes(app, settings, mo
     window.show_model(synthetic_model())
     window.set_game_folder(root)
     wait_until(lambda: window.game_data is not None)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     wait_until(lambda: len(window.terrain_view.images) == 5)
     assert window.terrain_view.images == {key: b"mod"+name.encode() for key, name in names.items()}
     window.close()

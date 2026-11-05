@@ -100,7 +100,8 @@ def test_variant_switch_rethemes_every_root_and_leaves_legacy_alone(make_window,
     doc, _raw = settings_map
     window.show_document(doc)
     docks = window.findChildren(QDockWidget)
-    assert docks and all(dock.property(THEME_PROPERTY) is None for dock in docks)
+    # Legacy's docks carry the Classic mark (the recorded test results), never the Modern theme.
+    assert docks and all(dock.property(THEME_PROPERTY) == "classic" for dock in docks)
     shell = busy_modern(window, app)
     session = window.controllers.session_controller
     exempt = window.view_host.view_widgets()
@@ -123,7 +124,7 @@ def test_variant_switch_rethemes_every_root_and_leaves_legacy_alone(make_window,
     assert shell.root.property("tedThemeSheet") == "light" and shell.hint.property("tedThemeSheet") == "light"
     assert window.settings.value("themeVariant") == "light"
     assert shell.name == "modern" and shell is window.shell               # a window action, never a swap
-    assert all(dock.property(THEME_PROPERTY) is None for dock in docks)   # Legacy untouched
+    assert all(dock.property(THEME_PROPERTY) == "classic" for dock in docks)   # Legacy untouched
     # A page built after the switch is light too.
     assert shell.activate_entry("Decals")
     panel = shell.right_panel

@@ -66,7 +66,7 @@ def native_window(make_window, renderer):
     window = make_window(renderer)
     def load(doc):
         window.show_document(doc)
-        window.tabs.setCurrentIndex(1)
+        window.view_host.show_workspace("3d")
         assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure)
         view = window.terrain_view
         if view is None:
@@ -216,7 +216,7 @@ def test_missing_editing_capability_recovers_and_retries(native_window, native_m
     with monkeypatch.context() as limited:
         limited.setattr(view, "editing_capabilities", lambda: frozenset({"pick_terrain"}))
         view.failed.emit("injected missing editing capability")
-        assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == 0)
+        assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == "2d")
         assert window.retry_3d()
         # Retry creates a new real adapter: inject the capability fault at its
         # class, before its queued initialization/presentation callback.
@@ -224,8 +224,8 @@ def test_missing_editing_capability_recovers_and_retries(native_window, native_m
         limited.setattr(type(replacement), "editing_capabilities", lambda self: frozenset({"pick_terrain"}))
         assert wait_for(lambda: not window.renderer_recovery.retry_pending
                         and not window.renderer_recovery.recovery_pending
-                        and window.shell.name == "legacy" and window.view_host.current_workspace() == 0)
-        assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+                        and window.shell.name == "legacy" and window.view_host.current_workspace() == "2d")
+        assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
         assert "stroke" in window.renderer_failure and "brush_ring" in window.renderer_failure
     assert window.session is session and window.document is doc
     assert (map_bytes(doc), doc.history.labels) == before
@@ -423,7 +423,7 @@ def overlay_round_trip(window, view):
     assert switch(window, "modern") == (True, "")
     toasts(); assert_overlay_pixels(window, view)
     view.failed.emit("native overlay recovery")
-    assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == 0)
+    assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == "2d")
     assert all(not shiboken6.isValid(g) or (g.isHidden() and not g.isEnabled()) for g in shell.overlay_groups)
     assert window.retry_3d() and wait_for(lambda: not window.renderer_recovery.retry_pending)
     assert switch(window, "modern") == (True, "")
@@ -528,7 +528,7 @@ def test_real_map_minimap_metrics(make_window, renderer, monkeypatch):
     start = perf_counter(); assert window.open_map(path)
     opened_ms = (perf_counter()-start)*1000
     assert window.document.editable and window.document.heights is not None
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     if renderer == "Direct3D9":
         qualify_d3d_scene(window)
     elif window.terrain_view is None or not hasattr(window.terrain_view, "context"):

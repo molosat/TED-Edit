@@ -109,7 +109,7 @@ def test_enter_and_leave_restore_and_write_nothing(make_window, app, kind):
     tac = hub.tactical
     pose = moved_away(hub)
     before, keys = doc_state(doc), settings_keys(window)
-    window.view_host.show_workspace(0)
+    window.view_host.show_workspace("2d")
     assert hub.registry.state("tactical.preview").enabled
     hub.registry.run("tactical.preview")                         # the command toggles it on
     assert tac.active()
@@ -118,7 +118,7 @@ def test_enter_and_leave_restore_and_write_nothing(make_window, app, kind):
     camera = hub.camera.current()
     assert same_pose(camera, expected) and same_pose(tac.camera(), expected)
     assert camera.hor_plus and camera.pitch_deg == pytest.approx(55.0 if kind == "land" else 50.0)
-    assert window.view_host.current_workspace() == 1             # ruling Q3
+    assert window.view_host.current_workspace() == "3d"             # ruling Q3
     assert doc_state(doc) == before
     assert tac.toggle() is True and not tac.active()
     assert same_pose(hub.camera.current(), pose) and not hub.camera.current().hor_plus

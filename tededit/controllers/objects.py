@@ -1292,16 +1292,29 @@ class ObjectsController(ToolController):
         planar = math.dist(self.ruler.start[:2], self.ruler.end[:2])
         return f"Ruler: {distance:.2f} (2D {planar:.2f}) \u00b7 {distance/20:.2f} cells"
 
-    def hover_text(self, objectid: int | None) -> str:
+    def _hover_parts(self, objectid: int | None) -> tuple[str, str]:
+        """The hovered object's type name and its "n of m" (both empty when none)."""
         doc = self._selection_model()
-        if doc is None or objectid is None or not self.visible(objectid): return ""
+        if doc is None or objectid is None or not self.visible(objectid): return "", ""
         obj = self._roster.get(objectid)
         if obj is None:
-            return ""
+            return "", ""
         names = getattr(self.provider, "names", {})
         name = names.get(obj.type_crc, f"0x{obj.type_crc:08X}")
         number, total = self._hover_ordinals.get(objectid, (1, 1))
-        return f"{name} \u00b7 {number} of {total}"
+        return name, f"{number} of {total}"
+
+    def hover_text(self, objectid: int | None) -> str:
+        name, index = self._hover_parts(objectid)
+        return f"{name} \u00b7 {index}" if name else ""
+
+    def hover_name(self, objectid: int | None) -> str:
+        """The Classic status bar's context pane (the recorded test results)."""
+        return self._hover_parts(objectid)[0]
+
+    def hover_index(self, objectid: int | None) -> str:
+        """The Classic status bar's "n of m" pane (D15)."""
+        return self._hover_parts(objectid)[1]
 
     def count_text(self) -> str:
         return f"{len(getattr(self._selection_model(), 'objects', ()))} Objects"

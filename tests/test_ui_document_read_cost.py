@@ -200,7 +200,7 @@ def test_whole_map_reads_are_bounded(make_window, app, large_map, monkeypatch, r
     measure("tool", lambda: window.controllers.session_controller.set("tool", "Tracks", force=True))
     measure("switch", lambda: switch(window, app, "modern"))
     assert window.shell.name == "modern"
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     measure("edit", lambda: brushes.raise_height(window.document, Brush(radius=55, strength=25), (60, 40)))
     assert window.document.dirty
     print(f"WHOLE_MAP_READS refreshes={refreshes}: {measured}")

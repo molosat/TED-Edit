@@ -444,7 +444,7 @@ def test_construction_failure_preserves_unfinished_source_text(modern_window, la
 def test_post_commit_failure_retains_water_drafts_once(modern_window, land_map, app, fake_3d, source, stage, monkeypatch):
     window = modern_window
     if source == "legacy":
-        assert switch(window, app, source, workspace=1) == (True, "")
+        assert switch(window, app, source, workspace="3d") == (True, "")
     else:
         window.shell.activate_entry("Water")
     for name, text in (("table_height", "12.5"), ("opacity", "0.6")):
@@ -467,7 +467,7 @@ def test_post_commit_failure_retains_water_drafts_once(modern_window, land_map, 
     else:
         window.interface_switcher.faults[stage] = "switch refused"
     destination = "legacy" if source == "modern" else "modern"
-    assert not switch(window, app, destination, workspace=1)[0]
+    assert not switch(window, app, destination, workspace="3d")[0]
     assert window.shell.name == source
     assert window.controllers.water.get("table_height") == 12.5
     assert window.controllers.water.get("opacity") == pytest.approx(.6)
@@ -476,7 +476,7 @@ def test_post_commit_failure_retains_water_drafts_once(modern_window, land_map, 
     if stage == "rendering":
         monkeypatch.setattr(window.terrain_view, "expect_first_present", original_present)
     fake_3d.fail_on_present, fake_3d.present_after_ms = None, 0
-    assert switch(window, app, destination, workspace=1)[0]
+    assert switch(window, app, destination, workspace="3d")[0]
     assert len(land_map.history.labels) == 2
     assert land_map.undo() and land_map.undo()
 

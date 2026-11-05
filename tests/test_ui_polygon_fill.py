@@ -55,7 +55,7 @@ def test_2d_corners_and_double_click_fill_passability(shape_window, flat_map, ap
     window, doc = shape_window, flat_map
     polygon(window, "Paint passability")
     assert window.controllers.passability.set("code", 0x80)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = window.view
     assert view.object_tool == "Fill passability"
@@ -99,7 +99,7 @@ def test_draw_mode_still_paints(shape_window, flat_map, app, surface):
     assert window.terrain_view.input.effective_tool == "Paint texture"
     assert hub.texture.set("slot", 3)
     if surface == "2d":
-        window.tabs.setCurrentIndex(0)
+        window.view_host.show_workspace("2d")
         app.processEvents()
         view = window.view
         assert view.object_tool == "Paint texture" and view._brush is not None

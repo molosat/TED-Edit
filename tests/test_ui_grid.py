@@ -27,7 +27,7 @@ from test_ui_transfer_input import finish, replace_text
 def window(make_window, app, shell, flat_map):
     window = make_window()
     window.show_document(flat_map)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")

@@ -93,6 +93,47 @@ shaders. It needs the DirectX End-User Runtime (June 2010), which provides
 is missing, TED-Edit uses the OpenGL renderer and says so in the status bar.
 Install the runtime from Microsoft's DirectX End-User Runtime web installer.
 
+### The Legacy interface
+
+**View > Interface > Legacy** (or `Ctrl+Shift+L`) shows the classic layout of
+Petroglyph's original editor, in a light classic Windows look. Modern is not
+changed by it.
+
+- **Startup.** Legacy opens on the **3D View** tab, the first tab; **2D Map**
+  is the second. If the 3D view cannot start, Legacy opens on the 2D Map and
+  offers **Retry 3D**.
+- **Title.** The window title reads `<map> * - TED-Edit` with a plain hyphen
+  (Modern keeps `<map> * — TED-Edit`).
+- **Menus.** The menu bar reads **File, Edit, View, Tools, Settings, Help**, in
+  the original's order. Each menu starts with the original's items and lists
+  TED-Edit's own commands after a separator:
+  - **File** lists the four most recent maps inline (`1 name.ted` to
+    `4 name.ted`); the rest are under **More recent files**. **Map
+    Properties** (`Ctrl+M`) is here, and **Exit** closes TED-Edit.
+  - **Edit** has Undo, Redo, Cut, Copy and Paste, then **Reset Passability**
+    and **Convert Water**, then TED-Edit's object commands.
+  - **View** is the original's list of view toggles: **Status Bar**
+    (`Ctrl+B`), **Wireframe** (`Ctrl+W`), **Hide Objects** (`Ctrl+H`, checked
+    while objects are hidden), **View Passability** (`Ctrl+P`), **View Water**
+    (`Ctrl+I`), **View Fog** (`Ctrl+F`), **View Map Overhead** (`Ctrl+D`),
+    **View By Faction**, **Show Object Ranges**, **Lock Camera** (the game
+    camera), **Reset Camera** (`Home`), **Soft Shadows**, **Bloom** and
+    **Heat Distortions**. TED-Edit's camera, grid, compass, reference image,
+    interface and theme items follow, and **Panels** lists every dock's
+    toggle.
+  - **Tools** starts with **Texture View**, **Height View**, **Scene View**
+    and **Object View** (`Ctrl+F1` to `Ctrl+F4`), **Compute Terrain
+    Shadows**, **Export lobby preview...**, **Rotate Map...**, **Test in
+    game...** and **Test again**, and **Object Overview** (the Objects dock).
+- **Status bar.** Eleven panes, left to right: the 3D view's draw calls and
+  frame time with the decal, zone, track and light counts (the budget
+  tooltip is unchanged); `Mouse X Y` in view pixels; `3D Hit X Y Z` under the
+  cursor; the cursor readout (see **2D Map**), with the hovered object's name
+  and the ruler; `n of m` for the hovered object; `N Objects`; `SHIFT` and
+  `CNTRL` while held; and `CAP`, `NUM` and `SCRL` while those locks are on. A
+  status message replaces the first pane for 10 seconds, or until the next
+  message; its tooltip keeps the message.
+
 TED-Edit looks for your game installation automatically, including Steam
 installations. If it hasn't found the right folder, choose
 **Settings > Game folder…** and select the game folder containing `Data`.
@@ -606,7 +647,8 @@ fields it adds:
   while a mouse button is held.
 
 The 3D view shows the same readout under every tool, but not while you drag
-the camera. In Modern the message segment of the status strip shows it.
+the camera. In Legacy the status bar's context pane shows it; in Modern the
+message segment of the status strip shows it.
 
 Space maps show a dark canvas with the map extent, a world grid and
 object markers. Fit uses the whole extent even when objects occupy only
@@ -989,7 +1031,9 @@ Objects were measured in game on a FoC land skirmish (E7): maps of 6,000 to
 says so, and from 40,000 objects the tooltip adds a load-time advisory. The
 threshold is an estimate between the measured 24,000 (about 11 s) and 48,000
 (53 s). The other kinds, space maps and EaW were not measured (THEORY). The readout
-updates once after an edit, never during a stroke or drag.
+updates once after an edit, never during a stroke or drag. In Legacy the
+object count is its own pane (`N Objects`) and the other counts follow the
+render statistics in the first pane, with the same marks and tooltip.
 
 ### Measure
 

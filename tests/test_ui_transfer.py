@@ -54,7 +54,9 @@ def test_height_commands_in_both_shells(shape_window):
     window = shape_window
     file_menu = window.menuBar().actions()[0].menu()
     titles = [action.text() for action in file_menu.actions()]
-    assert titles.index("Import") == titles.index("Export lobby preview…") + 1
+    # Legacy's File keeps the original's items first; Export lobby preview is in Tools there.
+    before = "More recent files" if window.shell.name == "legacy" else "Export lobby preview…"
+    assert titles.index("Import") == titles.index(before) + 1
     assert titles.index("Export") == titles.index("Import") + 1
     assert menu_ids(window.import_menu) == IMPORT_ORDER
     assert menu_ids(window.export_menu) == EXPORT_ORDER

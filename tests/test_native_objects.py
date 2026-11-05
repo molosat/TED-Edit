@@ -94,7 +94,7 @@ def open_object_window(make_window, renderer, game_root, path, ids):
     main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
     window = make_window(renderer)
     assert window.open_map(path)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure)
     view = window.terrain_view
     if view is None:
@@ -513,7 +513,7 @@ def real_window(make_window, renderer, tmp_path):
     started = perf_counter()
     assert window.open_map(path)
     opened = (perf_counter()-started)*1000
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
     if window.terrain_view is None:
         pytest.skip(f"{renderer} unavailable: {window.renderer_failure}")
@@ -749,7 +749,7 @@ def test_native_object_edit_timings_full_catalogue(make_window, renderer, game_r
     # whole selection, which is not the retained single-object drag.
     objects.select(())
     assert switch(window, "legacy") == (True, "")
-    window.tabs.setCurrentIndex(0); QApplication.processEvents()
+    window.view_host.show_workspace("2d"); QApplication.processEvents()
     two_d = window.view; viewport = two_d.viewport()
     def drag_2d(i):
         marker = next(m for m in two_d.markers if m.isVisible()

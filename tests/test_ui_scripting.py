@@ -44,7 +44,7 @@ def open_rig(make_window, app, shell, doc):
     window = make_window()
     window.controllers.prompts = Prompts()
     window.show_document(doc)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -732,8 +732,13 @@ def test_commands_in_both_shells(rig):
     assert actions.index(console) == presets + 1 and console.text() == "Python console"
     assert actions[presets + 2] is window.macros_menu.menuAction() and window.macros_menu.title() == "Macros"
     assert window.macros_menu.actions()[-1] is batch_action and batch_action.text() == "Batch run..."
-    assert actions[-3:] == [window.reset_slopes_action, window.reset_passability_action,
-                            window.convert_water_action]
+    if window.shell.name == "modern":
+        assert actions[-3:] == [window.reset_slopes_action, window.reset_passability_action,
+                                window.convert_water_action]
+    else:
+        # Legacy lists the passability items in Edit, where the original has them (the recorded test results).
+        assert {window.reset_slopes_action, window.reset_passability_action,
+                window.convert_water_action} <= set(window.edit_menu.actions())
     assert {"scripting.console", "scripting.batch"} <= window.shell.reachable()
     assert tool_commands(hub.registry, "scripting") == ()
     assert not [b for b in window.findChildren(QPushButton) if b.text() in ("Python console", "Batch run...")]

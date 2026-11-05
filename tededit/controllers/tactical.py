@@ -177,9 +177,10 @@ class TacticalController(ToolController):
         camera.leaving()          # ends a Game camera hold or latch
         view_host = getattr(self.host, "view_host", None)
         if view_host is not None:
+            from ..ui.view_host import WORKSPACE_3D
             # The 3D view first: its lazy document setup resets the camera,
             # which would end a preview already posed as a foreign move.
-            view_host.show_workspace(1)
+            view_host.show_workspace(WORKSPACE_3D)
         self._saved = camera.current()
         target = self._saved.target
         self._state = state if state is not None else tactical.TacticalState(

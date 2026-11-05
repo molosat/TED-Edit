@@ -57,7 +57,7 @@ def window(make_window, monkeypatch, app, shell, alt_map):
     window = make_window()
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     window.show_document(alt_map)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -81,7 +81,7 @@ def statuses(window):
 
 
 def to_2d(window, app):
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.fit()
     app.processEvents()
@@ -242,7 +242,7 @@ def test_pick_ignores_objects(make_window, app):
     expected = int(doc.layers[round(y / 20), round(x / 20)])
     assert hub.session_controller.set("tool", "Paint texture")
     hub.texture.set("slot", (expected + 1) % 4)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     window.view.fit()
     app.processEvents()
     click_2d(window, x, y)

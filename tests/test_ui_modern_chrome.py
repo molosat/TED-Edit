@@ -15,6 +15,7 @@ from tededit.ui.shells.modern import RAIL
 from tededit.ui.theme import tokens as tk
 from tededit.ui.theme.icons import ICONS, icon_path
 from tededit.ui.theme.widgets import IconTabBar, RailButton
+from tededit.ui.view_host import WORKSPACE_2D
 
 
 @pytest.fixture(autouse=True)
@@ -240,7 +241,7 @@ def test_rolled_back_switch_gives_the_pill_its_corner_back(modern, app, stage):
     window.thumbnail_manager.progress.emit(551, 3124)
     app.processEvents()
     window.interface_switcher.faults[stage] = "corner rollback"
-    ok, message = switch(window, app, "legacy", workspace=0)
+    ok, message = switch(window, app, "legacy", workspace=WORKSPACE_2D)
     assert not ok and "corner rollback" in message
     app.processEvents()
     bar = window.menuBar()
@@ -414,7 +415,7 @@ def test_browser_states_survive_a_new_window_through_the_settings(make_window, a
     assert shell.activate_entry("Objects") and not shell.browser.collapsed
     shell.browser.toggle_collapsed()                 # closed in Objects
     assert shell.activate_entry("Height") and not shell.browser.collapsed
-    assert switch(window, app, "legacy", workspace=0)[0]
+    assert switch(window, app, "legacy", workspace=WORKSPACE_2D)[0]
     assert window.settings.value("modernLayout")
     window.close()
 
@@ -573,7 +574,7 @@ def test_legacy_docks_carry_no_modern_styling(make_window, app, feature_map):
     assert window.shell.name == "legacy"
     assert not styled()
     assert switch(window, app, "modern")[0]
-    assert switch(window, app, "legacy", workspace=0)[0]
+    assert switch(window, app, "legacy", workspace=WORKSPACE_2D)[0]
     assert not styled()
 
 

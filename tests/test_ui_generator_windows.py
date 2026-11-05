@@ -257,7 +257,7 @@ def test_refusal_follows_the_map(rig):
     assert erosion_window.reason.text() == gc_module.NO_POLYGON["erosion"]
     assert not erosion_window.preview_button.isEnabled()
     assert hub.session_controller.set("tool", "Plateau")
-    rig.window.tabs.setCurrentIndex(0)
+    rig.window.view_host.show_workspace("2d")
     rig.window.activateWindow()
     rig.app.processEvents()
     view.fit()
@@ -498,7 +498,7 @@ def test_scope_lasso_and_focus_loss(rig, monkeypatch):
         ended.append(list(hub.shape.points))
         return real()
     monkeypatch.setattr(hub.shape, "cancel_drag", cancel_drag)
-    rig.window.tabs.setCurrentIndex(0)  # the 2D view (the modern shell opens on 3D)
+    rig.window.view_host.show_workspace("2d")  # the 2D view (the modern shell opens on 3D)
     rig.window.activateWindow()         # back to the map, as the user's click there does
     rig.app.processEvents()
     view.fit()

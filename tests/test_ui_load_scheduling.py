@@ -48,7 +48,7 @@ def test_fingerprinting_waits_for_the_object_uploads(make_window, monkeypatch):
     window._tasks.clear()
     pending = [True]
     window.terrain_view = SimpleNamespace(uploads_pending=lambda: pending[0])
-    window.view_host.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert window._map_loading()
     deliver_sources(window, sources)
     assert started == []
@@ -57,7 +57,7 @@ def test_fingerprinting_waits_for_the_object_uploads(make_window, monkeypatch):
     assert started == [sources]
     # With the 2D tab active the 3D view does not present: its uploads do not gate.
     pending[0] = True
-    window.view_host.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     assert not window._map_loading()
 
 
@@ -138,7 +138,7 @@ def test_the_feature_previews_wait_for_the_objects(make_window, monkeypatch):
     monkeypatch.setattr(main_window, "map_load_pool", lambda: SimpleNamespace(start=started.append))
     pending = [False]
     window.terrain_view = SimpleNamespace(uploads_pending=lambda: pending[0])
-    window.view_host.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     generation = window._game_generation, window._map_generation
     assets_key = ("object_assets", *generation, ())
     previews_key = ("feature_textures", *generation, ("track",))
@@ -173,7 +173,7 @@ def test_the_feature_previews_wait_for_the_objects(make_window, monkeypatch):
     window._start_queued_tasks()
     assert [task.key for task in started][-1] == held_key and window._tasks_held_since is None
     # With the 2D tab active the 3D view's uploads do not hold anything.
-    window.view_host.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     other_key = ("feature_textures", *generation, ("third",))
     window._start_task(other_key, lambda: None)
     window._start_queued_tasks()
@@ -209,7 +209,7 @@ def test_the_slot_thumbnails_wait_for_the_objects(make_window, monkeypatch):
     monkeypatch.setattr(main_window, "QThreadPool", SimpleNamespace(globalInstance=lambda: SimpleNamespace(start=started.append)))
     pending = [True]
     window.terrain_view = SimpleNamespace(uploads_pending=lambda: pending[0])
-    window.view_host.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     key = ("slot_thumbnails", window._game_generation, window._map_generation, ("slot",))
     window._start_task(key, lambda: None)
     window._start_queued_tasks()
@@ -228,7 +228,7 @@ def test_a_held_task_never_delays_the_other_tasks(make_window, monkeypatch):
     started = []
     monkeypatch.setattr(main_window, "map_load_pool", lambda: SimpleNamespace(start=started.append))
     window.terrain_view = SimpleNamespace(uploads_pending=lambda: True)
-    window.view_host.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     generation = window._game_generation, window._map_generation
     window._start_task(("feature_textures", *generation, ("track",)), lambda: None)
     window._start_queued_tasks()
@@ -261,7 +261,7 @@ def test_the_hold_timer_itself_ends_the_hold(make_window, monkeypatch):
     started = []
     monkeypatch.setattr(main_window, "map_load_pool", lambda: SimpleNamespace(start=started.append))
     window.terrain_view = SimpleNamespace(uploads_pending=lambda: True)
-    window.view_host.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     key = ("feature_textures", window._game_generation, window._map_generation, ("track",))
     window._start_task(key, lambda: None)
     window._start_queued_tasks()

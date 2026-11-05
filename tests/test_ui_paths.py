@@ -76,7 +76,7 @@ def test_2d_clicks_handle_drag_and_esc(shape_window, flat_map, app):
     window, doc, paths = shape_window, flat_map, shape_window.controllers.paths
     use(window, "Path")
     carve(window)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = window.view
     assert view.object_tool == "Path" and view._brush is None
@@ -110,7 +110,7 @@ def gl_window(make_window, monkeypatch, flat_map, app):
     window = make_window()
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     window.show_document(flat_map)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     assert window.terrain_view is not None, window.renderer_failure
     window.terrain_view.camera = EditorCamera((320, 320, 0), 80, 0, 900)

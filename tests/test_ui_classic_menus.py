@@ -1,0 +1,216 @@
+"""Legacy Classic M1: per-shell menu layouts (the recorded test results, LC-D14, LC-K8).
+
+Modern's menu tree is pinned by tests/golden/modern_menu_tree.json (today's
+tree). Regenerate it only for a deliberate Modern menu change:
+TEDEDIT_WRITE_MENU_GOLDEN=1 py -3.12 -m pytest tests/test_ui_classic_menus.py -k golden
+"""
+
+import json
+import os
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+import pytest
+
+pytest.importorskip("PySide6")
+from PySide6.QtGui import QKeySequence
+
+from tededit.ui.classic.menus import LABELS, STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT
+from test_ui_interface_switch import switch
+from test_ui_shells import app, fake_3d, make_window, make_map  # noqa: F401
+
+GOLDEN = Path(__file__).parent / "golden" / "modern_menu_tree.json"
+CLASSIC_BAR = ["&File", "&Edit", "&View", "&Tools", "&Settings", "&Help"]
+
+
+def entries(menu):
+    out = []
+    for action in menu.actions():
+        if action.isSeparator():
+            out.append("---")
+        elif action.menu() is not None:
+            out.append({"menu": action.text(), "items": entries(action.menu())})
+        else:
+            out.append({"text": action.text(), "data": str(action.data()) if action.data() is not None else None,
+                        "shortcuts": [key.toString() for key in action.shortcuts()],
+                        "checkable": action.isCheckable(), "icon_null": action.icon().isNull(),
+                        "status_tip": action.statusTip(), "visible": action.isVisible()})
+    return out
+
+
+def menu_tree(window):
+    return [{"menu": action.text(), "items": entries(action.menu())}
+            for action in window.menuBar().actions() if action.menu() is not None]
+
+
+def titles(menu):
+    """Each entry's label (a proxy's displayed shortcut, after a tab, left out)."""
+    return [("---" if action.isSeparator() else action.text().split("\t")[0]) for action in menu.actions()]
+
+
+def reachable(window):
+    """Every action reachable from the menu bar (by identity)."""
+    found, pending = set(), [action.menu() for action in window.menuBar().actions() if action.menu()]
+    while pending:
+        menu = pending.pop()
+        for action in menu.actions():
+            if action.menu() is not None:
+                pending.append(action.menu())
+            elif not action.isSeparator():
+                found.add(action)
+    return found
+
+
+def command(window, command_id):
+    return window.command_actions[command_id]
+
+
+def test_modern_menu_tree_unchanged(make_window, app):
+    window = make_window()
+    assert switch(window, app, "modern") == (True, "")
+    tree = menu_tree(window)
+    if os.environ.get("TEDEDIT_WRITE_MENU_GOLDEN") == "1":
+        GOLDEN.write_text(json.dumps(tree, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
+    assert tree == json.loads(GOLDEN.read_text(encoding="utf-8"))
+    # A round trip through Legacy puts back the same tree, labels and checks.
+    assert switch(window, app, "legacy") == (True, "")
+    assert menu_tree(window) != tree
+    assert switch(window, app, "modern") == (True, "")
+    assert menu_tree(window) == tree
+
+
+def test_classic_menu_order_and_contents(make_window, app):
+    window = make_window()
+    assert [action.text() for action in window.menuBar().actions()] == CLASSIC_BAR
+    file_titles = titles(window.file_menu)
+    assert file_titles[:9] == ["New &Land...", "New &Space...", command(window, "file.open").text(), "&Save",
+                               command(window, "file.save_as").text(), "&Revert", "---",
+                               command(window, "map.properties").text(), "---"]
+    assert file_titles[-6:] == ["More recent files", "Import", "Export", "Recompute lighting on save", "---", "E&xit"]
+    edit = window.edit_menu.actions()
+    assert edit[:10] == [command(window, "edit.undo"), command(window, "edit.redo"), edit[2],
+                         command(window, "objects.cut"), command(window, "objects.copy"),
+                         command(window, "objects.paste"), edit[6], command(window, "passability.reset"),
+                         command(window, "water.convert"), edit[9]]
+    assert edit[2].isSeparator() and edit[6].isSeparator() and edit[9].isSeparator()
+    assert edit[10] is command(window, "passability.reset_slopes")
+    tools = titles(window.tools_menu)
+    assert tools[:15] == ["&Texture View", "&Height View", "&Scene View", "&Object View", "---",
+                          "Compute Terrain Shadows", "---", command(window, "file.export_preview").text(),
+                          "Rotate Map...", "---", command(window, "file.test_in_game").text(), "Test again", "---",
+                          "Object &Overview", "---"]
+    assert tools[15:] == ["Shift Map...", "Resize Map...", "Mirror Map Half...", "Check map",
+                          command(window, "bounds.toggle").text(), command(window, "space.backdrop").text(),
+                          command(window, "generators.erosion").text(), command(window, "generators.autopaint").text(),
+                          "Replay Events", "Brush presets", command(window, "scripting.console").text(), "Macros"]
+    assert window.settings_menu.actions() and "Thumbnails..." in titles(window.settings_menu)
+    assert titles(window.help_menu) == ["&About TED-Edit"]
+
+
+def test_inline_recent_files_four_then_more(make_window, app, tmp_path):
+    window = make_window()
+    paths = [str(tmp_path / f"map{index}.ted") for index in range(1, 8)]
+    window.settings.setValue("recentFiles", paths)
+    window._refresh_recent()
+    file_titles = titles(window.file_menu)
+    start = file_titles.index(command(window, "map.properties").text()) + 2
+    assert file_titles[start:start + 5] == ["&1 map1.ted", "&2 map2.ted", "&3 map3.ted", "&4 map4.ted", "---"]
+    more = window.shell.classic_menus.more_recent_menu
+    assert [action.data() for action in more.actions()] == paths[4:] and more.isEnabled()
+    inline = [action for action in window.file_menu.actions() if action.text().startswith("&1 ")][0]
+    assert inline.data() == paths[0] and inline.statusTip() == f"Open {paths[0]}"
+    opened = []
+    window.open_map = opened.append
+    inline.trigger()
+    assert opened == [paths[0]]
+    assert switch(window, app, "modern") == (True, "")
+    assert [action.data() for action in window.recent_menu.actions()] == paths    # Modern's submenu keeps all 10
+
+
+def test_view_flat_list_and_panels_submenu(make_window, make_map, app):
+    window = make_window()
+    view = titles(window.view_menu)
+    assert view[:19] == ["&Status Bar", "---", "&Wireframe", "&Hide Objects", "View Passability", "View Water",
+                         "View Fog", "View &Map Overhead", "View By Faction", "Show Object &Ranges", "---",
+                         "&Lock Camera", "&Reset Camera", "---", "&Soft Shadows", "&Bloom", "Heat Distortions",
+                         "---", "Camera"]
+    assert view[-1] == "Panels"
+    panels = window.shell.classic_menus.panels_menu
+    assert [action for action in panels.actions()] == [
+        window.shell.docks[name].toggleViewAction()
+        for name in ("tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
+                     "features", "gameplay", "check", "game_log", "prefabs", "console")]
+    hide = command(window, "view.toggle_objects")
+    assert hide.isCheckable() and not hide.isChecked()
+    hide.trigger()
+    assert hide.isChecked() and not window.controllers.view.get("objects_visible")
+    doc, _ = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    view_controller = window.controllers.view
+    for key, action in window.shell.classic_menus.layer_actions.items():
+        applicability = view_controller.applicability(key)
+        assert action.isEnabled() == applicability.enabled, key
+        assert action.isEnabled() or action.toolTip() == applicability.reason, key
+        if action.isEnabled():
+            before = view_controller.get(key)
+            action.trigger()
+            assert view_controller.get(key) == (not before) == action.isChecked(), key
+    window.shell.classic_menus.status_bar_action.trigger()
+    assert window.statusBar().isHidden()
+    window.shell.classic_menus.status_bar_action.trigger()
+    assert not window.statusBar().isHidden()
+
+
+def test_tools_view_items_on_ctrl_f1_to_f4(make_window, app):
+    window = make_window()
+    for command_id, label, key in (("tool.texture", "&Texture View", "Ctrl+F1"), ("tool.height", "&Height View", "Ctrl+F2"),
+                                   ("tool.environment", "&Scene View", "Ctrl+F3"),
+                                   ("tool.objects", "&Object View", "Ctrl+F4")):
+        action = command(window, command_id)
+        assert action in window.tools_menu.actions() and action.text() == label
+        assert QKeySequence(key) in action.shortcuts() and not action.isCheckable()
+
+
+def test_label_overrides_restored_on_swap(make_window, app):
+    window = make_window()
+    classic = {command_id: command(window, command_id).text() for command_id in LABELS}
+    assert classic == LABELS
+    assert switch(window, app, "modern") == (True, "")
+    for command_id in LABELS:
+        _, spec = window.controllers.registry.command(command_id)
+        assert command(window, command_id).text() == spec.label, command_id
+    assert not command(window, "view.toggle_objects").isCheckable()
+    assert switch(window, app, "legacy") == (True, "")
+    assert {command_id: command(window, command_id).text() for command_id in LABELS} == LABELS
+
+
+def test_every_action_reachable_in_both_layouts(make_window, app):
+    window = make_window()
+    assert switch(window, app, "modern") == (True, "")
+    modern = reachable(window)
+    modern_recent = {action.data() for action in window.recent_menu.actions()}
+    assert switch(window, app, "legacy") == (True, "")
+    classic = reachable(window)
+    missing = {action.text() for action in modern - classic if action.parent() is not window.recent_menu}
+    assert missing == set()
+    classic_recent = {action.data() for action in classic if action.data() in modern_recent}
+    assert classic_recent == modern_recent
+    # The docks' toggles and the faction menu are reachable only in Legacy, as before.
+    assert all(dock.toggleViewAction() in classic for dock in window.shell.docks.values())
+
+
+def test_ctrl_t_ctrl_b_legacy_only_no_conflicts(make_window, app):
+    window = make_window()
+    bound = {QKeySequence(key).toString() for _id, (_c, spec) in window.controllers.registry.commands()
+             for key in (spec.shortcut or ()) if not key.startswith("std:")}
+    window_keys = {key.toString() for action in window.actions() for key in action.shortcuts()
+                   if action is not window.shell.classic_menus.status_bar_action}
+    for key in (STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT):
+        assert QKeySequence(key).toString() not in bound and QKeySequence(key).toString() not in window_keys, key
+    status = window.shell.classic_menus.status_bar_action
+    assert status in window.actions() and status.shortcut() == QKeySequence(STATUS_BAR_SHORTCUT)
+    assert switch(window, app, "modern") == (True, "")
+    keys = {key.toString() for action in window.actions() for key in action.shortcuts()}
+    assert QKeySequence(STATUS_BAR_SHORTCUT).toString() not in keys
+    assert QKeySequence(TOOLBAR_SHORTCUT).toString() not in keys

@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from .bindings import Links
+from .view_host import WORKSPACE_2D, WORKSPACE_3D
 
 RENDERER_STAGES = ("initialization", "rendering", "timeout")
 RETRY_TIMEOUT_MS = 5000
@@ -82,7 +83,7 @@ class RendererRecovery(QObject):
 
     def _legacy_2d_active(self):
         window = self.window
-        return (window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+        return (window.shell.name == "legacy" and window.view_host.current_workspace() == WORKSPACE_2D
                 and window.view.isVisible() and window.interface_switcher.pending is None)
 
     def _resume_recovery(self):
@@ -101,7 +102,7 @@ class RendererRecovery(QObject):
             # Automatic recovery never persists the interface choice.
             self._recovering = True
             try:
-                accepted = window.interface_switcher.request("legacy", persist=False, workspace=0)
+                accepted = window.interface_switcher.request("legacy", persist=False, workspace=WORKSPACE_2D)
             finally:
                 self._recovering = False
             if not accepted:
@@ -112,8 +113,8 @@ class RendererRecovery(QObject):
                         "error", f"3D view unavailable: {message}. Legacy 2D recovery is still pending; "
                                  "the interface switch failed. Try recovery again after resolving the switch error.")
                 return
-        elif window.view_host.current_workspace() != 0:
-            window.view_host.show_workspace(0)
+        elif window.view_host.current_workspace() != WORKSPACE_2D:
+            window.view_host.show_workspace(WORKSPACE_2D)
         if not self._legacy_2d_active():
             self._recovery_timer.start(50)
             return
@@ -171,7 +172,7 @@ class RendererRecovery(QObject):
                                   lambda message, a=attempt, v=view: QTimer.singleShot(0,
                                       lambda: self._retry_failed(a, v, message)))
             attempt.timer.start(self.timeout_ms)
-            window.view_host.show_workspace(1)
+            window.view_host.show_workspace(WORKSPACE_3D)
             view.expect_first_present()
         except Exception as exc:
             self._retry_failed(attempt, view, str(exc))

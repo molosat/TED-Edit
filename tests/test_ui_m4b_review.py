@@ -95,7 +95,7 @@ def test_partial_lifecycle_failure_restores_entire_legacy_window(map_window, app
     assert set(window.findChildren(QDockWidget)) == set(source.docks.values())
     assert not window.view_host.frame.findChildren(QFrame, "modernContextBar")
     assert switch(window, app, "modern") == (True, "")
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
 
 
 @pytest.mark.parametrize("operation", ["build", "bind", "mount", "unmount"])
@@ -161,7 +161,7 @@ def test_feature_visibility_and_tab_stack_survive_switch(map_window, app, hidden
         assert not switch(window, app, "modern")[0]
     else:
         assert switch(window, app, "modern") == (True, "")
-        assert switch(window, app, "legacy", workspace=0) == (True, "")
+        assert switch(window, app, "legacy", workspace="2d") == (True, "")
     app.processEvents()
     assert window.features_dock.isHidden() == hidden
     assert (window.features_dock in window.tabifiedDockWidgets(window.settings_dock)) == expected_tabified

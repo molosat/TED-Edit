@@ -21,6 +21,7 @@ from tededit.blockers import Blocker
 from tededit.document import MapDocument
 from editing_helpers import app, fake_3d, make_map, make_window, seated_map  # noqa: F401
 from test_ui_shaping import shape_window, shell  # noqa: F401
+from test_ui_readout import context as readout   # Legacy's context pane, else the status message
 
 T = 123
 
@@ -88,14 +89,14 @@ def test_readout_appends_after_the_fields(shape_window, seated_map, monkeypatch,
     window.update_readout(15, 15)
     settle_blockers(window)                  # the cursor at rest: the index is built
     window.update_readout(15, 15)
-    text = window.statusBar().currentMessage()
+    text = readout(window)
     assert text.endswith(" | blocked by 0x0000007B #11 (footprint)"), text
     monkeypatch.setattr(window, "_readout_blockers", lambda ix, iy: "")
     window.update_readout(15, 15)
-    plain = window.statusBar().currentMessage()
+    plain = readout(window)
     assert text == plain + " | blocked by 0x0000007B #11 (footprint)"
     window.update_readout(25, 25)
-    assert "blocked by" not in window.statusBar().currentMessage()
+    assert "blocked by" not in readout(window)
 
 
 @pytest.mark.parametrize("shell", ["legacy"])
@@ -114,7 +115,7 @@ def test_readout_never_resolves_on_the_gui_thread(shape_window, seated_map, monk
     settle_blockers(window)
     window.update_readout(16, 17)
     settle_blockers(window)
-    assert "blocked by" not in window.statusBar().currentMessage()
+    assert "blocked by" not in readout(window)
     assert calls == [1]
 
 
@@ -207,11 +208,11 @@ def test_a_readout_never_builds_the_index(shape_window, seated_map, monkeypatch,
                         lambda self, document: builds.append(1) or real(self, document))
     window.update_readout(15, 15)
     assert builds == [] and window._blocker_timer.isActive()
-    assert "blocked by" not in window.statusBar().currentMessage()
+    assert "blocked by" not in readout(window)
     settle_blockers(window)
     assert builds == [1]
     window.update_readout(15, 15)
-    assert window.statusBar().currentMessage().endswith(" | blocked by 0x0000007B #11 (footprint)")
+    assert readout(window).endswith(" | blocked by 0x0000007B #11 (footprint)")
     assert builds == [1]
 
 
@@ -230,7 +231,7 @@ def test_no_blocker_work_while_a_button_is_held(shape_window, seated_map, monkey
     monkeypatch.setattr(blockers, "blockers_at", lambda *args: pytest.fail("queried during a drag"))
     held.append(Qt.LeftButton)
     window.update_readout(15, 15)
-    assert "blocked by" not in window.statusBar().currentMessage()
+    assert "blocked by" not in readout(window)
     doc.objects = tuple(list(doc.objects))        # an edit: the index is stale
     window.update_readout(15, 16)
     assert not window._blocker_timer.isActive()
@@ -292,17 +293,17 @@ def test_mixed_known_and_unknown_through_the_readout(shape_window, land_map, she
     window.update_readout(15, 15)
     settle_blockers(window)
     window.update_readout(15, 15)
-    text = window.statusBar().currentMessage()
+    text = readout(window)
     assert text.endswith(" | blocked by 0x0000007B #11 (footprint); footprint unknown: 0x000001C8 #21"), text
     ring = placement_tools.shield_ring_cells(380.0, 320.0, 60.0)
     cell = next(c for c in sorted(ring) if c not in doc._footprint_cells(T, (320.0, 320.0, 0.0), 0.0))
     window.update_readout(*cell)
-    text = window.statusBar().currentMessage()
+    text = readout(window)
     assert "shield of 0x000001C8 #21" in text and "footprint unknown: 0x000001C8 #21" in text, text
     # Far from both: nothing named.
     window.update_readout(2, 2)
-    assert "blocked by" not in window.statusBar().currentMessage()
-    assert "unknown" not in window.statusBar().currentMessage()
+    assert "blocked by" not in readout(window)
+    assert "unknown" not in readout(window)
 
 
 def test_read_only_modules_never_reach_the_refusing_accessor():

@@ -223,7 +223,7 @@ def open_map(window, make_map, size):
     available = window.screen().availableGeometry()
     assert available.contains(window.frameGeometry()), (window.frameGeometry(), available, window.minimumSizeHint())
     if window.controllers.session_controller.get("renderer") == "Direct3D9":
-        window.tabs.setCurrentIndex(1)
+        window.view_host.show_workspace("3d")
         qualify_d3d_scene(window)  # all asset work and populated-scene presentation precede timing
 
 
@@ -266,7 +266,7 @@ def test_d3d_round_trips_meet_the_targets(make_window, make_map, size):
     window = make_window()
     open_map(window, make_map, size)
     labels = dirty(window)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     view = window.terrain_view
     assert qualify_d3d_scene(window) is view
     probe = Probe(view)
@@ -305,7 +305,7 @@ def test_d3d_round_trips_meet_the_targets(make_window, make_map, size):
 def test_native_window_across_swaps(make_window, make_map):
     window = make_window()
     open_map(window, make_map, "small")
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     view = window.terrain_view
     assert qualify_d3d_scene(window) is view
     hwnd, renderer = int(view.winId()), view.renderer
@@ -372,7 +372,7 @@ def test_rollback_resumes_rendering_with_unsaved_state(make_window, make_map):
     window = make_window()
     open_map(window, make_map, "small")
     labels = dirty(window)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     view = window.terrain_view
     assert qualify_d3d_scene(window) is view
     window.interface_switcher.faults["layout"] = "injected layout failure"
@@ -389,7 +389,7 @@ def test_recovery_and_retry_with_unsaved_state(make_window, make_map):
     labels = dirty(window)
     assert switch(window, "modern") == (True, "")
     window.terrain_view.failed.emit("simulated device loss")
-    assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == 0)
+    assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == "2d")
     assert window.renderer_failure and window.settings.value("interface") == "modern"
     assert list(window.document.history.labels) == labels and window.document.dirty
     assert window.retry_3d()
@@ -406,7 +406,7 @@ def test_modern_to_legacy_2d_with_and_without_a_renderer(make_window, make_map, 
     open_map(window, make_map, "large")
     assert switch(window, "modern") == (True, "")
     window.interface_switcher.timings.clear()
-    assert switch(window, "legacy", workspace=0) == (True, "")
+    assert switch(window, "legacy", workspace="2d") == (True, "")
     readiness = window.interface_switcher.timings[-1]
     RESULTS["legacy_2d_readiness_ms_with_renderer"] = readiness["ms"]
     assert not readiness["three_d"] and readiness["ms"] < TARGET_MS
@@ -418,7 +418,7 @@ def test_modern_to_legacy_2d_with_and_without_a_renderer(make_window, make_map, 
     assert wait_for(lambda: bool(window.renderer_failure))
     ok, _ = switch(window, "modern")
     assert not ok
-    assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == 0)
+    assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == "2d")
     RESULTS["legacy_2d_without_renderer"] = "recovered"
 
 
@@ -426,7 +426,7 @@ def test_modern_to_legacy_2d_with_and_without_a_renderer(make_window, make_map, 
 def test_opengl_swaps_with_a_real_context(make_window, make_map):
     window = make_window("OpenGL")
     open_map(window, make_map, "small")
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     view = window.terrain_view
     if view is None or not hasattr(view, "context"):
         pytest.skip(f"OpenGL 3.3 unavailable: {window.renderer_failure}")

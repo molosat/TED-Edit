@@ -36,12 +36,12 @@ def test_startup_recovery_keeps_session_and_preference(map_window, app, monkeypa
     window.settings.setValue("interface", "modern")
     window.apply_saved_interface()
     settle(window, app)
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert "no GPU here" in window.renderer_failure
     assert window.settings.value("interface") == "modern"
     assert window.document.dirty and list(window.document.history.labels) == labels
     assert window.command_actions["renderer.retry_3d"].isEnabled()
-    assert "Retry 3D" in window.tabs.widget(1).text() and "no GPU here" in window.tabs.widget(1).text()
+    assert "Retry 3D" in window.view_host.page("3d").text() and "no GPU here" in window.view_host.page("3d").text()
 
 
 def test_swap_failure_recovers_to_legacy_2d(map_window, app, fake_3d):
@@ -50,7 +50,7 @@ def test_swap_failure_recovers_to_legacy_2d(map_window, app, fake_3d):
     assert window.interface_switcher.request("modern")
     settle(window, app)
     assert window.interface_switcher.last_failure_stage == "rendering"
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert window.renderer_failure == "device lost" and window.settings.value("interface") is None
     assert window.renderer_recovery.recoveries
 
@@ -71,7 +71,7 @@ def test_refused_request_during_timeout_rollback_preserves_recovery(make_window,
     assert switch(window, app, "modern") == (True, "")
     switcher = window.interface_switcher
     fake_3d.present_after_ms = None
-    assert switcher.request("legacy", workspace=1)
+    assert switcher.request("legacy", workspace="3d")
     p, refused, outcomes = switcher.pending, [], []
     original = window._sync_shell_panels
 
@@ -91,7 +91,7 @@ def test_refused_request_during_timeout_rollback_preserves_recovery(make_window,
     assert refused and outcomes[-1] == (False, "timeout")
     assert window.renderer_recovery.recovery_pending
     settle(window, app)
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert window.renderer_recovery.recoveries and not window.renderer_recovery.recovery_pending
     assert window.settings.value("interface") == "modern"
 
@@ -106,7 +106,7 @@ def test_commit_failure_keeps_healthy_3d_workspace(make_window, app, monkeypatch
     if source_name == "modern":
         assert switch(window, app, "modern") == (True, "")
     else:
-        window.tabs.setCurrentIndex(1)
+        window.view_host.show_workspace("3d")
         app.processEvents()
     source, view = window.shell, window.terrain_view
     destination = "modern" if source_name == "legacy" else "legacy"
@@ -127,13 +127,13 @@ def test_commit_failure_keeps_healthy_3d_workspace(make_window, app, monkeypatch
             patch.setattr(cls, "save_layout", fail_once(cls.save_layout))
         else:
             patch.setattr(window.settings, "setValue", fail_once(window.settings.setValue))
-        ok, message = switch(window, app, destination, workspace=1)
+        ok, message = switch(window, app, destination, workspace="3d")
     settle(window, app)
     recovery = window.renderer_recovery
     assert not ok and "during commit: commit failure" in message
     assert window.interface_switcher.last_failure_stage == "commit"
     assert not recovery.recovery_pending and not recovery._recovery_timer.isActive() and recovery.recoveries == []
-    assert window.shell is source and not source._parked and window.view_host.current_workspace() == 1
+    assert window.shell is source and not source._parked and window.view_host.current_workspace() == "3d"
     assert window.terrain_view is view and view.isVisible() and not view.rendering_suspended
     assert window.renderer_failure == "" and "3D view unavailable" not in window.statusBar().currentMessage()
     assert "during commit" in window.statusBar().currentMessage()
@@ -151,11 +151,11 @@ def test_later_failure_in_modern_recovers_and_keeps_the_session(map_window, app,
     assert window.shell.name == "modern" and window.settings.value("interface") == "modern"
     window.terrain_view.failed.emit("device removed")
     settle(window, app)
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert window.settings.value("interface") == "modern"          # preference unchanged
     assert hub.tool() == "Raise" and tuple(window.session.selection) == tuple(ids)
     assert list(window.document.history.labels) == labels and window.document.dirty
-    assert "device removed" in window.tabs.widget(1).text()
+    assert "device removed" in window.view_host.page("3d").text()
 
 
 def test_failure_during_modal_defers_recovery_until_legacy_2d_is_active(map_window, app):
@@ -195,7 +195,7 @@ def test_failure_during_modal_defers_recovery_until_legacy_2d_is_active(map_wind
         assert window.session.snapshot() == snapshot and tuple(pending.points) == points
         box.close()
         run_until(app, lambda: len(seen) == 1)
-        assert seen == [("device removed during modal", "legacy", 0, True, None)]
+        assert seen == [("device removed during modal", "legacy", "2d", True, None)]
         assert recovery.recoveries == ["device removed during modal"] and not recovery.recovery_pending
         assert window.session.snapshot() == snapshot and pending.active and tuple(pending.points) == points
         assert window.settings.value("interface") == preference == "modern"
@@ -207,43 +207,43 @@ def test_failure_during_modal_defers_recovery_until_legacy_2d_is_active(map_wind
 
 def test_later_failure_in_legacy_shows_2d_and_waits_for_retry(map_window, app, fake_3d):
     window = map_window
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     window.terrain_view.failed.emit("device hung")
     settle(window, app)
-    assert window.view_host.current_workspace() == 0 and window.terrain_view is None
-    window.tabs.setCurrentIndex(1)                  # no silent recreation while failed
-    assert window.terrain_view is None and "device hung" in window.tabs.widget(1).text()
+    assert window.view_host.current_workspace() == "2d" and window.terrain_view is None
+    window.view_host.show_workspace("3d")                  # no silent recreation while failed
+    assert window.terrain_view is None and "device hung" in window.view_host.page("3d").text()
 
 
 def test_retry_3d_success_restores_3d_without_changing_preference(map_window, app, fake_3d):
     window = map_window
     window.settings.setValue("interface", "modern")
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     window.terrain_view.failed.emit("device hung")
     settle(window, app)
     assert window.controllers.registry.state("renderer.retry_3d").enabled
     window.controllers.registry.run("renderer.retry_3d")
     run_until(app, lambda: "3D view restored" in window.statusBar().currentMessage())
     assert window.renderer_failure == "" and isinstance(window.terrain_view, fake_3d)
-    assert window.view_host.current_workspace() == 1 and window.shell.name == "legacy"
+    assert window.view_host.current_workspace() == "3d" and window.shell.name == "legacy"
     assert window.settings.value("interface") == "modern"
     assert not window.controllers.registry.state("renderer.retry_3d").enabled
 
 
 def test_retry_3d_failure_stays_in_legacy_2d(map_window, app, fake_3d, monkeypatch):
     window = map_window
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     window.terrain_view.failed.emit("device hung")
     settle(window, app)
     monkeypatch.setattr(main_window, "create_terrain_view", no_gpu)
     assert not window.retry_3d()
     settle(window, app)
-    assert window.view_host.current_workspace() == 0 and "no GPU here" in window.renderer_failure
+    assert window.view_host.current_workspace() == "2d" and "no GPU here" in window.renderer_failure
 
 
 def test_choosing_a_renderer_retries_until_presentation(map_window, app, fake_3d):
     window = map_window
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     window.terrain_view.failed.emit("device hung")
     settle(window, app)
     fake_3d.present_after_ms = None
@@ -257,7 +257,7 @@ def test_retry_that_never_presents_times_out_and_ignores_stale_callbacks(map_win
     window = map_window
     labels = edited(window)
     window.settings.setValue("interface", "modern")
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     window.terrain_view.failed.emit("device hung")
     settle(window, app)
     fake_3d.present_after_ms = None
@@ -268,7 +268,7 @@ def test_retry_that_never_presents_times_out_and_ignores_stale_callbacks(map_win
     assert window.renderer_failure == "device hung" and recovery.retry_pending
     assert not window.retry_3d()  # no overlapping attempts
     run_until(app, lambda: not recovery.retry_pending and window.terrain_view is None)
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert "did not present" in window.renderer_failure
     assert window.document.dirty and list(window.document.history.labels) == labels
     assert window.settings.value("interface") == "modern"
@@ -284,7 +284,7 @@ def test_retry_that_never_presents_times_out_and_ignores_stale_callbacks(map_win
 
 def test_retry_failure_and_cancellation_release_callbacks(map_window, app, fake_3d):
     window = map_window
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     window.terrain_view.failed.emit("device hung")
     settle(window, app)
     fake_3d.present_after_ms = None
@@ -294,13 +294,13 @@ def test_retry_failure_and_cancellation_release_callbacks(map_window, app, fake_
     window.terrain_view.failed.emit("retry failed")
     run_until(app, lambda: not recovery.retry_pending and window.terrain_view is None)
     assert not failed_attempt.links._items and (not shiboken6.isValid(failed_attempt.timer) or not failed_attempt.timer.isActive())
-    assert window.view_host.current_workspace() == 0
+    assert window.view_host.current_workspace() == "2d"
     assert window.retry_3d()
     cancelled, view = recovery._retry, window.terrain_view
     recovery.cancel_retry()
     settle(window, app)
     assert not recovery.retry_pending and window.terrain_view is None
-    assert window.view_host.current_workspace() == 0
+    assert window.view_host.current_workspace() == "2d"
     assert not cancelled.links._items and (not shiboken6.isValid(cancelled.timer) or not cancelled.timer.isActive())
     recovery._retry_presented(cancelled, view, 4.0)
     assert window.renderer_failure and "3D view restored" not in window.statusBar().currentMessage()

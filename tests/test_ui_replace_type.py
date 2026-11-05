@@ -156,9 +156,11 @@ def test_replace_reachable_in_both_shells(make_window, app, shell):
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
     actions = edit.actions()
     rotate = next(i for i, a in enumerate(actions) if a.data() == "objects.rotate")
-    assert actions[rotate + 1].isSeparator()
-    assert actions[rotate + 2].data() == "objects.replace_type"
-    assert actions[rotate + 2].text() == "Replace type..."
+    # Modern keeps a separator before it; Legacy's TED-Edit part of Edit runs on (§4.2).
+    step = 2 if shell == "modern" else 1
+    assert shell != "modern" or actions[rotate + 1].isSeparator()
+    assert actions[rotate + step].data() == "objects.replace_type"
+    assert actions[rotate + step].text() == "Replace type..."
     assert window.controllers.registry.state("objects.replace_type").enabled
 
 

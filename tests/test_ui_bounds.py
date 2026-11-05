@@ -117,7 +117,7 @@ def test_drag_left_edge_one_entry_2d(make_window, app, tmp_path):
     window = make_window()
     doc = mirror_map(tmp_path, bounds=RECT)
     window.show_document(doc)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     hub = window.controllers
     hub.session_controller.set("tool", "Select")
     window.view.fit()
@@ -201,7 +201,7 @@ def test_spin_draft_commits_before_the_drag(make_window, app, tmp_path):
     window.show()
     doc = mirror_map(tmp_path, bounds=RECT)
     window.show_document(doc)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     hub = window.controllers
     hub.session_controller.set("tool", "Select")
     window.view.fit()

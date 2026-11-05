@@ -137,7 +137,7 @@ def placement_window(make_window, app, monkeypatch, kind, shell):
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     document = object_map(kind)
     window.show_document(document)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     window.template_provider = fake_provider(document)
     window.type_names = window.template_provider.names

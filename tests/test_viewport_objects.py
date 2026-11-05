@@ -240,7 +240,7 @@ def test_save_map_and_swap_cancel_placement(make_window, monkeypatch, tmp_path, 
     hub.objects.provider = fake_provider(doc)
     hub.objects.set("placement_type", hub.objects.provider.choices()[0])
     hub.objects.select((11,)); hub.objects.set_field("angle_z", 90)
-    window.view_host.show_workspace(1)
+    window.view_host.show_workspace("3d")
     view = window.terrain_view
     # The router is driven directly; real save/shell transactions own cancellation.
     monkeypatch.setattr(view.input, "_focused", lambda: True)
@@ -260,7 +260,7 @@ def test_save_map_and_swap_cancel_placement(make_window, monkeypatch, tmp_path, 
             wait_until(lambda: window.interface_switcher.pending is None)
         else:
             from PySide6.QtTest import QTest
-            window.view_host.show_workspace(1)
+            window.view_host.show_workspace("3d")
             window.activateWindow()
             view.setFocus(); app.processEvents()
             from test_thumbnail_worker import wait_until

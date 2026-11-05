@@ -794,7 +794,7 @@ def _legacy_2d(window):
     from test_native_objects import switch
     if window.shell.name != "legacy":
         assert switch(window, "legacy") == (True, "")
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     QApplication.processEvents()
     return window.view
 
@@ -1859,7 +1859,7 @@ def test_reference_drape_samples_the_tga_on_d3d9(make_window, game_root, tmp_pat
     from test_native_ui_modern import presents_again
     window = make_window("Direct3D9")
     assert window.open_map(_flat_land_map(tmp_path))
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
     view = window.terrain_view
     assert view is not None, window.renderer_failure
@@ -2527,7 +2527,7 @@ def space_window(make_window, renderer, game_root, tmp_path):
     copyfile(source, path)
     window = make_window(renderer)
     assert window.open_map(path)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
     if window.terrain_view is None:
         pytest.skip(f"{renderer} unavailable: {window.renderer_failure}")
@@ -5091,7 +5091,7 @@ def _settle_opened(window):
     """After open_map: the 3D view up, the names, templates and XML read, the
     window foreground and the view focused. Returns the view."""
     from PySide6.QtWidgets import QApplication
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
     assert window.terrain_view is not None, window.renderer_failure
     assert wait_for(lambda: not [k for k in window._tasks if k[0] in ("names", "templates", "xml")], 180000)
@@ -5113,7 +5113,7 @@ def _shipped_window(make_window, renderer, game_root, tmp_path):
     path.write_bytes(shipped["data"])
     window = make_window(renderer)
     assert window.open_map(path)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
     if window.terrain_view is None:
         pytest.skip(f"{renderer} unavailable: {window.renderer_failure}")
@@ -5306,7 +5306,7 @@ def test_tactical_footprint_frame_cost(make_window, game_root, tmp_path, rendere
         assert not tac.active()
 
         def place(zoom):
-            window.tabs.setCurrentIndex(0)
+            window.view_host.show_workspace("2d")
             two_d.fit()
             if zoom == "closest":
                 _closest_2d(two_d, doc)

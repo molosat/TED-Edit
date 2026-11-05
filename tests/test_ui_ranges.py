@@ -47,7 +47,7 @@ def rig(make_window, app, shell):
     hub.session_controller.set("tool", "Select")
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     window.view.fit()
     app.processEvents()
     return window, doc, hub, window.view
@@ -215,7 +215,7 @@ def test_d3d_selection_only(make_window, app, monkeypatch, shell):
     doc = object_map()
     window.show_document(doc)
     window.template_provider = fake_provider(doc)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -267,7 +267,7 @@ def show(window, app, kind):
     window.show_document(doc)
     window.template_provider = fake_provider(doc)
     window.template_provider.xml = CATALOGUE
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     window._push_ranges()
     return doc

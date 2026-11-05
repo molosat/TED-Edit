@@ -141,7 +141,7 @@ def test_report_flags_blocking_damaging_and_hidden(arrival_window, app):
                                   "-140, -1140 and a fake field at z 0, E10)")
     assert any(text.startswith("Spawn or entry point 1's arrival line") for text in panel.warning_texts())
     # A real 2D drag moves the field onto the line: the next idle push flags it.
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     hub.session_controller.set("tool", "Select")
     window.view.fit()
     app.processEvents()
@@ -197,7 +197,7 @@ def d3d_arrival_window(make_window, app, shell, monkeypatch):
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     document = hide(space_gameplay_map([make() for make in OBJECTS]), SMALL)
     open_space(window, app, document, shell, panel=False)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     assert window.terrain_view is not None, window.renderer_failure
     panel = show_panel(window, app)
@@ -218,7 +218,7 @@ def test_drawn_in_2d_and_3d(d3d_arrival_window, app):
     assert window.view._feature_overlays.arrival is overlay
     assert window.terrain_view._feature_overlays.arrival is overlay
     # 2D: one cached path set per overlay.
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
     cached = window.view._arrival_paths
@@ -306,7 +306,7 @@ def assert_drawn_unknown(window, app):
     overlay = window.view._feature_overlays.arrival
     assert overlay is window.controllers.gameplay.arrival_overlay() and overlay.unknown > 0
     assert [overlay.state_of(g) for g in overlay.guides] == ["unknown"]
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
     cached = window.view._arrival_paths
@@ -323,7 +323,7 @@ def test_toggle_never_touches_the_document(arrival_window, app):
               [(o.objectid, tuple(o.position)) for o in doc.objects])
     layer_on(window, app, panel)
     assert window.view._feature_overlays.arrival is not None
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
     assert window.view._arrival_paths is not None

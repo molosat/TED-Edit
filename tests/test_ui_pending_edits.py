@@ -77,7 +77,7 @@ def test_large_untouched_round_trip_has_no_kernel_work(make_window, large_map, a
     assert not doc.dirty and not doc.history.labels
     assert window.settings_dock.prepare_pending() == []
     assert switch(window, app, "modern") == (True, "")
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert not doc.dirty and not doc.history.labels and doc.preview_bytes is before
     assert_zero_cost(pending_cost)
     print(f"NO_EDIT_ROUND_TRIP: {pending_cost}")

@@ -178,8 +178,8 @@ def test_swap_cancels_a_running_capture(make_window, app, tmp_path, monkeypatch)
     c = hub.cinematics
     assert c.seed_at(100., 100., 0.)
     assert c.set("end_frame", 100)
-    window.tabs.setCurrentIndex(1)                         # the Legacy 3D tab creates the substitute view
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("3d")                         # the Legacy 3D tab creates the substitute view
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = GradientView()
     window.terrain_view.capture_frame = view.capture_frame   # the real (fake) widget renders the frames
@@ -265,8 +265,8 @@ def test_stop_cancels_a_capture_started_from_a_stopped_clock(make_window, app, t
     c = hub.cinematics
     assert c.seed_at(100., 100., 0.)
     assert c.set("end_frame", 100)
-    window.tabs.setCurrentIndex(1)                         # the Legacy 3D tab creates the substitute view
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("3d")                         # the Legacy 3D tab creates the substitute view
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = GradientView()
     window.terrain_view.capture_frame = view.capture_frame
@@ -319,8 +319,8 @@ def test_replacing_or_closing_the_cinematic_cancels_a_capture(make_window, app, 
     c = hub.cinematics
     assert c.seed_at(100., 100., 0.)
     assert c.set("end_frame", 100)
-    window.tabs.setCurrentIndex(1)                         # the Legacy 3D tab creates the substitute view
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("3d")                         # the Legacy 3D tab creates the substitute view
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = GradientView()
     window.terrain_view.capture_frame = view.capture_frame

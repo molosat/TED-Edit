@@ -61,7 +61,7 @@ def rig(make_window, app, shell, renderer, monkeypatch, tmp_path):
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     doc = generator_map(tmp_path)
     window.show_document(doc)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -357,13 +357,13 @@ def test_gl_tint_none_forgets_the_upload(app):
 # --- ends ----------------------------------------------------------------------------------
 
 def esc_2d(rig):
-    rig.window.tabs.setCurrentIndex(0)
+    rig.window.view_host.show_workspace("2d")
     rig.app.processEvents()
     QTest.keyClick(rig.window.view.viewport(), Qt.Key_Escape)
 
 
 def esc_3d(rig):
-    rig.window.tabs.setCurrentIndex(1)
+    rig.window.view_host.show_workspace("3d")
     rig.app.processEvents()
     view = view3d(rig)
     view.setFocus(Qt.MouseFocusReason)                  # as the click that put the pointer there
@@ -462,7 +462,7 @@ def test_no_mesh_built_on_the_gui_thread(rig, monkeypatch):
         show(rig, kind, worker=True)
     assert counts["worker"] >= 2
     frame(rig, monkeypatch, frames=10)
-    rig.window.tabs.setCurrentIndex(0)
+    rig.window.view_host.show_workspace("2d")
     rig.app.processEvents()
     assert counts["gui"] == 0
 
@@ -479,7 +479,7 @@ def test_esc_unchanged_without_a_preview(make_window, app, monkeypatch, tmp_path
         doc = object_map()
         window.show_document(doc)
         window.template_provider = fake_provider(doc)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     hub, view = window.controllers, window.view
     asked = []
@@ -545,7 +545,7 @@ def test_esc_with_preview_on_and_nothing_shown(make_window, app, monkeypatch, tm
     window = make_window()
     recorded = jobs(window, monkeypatch)
     window.show_document(generator_map(tmp_path))
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     hub, view = window.controllers, window.view
     gen = hub.generators

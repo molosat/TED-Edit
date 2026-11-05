@@ -180,14 +180,14 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
             patch.setattr(legacy, cls.__name__, fail_factory)
         elif phase != "complete":
             patch.setattr(owner, method, fail_inside)
-        ok, message = switch(window, app, "legacy", workspace=0)
+        ok, message = switch(window, app, "legacy", workspace="2d")
         assert not ok and "constructor failure" in message
         assert window.shell.name == "modern" and window.session.playback["replay"] == 7
         assert [tuple(d.callbacks) for d in documents] == callbacks
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert allocated and all(not shiboken6.isValid(dock) for dock in allocated)
         assert window.findChildren(QDockWidget) == []
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     live = window.events_dock
     assert sum(callback == live._document_changed for callback in doc.callbacks) == 1
     assert len(doc.callbacks) == len(callbacks[0]) + 1
@@ -242,7 +242,7 @@ def test_d3d_shell_switch_resizes_renderer_at_most_once_per_direction(make_windo
     monkeypatch.setattr(d3d_view, "Renderer", FakeRenderer)
     monkeypatch.setattr(main_window, "create_terrain_view", ShellD3DView)
     if start_in_3d:
-        window.tabs.setCurrentIndex(1)
+        window.view_host.show_workspace("3d")
         app.processEvents()
         # The new 3D view's minimum frees central width, and the Legacy dock
         # columns regrow toward their size hints. Settle that before switching.
@@ -251,7 +251,7 @@ def test_d3d_shell_switch_resizes_renderer_at_most_once_per_direction(make_windo
     try:
         for name in ("modern", "legacy"):
             calls.clear()
-            assert switch(window, app, name, workspace=1) == (True, "")
+            assert switch(window, app, name, workspace="3d") == (True, "")
             app.processEvents()
             view = window.terrain_view
             assert isinstance(view, ShellD3DView) and view.renderer is not None
@@ -425,7 +425,7 @@ def test_switch_preserves_pending_hard_point_name_and_typed_total_frames(map_win
     assert switch(window, app, "modern") == (True, "")
     assert window.session.replay_document is doc
     assert doc.frame_count == 900 and doc.entry(0).hard_point == hard_point_crc(name)
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.session.replay_document is doc
     assert doc.frame_count == 900 and doc.entry(0).hard_point == hard_point_crc(name)
     assert window.events_dock.total_frames.value() == 900
@@ -455,10 +455,10 @@ def test_playback_survives_real_destination_construction_and_failure(map_window,
     window.interface_switcher.release_parked()
     with monkeypatch.context() as patch:
         patch.setattr(LegacyShell, "build", build_then_fail)
-        ok, message = switch(window, app, "legacy", workspace=0)
+        ok, message = switch(window, app, "legacy", workspace="2d")
         assert not ok and "after real record dock construction" in message
         assert window.shell.name == "modern" and window.session.snapshot() == before and writes == []
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.session.snapshot() == before and writes == []
     assert window.events_dock.current_frame.value() == 7 and e.document.entry(0).frame == 5
     assert window.cinematics_dock.current_frame.value() == 13
@@ -477,7 +477,7 @@ def test_switch_handles_empty_replay_frame_pending_text(map_window, app, text, v
     assert ok == valid and (doc.to_bytes(), len(doc._undo)) == before
     if valid:
         assert window.session.playback["replay"] == 23 and not doc.entries
-        assert switch(window, app, "legacy", workspace=0) == (True, "")
+        assert switch(window, app, "legacy", workspace="2d") == (True, "")
         assert window.events_dock.current_frame.value() == 23
     else:
         assert message and window.shell is source and window.focusWidget() is dock.current_frame
@@ -502,10 +502,10 @@ def test_nondefault_panel_state_survives_success_and_rollback(make_window, app, 
         assert panel_state(window) == expected and window.shell.name == "modern"
     for stage in ("binding", "layout", "initialization"):
         window.interface_switcher.faults[stage] = f"{stage} boom"
-        assert not switch(window, app, "legacy", workspace=1)[0]
+        assert not switch(window, app, "legacy", workspace="3d")[0]
         assert panel_state(window) == expected and window.shell.name == "modern"
         assert window.settings.value("interface") == "modern"
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert panel_state(window) == expected
     assert (window.tools_dock.height_map.minimum.value(), window.tools_dock.height_map.maximum.value()) == expected["height"]
     assert {g: s.currentData() for g, s in window.settings_dock.selectors.items()} == expected["targets"]
@@ -1204,14 +1204,14 @@ def test_modern_to_legacy_2d_commits_without_waiting_for_3d(map_window, app, fak
     assert switch(window, app, "modern") == (True, "")
     fake_3d.present_after_ms = None          # the 3D view never presents again
     switcher = window.interface_switcher
-    assert switcher.request("legacy", workspace=0)
+    assert switcher.request("legacy", workspace="2d")
     assert switcher.pending is None and window.shell.name == "legacy"
-    assert window.view_host.current_workspace() == 0 and window.view.isVisible()
+    assert window.view_host.current_workspace() == "2d" and window.view.isVisible()
 
 
 def test_background_result_during_pending_switch_is_deferred_then_applied(map_window, app, fake_3d):
     window = map_window
-    window.tabs.setCurrentIndex(1)                 # create the 3D view first
+    window.view_host.show_workspace("3d")                 # create the 3D view first
     view = window.terrain_view
     fake_3d.present_after_ms = 200
     key = ("textures", window._game_generation, window._map_generation, (), False, (), None)
@@ -1261,7 +1261,7 @@ def test_legacy_mount_after_edits_rewrites_only_changed_roster_rows_and_legend(m
     window = make_window()
     window.show_document(object_map[0])
     doc, dock, layers = window.document, window.objects_dock, window.layers_dock
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     items = [dock.table.item(row, 0) for row in range(dock.table.rowCount())]
     legend = [layers.legend.itemAt(i).widget() for i in range(layers.legend.count())]
     assert items and legend
@@ -1650,7 +1650,7 @@ def test_recovery_never_writes_the_default_interface(map_window, app, monkeypatc
     run_until(app, lambda: window.interface_switcher.pending is None)
     for _ in range(3):
         app.processEvents()
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert "no GPU here" in window.renderer_failure
     assert window.settings.value("interface") is None
     assert list(window.document.history.labels) == labels

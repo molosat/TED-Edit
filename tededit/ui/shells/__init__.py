@@ -289,6 +289,11 @@ class Shell(QObject):
     def wants_3d(self):
         return False
 
+    # The cursor readout (the recorded test results): a status message here;
+    # Legacy draws it in its context pane instead.
+    def show_readout(self, text: str, hit: tuple[float, float, float] | None = None) -> None:
+        self.window.statusBar().showMessage(text)
+
     def validate_pending(self):
         found = self.binder.pending_invalid()
         return None if found is None else (found[0], found[2])

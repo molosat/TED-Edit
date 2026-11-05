@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from tededit import measure
 from tededit.raster import PASSABILITY_NAMES, grid_to_world
@@ -22,8 +23,18 @@ from test_viewport_input import mouse_move
 
 
 def message(window):
+    """The readout as the mounted shell shows it: Modern's message segment,
+    Legacy's context pane (the recorded test results; its full text is the tooltip)."""
     if window.shell.name == "modern":
         return window.shell.status.segment("message")
+    return context(window)
+
+
+def context(window):
+    """Where the window puts the readout: Legacy's context pane, else the
+    status message (which Modern mirrors into its strip)."""
+    if window.shell.name == "legacy":
+        return window.statusBar().findChild(QLabel, "classicContextPane").toolTip()
     return window.statusBar().currentMessage()
 
 
@@ -101,7 +112,7 @@ def test_no_readout_during_2d_navigation(shape_window, flat_map, app):
     drag emit no readout either; a plain move after them does."""
     from PySide6.QtCore import QEvent
     window = shape_window
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = window.view
     moved = []
@@ -152,16 +163,16 @@ def test_existing_readout_fields_keep_their_place_order_and_wording(shape_window
     monkeypatch.setattr(water, "record_value", lambda name: 100.0 if name == "table_height" else None)
     for gx, gy in ((16.2, 15.9), (17.0, 16.0), (5.4, 3.3), (0.0, 0.0), (-3.0, 4.0)):
         window.update_readout(gx, gy)
-        text = window.statusBar().currentMessage()
+        text = context(window)
         old = todays_text(window, gx, gy)
         assert text.startswith(old), (text, old)
         result = measure.readout(doc.heights, doc.height_scale, doc.layers, doc.layer_names, doc.passability,
                                  100.0, *grid_to_world(gx, gy))
         assert text[len(old):] == ("" if result is None else measure.format_readout(result))
     window.update_readout(16.0, 15.0)   # beside the spike (the stencil skips the centre)
-    assert "Steep by rule" in window.statusBar().currentMessage()
+    assert "Steep by rule" in context(window)
     window.update_readout(2.0, 2.0)
-    assert window.statusBar().currentMessage().endswith(" | water 100.00")
+    assert context(window).endswith(" | water 100.00")
 
 
 @pytest.mark.parametrize("shell", ["legacy"])
@@ -174,7 +185,7 @@ def test_readout_reads_the_map_water_table(shape_window, land_map, app):
     gx, gy = land_map.width // 2, land_map.height // 2
     window.update_readout(gx, gy)
     surface = float(land_map.heights[gy, gx]) * land_map.height_scale
-    assert window.statusBar().currentMessage().endswith(f" | water {10000.0 - surface:.2f}")
+    assert context(window).endswith(f" | water {10000.0 - surface:.2f}")
 
 
 def test_slope_rule_table_is_built_at_idle_after_a_map_is_shown(make_window, bumpy_map, app, monkeypatch):

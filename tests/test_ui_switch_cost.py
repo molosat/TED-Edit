@@ -105,7 +105,7 @@ def test_unchanged_modern_chrome_switch_work(map_window, app, monkeypatch):
     monkeypatch.setattr(QWidget, "raise_", raised)
     monkeypatch.setattr(QWidget, "setEnabled", changed_enabled)
     monkeypatch.setattr(QWidget, "hide", hidden)
-    assert switch(window, app, "legacy", workspace=1) == (True, "")
+    assert switch(window, app, "legacy", workspace="3d") == (True, "")
     enabled.clear()
     assert switch(window, app, "modern") == (True, "")
     assert window.shell is shell
@@ -166,7 +166,7 @@ def test_parked_destination_rollback(map_window, app, fake_3d, destination, stag
     assert switch(window, app, "modern") == (True, "")
     modern_shell = window.shell
     if destination == "modern":
-        assert switch(window, app, "legacy", workspace=1) == (True, "")
+        assert switch(window, app, "legacy", workspace="3d") == (True, "")
     source = window.shell
     candidate = switcher.parked[destination]
     snapshot = window.session.snapshot()
@@ -185,7 +185,7 @@ def test_parked_destination_rollback(map_window, app, fake_3d, destination, stag
         (window.settings.value("interface"), window.updatesEnabled() and window.layout().isEnabled(),
          window.view_host._held_layout, window.view_host._viewport_stack.layout().isEnabled(),
          source._parked, bool(source.binder._links._items)))))
-    ok, _ = switch(window, app, destination, workspace=1)
+    ok, _ = switch(window, app, destination, workspace="3d")
     assert not ok
     assert seen[0] == ((False, source, snapshot, False), (preference, True, None, True, False, True))
     if stage == "construction":
@@ -199,8 +199,8 @@ def test_parked_destination_rollback(map_window, app, fake_3d, destination, stag
 @pytest.mark.parametrize("cleanup", ["sync", "end_refresh"])
 def test_rollback_cleanup_failure_releases_transaction(make_window, app, monkeypatch, cleanup):
     window = make_window()
-    window.view_host.show_workspace(1)
-    window.view_host.show_workspace(0)
+    window.view_host.show_workspace("3d")
+    window.view_host.show_workspace("2d")
     app.processEvents()
     source, switcher = window.shell, window.interface_switcher
     resumed = []
@@ -248,8 +248,8 @@ def test_rollback_cleanup_failure_releases_transaction(make_window, app, monkeyp
 @pytest.mark.parametrize("operation", ["block", "suspend", "paints", "hold", "layout", "show", "readiness", "commit"])
 def test_forward_failure_releases_transaction(make_window, app, monkeypatch, operation):
     window = make_window()
-    window.view_host.show_workspace(1)
-    window.view_host.show_workspace(0)
+    window.view_host.show_workspace("3d")
+    window.view_host.show_workspace("2d")
     source, switcher = window.shell, window.interface_switcher
     owner, name = {
         "block": (switcher.blocker, "start"),
@@ -318,7 +318,7 @@ def test_finish_attempts_all_cleanup_after_errors(make_window, app, monkeypatch,
         fail_after(switcher.blocker, "stop")
         # Switching to Legacy 2D commits synchronously; rollback instead waits
         # for Legacy 3D initialization, after all layout side effects.
-        ok, message = switch(window, app, "legacy", workspace=1 if rollback else 0)
+        ok, message = switch(window, app, "legacy", workspace="3d" if rollback else "2d")
         assert ok is (not rollback)
         assert "; cleanup: " in message
         assert "set_playback cleanup failed" in message
@@ -364,7 +364,7 @@ def test_recovery_switch_cleanup_failure_can_be_retried(make_window, app, monkey
         assert not window.terrain_view.rendering_suspended
         assert not window.interface_switcher.blocker.active and window.interface_switcher.pending is None
     window.renderer_recovery.recover("device unavailable")
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert not window.renderer_recovery.recovery_pending
 
 
@@ -393,14 +393,14 @@ def test_recovery_reuses_parked_legacy_and_releases_other_shells(map_window, app
     window.terrain_view.failed.emit("parked recovery")
     run_until(app, lambda: bool(window.renderer_recovery.recoveries))
     assert window.shell is legacy_shell
-    assert window.view_host.current_workspace() == 0 and window.view.isVisible()
+    assert window.view_host.current_workspace() == "2d" and window.view.isVisible()
     assert window.settings.value("interface") == "modern"
     assert window.interface_switcher.parked == {}
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert not shiboken6.isValid(modern_shell)
     assert window.retry_3d()
     run_until(app, lambda: not window.renderer_recovery.retry_pending)
-    assert not window.renderer_failure and window.view_host.current_workspace() == 1
+    assert not window.renderer_failure and window.view_host.current_workspace() == "3d"
 
 
 @pytest.mark.parametrize("change", ["map", "game", "widget"])
@@ -416,7 +416,7 @@ def test_invalid_parked_shell_is_rebuilt(map_window, make_map, app, change):
     else:
         retired.docks["objects"].deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.shell is not retired
     assert window.objects_dock.model is window.model
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -446,7 +446,7 @@ def test_parked_callbacks_are_detached_and_resync_current_values(map_window, app
     window.controllers.cinematics.set("frame", 19)
     assert calls == []
     monkeypatch.setattr(legacy_shell.binder, "_controller_changed", original)
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.shell is legacy_shell
     assert window.tools_dock.radius.value() == 67
     assert window.events_dock.table.rowCount() == 1
@@ -468,7 +468,7 @@ def test_repeated_parking_has_bounded_widgets_and_callbacks(map_window, app):
         assert len(window.findChildren(QDockWidget)) == len(legacy.DOCKS)   # nine before Phase 7 M5
         assert not any(dock.isVisible() for dock in legacy_shell.docks.values())
         assert legacy_shell.docks["events"]._document_changed not in doc.callbacks
-        assert switch(window, app, "legacy", workspace=0) == (True, "")
+        assert switch(window, app, "legacy", workspace="2d") == (True, "")
         assert window.shell is legacy_shell
         assert doc.callbacks.count(window.events_dock._document_changed) == 1
 
@@ -488,13 +488,13 @@ def test_pending_edit_on_reused_shell_commits_once(map_window, app):
     controller = window.controllers.height
     window.controllers.session_controller.set("tool", "Raise")
     assert switch(window, app, "modern") == (True, "")
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     changes = []
     controller.changed.connect(lambda key: changes.append(key))
     type_pending(window.tools_dock.radius, "73")
     assert switch(window, app, "modern") == (True, "")
     assert controller.get("radius") == 73 and changes.count("radius") == 1
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.tools_dock.radius.value() == 73 and changes.count("radius") == 1
 
 
@@ -524,7 +524,7 @@ def test_parked_layout_restores_saved_bytes_after_activation(map_window, app, mo
         return original(*args)
 
     monkeypatch.setattr(window, "restoreState", restore)
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.shell is shell
     # This fixture changes tab exposure as well as the saved preference;
     # either change can require restoration after activation.
@@ -544,11 +544,14 @@ def test_parked_hidden_and_floating_docks_keep_layout(map_window, app):
     floating = shell.docks["settings"]
     hidden.hide()
     floating.setFloating(True)
-    floating.resize(320, 420)
+    app.processEvents()
+    # At least the dock's minimum: the Classic style's controls are wider than
+    # Fusion's, and a later layout pass would widen a narrower window anyway.
+    floating.resize(max(320, floating.minimumSizeHint().width()), 420)
     app.processEvents()
     geometry = floating.geometry()
     assert switch(window, app, "modern") == (True, "")
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert hidden.isHidden() and floating.isFloating()
     assert floating.geometry() == geometry
 
@@ -562,7 +565,7 @@ def test_rebuilt_shell_restores_saved_layout(map_window, app, monkeypatch):
     calls = []
     original = window.restoreState
     monkeypatch.setattr(window, "restoreState", lambda *args: calls.append(args) or original(*args))
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.shell is not retired and len(calls) == 1
     assert window.properties_dock.isHidden()
 
@@ -588,7 +591,7 @@ def test_dock_mount_batches_layout_and_enables_before_present(map_window, app, m
         original()
 
     monkeypatch.setattr(view, "expect_first_present", present)
-    assert switch(window, app, "legacy", workspace=1) == (True, "")
+    assert switch(window, app, "legacy", workspace="3d") == (True, "")
     # Initial placement is batched; final restore may show docks only after
     # layout activation, still before paints and presentation are enabled.
     assert calls and all(not paints for paints, _layout in calls)
@@ -626,7 +629,7 @@ def test_parked_refresh_generations(map_window, app, monkeypatch, change):
         targets["Layer materials"] = {"slot": 7}
         window.controllers.environment.set("targets", targets)
     calls.clear()
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     expected = ({"settings": 1, "features": 1, "tools": 1} if change in ("edit", "undo", "edit_undo") else
                 {"features": 1} if change == "selection" else
                 {"tools": 1} if change == "tool" else {"settings": 1} if change == "settings" else {})
@@ -659,7 +662,7 @@ def test_selection_changed_while_parked_updates_legacy_panels(make_window, objec
     assert window.properties_dock.objectid == 11
     assert switch(window, app, "modern") == (True, "")
     window.controllers.objects.select([12])
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.properties_dock.objectid == 12
     assert [index.row() for index in window.objects_dock.table.selectionModel().selectedRows()] == [1]
 
@@ -678,7 +681,7 @@ def test_synchronous_resume_present_does_not_arm_finished_transaction(map_window
 
     monkeypatch.setattr(view, "resume_rendering", resume)
     # The transaction commits inside resume; the request still succeeded.
-    assert window.interface_switcher.request("legacy", workspace=1) is True
+    assert window.interface_switcher.request("legacy", workspace="3d") is True
     assert window.shell.name == "legacy"
     assert window.interface_switcher.pending is None
     assert not window.interface_switcher._timer.isActive()
@@ -748,7 +751,7 @@ def test_opengl_resume_coalesces_resize_without_synchronous_repaint(app, monkeyp
 def test_switch_resizes_view_once_at_final_geometry(make_window, app, monkeypatch, rearranged):
     window = make_window()
     assert switch(window, app, "modern") == (True, "")
-    assert switch(window, app, "legacy", workspace=1) == (True, "")
+    assert switch(window, app, "legacy", workspace="3d") == (True, "")
     # Renderer initialization expands the fixture's original left column.
     # Its natural width is retained across an unchanged round trip.
     if not rearranged:
@@ -793,7 +796,7 @@ def test_switch_resizes_view_once_at_final_geometry(make_window, app, monkeypatc
             resizes.clear()
             resumes.clear()
             restores.clear()
-            assert switch(window, app, destination, workspace=1) == (True, "")
+            assert switch(window, app, destination, workspace="3d") == (True, "")
             for _ in range(3):
                 app.processEvents()
             assert len(resizes) <= 1, resizes
@@ -874,8 +877,8 @@ def geometry_window(request, make_window, make_map, app, monkeypatch):
     window.resize(1400, 900)
     doc, _ = make_map(14, 14, lighting=True)
     window.show_document(doc)
-    window.view_host.show_workspace(1)
-    window.view_host.show_workspace(0)
+    window.view_host.show_workspace("3d")
+    window.view_host.show_workspace("2d")
     window.resizeDocks([window.layers_dock], [window.layers_dock.minimumSizeHint().width()],
                        Qt.Orientation.Horizontal)
     for _ in range(3):
@@ -893,7 +896,7 @@ def assert_view_geometry(window):
     return expected.size()
 
 
-@pytest.mark.parametrize("workspace", [0, 1])
+@pytest.mark.parametrize("workspace", ["2d", "3d"])
 @pytest.mark.parametrize("arrangement", ["unchanged", "moved", "resized"])
 def test_switch_applies_container_geometry_before_present(geometry_window, app, monkeypatch,
                                                         workspace, arrangement):
@@ -955,7 +958,7 @@ def test_switch_applies_container_geometry_before_present(geometry_window, app, 
             # A hidden page may deliver its previous deferred resize on show;
             # rendering stays suspended and only the final size reaches the GPU.
             assert all(suspended for _size, suspended in resizes)
-            if workspace == 1:
+            if workspace == "3d":
                 assert len(resizes) <= 1, resizes
                 assert all(size == final for size, _suspended in resizes)
             assert len(device_resizes) <= 1, device_resizes
@@ -976,7 +979,7 @@ def test_switch_applies_container_geometry_before_present(geometry_window, app, 
             assert assert_view_geometry(window) == final
 
 
-@pytest.mark.parametrize("workspace", [0, 1])
+@pytest.mark.parametrize("workspace", ["2d", "3d"])
 @pytest.mark.parametrize("destination,stage", [(destination, stage)
                          for destination in ("modern", "legacy")
                          for stage in ("binding", "layout", "initialization", "rendering")])
@@ -1003,7 +1006,7 @@ def test_rollback_applies_container_geometry(geometry_window, app, monkeypatch,
                             lambda: (_ for _ in ()).throw(RuntimeError("geometry rollback")))
     else:
         window.interface_switcher.faults[stage] = "geometry rollback"
-    ok, message = switch(window, app, destination, workspace=1)
+    ok, message = switch(window, app, destination, workspace="3d")
     assert not ok and "geometry rollback" in message
     assert window.shell is source
     assert assert_view_geometry(window) == expected
@@ -1013,8 +1016,8 @@ def test_rollback_applies_container_geometry(geometry_window, app, monkeypatch,
         assert not window.view_host.frame.regions["bottom"].isVisible()
     assert resumed and resumed[-1] == expected
     window.renderer_recovery.cancel_recovery()
-    for index in (1 - workspace, workspace):
-        window.view_host.show_workspace(index)
+    for other in ("3d" if workspace == "2d" else "2d", workspace):
+        window.view_host.show_workspace(other)
         app.processEvents()
         assert assert_view_geometry(window) == expected
 
@@ -1026,13 +1029,13 @@ def test_recovery_applies_container_geometry_and_retry_fits(geometry_window, app
     assert assert_view_geometry(window).width() > legacy_size.width()
     window.terrain_view.failed.emit("geometry recovery")
     run_until(app, lambda: bool(window.renderer_recovery.recoveries))
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert assert_view_geometry(window) == legacy_size
     # Recovery replaces the failed page, which must fit even while hidden.
-    window.view_host.show_workspace(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     assert assert_view_geometry(window) == legacy_size
-    window.view_host.show_workspace(0)
+    window.view_host.show_workspace("2d")
     assert window.retry_3d()
     run_until(app, lambda: not window.renderer_recovery.retry_pending)
     assert not window.renderer_failure
@@ -1065,7 +1068,7 @@ def test_first_modern_switch_binds_the_idle_prebuilt_shell(make_window, make_map
     assert prebuilt.status.segments["objects"] == window.controllers.objects.count_text()
     window.statusBar().showMessage("prebuilt links are live")
     assert prebuilt.status.segments["message"] == "prebuilt links are live"
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert switch(window, app, "modern") == (True, "")
     assert window.shell is prebuilt and builds == [prebuilt]
 
@@ -1108,7 +1111,7 @@ def test_prebuild_only_from_an_idle_legacy_shell(make_window, app, fake_3d):
     assert switch(window, app, "modern") == (True, "")
     window._prebuild_modern()
     assert set(switcher.parked) == {"legacy"}
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     window._prebuild_modern()   # the bound shell parked by the switch stays
     assert switcher.parked["modern"] is prebuilt
     switcher.release_parked()
@@ -1131,7 +1134,7 @@ def test_parked_history_follows_a_target_change(make_window, make_map, app):
     assert switch(window, app, "modern") == (True, "")
     history = prebuilt.right_panel.history
     assert history.kind == "replay" and history.document_selector.currentData() == "replay"
-    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
     window.session.set_target("map")
     assert switch(window, app, "modern") == (True, "")
     assert window.shell is prebuilt

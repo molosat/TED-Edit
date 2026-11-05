@@ -10,6 +10,7 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from tededit import terrain_surface
 from tededit.d3d import overlays
@@ -25,7 +26,36 @@ from test_object_scatter_ruler import test_ruler_click_cycle, test_ruler_never_d
 def message(window):
     if window.shell.name == "modern":
         return window.shell.status.segment("message")
-    return window.statusBar().currentMessage()
+    # Legacy shows the measure readout in its context pane (the recorded test results).
+    return window.statusBar().findChild(QLabel, "classicContextPane").toolTip()
+
+
+def test_backspace_after_leaving_brings_no_stale_hit(shape_window, flat_map):
+    """Legacy's 3D Hit pane: a Measure Backspace with the pointer outside the
+    view re-sends the readout, and the window's last hit must not return."""
+    window = shape_window
+    if window.shell.name != "legacy":
+        pytest.skip("the 3D Hit pane is Legacy's")
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    from test_viewport_input import mouse_move
+    hit_pane = window.statusBar().findChild(QLabel, "classicHitPane")
+    assert window.controllers.session_controller.set("tool", "Measure")
+    click(window, 100, 100)
+    click(window, 300, 100)
+    point = pixel(window, 200, 200)
+    QApplication.sendEvent(window.terrain_view, mouse_move(point.x(), point.y(), Qt.NoButton))
+    window.terrain_view.input.move(mouse_move(point.x(), point.y(), Qt.NoButton))
+    assert hit_pane.text().startswith("3D Hit X: ")
+    QApplication.sendEvent(window.terrain_view, QEvent(QEvent.Type.Leave))
+    assert hit_pane.text() == ""
+    key(window, Qt.Key_Backspace)                    # removes the second point; the readout is re-sent
+    assert len(window.controllers.measure.points) == 1
+    assert message(window).startswith("Measure: ")   # the measure text came back, without a hit
+    assert hit_pane.text() == ""
+    QApplication.sendEvent(window.terrain_view, mouse_move(point.x(), point.y(), Qt.NoButton))
+    window.terrain_view.input.move(mouse_move(point.x(), point.y(), Qt.NoButton))
+    assert hit_pane.text().startswith("3D Hit X: ")   # back over the view: hits show again
 
 
 def test_clicks_build_polyline_and_text(shape_window, flat_map):

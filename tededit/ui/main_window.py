@@ -42,7 +42,7 @@ from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
 from ..controllers.tactical import RENDERER_SWITCH
 from .shells import shell_class
-from .view_host import ViewHost
+from .view_host import WORKSPACE_2D, WORKSPACE_3D, WORKSPACE_ORDER, WORKSPACE_TITLES, ViewHost, workspace_at
 from .activity import InputWatch
 from .idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP, IdleVerifier
 from .bindings import Links
@@ -80,6 +80,9 @@ BLOCKER_IDLE_MS = 150          # the cursor at rest this long builds the "blocke
 # it presents).
 LOAD_RESUME_FALLBACK_MS = 10_000
 WINDOW_STATE_VERSION = 1
+# The window title's separator (A2): Modern keeps the em dash; Legacy sets a
+# plain hyphen while it is mounted (the recorded test results LC-D9, LC-D15).
+TITLE_SEPARATOR = " \u2014 "
 # Commands outside objects.* whose state follows the object selection (X5).
 SELECTION_COMMANDS = frozenset({"prefabs.save", "object_layers.assign", "object_layers.unassign",
                                 "transfer.export_selected_objects"})
@@ -356,8 +359,18 @@ class MainWindow(QMainWindow):
         self.view.brush_wheel_requested.connect(self._brush_wheel)
         self.view.pending_track = self.controllers.tracks.pending
         self.view.pending_track_edited = self.controllers.tracks.pending_edited
-        self.tabs.addTab(self.view, "2D Map")
-        self.tabs.addTab(QLabel("Select this tab to load the 3D terrain view."), "3D View")
+        pages = {WORKSPACE_2D: self.view, WORKSPACE_3D: QLabel("Select this tab to load the 3D terrain view.")}
+        for workspace in WORKSPACE_ORDER:
+            self.tabs.addTab(pages[workspace], WORKSPACE_TITLES[workspace])
+        # The window starts on the 2D Map: the 3D view is created when first
+        # shown (apply_saved_interface shows it for Legacy at startup, LC-D7).
+        self.tabs.setCurrentWidget(self.view)
+        self.title_separator = TITLE_SEPARATOR
+        # (x, y, z) of the last cursor readout, for Legacy's 3D Hit pane.
+        self._readout_hit: tuple[float, float, float] | None = None
+        # Legacy's top-level window reconciler (classic/style.py TopLevels),
+        # made at the first Legacy mount and kept across rebuilt Legacy shells.
+        self.classic_top_levels: "TopLevels | None" = None
         self.view_host = ViewHost(self, self.tabs)
         self.command_dispatcher = CommandDispatcher(self)
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -543,8 +556,9 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.autosave_warning)
         self._autosave_deferred = 0
         self._make_menus()
-        self._replace_shell("legacy")
+        # Before the first shell: the Legacy shell follows the switcher's transactions from its first mount.
         self.interface_switcher = InterfaceSwitcher(self)
+        self._replace_shell("legacy")
         self.interface_switcher.finished.connect(self._schedule_task_delivery)
         self.interface_switcher.finished.connect(self._schedule_task_starts)
         # Undo and Redo act on the last edited document (Session.target); the
@@ -1179,6 +1193,7 @@ class MainWindow(QMainWindow):
     def _make_menus(self):
         self.command_actions = {}
         file_menu = self._add_window_menu("&File")
+        self.file_menu = file_menu
         self.new_land_action = self._command_action(file_menu, "file.new_land")
         self.new_space_action = self._command_action(file_menu, "file.new_space")
         self._command_action(file_menu, "file.open")
@@ -1208,6 +1223,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         self._command_action(file_menu, "app.quit")
         edit_menu = self._add_window_menu("&Edit")
+        self.edit_menu = edit_menu
         self.undo_action = self._command_action(edit_menu, "edit.undo")
         self.redo_action = self._command_action(edit_menu, "edit.redo")
         # Phase 8 X8: named session checkpoints.
@@ -1293,6 +1309,7 @@ class MainWindow(QMainWindow):
         self._command_action(view_menu, "view.fit")
         self.map_camera_action = self._command_action(view_menu, "view.map_camera")
         camera_menu = view_menu.addMenu("Camera")
+        self.camera_menu = camera_menu
         self.camera_mode_actions = {}
         self.camera_mode_group = QActionGroup(self)
         self.camera_mode_group.setExclusive(True)
@@ -1316,6 +1333,7 @@ class MainWindow(QMainWindow):
         self.opening_menu.triggered.connect(self._choose_opening)
         self.controllers.tactical.state_changed.connect(self._sync_tactical)
         interface_menu = view_menu.addMenu("Interface")
+        self.interface_menu = interface_menu
         self._command_action(interface_menu, "interface.legacy")
         self._command_action(interface_menu, "interface.modern")
         interface_menu.addSeparator()
@@ -1354,6 +1372,7 @@ class MainWindow(QMainWindow):
         self._sync_grid_actions()
         view_menu.addSeparator()
         settings_menu = self._add_window_menu("&Settings")
+        self.settings_menu = settings_menu
         self._command_action(settings_menu, "hints.reset")
         self._command_action(settings_menu, "settings.thumbnails")
         self._command_action(settings_menu, "thumbnails.retry_failed")
@@ -1398,6 +1417,7 @@ class MainWindow(QMainWindow):
             self.autosave_actions[minutes] = action
         self._apply_autosave_minutes(self.autosave_minutes())
         help_menu = self._add_window_menu("&Help")
+        self.help_menu = help_menu
         self.about_action = self._command_action(help_menu, "help.about")
         self._command_action(None, "brush.smaller")
         self._command_action(None, "brush.larger")
@@ -1748,7 +1768,7 @@ class MainWindow(QMainWindow):
             self.terrain_view.set_textures({})
         self.update_layers()
         self.view.fit()
-        self.setWindowTitle(f"{model.path.name} — TED-Edit")
+        self.update_title()
         self.statusBar().showMessage(self.controllers.view.notice or f"{model.width} × {model.height} vertices")
         self._request_feature_textures()
         self._request_slot_thumbnails()
@@ -2428,10 +2448,7 @@ class MainWindow(QMainWindow):
         doc = self.document
         if self.tools_dock is not None:
             self.tools_dock.height_map.set_available()
-        dirty = doc is not None and doc.dirty
-        path = doc.path if doc is not None else self.model.path if self.model else None
-        name = path.name if path else "Untitled" if doc is not None else None
-        self.setWindowTitle(f"{name}{' *' if dirty else ''} — TED-Edit" if name else "TED-Edit")
+        self.update_title()
         for command_id in self.command_actions:
             self._sync_command(command_id)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
@@ -3746,7 +3763,7 @@ class MainWindow(QMainWindow):
             self.view_host.show_workspace(selected)
 
     def _reset_map_camera(self):
-        self.view_host.show_workspace(1)
+        self.view_host.show_workspace(WORKSPACE_3D)
         view = self.terrain_view
         if view is not None and hasattr(view, "reset_map_camera"):
             view.reset_map_camera()
@@ -4467,8 +4484,17 @@ class MainWindow(QMainWindow):
         if self._thumbnails_parked is not None and not self._map_loading():
             self._launch_thumbnails(*self._thumbnails_parked)
 
+    def update_title(self) -> None:
+        """``<map> * <separator> TED-Edit``, or ``TED-Edit`` with no map; the
+        separator is the mounted shell's (title_separator)."""
+        doc = self.document
+        dirty = doc is not None and doc.dirty
+        path = doc.path if doc is not None else self.model.path if self.model else None
+        name = path.name if path else "Untitled" if doc is not None else None
+        self.setWindowTitle(f"{name}{' *' if dirty else ''}{self.title_separator}TED-Edit" if name else "TED-Edit")
+
     def _tab_changed(self, index):
-        if index == 1:
+        if workspace_at(index) == WORKSPACE_3D:
             self._activate_3d()
         self._request_actions()
         self._resume_thumbnails()
@@ -4890,13 +4916,13 @@ class MainWindow(QMainWindow):
             if 0 <= ix < model.width and 0 <= iy < model.height:
                 text += self._readout_blockers(ix, iy)
             measured = self.controllers.measure.text() if self.controllers.tool() == "Measure" else ""
-            self.statusBar().showMessage(f"{text} || {measured}" if measured else text)
+            self.shell.show_readout(f"{text} || {measured}" if measured else text, self._readout_hit)
 
     def _measure_changed(self):
         """A Measure click shows the result at once; the readout keeps it after."""
         text = self.controllers.measure.text()
         if text:
-            self.statusBar().showMessage(text)
+            self.shell.show_readout(text, self._readout_hit)
 
     def _blocker_generation(self):
         # The catalogue too: footprints and shields resolve only once it has
@@ -4959,13 +4985,17 @@ class MainWindow(QMainWindow):
         """W2: the surface height, slope, Steep by rule and water depth, after
         today's fields (their place, order and wording unchanged)."""
         from ..measure import format_readout, readout
+        self._readout_hit = None
         doc = self.document
         if doc is None or doc.heights is None or doc.heights.shape != (self.model.height, self.model.width):
             return ""
         water = self.controllers.water.record_value("table_height") if doc.kind == "land" else None
         result = readout(doc.heights, doc.height_scale, doc.layers, doc.layer_names, doc.passability,
                          water if isinstance(water, (int, float)) else None, x, y)
-        return "" if result is None else format_readout(result)
+        if result is None:
+            return ""
+        self._readout_hit = (result.x, result.y, result.height)
+        return format_readout(result)
 
     def _remember(self, path):
         recent = self._recent_paths()
@@ -4986,6 +5016,9 @@ class MainWindow(QMainWindow):
             action.setStatusTip(f"Open {path}")
             action.setData(path)
             action.triggered.connect(self._open_recent)
+        classic = getattr(self.shell, "classic_menus", None)
+        if classic is not None and classic.applied:
+            classic.refresh_recent()      # Legacy's inline recent files (the recorded test results)
 
     def _open_recent(self, _checked=False):
         self.open_map(self.sender().data())
@@ -5535,7 +5568,14 @@ class MainWindow(QMainWindow):
         so a recovery that lands in Legacy never writes it; "legacy" keeps
         Legacy; unknown values keep Legacy (§2.4, §2.5)."""
         if self.settings.value("interface", "modern") == "modern":
-            return self.interface_switcher.request("modern", persist=False)
+            accepted = self.interface_switcher.request("modern", persist=False)
+            if self.shell.name == "modern":
+                self.view_host.remember_legacy_workspace(WORKSPACE_3D)   # Legacy opens on 3D (LC-D7)
+            return accepted
+        if self.shell.name == "legacy" and not self.view_host.three_d_active():
+            # Legacy opens on the 3D View (LC-D7); a renderer that cannot start
+            # takes the recovery path to Legacy 2D (the recorded test results).
+            self.view_host.show_workspace(WORKSPACE_3D)
         return True
 
     def retry_3d(self):

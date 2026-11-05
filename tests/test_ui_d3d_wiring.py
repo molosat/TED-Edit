@@ -49,7 +49,7 @@ def editing_window(request, make_window, monkeypatch, flat_map, app):
     window = make_window()
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     window.show_document(flat_map)
-    window.tabs.setCurrentIndex(1); app.processEvents()
+    window.view_host.show_workspace("3d"); app.processEvents()
     assert window.terrain_view is not None, window.renderer_failure
     window.terrain_view.camera = EditorCamera((320, 320, 0), 80, 0, 900)
     yield window
@@ -390,7 +390,7 @@ def test_camera_commands_before_first_3d_survive_attach(make_window, flat_map, a
     assert window.terrain_view is None
     assert window.controllers.camera.centre_on(200, 300)
     before = window.controllers.camera.current()
-    window.tabs.setCurrentIndex(1); app.processEvents()
+    window.view_host.show_workspace("3d"); app.processEvents()
     assert same_pose(window.terrain_view.camera, before)
 
 

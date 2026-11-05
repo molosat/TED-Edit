@@ -66,7 +66,7 @@ def shape_window(request, make_window, monkeypatch, app, shell):
     window = make_window()
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     window.show_document(document_for(request))
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -473,7 +473,7 @@ def test_handle_drag_past_the_map_edge_keeps_going(shape_window, flat_map, app, 
     shape.set("ramp_ends", "Typed")
     shape.set("ramp_h1", 30.0)
     if surface == "2d":
-        window.tabs.setCurrentIndex(0)
+        window.view_host.show_workspace("2d")
         app.processEvents()
         view = window.view
         for x in (200, 500):
@@ -515,7 +515,7 @@ def test_measure_points_past_the_map_edge(shape_window, flat_map, app, surface):
     use(window, "Measure")
     for x in (400, 800):
         if surface == "2d":
-            window.tabs.setCurrentIndex(0)
+            window.view_host.show_workspace("2d")
             app.processEvents()
             send_2d(window.view, QEvent.MouseButtonPress, x, 320, Qt.LeftButton, Qt.LeftButton)
             send_2d(window.view, QEvent.MouseButtonRelease, x, 320, Qt.LeftButton, Qt.NoButton)
@@ -529,7 +529,7 @@ def test_measure_points_past_the_map_edge(shape_window, flat_map, app, surface):
 def test_2d_and_3d_routes_reach_the_controller(shape_window, flat_map, app):
     window, doc, shape = shape_window, flat_map, shape_window.controllers.shape
     use(window, "Ramp")
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     view = window.view
     assert view.object_tool == "Ramp"
@@ -539,11 +539,11 @@ def test_2d_and_3d_routes_reach_the_controller(shape_window, flat_map, app):
     assert view._feature_overlays.shape == shape.preview() and len(shape.preview().handles) == 2
     QTest.keyClick(view.viewport(), Qt.Key_Escape)
     assert not shape.pending() and view._feature_overlays.shape is None
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     click(window, 200, 320)
     assert len(shape.points) == 1
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.mapFromScene(view.grid_to_scene(25, 16)))
     shape.set("ramp_ends", "Typed")

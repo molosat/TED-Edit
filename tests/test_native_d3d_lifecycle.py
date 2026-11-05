@@ -132,7 +132,7 @@ def test_main_window_opens_land_map_and_presents_d3d_terrain(app, monkeypatch, t
         window.show()
         app.processEvents()
         assert window.open_map(document.path)
-        window.tabs.setCurrentIndex(1)
+        window.view_host.show_workspace("3d")
         view = window.terrain_view
         assert isinstance(view, D3DTerrainView), window.statusBar().currentMessage()
         assert window.tabs.currentWidget() is window.view_host.shortcut_owner()

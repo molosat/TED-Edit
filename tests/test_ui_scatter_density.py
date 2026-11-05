@@ -925,7 +925,7 @@ def density_window(make_window, monkeypatch, app, shell):
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     window.show_document(object_map())
     window.set_type_names(NAMES)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")

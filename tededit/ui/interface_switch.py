@@ -120,7 +120,7 @@ class _Pending:
     layout: object
     focus: object
     playback: dict
-    workspace_before: int
+    workspace_before: str      # view_host.WORKSPACE_3D or WORKSPACE_2D
     start: float
     minimum: object
     status_hidden: bool
@@ -143,6 +143,9 @@ class _Pending:
 
 class InterfaceSwitcher(QObject):
     finished = Signal(str, bool, str)
+    # A transaction begins (destination). The mounted Legacy shell stops its
+    # per-event widget watch until finished; MainWindow does not listen.
+    started = Signal(str)
 
     def __init__(self, window):
         super().__init__(window)
@@ -227,6 +230,7 @@ class InterfaceSwitcher(QObject):
         if modal is not None:
             raise _Refused(f"close the {modal.windowTitle() or 'open'} dialog first")
         start = perf_counter()
+        self.started.emit(destination)
         refresh.begin()
         # 1. Construct the destination without disturbing the current shell.
         shell = None

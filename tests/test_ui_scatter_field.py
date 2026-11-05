@@ -127,11 +127,11 @@ def open_field(make_window, monkeypatch, app, shell, view, kind, *, document=Non
     provider = rock_provider(doc) if doc.kind == "space" else fake_provider(doc)
     window.template_provider = provider
     window.controllers.objects.provider = provider
-    window.tabs.setCurrentIndex(1 if view == "3d" else 0)
+    window.view_host.show_workspace("3d" if view == "3d" else "2d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
-        window.tabs.setCurrentIndex(1 if view == "3d" else 0)
+        window.view_host.show_workspace("3d" if view == "3d" else "2d")
         app.processEvents()
     objects = window.controllers.objects
     names = palette if palette is not None else ROCKS if doc.kind == "space" else LAND_PALETTE

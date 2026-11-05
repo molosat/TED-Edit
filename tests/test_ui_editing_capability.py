@@ -37,7 +37,7 @@ def test_recovery_requires_object_capabilities(map_window, app, monkeypatch):
     assert "drag_objects" in RendererRecovery.check_editing(MissingDragView.__new__(MissingDragView))
     window.apply_saved_interface()
     settle(window, app)
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert window.session.map_document is document
     assert window.settings.value("interface") == "modern"
     assert before == (document.preview_bytes, document.dirty, tuple(document.history.labels))
@@ -56,7 +56,7 @@ def test_recovery_refuses_view_missing_zone_overlays(map_window, app, monkeypatc
         "The 3D view cannot edit: missing zone_overlays")
     window.apply_saved_interface()
     settle(window, app)
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
 
 
 def test_check_editing_lists_missing_support():
@@ -104,7 +104,7 @@ def test_missing_editing_preserves_session_and_preference(map_window, app, monke
         window.renderer_recovery.retry()
     settle(window, app)
     run_until(app, lambda: not window.renderer_recovery.retry_pending)
-    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"
     assert "brush_ring" in window.renderer_failure and "stroke" in window.renderer_failure
     assert window.settings.value("interface") == "modern"
     for kind, (doc, history, path) in zip(("map", "cinematic", "replay"), before):
@@ -136,4 +136,4 @@ def test_retry_capabilities_become_ready_after_initialization(map_window, app, m
     monkeypatch.setattr(main_window, "create_terrain_view", InitializingView)
     assert window.renderer_recovery.retry()
     run_until(app, lambda: not window.renderer_recovery.retry_pending)
-    assert window.view_host.current_workspace() == 1 and not window.renderer_failure
+    assert window.view_host.current_workspace() == "3d" and not window.renderer_failure

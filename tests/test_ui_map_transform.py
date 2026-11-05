@@ -17,7 +17,8 @@ def test_menu_enabled_only_on_editable_land(window, transform_map):
     actions = (window.shift_map_action, window.rotate_map_action, window.resize_map_action)
     assert all(not action.isEnabled() for action in actions)
     tools = next(action.menu() for action in window.menuBar().actions() if action.text() == "&Tools")
-    assert [action.text() for action in tools.actions()][:3] == ["Shift Map...", "Rotate Map...", "Resize Map..."]
+    # Legacy's Tools menu lists Rotate Map with the original's items, Shift and Resize after them (§4.2).
+    assert {"Shift Map...", "Rotate Map...", "Resize Map..."} <= {action.text() for action in tools.actions()}
     doc, _ = transform_map
     window.show_document(doc)
     assert all(action.isEnabled() for action in actions)
@@ -123,7 +124,7 @@ def test_resize_dialog_calls_document_and_rebuilds_views(window, canvas_map, mon
     doc, raw = canvas_map()
     window.show_document(doc)
     monkeypatch.setattr(main_window, "create_terrain_view", FakeTerrain)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     terrain = window.terrain_view
     calls = []
     original = doc.resize_map
@@ -156,10 +157,10 @@ def test_resize_dialog_calls_document_and_rebuilds_views(window, canvas_map, mon
     window.flush_chrome()
     window.redo_action.trigger()
     assert terrain.models[-1].heights.shape == (32, 94)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     # A hidden 3D view refreshes when selected again.
     assert doc.resize_map(1, 1) and window._terrain_dirty
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert terrain.models[-1].heights.shape == (32, 32)
 
 

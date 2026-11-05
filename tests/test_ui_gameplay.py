@@ -230,4 +230,4 @@ def test_modern_restores_an_index_only_layout(make_window, app):
 def test_legacy_dock_hidden_by_default(make_window, app):
     window = make_window()
     assert window.gameplay_dock is not None and not window.gameplay_dock.isVisible()
-    assert window.gameplay_dock.toggleViewAction() in window.view_menu.actions()
+    assert window.gameplay_dock.toggleViewAction() in window.shell.classic_menus.panels_menu.actions()   # View > Panels

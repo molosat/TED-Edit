@@ -58,7 +58,7 @@ def legacy_window(make_window, tmp_path):
     if window.shell.name != "legacy":
         assert switch(window, "legacy") == (True, "")
     assert window.open_map(path)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     assert wait_for(lambda: not [k for k in window._tasks if k[0] in ("names", "templates", "xml")], 180000)
     window.thumbnail_manager.stop()
     # Unattended: an unsaved-changes prompt answers Discard instead of blocking.
@@ -350,11 +350,11 @@ DETAILS_FIRST_MS, DETAILS_LATER_MS = 150, 30
 @pytest.mark.native_timing
 def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp_path):
     """M3 exit: the Tool Details open budget for Cinematics, Events and
-    Environment, the swap p95 with the Cinematics page pinned, and the
+    Environment, the swap gate with the Cinematics page pinned, and the
     real-map smoke (open, a zone stroke through the Modern rail, hover)."""
     from tededit.ui import main_window
     from test_native_objects import real_window, send as send_view
-    from test_native_ui_modern import TARGET_MS, summarize
+    from test_native_ui_modern import assert_swap_gate, summarize
     main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
     window, view, opened = real_window(make_window, renderer, tmp_path)
     window.thumbnail_manager.stop()
@@ -404,7 +404,7 @@ def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp
         assert switch(window, "legacy") == (True, "")
         assert switch(window, "modern") == (True, "")
     swaps = summarize(window.interface_switcher.timings)
-    results["pinned_swaps"] = {k: swaps[k] for k in ("swaps", "median_ms", "p95_ms", "max_ms")}
+    results["pinned_swaps"] = {k: swaps[k] for k in ("swaps", "median_ms", "p95_ms", "max_ms", "destination_median_ms")}
     shell = window.shell
     assert shell.right_panel.pinned and shell.right_panel.controller_id == "cinematics"
     shell.right_panel.pin(False)
@@ -447,7 +447,7 @@ def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp
     settle()
 
     assert all(first <= DETAILS_FIRST_MS and later <= DETAILS_LATER_MS for first, later in details.values()), details
-    assert swaps["p95_ms"] < TARGET_MS, swaps
+    assert_swap_gate(swaps)
     assert results["zone_stroke_release_ms"] <= 3530, results
 
 

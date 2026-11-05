@@ -1,0 +1,1287 @@
+[
+ {
+  "menu": "&File",
+  "items": [
+   {
+    "text": "New &Land...",
+    "data": "file.new_land",
+    "shortcuts": [
+     "Ctrl+L"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "New Land...",
+    "visible": true
+   },
+   {
+    "text": "New &Space...",
+    "data": "file.new_space",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "New Space...",
+    "visible": true
+   },
+   {
+    "text": "&Open\u2026",
+    "data": "file.open",
+    "shortcuts": [
+     "Ctrl+O"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Open\u2026",
+    "visible": true
+   },
+   {
+    "menu": "Recent files",
+    "items": []
+   },
+   {
+    "text": "&Save",
+    "data": "file.save",
+    "shortcuts": [
+     "Ctrl+S"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Save",
+    "visible": true
+   },
+   {
+    "text": "Save &As\u2026",
+    "data": "file.save_as",
+    "shortcuts": [
+     "Ctrl+Shift+S"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Save As\u2026",
+    "visible": true
+   },
+   {
+    "text": "&Revert",
+    "data": "file.revert",
+    "shortcuts": [
+     "Ctrl+R"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Revert",
+    "visible": true
+   },
+   {
+    "text": "Export lobby preview\u2026",
+    "data": "file.export_preview",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Export lobby preview\u2026",
+    "visible": true
+   },
+   {
+    "menu": "Import",
+    "items": [
+     {
+      "text": "Height map (16-bit PNG or R16)...",
+      "data": "transfer.import_heights",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Import a 16-bit or 8-bit greyscale PNG or an R16 file into the whole map or the pending Plateau polygon, mapped to the Min and Max you type",
+      "visible": true
+     },
+     {
+      "text": "Texture or passability mask...",
+      "data": "transfer.import_mask",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Import a greyscale PNG stretched to the map and thresholded to a texture slot or a passability code (through the polygon-fill write)",
+      "visible": true
+     },
+     {
+      "text": "Brush image...",
+      "data": "height.load_tip",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Load a greyscale PNG as the height brushes' image (for this session)",
+      "visible": true
+     },
+     {
+      "text": "Objects (CSV or JSON)...",
+      "data": "transfer.import_objects",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Place the rows of a CSV or JSON object table as one undo entry with new ids; rows that cannot be placed are listed by line first",
+      "visible": true
+     },
+     {
+      "text": "Region from another map...",
+      "data": "transfer.import_region",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Copy a rectangle of another land map's heights, texture slots (matched by name), passability and objects (new ids) into this map as one undo entry",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "menu": "Export",
+    "items": [
+     {
+      "text": "Height map as 16-bit PNG...",
+      "data": "transfer.export_heights_png",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Write the heights as a 16-bit greyscale PNG; the status gives the Min and Max that restore them",
+      "visible": true
+     },
+     {
+      "text": "Height map as R16...",
+      "data": "transfer.export_heights_r16",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Write the heights as little-endian 16-bit R16; the status gives the Min and Max that restore them",
+      "visible": true
+     },
+     {
+      "text": "Selected objects (CSV or JSON)...",
+      "data": "transfer.export_selected_objects",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Write the selected objects as a CSV or JSON object table",
+      "visible": true
+     },
+     {
+      "text": "All objects (CSV or JSON)...",
+      "data": "transfer.export_all_objects",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Write every object, hidden and locked ones included, as a CSV or JSON object table",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "text": "Test in game\u2026",
+    "data": "file.test_in_game",
+    "shortcuts": [
+     "Ctrl+G"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Test in game\u2026",
+    "visible": true
+   },
+   {
+    "text": "Test again",
+    "data": "file.test_again",
+    "shortcuts": [
+     "F5"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Test again: save, install to the remembered slot, export the lobby preview, close the running game if allowed and launch (F5)",
+    "visible": true
+   },
+   {
+    "text": "Recompute lighting on save",
+    "data": null,
+    "shortcuts": [],
+    "checkable": true,
+    "icon_null": true,
+    "status_tip": "Bake the terrain lighting through the kernel at the next save",
+    "visible": true
+   },
+   "---",
+   {
+    "text": "&Quit",
+    "data": "app.quit",
+    "shortcuts": [
+     ""
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Quit",
+    "visible": true
+   }
+  ]
+ },
+ {
+  "menu": "&Edit",
+  "items": [
+   {
+    "text": "Undo",
+    "data": "edit.undo",
+    "shortcuts": [
+     "Ctrl+Z"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Undo",
+    "visible": true
+   },
+   {
+    "text": "Redo",
+    "data": "edit.redo",
+    "shortcuts": [
+     "Ctrl+Y",
+     "Ctrl+Shift+Z"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Redo",
+    "visible": true
+   },
+   {
+    "text": "Checkpoint...",
+    "data": "checkpoints.create",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Name the current point in the map's history",
+    "visible": true
+   },
+   {
+    "text": "Checkpoints...",
+    "data": "checkpoints.list",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Show the checkpoints list",
+    "visible": true
+   },
+   {
+    "text": "Delete objects",
+    "data": "objects.delete",
+    "shortcuts": [
+     "Del"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Delete objects",
+    "visible": true
+   },
+   {
+    "text": "Delete decal",
+    "data": null,
+    "shortcuts": [
+     "Del"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Delete decal",
+    "visible": true
+   },
+   {
+    "text": "Cut objects",
+    "data": "objects.cut",
+    "shortcuts": [
+     "Ctrl+X",
+     "Shift+Del"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Cut objects",
+    "visible": true
+   },
+   {
+    "text": "Copy objects",
+    "data": "objects.copy",
+    "shortcuts": [
+     "Ctrl+C",
+     "Ctrl+Ins"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Copy objects",
+    "visible": true
+   },
+   {
+    "text": "Paste objects",
+    "data": "objects.paste",
+    "shortcuts": [
+     "Ctrl+V",
+     "Shift+Ins"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Paste objects",
+    "visible": true
+   },
+   {
+    "text": "Duplicate objects",
+    "data": "objects.duplicate",
+    "shortcuts": [
+     "Ctrl+J"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Duplicate objects",
+    "visible": true
+   },
+   {
+    "text": "Rotate heading +15\u00b0",
+    "data": "objects.rotate",
+    "shortcuts": [
+     "R"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Rotate heading +15\u00b0",
+    "visible": true
+   },
+   "---",
+   {
+    "text": "Replace type...",
+    "data": "objects.replace_type",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Replace objects of one type with another, keeping position, heading, owner, the team entry and every field the new type holds",
+    "visible": true
+   },
+   {
+    "text": "Pin type to Favourites",
+    "data": "favourites.pin",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Keep the type to place in this map kind's Favourites (shared across games and profiles)",
+    "visible": true
+   },
+   {
+    "text": "Unpin type from Favourites",
+    "data": "favourites.unpin",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Remove the type to place from this map kind's Favourites",
+    "visible": true
+   },
+   {
+    "menu": "Arrange",
+    "items": [
+     {
+      "text": "Align",
+      "data": "objects.align",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Align the selection's x or y to its min, centre or max; heights above the ground are kept",
+      "visible": true
+     },
+     {
+      "text": "Distribute evenly",
+      "data": "objects.distribute",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Space the selection evenly on the axis between its first and last object",
+      "visible": true
+     },
+     {
+      "text": "Arrange on circle",
+      "data": "objects.arrange_circle",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Place the selection on a circle around its centre, in angular order",
+      "visible": true
+     },
+     {
+      "text": "Arrange on grid",
+      "data": "objects.arrange_grid",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Place the selection on a grid in selection order, from its lowest x and y",
+      "visible": true
+     },
+     {
+      "text": "Snap headings",
+      "data": "objects.snap_headings",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Round each heading to the snap step",
+      "visible": true
+     },
+     {
+      "text": "Face a point",
+      "data": "objects.face_point",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Click a point in the map: the selection turns to face it (Esc cancels)",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "text": "Drop to terrain",
+    "data": "objects.drop_to_terrain",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Set each selected object's z to the ground",
+    "visible": true
+   },
+   {
+    "text": "Raise by",
+    "data": "objects.raise_by",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Add Raise by to each selected object's z; reseats keep it as an offset",
+    "visible": true
+   },
+   {
+    "menu": "Select by",
+    "items": [
+     {
+      "text": "Select by owner",
+      "data": "objects.select_by_owner",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Select the visible objects with the primary object's owner (Shift adds)",
+      "visible": true
+     },
+     {
+      "text": "Select by category",
+      "data": "objects.select_by_category",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Select the visible objects in the primary object's asset browser category (Shift adds)",
+      "visible": true
+     },
+     {
+      "text": "Select by type",
+      "data": "objects.select_by_type",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Select the visible objects of the primary object's type (Shift adds)",
+      "visible": true
+     },
+     {
+      "text": "Select inside AI zone",
+      "data": "objects.select_in_zone",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Select the visible objects in the primary object's AI zone (Shift adds)",
+      "visible": true
+     }
+    ]
+   },
+   "---",
+   {
+    "text": "Group",
+    "data": "objects.group",
+    "shortcuts": [
+     "Ctrl+Shift+G"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Tie the selected objects together: a click on one selects them all (the map file does not change)",
+    "visible": true
+   },
+   {
+    "text": "Ungroup",
+    "data": "objects.ungroup",
+    "shortcuts": [
+     "Ctrl+Shift+U"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Release every group a selected object belongs to",
+    "visible": true
+   },
+   {
+    "text": "Save selection as prefab...",
+    "data": "prefabs.save",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Save the selected objects as a prefab in your library",
+    "visible": true
+   },
+   {
+    "menu": "Layers",
+    "items": [
+     {
+      "text": "New layer...",
+      "data": "object_layers.new",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Add a user layer",
+      "visible": true
+     },
+     {
+      "text": "Assign selection to layer",
+      "data": "object_layers.assign",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Move the selected objects into the selected user layer",
+      "visible": true
+     },
+     {
+      "text": "Remove selection from layer",
+      "data": "object_layers.unassign",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Take the selected objects out of the selected user layer",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "menu": "Scatter field",
+    "items": [
+     {
+      "text": "Place field",
+      "data": "objects.field_apply",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Place the previewed objects in the ring or polygon (Enter)",
+      "visible": true
+     },
+     {
+      "text": "Cancel field",
+      "data": "objects.field_cancel",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Discard the pending ring or polygon (Esc)",
+      "visible": true
+     },
+     {
+      "text": "Z spread \u00b150",
+      "data": "objects.z_spread_50",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Layer depth with offsets from -50 to 50",
+      "visible": true
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "menu": "&Tools",
+  "items": [
+   {
+    "text": "Shift Map...",
+    "data": "map.shift",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Shift Map...",
+    "visible": true
+   },
+   {
+    "text": "Rotate Map...",
+    "data": "map.rotate",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Rotate Map...",
+    "visible": true
+   },
+   {
+    "text": "Resize Map...",
+    "data": "map.resize",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Resize Map...",
+    "visible": true
+   },
+   {
+    "text": "Mirror Map Half...",
+    "data": "map.mirror_half",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Mirror Map Half...",
+    "visible": true
+   },
+   {
+    "text": "Check map",
+    "data": "map.check",
+    "shortcuts": [
+     "F7"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Run the Check map rules C1-C12 and list the findings",
+    "visible": true
+   },
+   {
+    "text": "Drag playable bounds",
+    "data": "bounds.toggle",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "In the Select tool, drag an edge of the playable bounds in 2D or 3D (one undo entry per drag); objects outside the bounds are ringed while this is on",
+    "visible": true
+   },
+   {
+    "text": "Place backdrop or planet...",
+    "data": "space.backdrop",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Place a planet, moon or other backdrop at a bearing and distance from the playable centre, at its layer depth plus an offset; preview it from the game camera first",
+    "visible": true
+   },
+   {
+    "text": "Erosion...",
+    "data": "generators.erosion",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Erode the terrain (thermal or hydraulic) over the whole map or a Plateau polygon, previewed before Apply",
+    "visible": true
+   },
+   {
+    "text": "Auto-paint...",
+    "data": "generators.autopaint",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Paint texture slots by height, slope and mask rules over the whole map or a Fill texture polygon, previewed before Apply",
+    "visible": true
+   },
+   {
+    "text": "Map Properties\u2026",
+    "data": "map.properties",
+    "shortcuts": [
+     "Ctrl+M"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Map Properties\u2026",
+    "visible": true
+   },
+   {
+    "text": "Compute Terrain Shadows",
+    "data": "map.compute_shadows",
+    "shortcuts": [
+     "Ctrl+E"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Compute Terrain Shadows",
+    "visible": true
+   },
+   {
+    "text": "Replay Events",
+    "data": "tool.events",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Replay Events",
+    "visible": true
+   },
+   {
+    "menu": "Brush presets",
+    "items": [
+     {
+      "text": "Save brush preset...",
+      "data": "presets.save",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Save the active tool family's shape, size, strength, falloff and filters as a named preset",
+      "visible": true
+     },
+     {
+      "text": "Delete brush preset...",
+      "data": "presets.delete",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Delete one of the active tool family's brush presets from your library",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "text": "Python console",
+    "data": "scripting.console",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Run Python on the open map: one undo entry per run; snippets are saved in the library",
+    "visible": true
+   },
+   {
+    "menu": "Macros",
+    "items": [
+     {
+      "text": "Batch run...",
+      "data": "scripting.batch",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Run a snippet over a list of maps, each as its own document, saved to an output folder or over the originals",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "text": "Reset Passability (slope codes only)",
+    "data": "passability.reset_slopes",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Apply the Reset rule to Clear and Steep vertices only; painted codes and protect regions are kept",
+    "visible": true
+   },
+   {
+    "text": "Reset Passability",
+    "data": "passability.reset",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Reset Passability",
+    "visible": true
+   },
+   {
+    "text": "Convert Water",
+    "data": "water.convert",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Convert Water",
+    "visible": true
+   }
+  ]
+ },
+ {
+  "menu": "&View",
+  "items": [
+   {
+    "text": "Key hints",
+    "data": null,
+    "shortcuts": [],
+    "checkable": true,
+    "icon_null": true,
+    "status_tip": "Show the key hint strip under the view",
+    "visible": true
+   },
+   {
+    "text": "&Fit",
+    "data": "view.fit",
+    "shortcuts": [
+     "F"
+    ],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Fit",
+    "visible": true
+   },
+   {
+    "text": "Map camera",
+    "data": "view.map_camera",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Map camera",
+    "visible": true
+   },
+   {
+    "menu": "Camera",
+    "items": [
+     {
+      "text": "Perspective",
+      "data": "camera.perspective",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Perspective",
+      "visible": true
+     },
+     {
+      "text": "Overhead",
+      "data": "camera.overhead",
+      "shortcuts": [
+       "Ctrl+D"
+      ],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Overhead",
+      "visible": true
+     },
+     {
+      "text": "Game camera",
+      "data": "camera.game",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Game camera",
+      "visible": true
+     },
+     {
+      "text": "Home",
+      "data": "camera.home",
+      "shortcuts": [
+       "Home"
+      ],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Home",
+      "visible": true
+     },
+     "---",
+     {
+      "text": "Tactical preview",
+      "data": "tactical.preview",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Preview the game's tactical camera (view only)",
+      "visible": true
+     },
+     {
+      "text": "Next opening camera",
+      "data": "tactical.next_opening",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Show the next start's opening camera in the tactical preview",
+      "visible": true
+     },
+     {
+      "menu": "Opening camera",
+      "items": []
+     }
+    ]
+   },
+   {
+    "menu": "Interface",
+    "items": [
+     {
+      "text": "Legacy",
+      "data": "interface.legacy",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Legacy",
+      "visible": true
+     },
+     {
+      "text": "Modern",
+      "data": "interface.modern",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Modern",
+      "visible": true
+     },
+     "---",
+     {
+      "text": "Switch interface",
+      "data": "interface.toggle",
+      "shortcuts": [
+       "Ctrl+Shift+L"
+      ],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Switch interface",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "menu": "Theme",
+    "items": [
+     {
+      "text": "Dark",
+      "data": "theme.dark",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Dark Modern colours (the default); Legacy is unchanged",
+      "visible": true
+     },
+     {
+      "text": "Light",
+      "data": "theme.light",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Light Modern colours; Legacy is unchanged",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "menu": "Grid",
+    "items": [
+     {
+      "text": "Off",
+      "data": "Off",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Off",
+      "visible": true
+     },
+     {
+      "text": "Cell",
+      "data": "Cell",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Cell",
+      "visible": true
+     },
+     {
+      "text": "Patch",
+      "data": "Patch",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Patch",
+      "visible": true
+     },
+     {
+      "text": "Custom",
+      "data": "Custom",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Custom",
+      "visible": true
+     },
+     "---",
+     {
+      "text": "Custom grid...",
+      "data": "view.grid_custom",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Choose the custom grid's step in world units",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "text": "Compass",
+    "data": null,
+    "shortcuts": [],
+    "checkable": true,
+    "icon_null": true,
+    "status_tip": "The +x (red) and +y (green) arrows in the 3D view's bottom-left corner",
+    "visible": true
+   },
+   {
+    "menu": "Reference image",
+    "items": [
+     {
+      "text": "Reference image...",
+      "data": "reference.load",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Choose a PNG to show under the map's objects and on the 3D terrain; it is recorded in the map's sidecar, never in the map",
+      "visible": true
+     },
+     {
+      "text": "Place reference image...",
+      "data": "reference.place",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Set the reference image's centre, scale, rotation and opacity",
+      "visible": true
+     },
+     {
+      "text": "Fit reference image to map",
+      "data": "reference.fit",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Centre the reference image on the map, as large as fits",
+      "visible": true
+     },
+     {
+      "text": "Lock reference image",
+      "data": "reference.lock",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Lock or unlock the reference image's placement",
+      "visible": true
+     },
+     {
+      "text": "Remove reference image",
+      "data": "reference.remove",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Remove the reference image from the map's sidecar",
+      "visible": true
+     }
+    ]
+   },
+   "---"
+  ]
+ },
+ {
+  "menu": "&Settings",
+  "items": [
+   {
+    "text": "Reset hints",
+    "data": "hints.reset",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Reset hints",
+    "visible": true
+   },
+   {
+    "text": "Thumbnails?",
+    "data": "settings.thumbnails",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Thumbnails?",
+    "visible": true
+   },
+   {
+    "text": "Retry failed thumbnails",
+    "data": "thumbnails.retry_failed",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Retry failed thumbnails",
+    "visible": true
+   },
+   {
+    "text": "Rebuild Thumbnails",
+    "data": "thumbnails.rebuild",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Rebuild Thumbnails",
+    "visible": true
+   },
+   {
+    "text": "Game folder\u2026",
+    "data": "settings.game_folder",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Game folder\u2026",
+    "visible": true
+   },
+   {
+    "text": "Choose mod folder\u2026",
+    "data": "settings.mod_folder",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Choose mod folder\u2026",
+    "visible": true
+   },
+   {
+    "text": "Clear mod folder",
+    "data": "settings.clear_mod_folder",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Clear mod folder",
+    "visible": true
+   },
+   {
+    "menu": "Profiles",
+    "items": [
+     {
+      "text": "Default",
+      "data": "Default",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Switch to the profile Default",
+      "visible": true
+     },
+     "---",
+     {
+      "text": "Save settings as profile...",
+      "data": "profiles.save_as",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Save the current mod folder, game folder and test slot as a named profile",
+      "visible": true
+     },
+     {
+      "text": "Update profile from current settings",
+      "data": "profiles.update",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Store the current mod folder, game folder and test slot in the active profile",
+      "visible": true
+     },
+     {
+      "text": "Rename profile...",
+      "data": "profiles.rename",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Rename the active profile",
+      "visible": true
+     },
+     {
+      "text": "Delete profile",
+      "data": "profiles.delete",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Delete the active profile from your library",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "menu": "3D renderer",
+    "items": [
+     {
+      "text": "OpenGL (approximate)",
+      "data": "OpenGL",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "OpenGL (approximate)",
+      "visible": true
+     },
+     {
+      "text": "Direct3D 9 (game shaders, experimental)",
+      "data": "Direct3D9",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Direct3D 9 (game shaders, experimental)",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "text": "Retry 3D",
+    "data": "renderer.retry_3d",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Retry 3D",
+    "visible": true
+   },
+   {
+    "menu": "Interface",
+    "items": [
+     {
+      "text": "Legacy",
+      "data": "interface.legacy",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Legacy",
+      "visible": true
+     },
+     {
+      "text": "Modern",
+      "data": "interface.modern",
+      "shortcuts": [],
+      "checkable": false,
+      "icon_null": true,
+      "status_tip": "Modern",
+      "visible": true
+     }
+    ]
+   },
+   {
+    "text": "Template index\u2026",
+    "data": "settings.template_index",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Template index\u2026",
+    "visible": true
+   },
+   {
+    "menu": "Autosave",
+    "items": [
+     {
+      "text": "Off",
+      "data": "0",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Off",
+      "visible": true
+     },
+     {
+      "text": "Every 2 minutes",
+      "data": "2",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Every 2 minutes",
+      "visible": true
+     },
+     {
+      "text": "Every 5 minutes",
+      "data": "5",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Every 5 minutes",
+      "visible": true
+     },
+     {
+      "text": "Every 10 minutes",
+      "data": "10",
+      "shortcuts": [],
+      "checkable": true,
+      "icon_null": true,
+      "status_tip": "Every 10 minutes",
+      "visible": true
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "menu": "&Help",
+  "items": [
+   {
+    "text": "&About",
+    "data": "help.about",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "About",
+    "visible": true
+   }
+  ]
+ }
+]

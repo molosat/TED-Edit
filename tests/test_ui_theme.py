@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import fields
 
 import pytest
+import shiboken6
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from tededit.ui import theme
@@ -152,6 +153,20 @@ def test_failed_theme_batch_does_not_hold_widgets_or_defer_the_next_tree(app):
     theme.apply_theme(root)
     assert theme.unthemed_widgets(root) == []
     root.deleteLater()
+
+
+def test_theme_batch_with_a_deleted_root_still_themes_and_unmarks_the_rest(app):
+    """A queued root deleted before the batch ends must not stop the others:
+    a survivor left marked pending would stay exempt from Classic for good."""
+    deleted, survivor = QFrame(), QFrame()
+    QLabel(survivor)
+    with theme.theme_batch():
+        theme.apply_theme(deleted)
+        theme.apply_theme(survivor)
+        shiboken6.delete(deleted)
+    assert survivor.property(theme.THEME_PENDING_PROPERTY) is None
+    assert theme.unthemed_widgets(survivor) == []
+    survivor.deleteLater()
 
 
 def test_rail_button_is_custom_painted_and_fits_the_rail(app):

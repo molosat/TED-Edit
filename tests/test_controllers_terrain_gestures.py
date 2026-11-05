@@ -93,7 +93,10 @@ def test_legacy_build_up_checkbox(legacy_window, flat_map):
     w = legacy_window; h = w.controllers
     h.session_controller.set("tool", "Raise")
     assert not w.tools_dock.build_up.isChecked()
-    QTest.mouseClick(w.tools_dock.build_up, Qt.LeftButton)
+    from PySide6.QtCore import QPoint
+    box = w.tools_dock.build_up
+    # On the indicator: under Legacy's Classic style only the box and its text take a click.
+    QTest.mouseClick(box, Qt.LeftButton, pos=QPoint(5, box.height() // 2))
     h.strokes.begin(16, 16); assert h.strokes.hold(250) == 2
     w._end_stroke(); assert flat_map.history.labels == ("Raise",)
 
@@ -171,10 +174,10 @@ def test_movement_reseating_refusal_restores_both_views(
     w, h, doc = legacy_window, legacy_window.controllers, seated_map
     h.prompts = Prompts()
     h.session_controller.set("tool", "Raise")
-    w.tabs.setCurrentIndex(1)
+    w.view_host.show_workspace("3d")
     terrain = w.terrain_view
     if not three_d_active:
-        w.tabs.setCurrentIndex(0)
+        w.view_host.show_workspace("2d")
     app.processEvents()
     before = doc.heights.copy(), doc.preview_bytes, doc.objects, doc.dirty
     image = w.view._raster.pixmap().toImage().copy()
@@ -211,7 +214,7 @@ def test_movement_reseating_refusal_restores_both_views(
         np.testing.assert_array_equal(w._rasters[key], expected)
     if not three_d_active:
         assert w._terrain_dirty and not refreshed_models
-        w.tabs.setCurrentIndex(1)
+        w.view_host.show_workspace("3d")
     assert refreshed_models
     np.testing.assert_array_equal(refreshed_models[-1], terrain_heights)
     np.testing.assert_array_equal(terrain.model.heights, terrain_heights)
@@ -227,9 +230,9 @@ def test_final_reseating_failure_rolls_back_and_releases_gesture(
     from test_ui_interface_switch import switch
     w, h, doc = legacy_window, legacy_window.controllers, seated_map
     h.session_controller.set("tool", "Raise")
-    w.tabs.setCurrentIndex(1)
+    w.view_host.show_workspace("3d")
     terrain_heights = w.terrain_view.model.heights.copy()
-    w.tabs.setCurrentIndex(0)
+    w.view_host.show_workspace("2d")
     image = w.view._raster.pixmap().toImage().copy()
     rasters = {key: value.copy() for key, value in w._rasters.items()}
     before = (doc.heights.tobytes(), doc.layers.tobytes(), doc.passability.tobytes(),
@@ -351,7 +354,7 @@ def test_renderer_retirement_finalizes_before_cleanup_and_disconnects_old_input(
         cycle_placement = Signal(int)
     monkeypatch.setattr(main_window, "create_terrain_view", RetiringView)
     w = legacy_window; h = w.controllers
-    w.tabs.setCurrentIndex(1); old = w.terrain_view
+    w.view_host.show_workspace("3d"); old = w.terrain_view
     h.session_controller.set("tool", "Raise"); old.stroke_started.emit(16, 16)
     assert h.strokes.active and seated_map.history.stroke is not None
     observed = []

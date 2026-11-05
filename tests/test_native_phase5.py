@@ -233,7 +233,7 @@ def test_native_shortcuts_and_status_readouts(make_window, renderer, game_root, 
 
     # The Legacy status bar reads the same view.
     assert switch(window, "legacy") == (True, "")
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     QApplication.processEvents()
     view = window.terrain_view
     assert presents_again(view)

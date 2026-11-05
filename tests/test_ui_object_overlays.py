@@ -169,7 +169,7 @@ def test_browser_only_type_ghost_on_empty_map(d3d, make_window, monkeypatch):
     request = object_request(doc.to_model(), doc, extra_types=(crc,))
     assert request.types == (crc,)
     # MainWindow must pass this exact extra type to its view request too.
-    window.view_host.show_workspace(1)
+    window.view_host.show_workspace("3d")
     window.game_data = SimpleNamespace(root=None)
     calls = []
     monkeypatch.setattr(window.terrain_view, "object_request", lambda m, d, **kw: calls.append(kw) or request, raising=False)

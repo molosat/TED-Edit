@@ -1,7 +1,9 @@
-"""Apply the Modern theme to one widget tree; Legacy is never touched (§5, §8.6)."""
+"""Apply the Modern theme to one widget tree (§5, §8.6). Legacy is styled by
+ui/classic/style.py, never by this module."""
 
 from contextlib import contextmanager
 
+import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDockWidget, QWidget
 
@@ -10,6 +12,9 @@ from .style import modern_style
 from .tokens import tokens as make_tokens
 
 THEME_PROPERTY = "tedTheme"
+# Set on a root apply_theme queued inside theme_batch, until the batch themes it:
+# the Classic style (classic.style.is_exempt) must treat the tree as Modern already.
+THEME_PENDING_PROPERTY = "tedThemePending"
 # DwmSetWindowAttribute ids for the window caption (set_title_bar_dark).
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20   # Windows 10 20H1 and later
 DWMWA_CAPTION_COLOR = 35             # Windows 11
@@ -54,17 +59,39 @@ def theme_batch():
     pending = _pending = {}
     try:
         yield
-    finally:
+    except BaseException:
         _pending = None
-    for root, (variant, _independent) in pending.items():
+        _clear_pending_marks(pending)
+        raise
+    _pending = None
+    try:
+        _theme_pending_roots(pending)
+    finally:
+        _clear_pending_marks(pending)    # a root a failure left unthemed must not stay Classic-exempt
+
+
+def _theme_pending_roots(pending: dict[QWidget, tuple[str, bool]]) -> None:
+    """Theme the roots a batch queued. A root deleted before the batch ended
+    is skipped; each mark is cleared just before its root's turn. A nested
+    root may lose its mark before its queued ancestor's walk themes it, but
+    stays exempt meanwhile: Classic checks the whole ancestor chain."""
+    live_roots = {root: entry for root, entry in pending.items() if shiboken6.isValid(root)}
+    for root, (variant, _independent) in live_roots.items():
+        root.setProperty(THEME_PENDING_PROPERTY, None)
         parent = root.parentWidget()
-        while parent is not None and pending.get(parent, (None,))[0] != variant:
+        while parent is not None and live_roots.get(parent, (None,))[0] != variant:
             parent = parent.parentWidget()
-        if parent is None:
+        if parent is None:      # a nested root is themed by its queued ancestor's walk instead
             apply_theme(root, variant)
-    for root, (variant, independent) in pending.items():
+    for root, (variant, independent) in live_roots.items():
         if independent:
             apply_theme(root, variant, independent=True)
+
+
+def _clear_pending_marks(pending: dict[QWidget, tuple[str, bool]]) -> None:
+    for root in pending:
+        if shiboken6.isValid(root):
+            root.setProperty(THEME_PENDING_PROPERTY, None)
 
 
 def themed(widget, variant=None):
@@ -108,7 +135,9 @@ def apply_theme(root, variant=None, *, independent=False):
     if _pending is not None:
         previous = _pending.get(root, (None, False))
         _pending[root] = variant, independent or previous[1]
+        root.setProperty(THEME_PENDING_PROPERTY, True)
         return tokens
+    root.setProperty(THEME_PENDING_PROPERTY, None)
     if legacy_hosted(root):
         return tokens
     # Callers adding children to a themed tree theme only those new children.

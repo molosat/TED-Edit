@@ -30,7 +30,7 @@ def window(make_window, app, shell, flat_map):
     flat_map.path.write_bytes(flat_map.original_bytes)
     window = make_window()
     window.show_document(MapDocument.open(flat_map.path))
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -271,13 +271,13 @@ def deliver(job, result=None):
 def shown_3d(window, app):
     """The 3D view's tints, recorded on the substitute view (built by
     showing the 3D tab once; the 2D tab is shown again for the strokes)."""
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     view = window.terrain_view
     assert view is not None
     found = {}
     view.set_tint_overlay = lambda key, overlay: found.__setitem__(key, overlay)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     return found
 
@@ -471,7 +471,7 @@ def jobs_on_feature_window(make_window, app, feature_map, monkeypatch):
     doc, _raw = feature_map
     window = make_window()
     window.show_document(doc)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.fit()
     app.processEvents()

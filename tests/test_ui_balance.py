@@ -365,7 +365,7 @@ def d3d_balance_window(make_window, app, shell, monkeypatch):
     window = make_window()
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     panel = open_gameplay(window, app, gameplay_map([make() for make in OBJECTS]), shell)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     assert window.terrain_view is not None, window.renderer_failure
     panel = show_panel(window, app)
@@ -387,7 +387,7 @@ def test_overlay_paths_in_2d_and_3d(d3d_balance_window, app, monkeypatch):
     # Both views hold the overlay; the 2D view builds its painter path once.
     assert window.view._feature_overlays.balance is paths
     assert window.terrain_view._feature_overlays.balance is paths
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
     cached = window.view._balance_paths

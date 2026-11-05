@@ -52,6 +52,7 @@ class FakeTerrainView(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setMouseTracking(True)   # as the real 3D views: a buttonless move reaches the view's filters
         self.native_window_generation = 0
         self.suspended = False
         self.cancelled = 0
@@ -162,7 +163,7 @@ def test_window_starts_in_legacy_with_every_dock(make_window):
     docks = {name: getattr(window, f"{name}_dock") for name in DOCK_NAMES}
     assert all(isinstance(dock, QDockWidget) for dock in docks.values())
     assert set(window.findChildren(QDockWidget)) >= set(docks.values())
-    toggles = {action.text() for action in window.view_menu.actions()}
+    toggles = {action.text() for action in window.shell.classic_menus.panels_menu.actions()}   # View > Panels
     assert all(dock.toggleViewAction().text() in toggles for dock in docks.values())
     assert window.view_host.strategy == "stable-host"
     assert window.tabs.count() == 2 and not window.view_host.three_d_active()

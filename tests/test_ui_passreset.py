@@ -19,8 +19,10 @@ def test_enablement(window, transform_map):
     assert all(not action.isEnabled() for action in actions)
     doc, _ = transform_map
     window.show_document(doc)
-    tools = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Tools")
-    assert [a.text() for a in tools.actions()][-2:] == ["Reset Passability", "Convert Water"]
+    # Legacy lists them in Edit, where the original has them (the recorded test results, C8, C9).
+    edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    texts = [a.text() for a in edit.actions()]
+    assert texts[texts.index("Reset Passability"):][:2] == ["Reset Passability", "Convert Water"]
     assert all(action.isEnabled() for action in actions)
     doc.begin_stroke("Paint")
     window._update_actions()
@@ -84,9 +86,9 @@ def test_reset_slopes_menu_place(window, transform_map):
     assert not action.isEnabled()
     doc, _ = transform_map
     window.show_document(doc)
-    tools = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Tools")
-    assert [a.text() for a in tools.actions()][-3:] == [
-        "Reset Passability (slope codes only)", "Reset Passability", "Convert Water"]
+    edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    texts = [a.text() for a in edit.actions()]
+    assert {"Reset Passability (slope codes only)", "Reset Passability", "Convert Water"} <= set(texts)
     assert action.isEnabled()
     doc.begin_stroke("Paint")
     window._update_actions()

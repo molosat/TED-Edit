@@ -90,7 +90,7 @@ def test_open_uses_saved_camera(settings_map, app, adapter, tmp_path):
 @pytest.mark.parametrize("button", (Qt.MiddleButton, Qt.RightButton))
 def test_legacy_2d_navigation(make_window, flat_map, app, button):
     window = make_window(); window.show_document(flat_map)
-    window.tabs.setCurrentIndex(1); app.processEvents(); window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("3d"); app.processEvents(); window.view_host.show_workspace("2d")
     view = window.view; view.resize(600, 500)
     view.resetTransform(); view.scale(4, 4)
     pose = deepcopy(window.terrain_view.camera)

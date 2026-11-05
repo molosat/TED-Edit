@@ -380,7 +380,7 @@ def test_pending_bundle_different_fields(make_window, material_map, app, directi
     assert {edit.identity.target for edit in prepared} == {tuple(sorted(target.items()))}
     if rollback:
         window.interface_switcher.faults["initialization"] = "identity rollback"
-    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace=1)
+    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace="3d")
     assert ok is not rollback
     if rollback:
         assert "identity rollback" in message
@@ -440,7 +440,7 @@ def test_pending_equal_values_different_fields_or_targets(make_window, material_
     assert {edit.identity for edit in window.shell.binder._prepared} == {edit.identity for edit in edits}
     if rollback:
         window.interface_switcher.faults["initialization"] = "identity rollback"
-    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace=1)
+    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace="3d")
     assert ok is not rollback
     if rollback:
         assert "identity rollback" in message
@@ -479,7 +479,7 @@ def test_pending_duplicate_same_field_conflicts(make_window, material_map, app, 
     before = doc.preview_bytes
     if rollback:
         window.interface_switcher.faults["initialization"] = "identity rollback"
-    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace=1)
+    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace="3d")
     assert ok == (matching and not rollback)
     if matching:
         if rollback:
@@ -510,7 +510,7 @@ def test_invalid_duplicate_is_validated_before_coalescing(make_window, material_
         dock.selectors["Layer materials"].setCurrentIndex(2)
         type_pending(dock.editors["terrain.layer_shininess"].spins[0], text)
     before = doc.preview_bytes
-    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace=1)
+    ok, message = switch(window, app, "modern" if direction == "legacy" else "legacy", workspace="3d")
     assert not ok and "invalid pending input" in message
     assert doc.preview_bytes == before and not doc.history.labels
     assert first.editors["terrain.layer_shininess"].spins[0].lineEdit().text() == "64"

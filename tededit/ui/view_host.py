@@ -9,6 +9,23 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt,
 from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QSplitter, QVBoxLayout, QWidget
 
 REGIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
+# Logical workspace ids (the recorded test results LC-D13): callers name a workspace,
+# never a tab index. The tab order is 3D View first, 2D Map second; Modern
+# hides the tab bar, so only Legacy shows the order.
+WORKSPACE_3D = "3d"
+WORKSPACE_2D = "2d"
+WORKSPACE_ORDER = (WORKSPACE_3D, WORKSPACE_2D)
+WORKSPACE_TITLES = {WORKSPACE_3D: "3D View", WORKSPACE_2D: "2D Map"}
+
+
+def index_of(workspace: str) -> int:
+    """The tab index of ``workspace`` in the view host's tabs."""
+    return WORKSPACE_ORDER.index(workspace)
+
+
+def workspace_at(index: int) -> str | None:
+    """The workspace shown by tab ``index``; None for no tab (-1)."""
+    return WORKSPACE_ORDER[index] if 0 <= index < len(WORKSPACE_ORDER) else None
 
 
 def native_overlays_available():
@@ -25,11 +42,12 @@ def _native_overlay(widget):
 
 
 def _replace_tab(tabs, widget):
-    old = tabs.widget(1)
+    index = index_of(WORKSPACE_3D)
+    old = tabs.widget(index)
     blocked = tabs.blockSignals(True)
-    tabs.removeTab(1)
-    tabs.addTab(widget, "3D View")
-    tabs.setCurrentIndex(1)
+    tabs.removeTab(index)
+    tabs.insertTab(index, widget, WORKSPACE_TITLES[WORKSPACE_3D])
+    tabs.setCurrentIndex(index)
     tabs.blockSignals(blocked)
     return old
 
@@ -153,21 +171,25 @@ class ViewHost(QObject):
         super().__init__(window)
         self.window, self.tabs = window, tabs
         self.frame = ShellFrame(tabs)
-        self._legacy_index = tabs.currentIndex()
+        self._legacy_workspace = workspace_at(tabs.currentIndex())
         self._tab_bar_focus = tabs.tabBar().focusPolicy()
         self._viewport_stack = tabs.widget(0).parentWidget()
         _native_overlay(self._viewport_stack)
+        # Never restyled by Legacy Classic: the 2D view, the native viewport
+        # page and the 3D render widget (no repolish of the D3D9 HWND, §5.1).
+        from .classic.style import mark_exempt
+        mark_exempt(self._viewport_stack)
         self._camera_source = None
         self._page = ViewportPage()
         self._page.installEventFilter(self)
-        initial = tabs.widget(1)
-        workspace = tabs.currentIndex()
+        initial = tabs.widget(index_of(WORKSPACE_3D))
+        workspace = workspace_at(tabs.currentIndex())
         _replace_tab(tabs, self._page)
         self._page.set_render_widget(initial)
         self._watch_size(initial)
         self._connect_camera(initial)
         tabs.currentChanged.connect(lambda *_: self.viewport_changed.emit())
-        tabs.setCurrentIndex(workspace)
+        tabs.setCurrentIndex(index_of(workspace))
         self._held_layout = None
         window.setCentralWidget(self.frame)
 
@@ -204,17 +226,26 @@ class ViewHost(QObject):
                     if page.geometry() != rect:
                         page.setGeometry(rect)
 
-    def three_d_active(self):
-        return self.tabs.currentIndex() == 1
+    def three_d_active(self) -> bool:
+        return self.current_workspace() == WORKSPACE_3D
 
-    def current_workspace(self):
-        return self.tabs.currentIndex()
+    def current_workspace(self) -> str | None:
+        """WORKSPACE_3D or WORKSPACE_2D (None only while the tabs are empty)."""
+        return workspace_at(self.tabs.currentIndex())
 
-    def show_workspace(self, index):
-        self.tabs.setCurrentIndex(index)
+    def show_workspace(self, workspace: str) -> None:
+        self.tabs.setCurrentIndex(index_of(workspace))
+
+    def remember_legacy_workspace(self, workspace: str) -> None:
+        """The workspace Legacy shows when Modern unmounts (startup chooses 3D, LC-D7)."""
+        self._legacy_workspace = workspace
 
     def widget_3d(self):
         return self._page.render_widget
+
+    def page(self, workspace: str):
+        """The tab page of ``workspace``: the 2D map view, or the 3D viewport page."""
+        return self.tabs.widget(index_of(workspace))
 
     def shortcut_owner(self):
         return self._page
@@ -228,7 +259,7 @@ class ViewHost(QObject):
         self._watch_size(widget)
         self._connect_camera(widget)
         blocked = self.tabs.blockSignals(True)
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentIndex(index_of(WORKSPACE_3D))
         self.tabs.blockSignals(blocked)
         self.viewport_changed.emit()
         return old
@@ -287,9 +318,9 @@ class ViewHost(QObject):
     def mount(self, shell, workspace=None):
         if shell.name != "modern":
             if workspace is not None:
-                self.tabs.setCurrentIndex(workspace)
+                self.show_workspace(workspace)
             return
-        self._legacy_index = self.tabs.currentIndex()
+        self._legacy_workspace = self.current_workspace()
         shell.root.setParent(self.window)
         shell.root.hide()  # storage only in S; the visible frame owns mounted chrome
         self.frame.place(shell.chrome())
@@ -299,8 +330,8 @@ class ViewHost(QObject):
         self._tab_bar_focus = bar.focusPolicy()
         bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         bar.hide()
-        if self.tabs.currentIndex() != 1:
-            self.tabs.setCurrentIndex(1)       # _tab_changed(1) creates the 3D view
+        if not self.three_d_active():
+            self.show_workspace(WORKSPACE_3D)  # _tab_changed creates the 3D view
         elif self.window.terrain_view is None:
             self.window._activate_3d()
 
@@ -316,7 +347,7 @@ class ViewHost(QObject):
         bar.setFocusPolicy(self._tab_bar_focus)
         bar.show()
         blocked = self.tabs.blockSignals(True)
-        self.tabs.setCurrentIndex(self._legacy_index)
+        self.show_workspace(self._legacy_workspace or WORKSPACE_2D)
         self.tabs.blockSignals(blocked)
 
 

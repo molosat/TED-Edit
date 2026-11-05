@@ -114,8 +114,11 @@ def _widget_value(widget):
     return NotImplemented
 
 
-# Status readouts the 3D view's render poll writes on its own clock.
-VOLATILE = {"renderStatus"}
+# Status readouts the 3D view's render poll writes on its own clock, and
+# Legacy's status panes that show transient text (a held status message, the
+# pointer readout), which Modern keeps in QStatusBar's message, outside this walk.
+VOLATILE = {"renderStatus", "classicStatsPane", "classicMousePane", "classicHitPane", "classicContextPane",
+            "classicShiftPane", "classicCtrlPane", "classicCapsPane", "classicNumPane", "classicScrollPane"}
 
 
 def widgets_state(root):

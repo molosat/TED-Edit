@@ -53,7 +53,7 @@ def test_menu_creates_untitled_document(window, monkeypatch, kind, shortcut):
     assert doc.kind == kind and doc.path is None and not doc.dirty
     assert doc.original_bytes == kernel.new_map_bytes(kind)
     assert window.model.kind == kind and window.model.objects == doc.objects
-    assert window.windowTitle() == "Untitled — TED-Edit"
+    assert window.windowTitle() == "Untitled - TED-Edit"           # Legacy's plain hyphen (LC-D9)
     assert window.save_action.isEnabled() and window.save_as_action.isEnabled()
     assert not window.undo_action.isEnabled()
     assert "unlit" in window.statusBar().currentMessage()
@@ -126,7 +126,7 @@ def test_save_action_asks_for_path_and_writes_clean_untitled(window, monkeypatch
     window.save_action.trigger()
     assert len(calls) == 1 and calls[0][2] == ""
     assert path.read_bytes() == raw and doc.path == path
-    assert window.windowTitle() == "new.ted — TED-Edit"
+    assert window.windowTitle() == "new.ted - TED-Edit"             # Legacy's plain hyphen (LC-D9)
     assert window.events_dock.map_document is doc
     assert window.cinematics_dock.map_document is doc
 

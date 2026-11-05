@@ -11,7 +11,7 @@ pytest.importorskip("PySide6", reason="PySide6 is unavailable; offscreen UI test
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QSettings, Qt, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 
 from tededit.model import MapModel, ObjectInfo
 from tededit.ui import main_window
@@ -108,7 +108,7 @@ def test_viewer_layers_readout_and_selection(app):
     event = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(position), QPointF(position),
                         Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
     QApplication.sendEvent(window.view.viewport(), event)
-    readout = window.statusBar().currentMessage()
+    readout = window.statusBar().findChild(QLabel, "classicContextPane").toolTip()          # Legacy's context pane (the recorded test results)
     assert "grid 2 3" in readout
     assert "height 50.000" in readout
     assert "layer 1 texture1" in readout
@@ -141,7 +141,7 @@ def test_space_canvas_and_failed_layers(app):
     assert window.view.sceneRect().contains(window.view.markers[0].pos())
     assert "neutral canvas" in window.layers_dock.notice.text()
     window.update_readout(-20, 40)
-    assert "world -400.0 800.0" in window.statusBar().currentMessage()
+    assert "world -400.0 800.0" in window.statusBar().findChild(QLabel, "classicContextPane").toolTip()
     window.close()
 
 
@@ -259,10 +259,10 @@ def test_3d_context_failure_is_a_message(app, monkeypatch):
     monkeypatch.setattr(main_window, "create_terrain_view", unavailable)
     window = MainWindow()
     window.show_model(synthetic_model())
-    assert window.tabs.tabText(0) == "2D Map" and window.tabs.tabText(1) == "3D View"
-    window.tabs.setCurrentIndex(1)
+    assert window.tabs.tabText(0) == "3D View" and window.tabs.tabText(1) == "2D Map"   # 3D first (LC-D13)
+    window.view_host.show_workspace("3d")
     assert window.terrain_view is None
-    assert "simulated OpenGL 3.3 failure" in window.tabs.widget(1).text()
+    assert "simulated OpenGL 3.3 failure" in window.view_host.page("3d").text()
     assert window.view._raster.pixmap().width() == 16
     window.close()
 

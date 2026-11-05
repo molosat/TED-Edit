@@ -20,7 +20,7 @@ def test_renderer_default_and_missing_dll_fallback(app, monkeypatch):
     assert window.settings.value("terrainRenderer", "OpenGL") == "OpenGL"
     assert window.renderer_actions["OpenGL"].isChecked()
     window.renderer_actions["Direct3D9"].trigger()
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert not isinstance(window.terrain_view, D3DTerrainView)
     assert "OpenGL (approximate)" in window.statusBar().currentMessage()
     assert "missing" in window.statusBar().currentMessage()
@@ -32,7 +32,7 @@ def test_renderer_non_windows_platform_falls_back(app, monkeypatch):
     monkeypatch.setattr(main_window, "_create_opengl_terrain_view", lambda parent: QWidget(parent))
     window = main_window.MainWindow()
     window.set_terrain_renderer("Direct3D9")
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     assert "windows platform" in window.statusBar().currentMessage()
     assert "offscreen" in window.statusBar().currentMessage()
     window.close()
@@ -56,15 +56,15 @@ def test_switch_replaces_existing_widget_and_preserves_tab(app, monkeypatch):
             self.cleaned = True
     monkeypatch.setattr(main_window, "create_terrain_view", FakeView)
     window = main_window.MainWindow()
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     original = window.terrain_view
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     window.renderer_actions["Direct3D9"].trigger()
     assert original.cleaned
     assert window.terrain_view is not original
-    assert window.tabs.widget(1) is window.view_host.shortcut_owner()
+    assert window.view_host.page("3d") is window.view_host.shortcut_owner()
     assert window.view_host.widget_3d() is window.terrain_view
-    assert window.tabs.currentIndex() == 0
+    assert window.view_host.current_workspace() == "2d"
     assert window.settings.value("terrainRenderer") == "Direct3D9"
     window.close()
 

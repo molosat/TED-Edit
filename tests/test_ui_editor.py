@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("PySide6", reason="Offscreen UI tests require PySide6")
 from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QFileDialog, QMessageBox
 
 from tededit import kernel
 from tededit.document import MapDocument, SaveRefused
@@ -323,7 +323,7 @@ def test_high_iy_is_drawn_above_and_brush_click_edits_that_cell(window, app, mak
     assert image.pixelColor(5, 3).getRgb() == tuple(map(int, layer_rgba([[40]])[0, 0]))
     QTest.mouseMove(view.viewport(), high)
     assert abs(view._outline.pos().y() + 10) < 0.1
-    assert "grid 5 10" in window.statusBar().currentMessage()
+    assert "grid 5 10" in window.statusBar().findChild(QLabel, "classicContextPane").toolTip()   # Legacy's context pane
     before = document.layers.copy()
     QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=high)
     assert document.layers[10, 5] == 63

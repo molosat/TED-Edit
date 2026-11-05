@@ -412,7 +412,7 @@ def test_modern_shell_matches_a_full_resync(objects_window, app):
 def test_3d_view_receives_every_edit(objects_window, app):
     window = objects_window
     doc = window.document
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     settle(window, app)
     view = window.terrain_view
     assert view is not None and window.view_host.three_d_active()
@@ -674,7 +674,7 @@ def test_viewport_object_commands_follow_the_selection(objects_window, app):
     # Q / E (rotate selection) are enabled only with a selection and the 3D
     # view live; a selection change refreshes them without a full actions pass.
     window = objects_window
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     settle(window, app)
     hub = window.controllers
     action = window.command_actions["objects.rotate_right"]
@@ -725,7 +725,7 @@ def test_save_with_recomputed_lighting_shows_the_adopted_light(make_window, app,
     settle(window, app)
     assert np.array_equal(window.model.light, doc.light)
     assert_equivalent(window, app, "save with lighting")
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     settle(window, app)
     assert_equivalent(window, app, "save with lighting, 3D")
 
@@ -868,7 +868,7 @@ def test_the_chrome_turn_resyncs_consumers_a_failed_dispatch_missed(objects_wind
 
 def test_equivalence_catches_an_omitted_3d_upload(objects_window, app, monkeypatch):
     window = objects_window
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     settle(window, app)
     with monkeypatch.context() as patch:
         patch.setattr(window.terrain_view, "set_model", lambda model: None)
@@ -882,7 +882,7 @@ def test_equivalence_catches_a_stale_light_plane(make_window, app, make_map):
     window = make_window()
     doc, _raw = make_map(14, 14, lighting=True)
     assert window.open_map(doc.path)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     settle(window, app)
     doc = window.document
     assert_equivalent(window, app, "lit map")

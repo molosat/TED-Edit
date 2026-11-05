@@ -52,7 +52,7 @@ def open_rig(make_window, app, shell, monkeypatch, doc):
     window = make_window()
     window.controllers.prompts = Prompts()
     window.show_document(doc)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")

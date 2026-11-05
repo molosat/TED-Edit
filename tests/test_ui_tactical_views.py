@@ -65,7 +65,7 @@ def build_rig(make_window, app, shell, renderer, monkeypatch, doc):
     window = make_window()
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     window.show_document(doc)
-    window.tabs.setCurrentIndex(1)
+    window.view_host.show_workspace("3d")
     app.processEvents()
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
@@ -121,7 +121,7 @@ def view3d(rig):
 
 
 def focus_3d(rig):
-    rig.window.tabs.setCurrentIndex(1)
+    rig.window.view_host.show_workspace("3d")
     rig.app.processEvents()
     view = view3d(rig)
     view.setFocus(Qt.MouseFocusReason)
@@ -664,7 +664,7 @@ def test_esc_in_2d_ends_then_keeps_the_pinned_esc(rig):
     before = doc_state(rig.doc)
     assert tac.set_preview(True)
     seen = statuses(hub)
-    window.tabs.setCurrentIndex(0)
+    window.view_host.show_workspace("2d")
     rig.app.processEvents()
     view = window.view
     view.setFocus(Qt.MouseFocusReason)
@@ -715,13 +715,13 @@ def build_cold_rig(make_window, app, shell, renderer, monkeypatch, doc):
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
-        window.view_host.show_workspace(0)
+        window.view_host.show_workspace("2d")
         app.processEvents()
     window.show_document(doc)
     app.processEvents()
     # Still on 2D, the document never uploaded to a 3D view (the modern
     # switch may already have built one).
-    assert window.view_host.current_workspace() == 0 and window._terrain_dirty
+    assert window.view_host.current_workspace() == "2d" and window._terrain_dirty
     assert getattr(window, "_camera_document", None) is doc
     hub = window.controllers
     return SimpleNamespace(window=window, doc=doc, hub=hub, tac=hub.tactical, app=app, shell=shell,
@@ -763,7 +763,7 @@ def test_cold_entry_keeps_the_preview_and_esc_restores(cold_rig, enter):
     assert enter(rig) is True
     rig.app.processEvents()
     assert tac.active() and ended_texts(seen) == []
-    assert rig.window.view_host.current_workspace() == 1 and rig.window.terrain_view is not None
+    assert rig.window.view_host.current_workspace() == "3d" and rig.window.terrain_view is not None
     assert same_pose(hub.camera.current(), tactical_camera(tac._state, tac.table(), rig.doc))
     check_posed(rig)
     assert_shown(rig)

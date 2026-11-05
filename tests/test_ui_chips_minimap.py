@@ -293,7 +293,7 @@ def test_host_camera_forwarding_and_overlay_native_parent(app):
         camera_changed = Signal(object)
         effective_camera = EditorCamera((50, 50, 0), 80, 0, 100)
     window, tabs = QMainWindow(), QTabWidget()
-    tabs.addTab(QWidget(), "2D"); old = Surface(); tabs.addTab(old, "3D")
+    old = Surface(); tabs.addTab(old, "3D"); tabs.addTab(QWidget(), "2D")   # the window's order
     host = ViewHost(window, tabs)
     events = []
     host.camera_changed.connect(events.append)
@@ -319,7 +319,7 @@ def test_view_resize_without_page_resize_refreshes_overlays(app):
     # Retry 3D can install a view whose size settles after installation while
     # the page keeps its size; the minimap frustum is computed from the view.
     window, tabs = QMainWindow(), QTabWidget()
-    tabs.addTab(QWidget(), "2D"); old = QWidget(); tabs.addTab(old, "3D")
+    old = QWidget(); tabs.addTab(old, "3D"); tabs.addTab(QWidget(), "2D")   # the window's order
     host = ViewHost(window, tabs)
     new = QWidget(); host.set_3d_widget(new)
     seen = []
@@ -463,7 +463,7 @@ def test_minimap_effective_adapter_roll_fov_and_restore(renderer, hub, big_map, 
     orbit = EditorCamera((2000, 2000, 0), 80, 0, 1500)
     view.camera = orbit
     window, tabs = QMainWindow(), QTabWidget()
-    tabs.addTab(QWidget(), "2D"); tabs.addTab(view, "3D")
+    tabs.addTab(view, "3D"); tabs.addTab(QWidget(), "2D")   # the window's order
     host, queue = ViewHost(window, tabs), Queue()
     widget = Minimap(hub, host, worker_pool=queue)
     widget.bind(); widget.set_active(True); widget._dispatch(); queue.finish(app)
@@ -559,7 +559,7 @@ def test_layer_shortcut_commands_reach_the_view(make_window, flat_map, monkeypat
     if shell == "modern":
         assert switch(window, app, "modern") == (True, "")
     else:
-        window.tabs.setCurrentIndex(1)                # Legacy builds its 3D view on first show
+        window.view_host.show_workspace("3d")                # Legacy builds its 3D view on first show
         app.processEvents()
     window.controllers.session_controller._values["renderer"] = "Direct3D9"
     view = window.terrain_view
