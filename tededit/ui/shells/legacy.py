@@ -81,9 +81,7 @@ class LegacyShell(Shell):
         self.profile_combo.hide()
 
     def bind(self):
-        resumed = self.resume_parked()
-        self._show_profile_corner()
-        if resumed:
+        if self.resume_parked():
             return
         self.ever_bound = True
         window, docks, links = self.window, self.docks, self.links
@@ -98,18 +96,20 @@ class LegacyShell(Shell):
         links.connect(docks["prefabs"].visibilityChanged, self._prefabs_shown)
         self.binder.register_editor("session.modifiers", window.modifier_status)   # the status bar pane (D16)
 
-    def _show_profile_corner(self):
+    def reclaim_chrome(self) -> None:
+        self._show_profile_corner()
+
+    def _show_profile_corner(self) -> None:
         bar, combo = self.window.menuBar(), self.profile_combo
-        if bar.cornerWidget(Qt.TopRightCorner) is not combo:
-            # The bar's height without a corner, less its vertical margins:
-            # the combo fits inside it, so Legacy's chrome keeps its height.
-            bar.setCornerWidget(None, Qt.TopRightCorner)
-            style = bar.style()
-            margin = (style.pixelMetric(QStyle.PixelMetric.PM_MenuBarVMargin, None, bar)
-                      + style.pixelMetric(QStyle.PixelMetric.PM_MenuBarPanelWidth, None, bar))
-            combo.limit = max(1, bar.sizeHint().height() - 2 * margin)
-            combo.setMaximumHeight(combo.limit)
-            bar.setCornerWidget(combo, Qt.TopRightCorner)
+        # The bar's height without a corner, less its vertical margins:
+        # the combo fits inside it, so Legacy's chrome keeps its height.
+        bar.setCornerWidget(None, Qt.TopRightCorner)
+        style = bar.style()
+        margin = (style.pixelMetric(QStyle.PixelMetric.PM_MenuBarVMargin, None, bar)
+                  + style.pixelMetric(QStyle.PixelMetric.PM_MenuBarPanelWidth, None, bar))
+        combo.limit = max(1, bar.sizeHint().height() - 2 * margin)
+        combo.setMaximumHeight(combo.limit)
+        bar.setCornerWidget(combo, Qt.TopRightCorner)
         combo.show()
 
     def sync(self):
@@ -133,6 +133,10 @@ class LegacyShell(Shell):
 
     def mount(self):
         window = self.window
+        # Here, not in bind(): the previous shell's unmount has just given the
+        # bar back its Legacy style, which the combo's fit measures, and one
+        # fit per swap keeps the corner off the swap's cost.
+        self._show_profile_corner()
         installed = getattr(self, "_docks_installed", False)
         for name, area in DOCKS:
             dock = self.docks[name]
@@ -194,6 +198,12 @@ class LegacyShell(Shell):
             dock.hide()
 
     def retire(self):
+        # A retired Legacy must not leave its combo in the bar's corner: the
+        # shell that stays keeps its own bar.
+        # A build that failed early has no combo yet.
+        combo, bar = getattr(self, "profile_combo", None), self.window.menuBar()
+        if combo is not None and shiboken6.isValid(combo) and bar.cornerWidget(Qt.TopRightCorner) is combo:
+            bar.setCornerWidget(None, Qt.TopRightCorner)
         for dock in self.docks.values():
             if shiboken6.isValid(dock):
                 self.window.removeDockWidget(dock)

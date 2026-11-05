@@ -221,7 +221,8 @@ def test_reachable_from_the_view_menu(make_window, app, shell):
     if shell == "modern":
         chips = window.shell.camera_chips
         assert list(chips.buttons) == ["Perspective", "Overhead", "Game camera"]
-        assert len(chips.findChildren(QPushButton)) == 3
+        # The camera modes and the one Layers drop-down (M1); no tactical chip.
+        assert set(chips.findChildren(QPushButton)) == {*chips.buttons.values(), chips.layers_button}
     window.show_document(starts_map())
     app.processEvents()
     for command_id in ("tactical.preview", "tactical.next_opening"):

@@ -1,22 +1,25 @@
 """Modern editing chrome: schema controls, core tools and viewport overlays."""
 
 import json
+from functools import partial
 
-from PySide6.QtCore import QByteArray, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
                                QVBoxLayout, QWidget)
 
-from ..theme import apply_theme, set_default_variant, theme_batch
+from ..theme import apply_theme, set_default_variant, set_title_bar_dark, system_dark, theme_batch
+from ..theme.qss import menubar_stylesheet, window_menu_stylesheet
+from ..theme.tokens import tokens as make_tokens
 from ..theme.tokens import CONTEXT_BAR_HEIGHT, MIN_MODERN_SIZE, RAIL_WIDTH
-from ..theme.widgets import RailButton, StatusStrip
+from ..theme.widgets import ProgressPill, RailButton, StatusStrip
 from ..hints import HintBook, HintBubble
 from ..minimap import Minimap
 from ..toasts import ToastHost
 from ..timers import call_later
 from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
-from .chips import CameraChips, LayerChips, KeyHintStrip
+from .chips import CameraChips, KeyHintStrip
 from .context_bar import BAR_TRAIL, ContextBar
 from ..console_panel import CONSOLE_TAB
 from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
@@ -67,6 +70,10 @@ CONTROLLER_ENTRIES = {**{controller: entry for entry, controller in ENTRY_CONTRO
 # Tool Details pages without a rail entry, and the entry the rail highlights for them.
 DETAIL_PAGES = {"events": "Cinematics"}
 FEATURE_ENTRIES = ("Decals", "Tracks", "AI Zones")
+# Entries whose tools do not use the asset browser: it starts collapsed there.
+# Each entry then keeps the browser the way it was last left in it.
+BROWSER_COLLAPSED = frozenset({"Cinematics", "Environment", "Water", "AI Zones", "Passability"})
+HINT_MIN_WIDTH = 260   # the narrowest the veteran hint opens beside the camera chips
 
 
 def modern_minimum(window):
@@ -109,9 +116,9 @@ class ModernShell(Shell):
         regions = (self.window.view_host.frame.regions
                    if self.window.view_host.strategy == "stable-host" else {})
 
-        self.thumbnail_pill = self.create_widget(QLabel, self.root)
+        # The title bar's progress pill: the menu bar's corner widget while mounted.
+        self.thumbnail_pill = self.create_widget(ProgressPill, self.root)
         self.thumbnail_pill.setObjectName("thumbnailProgress")
-        self.thumbnail_pill.setProperty("role", "muted")
         self.thumbnail_pill.hide()
         self._thumbnail_progress = self.window.thumbnail_progress
         # The top chrome: the first-run banner above the context bar (Decision 15).
@@ -155,14 +162,17 @@ class ModernShell(Shell):
         self.verification_button.setProperty("role", "primary")
         self.verification_button.setToolTip(VERIFICATION_TOOLTIP)
         self.verification_button.hide()
-        for widget in (self.context_title, self.context_message, self.verification_button):
-            bar.addWidget(widget)
-        bar.addStretch(1)
-        for widget in (self.profile_combo, self.renderer_combo, self.theme_combo, self.retry_button,
-                       self.legacy_button):
-            bar.addWidget(widget)
         self.reset_hints_button = QPushButton("Reset hints", self.context_bar)
-        bar.addWidget(self.reset_hints_button)
+        # The bar's one stretch sits before its right-hand group, so More is
+        # always at the right end: [pages][title, message] stretch
+        # [Settings and Legacy buttons][hints][More]; hidden widgets take no room.
+        stretch = next(i for i in range(bar.count()) if bar.itemAt(i).spacerItem() is not None)
+        for widget in (self.context_title, self.context_message, self.verification_button):
+            bar.insertWidget(stretch, widget)
+            stretch += 1
+        for offset, widget in enumerate((self.profile_combo, self.renderer_combo, self.theme_combo,
+                                         self.retry_button, self.legacy_button, self.reset_hints_button)):
+            bar.insertWidget(stretch + 1 + offset, widget)
         self.right_panel = self.create_widget(RightPanel, self.window, self.binder, regions.get("right", self.root))
         self._allocations.append(self.right_panel.parked)   # a window child outside the panel's tree; retired with it
         self.context_bar.details_requested.connect(self._details_requested)
@@ -214,6 +224,10 @@ class ModernShell(Shell):
         self._build_overlays()
         self.hint_book = HintBook(self.window.settings)
         self.hint = self.create_widget(HintBubble, self.hint_book, self.context_bar)
+        self.hint.placement = self._hint_placement
+        self.browser_states = {}     # entry -> the browser's collapsed state when last left
+        self._menu_sheets: dict[QMenu, str] = {}   # window menus opened since mount -> their sheet before
+        self._window_menu_trees: dict[QMenu, list[QMenu]] = {}   # each menu bar menu -> it and its submenus
         self.sync_tool_presentation()
         apply_theme(self.root, self.variant)
         # Stable-host chrome leaves the storage root when mounted. Each region
@@ -252,9 +266,64 @@ class ModernShell(Shell):
             apply_theme(popup, variant, independent=True)
         for root in self.theme_roots():
             root.update()
+        if getattr(self, "_menubar_sheet", None) is not None:
+            self._theme_window_chrome()
         for holder in holders:
             call_later(REATTACH_DELAY_MS, holder, holder.reattach_parked)   # after the switch's own repaint
         return True
+
+    def reclaim_chrome(self) -> None:
+        """The progress pill in the menu bar's corner, showing the current
+        progress, and the bar and caption in this shell's variant (mount, and
+        a rolled-back switch whose destination took the corner in bind)."""
+        window = self.window
+        if window.menuBar().cornerWidget(Qt.TopRightCorner) is not self.thumbnail_pill:
+            window.menuBar().setCornerWidget(self.thumbnail_pill, Qt.TopRightCorner)
+        self._theme_window_chrome()
+        if getattr(self, "_capture_running", False):
+            self.thumbnail_pill.setVisible(True)
+        else:
+            self._progress_changed(*window.thumbnail_progress)
+
+    def _theme_window_chrome(self) -> None:
+        """The shared menu bar and the caption in this shell's variant (item
+        21); unmount restores Legacy's (_restore_window_chrome)."""
+        window = self.window
+        if getattr(self, "_menubar_sheet", None) is None:
+            self._menubar_sheet = window.menuBar().styleSheet()
+        tokens = make_tokens(self.variant)
+        window.menuBar().setStyleSheet(menubar_stylesheet(tokens))
+        for menu, tree in self._window_menu_trees.items():
+            if menu in self._menu_sheets:
+                menu.setStyleSheet(window_menu_stylesheet(tokens))
+            elif any(member.isVisible() for member in tree):
+                # Open across a swap or a rollback: no aboutToShow comes until it reopens.
+                self._theme_window_menu(menu)
+        set_title_bar_dark(window, self.variant == "dark", tokens.palette.rail, tokens.palette.text)
+
+    def _restore_window_chrome(self) -> None:
+        if getattr(self, "_menubar_sheet", None) is None:
+            return
+        self.window.menuBar().setStyleSheet(self._menubar_sheet)
+        self._menubar_sheet = None
+        for menu, sheet in self._menu_sheets.items():
+            menu.setStyleSheet(sheet)
+        self._menu_sheets.clear()
+        set_title_bar_dark(self.window, system_dark())
+
+    def _on_window_menu_about_to_show(self, menu: QMenu) -> None:
+        """A menu bar menu, or one of its submenus (the renderer submenu also
+        pops up on its own), is about to show: its tree takes the Modern sheet
+        now rather than at the swap, as restyling every menu there costs the
+        swap a few milliseconds for menus that are rarely opened."""
+        if menu not in self._menu_sheets:
+            self._theme_window_menu(menu)
+
+    def _theme_window_menu(self, menu: QMenu) -> None:
+        """Give a menu bar menu (its submenus inherit it) the Modern sheet and
+        record its prior sheet so unmount can restore it."""
+        self._menu_sheets[menu] = menu.styleSheet()
+        menu.setStyleSheet(window_menu_stylesheet(make_tokens(self.variant)))
 
     def themed_popups(self):
         """Modern-themed windows the main window owns outside the shell's
@@ -311,8 +380,38 @@ class ModernShell(Shell):
         handle = splitter.handle(1) if splitter is not None and splitter.count() > 1 else None
         return (handle,) if handle is not None and handle.property("tedTheme") == "modern" else ()
 
+    def _hint_placement(self, size: QSize | None = None) -> tuple[QPoint, int] | None:
+        """The veteran hint opens inside the view's top-left corner, clear of
+        the rail and the context bar and short of the camera chips, or below
+        the chips when it is wider than the room beside them (item 6); None
+        (under the bar) while the view is not shown."""
+        view = self.window.view_host.shortcut_owner()
+        if view is None or not view.isVisible():
+            return None
+        chips = self.camera_chips
+        if not chips.isVisible():
+            return view.mapToGlobal(QPoint(12, 12)), view.width() - 24
+        beside = view.width() - chips.width() - 36
+        if beside >= HINT_MIN_WIDTH and (size is None or size.width() <= beside):
+            return view.mapToGlobal(QPoint(12, 12)), beside
+        # A narrow view: below the camera chips' row instead.
+        below = chips.mapTo(chips.window(), QPoint(0, chips.height())).y() - view.mapTo(view.window(), QPoint()).y()
+        return view.mapToGlobal(QPoint(12, below + 8)), view.width() - 24
+
+    def _sync_browser(self, previous: str, name: str) -> None:
+        """Leaving ``previous`` remembers the browser's state there; ``name``
+        gets the state it was left in, else collapsed where its tool does
+        not use the browser (BROWSER_COLLAPSED)."""
+        if previous == name:
+            return
+        self.browser_states[previous] = self.browser.collapsed
+        collapsed = self.browser_states.get(name, name in BROWSER_COLLAPSED)
+        if collapsed != self.browser.collapsed:
+            self.browser.set_collapsed(collapsed)
+
     def show_entry(self, name):
         unchanged = self.entry == name
+        self._sync_browser(self.entry, name)
         self.entry = name
         settings = name == "Settings"
         self.renderer_combo.setVisible(settings)
@@ -484,14 +583,15 @@ class ModernShell(Shell):
     def _build_overlays(self):
         hub, host = self.window.controllers, self.window.view_host
         self.overlays = ViewportOverlays(host, self)
-        self.camera_chips = self.create_widget(CameraChips, hub)
-        self.layer_chips = self.create_widget(LayerChips, hub, renderer=host.widget_3d)
+        # The camera chips carry the one Layers drop-down: no grid of layer
+        # chips covers the view.
+        self.camera_chips = self.create_widget(CameraChips, hub, renderer=host.widget_3d)
+        self.layer_menu = self.camera_chips.layer_menu
         self.key_hint_strip = self.create_widget(KeyHintStrip, hub)
         self.minimap = self.create_widget(Minimap, hub, host)
         self.toasts = self.create_widget(ToastHost)
-        self.overlay_groups = (self.camera_chips, self.layer_chips, self.key_hint_strip, self.minimap, self.toasts)
-        for widget, anchor in zip(self.overlay_groups,
-                ("top-right", "top-left", "bottom-left", "bottom-right", "top-center")):
+        self.overlay_groups = (self.camera_chips, self.key_hint_strip, self.minimap, self.toasts)
+        for widget, anchor in zip(self.overlay_groups, ("top-right", "bottom-left", "bottom-right", "top-center")):
             self.overlays.add(widget, anchor)
             apply_theme(widget)
         self.overlays.set_active(False)
@@ -502,7 +602,7 @@ class ModernShell(Shell):
 
     def _refresh_overlays(self, *_):
         self._order_editing_focus()
-        for widget in (self.camera_chips, self.layer_chips, self.key_hint_strip):
+        for widget in (self.camera_chips, self.key_hint_strip):
             widget.refresh()
         self.overlays.layout()
 
@@ -522,6 +622,12 @@ class ModernShell(Shell):
         binder.bind_command(self.legacy_button, "interface.legacy")
         binder.bind_command(self.retry_button, "renderer.retry_3d")
         binder.bind_command(self.reset_hints_button, "hints.reset")
+        for menu in (action.menu() for action in window.menuBar().actions()):
+            if menu is None:
+                continue
+            self._window_menu_trees[menu] = [menu, *menu.findChildren(QMenu)]
+            for member in self._window_menu_trees[menu]:
+                links.connect(member.aboutToShow, partial(self._on_window_menu_about_to_show, menu))
         # The Prefabs chip's panel (X5) is built on first use and bound then.
         self.browser.prefab_binding = self._bind_prefab_panel
         if self.browser.prefab_panel is not None:
@@ -579,7 +685,7 @@ class ModernShell(Shell):
         self._thumbnail_progress = done, total
         if getattr(self, "_capture_running", False):
             return   # the capture owns the pill until it finishes
-        self.thumbnail_pill.setText(f"Thumbnails {done} / {total}")
+        self.thumbnail_pill.set_progress(f"Thumbnails {done} / {total}", done / total if total > 0 else None)
         self.thumbnail_pill.setVisible(total > 0 and done < total)
 
     def _capture_progress(self, done, total):
@@ -587,7 +693,7 @@ class ModernShell(Shell):
         (Decision 8); the thumbnail readout returns once it finishes."""
         self._capture_running = total > 0
         if self._capture_running:
-            self.thumbnail_pill.setText(f"Capturing {done}/{total}")
+            self.thumbnail_pill.set_progress(f"Capturing {done}/{total}", done / total)
             self.thumbnail_pill.setVisible(True)
         else:
             self._progress_changed(*getattr(self, "_thumbnail_progress", (0, 0)))
@@ -621,8 +727,7 @@ class ModernShell(Shell):
             self._previous_status_hidden = window.statusBar().isHidden()
         window.setMinimumSize(modern_minimum(window))
         window.statusBar().hide()
-        window.menuBar().setCornerWidget(self.thumbnail_pill, Qt.TopRightCorner)
-        self._progress_changed(*window.thumbnail_progress)
+        self.reclaim_chrome()
         self.show_verification(window.verification_failed)
         self.overlays.set_active(True)
         if window.view_host.strategy == "reparenting":
@@ -643,6 +748,7 @@ class ModernShell(Shell):
         if self.window.menuBar().cornerWidget(Qt.TopRightCorner) is self.thumbnail_pill:
             self.window.menuBar().setCornerWidget(None, Qt.TopRightCorner)
         self.thumbnail_pill.setParent(self.root)
+        self._restore_window_chrome()
         self.browser.delete_preview()
         from ..object_editors import ObjectPropertiesEditor
         for editor in self.right_panel.findChildren(ObjectPropertiesEditor):
@@ -674,7 +780,8 @@ class ModernShell(Shell):
             "tab": self.right_panel.tabs.currentIndex(),
             "tab_name": self.right_panel.tabs.currentWidget().objectName(),
             "panel_width": self.right_panel.width(),
-            "browser_collapsed": self.browser.collapsed}).encode("utf-8"))
+            "browser_collapsed": self.browser.collapsed,
+            "browser_states": {**self.browser_states, self.entry: self.browser.collapsed}}).encode("utf-8"))
 
     def restore_layout(self, data):
         try:
@@ -697,9 +804,15 @@ class ModernShell(Shell):
                 or type(width) is not int or not 200 <= width <= 800):
             return False
         collapsed = layout.get("browser_collapsed", False)
-        if type(collapsed) is not bool:
+        states = layout.get("browser_states", {})
+        if type(collapsed) is not bool or not isinstance(states, dict) or not all(
+                isinstance(key, str) and type(value) is bool for key, value in states.items()):
             return False
-        self.browser.set_collapsed(collapsed)
+        # "browser_collapsed" is the saved entry's state; the shown entry
+        # takes its own (show_entry keeps them per entry from here on).
+        self.browser_states = {key: value for key, value in states.items() if key in ("", "Settings", *RAIL)}
+        self.browser_states[entry] = collapsed
+        self.browser.set_collapsed(self.browser_states.get(self.entry, self.entry in BROWSER_COLLAPSED))
         self.right_panel.pin(False)
         if details:
             self.right_panel.show_controller(details)

@@ -457,6 +457,7 @@ class InterfaceSwitcher(QObject):
             restore(lambda: window.statusBar().setVisible(not p.status_hidden))
         finally:
             restore(p.shell.retire)
+            restore(p.source.reclaim_chrome)
             if self.parked.get(p.source.name) is p.source:
                 self.parked.pop(p.source.name)
             window.shell = p.source

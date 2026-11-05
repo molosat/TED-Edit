@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QWidget, QTabWidget, QMainWindow
 from editing_helpers import app, hub, flat_map, bumpy_map, big_map, make_map, fake_3d, make_window, fx  # noqa: F401
 from tededit.d3d.camera import EditorCamera, LookThroughCamera
 from tededit.ui.minimap import Minimap, capture_minimap, render_minimap, frustum_polygon
-from tededit.ui.shells.chips import CameraChips, LayerChips, KeyHintStrip
+from tededit.ui.shells.chips import CameraChips, KeyHintStrip, LayerMenu
 from tededit.ui.toasts import ToastHost
 from tededit.ui.view_host import ViewHost, ViewportOverlays, native_overlays_available
 
@@ -38,22 +38,29 @@ class Queue:
 
 def test_chips_camera_layers_hints_and_theme(hub, app):
     hub.view.configure_model(hub.session.map_document.to_model())
-    camera, layers, hints = CameraChips(hub), LayerChips(hub), KeyHintStrip(hub)
-    for group in (camera, layers, hints):
+    camera, hints = CameraChips(hub), KeyHintStrip(hub)
+    for group in (camera, hints):
         group.set_active(True)
         group.refresh()
         assert group.property("tedTheme")
-    assert list(layers.buttons) == ["objects", "passability", "wireframe", "particles", "shadows", "fog",
-                                    "water", "decals", "tracks", "heat", "ranges", "zones"]
+    # The layers are one vertical checkable menu on the camera chips' Layers
+    # button, not a chip grid over the view.
+    layers = camera.layer_menu
+    assert isinstance(layers, LayerMenu) and camera.layers_button.menu() is layers
+    assert layers.property("tedTheme")
+    assert list(layers.items) == ["objects", "passability", "wireframe", "particles", "shadows", "fog",
+                                  "water", "decals", "tracks", "heat", "ranges", "zones"]
+    assert [action for action in layers.actions()] == list(layers.items.values())
     camera.buttons["Overhead"].click()
     camera.refresh()
     assert hub.camera.get("mode") == "Overhead"
     assert camera.buttons["Overhead"].isChecked()
-    layers.buttons["objects"].click()
-    assert not hub.view.get("objects_visible")
+    assert layers.items["objects"].isCheckable() and layers.items["objects"].isChecked()
+    layers.items["objects"].trigger()
+    assert not hub.view.get("objects_visible") and not layers.items["objects"].isChecked()
     # Without a 3D view the zones tint, like the other renderer layers, is unavailable.
-    assert not layers.buttons["zones"].isEnabled()
-    assert layers.buttons["zones"].toolTip() == "Unavailable in the installed renderer"
+    assert not layers.items["zones"].isEnabled()
+    assert layers.items["zones"].toolTip() == "Unavailable in the installed renderer"
     hub.view.set("key_hints", False)
     hints.refresh()
     assert hints.isHidden()
@@ -90,7 +97,7 @@ def test_bounded_snapshot_and_zero_kernel_work(hub, big_map, monkeypatch, app):
     rgba = render_minimap(snap, lambda: False)
     assert rgba.shape == (256, 256, 4) and rgba.dtype == np.uint8
     assert render_minimap(snap, lambda: True) is None
-    for cls in (CameraChips, LayerChips, KeyHintStrip):
+    for cls in (CameraChips, LayerMenu, KeyHintStrip):
         widget = cls(hub)
         for _ in range(10):
             widget.refresh()
@@ -260,6 +267,7 @@ def test_minimap_session_states_and_replacement(hub, flat_map, make_map, app):
     hub.session.set_document("map", flat_map)
     widget._dispatch(); queue.finish(app)
     widget.show()
+    widget.resize(170, 170)          # the minimap sizes itself from the view it overlays (M1)
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 85))
     assert hub.camera.current().target[:2] == pytest.approx((320, 320))
     widget.unbind()
@@ -331,7 +339,7 @@ def test_all_overlay_groups_park_and_resume(make_window, flat_map, app):
     assert switch(window, app, "modern") == (True, "")
     shell = window.shell
     groups = shell.overlay_groups
-    assert len(groups) == 5
+    assert len(groups) == 4     # camera chips (with the Layers menu), hints, minimap, toasts
     assert all(widget in shell._allocations and widget in shell.theme_roots() for widget in groups)
     assert all(not unthemed_widgets(widget) for widget in groups)
     window.controllers.height.report("warning", "test refusal")
@@ -417,7 +425,7 @@ def test_chips_minimap_refresh_camera_zero_parse_encode(hub, flat_map, monkeypat
     widget.bind(); widget.set_active(True); widget._dispatch(); queue.finish(app)
     import tededit.ui.minimap as module
     monkeypatch.setattr(module, "capture_minimap", spy("capture"))
-    chips = (CameraChips(hub), LayerChips(hub), KeyHintStrip(hub))
+    chips = (CameraChips(hub), LayerMenu(hub), KeyHintStrip(hub))
     for index in range(10):
         widget.refresh()
         host.camera_changed.emit(EditorCamera((index, 200, 0), 80, 0, 100))
@@ -520,7 +528,7 @@ def test_each_layer_chip_updates_setting_and_view_setter(make_window, flat_map, 
     assert switch(window, app, "modern") == (True, "")
     # Exercise all renderer-supported chips through their real window bindings.
     window.controllers.session_controller._values["renderer"] = "Direct3D9"
-    window.shell.layer_chips.refresh()
+    window.shell.layer_menu.refresh()
     view = window.terrain_view
     calls = {}
     for method in ("set_show_objects", "set_overlay", "set_wireframe", "set_show_particles", "set_show_shadows",
@@ -531,13 +539,13 @@ def test_each_layer_chip_updates_setting_and_view_setter(make_window, flat_map, 
                    particles="set_show_particles", shadows="set_show_shadows", fog="set_show_fog",
                    water="set_show_water", heat="set_post", ranges="set_show_ranges",
                    decals="set_decals", tracks="set_tracks", zones="set_zones")
-    for key, button in window.shell.layer_chips.buttons.items():
+    for key, button in window.shell.layer_menu.items.items():
         before = window.controllers.view.get(key + "_visible")
         if not button.isEnabled():
             assert button.toolTip(), key
             continue
         calls.clear()
-        button.click()
+        button.trigger()
         assert window.controllers.view.get(key + "_visible") is not before
         assert setters[key] in calls, key
 
@@ -604,8 +612,11 @@ def test_overlay_groups_keep_chip_and_minimap_input_rects_separate(make_window, 
     app.processEvents()
     shell = window.shell
     shell.overlays.layout()
-    assert not shell.camera_chips.geometry().intersects(shell.layer_chips.geometry())
     assert not shell.key_hint_strip.geometry().intersects(shell.minimap.geometry())
+    # No free-floating chip grid: the camera chips (with the Layers button)
+    # are the only group at the view's top edge.
+    assert {group.objectName() for group in shell.overlay_groups} == {
+        "cameraChips", "keyHintStrip", "minimap", "toastHost"}
 
 
 def test_overlay_geometry_snaps_to_whole_device_pixels():

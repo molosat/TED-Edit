@@ -20,8 +20,8 @@ import numpy as np
 import shiboken6
 from PySide6.QtCore import QByteArray, QEvent, QSettings, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox,
-                               QPushButton, QTabWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMenu,
+                               QMessageBox, QPushButton, QTabWidget)
 
 from .. import brushes, collector, grid_lines, kernel, terrain_surface
 from .. import reference_image
@@ -1168,9 +1168,17 @@ class MainWindow(QMainWindow):
         menu.addAction(action)
         return action
 
+    def _add_window_menu(self, title: str) -> QMenu:
+        # The window owns the menu, not the bar: the Modern shell restyles the
+        # bar at every interface swap, and a style sheet on the bar repolishes
+        # every child of it (each menu and submenu) inside the swap.
+        menu = QMenu(title, self)
+        self.menuBar().addMenu(menu)
+        return menu
+
     def _make_menus(self):
         self.command_actions = {}
-        file_menu = self.menuBar().addMenu("&File")
+        file_menu = self._add_window_menu("&File")
         self.new_land_action = self._command_action(file_menu, "file.new_land")
         self.new_space_action = self._command_action(file_menu, "file.new_space")
         self._command_action(file_menu, "file.open")
@@ -1199,7 +1207,7 @@ class MainWindow(QMainWindow):
         session.changed.connect(self._sync_recompute_lighting)
         file_menu.addSeparator()
         self._command_action(file_menu, "app.quit")
-        edit_menu = self.menuBar().addMenu("&Edit")
+        edit_menu = self._add_window_menu("&Edit")
         self.undo_action = self._command_action(edit_menu, "edit.undo")
         self.redo_action = self._command_action(edit_menu, "edit.redo")
         # Phase 8 X8: named session checkpoints.
@@ -1240,7 +1248,7 @@ class MainWindow(QMainWindow):
         self.scatter_field_menu = edit_menu.addMenu("Scatter field")
         for command in SCATTER_FIELD_MENU:
             self._command_action(self.scatter_field_menu, command)
-        tools_menu = self.menuBar().addMenu("&Tools")
+        tools_menu = self._add_window_menu("&Tools")
         self.tools_menu = tools_menu
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
@@ -1273,7 +1281,7 @@ class MainWindow(QMainWindow):
         self.reset_slopes_action = self._command_action(tools_menu, "passability.reset_slopes")
         self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
-        view_menu = self.menuBar().addMenu("&View")
+        view_menu = self._add_window_menu("&View")
         self.view_menu = view_menu
         self.key_hints_action = QAction("Key hints", self)
         self.key_hints_action.setStatusTip("Show the key hint strip under the view")
@@ -1345,7 +1353,7 @@ class MainWindow(QMainWindow):
         self.controllers.view.changed.connect(self._grid_setting_changed)
         self._sync_grid_actions()
         view_menu.addSeparator()
-        settings_menu = self.menuBar().addMenu("&Settings")
+        settings_menu = self._add_window_menu("&Settings")
         self._command_action(settings_menu, "hints.reset")
         self._command_action(settings_menu, "settings.thumbnails")
         self._command_action(settings_menu, "thumbnails.retry_failed")
@@ -1389,7 +1397,7 @@ class MainWindow(QMainWindow):
             self.autosave_group.addAction(action)
             self.autosave_actions[minutes] = action
         self._apply_autosave_minutes(self.autosave_minutes())
-        help_menu = self.menuBar().addMenu("&Help")
+        help_menu = self._add_window_menu("&Help")
         self.about_action = self._command_action(help_menu, "help.about")
         self._command_action(None, "brush.smaller")
         self._command_action(None, "brush.larger")

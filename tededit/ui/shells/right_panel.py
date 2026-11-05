@@ -13,7 +13,7 @@ from ..console_panel import ConsolePanel
 from ..game_log import GameLogPanel
 from ..gameplay_panel import GameplayPanel
 from ..theme import apply_theme, retag, theme_batch
-from ..theme.widgets import SegmentedControl, ValueSlider
+from ..theme.widgets import IconTabBar, SegmentedControl, ValueSlider
 from ..timers import call_later
 
 from ...controllers.features import ZONE_MODES
@@ -134,6 +134,8 @@ class RightPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget(self)
+        # Icon tabs that always fit the panel (no scroll arrows; names in the tooltips).
+        self.tabs.setTabBar(IconTabBar(self.tabs))
         layout.addWidget(self.tabs)
         self.details = QWidget(self.tabs)
         details_layout = QVBoxLayout(self.details)
@@ -178,6 +180,7 @@ class RightPanel(QWidget):
         details_layout.addWidget(self.scroll)
         self.layers = QScrollArea(self.tabs)
         self.layers.setWidgetResizable(True)
+        self.layers.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.layer_controls = {}
         self.selection = SelectionTab(window, binder, self.tabs)
         self.outliner = OutlinerTab(window, binder, self.tabs)
@@ -202,6 +205,13 @@ class RightPanel(QWidget):
             return
         layer_root = QWidget(self.layers)
         form = QFormLayout(layer_root)
+        # A checklist: each layer's name on the left, its switch (and an
+        # opacity row where it has one) on the right, one row each.
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)   # an opacity row too wide wraps
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setContentsMargins(8, 8, 8, 8)
+        form.setVerticalSpacing(6)
         for key, (_controller, setting) in self.registry.settings():
             if layer_setting(key):
                 control = build_control(self.scope, key, setting, layer_root)

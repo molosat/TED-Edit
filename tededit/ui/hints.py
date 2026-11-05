@@ -38,11 +38,18 @@ class HintBook:
         self.settings.remove("hints")
 
 
+HINT_MESSAGE_WIDTH = 380   # px a placed hint's message keeps when the view has room
+
+
 class HintBubble(QFrame):
     def __init__(self, book, parent=None):
         super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.NoDropShadowWindowHint)
         self.book = book
         self.tool = ""
+        # Where the bubble opens: a callable of the bubble's size (None before
+        # it is sized) returning (global top-left, the widest it may be), or
+        # None for under its parent's left edge.
+        self.placement = None
         self.setObjectName("veteranHint")
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setMaximumWidth(520)
@@ -70,9 +77,18 @@ class HintBubble(QFrame):
         self.tool = tool
         self.message.setText(HINTS[tool])
         self.book.shown(tool)
+        place = self.placement(None) if self.placement is not None else None
+        if place is not None:
+            widest = max(200, min(520, place[1]))
+            self.setMaximumWidth(widest)
+            # Word wrap alone shrinks the label to its narrowest wrap; keep the
+            # message readable when the view leaves room for it.
+            self.message.setMinimumWidth(min(HINT_MESSAGE_WIDTH, widest - 24))
         self.adjustSize()
         anchor = self.parentWidget()
-        if anchor is not None:
+        if place is not None:
+            self.move(self.placement(self.size())[0])
+        elif anchor is not None:
             self.move(anchor.mapToGlobal(QPoint(12, anchor.height() + 4)))
         self.show()
         self.raise_()

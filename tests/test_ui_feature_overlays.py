@@ -112,19 +112,18 @@ def test_zone_chip_toggles_tint(app, feature_map):
     from tededit.controllers import Controllers
     from tededit.controllers.base import Prompts
     from tededit.session import Session
-    from tededit.ui.shells.chips import LayerChips
+    from tededit.ui.shells.chips import LayerMenu
     doc, _ = feature_map
     hub = Controllers(Session(), prompts=Prompts())
     hub.session.set_document("map", doc)
     hub.view.configure_model(doc.to_model())
     pushed = []
-    chips = LayerChips(hub, renderer=lambda: SimpleNamespace(set_zones=lambda *args: pushed.append(args)))
-    chips.set_active(True)
+    chips = LayerMenu(hub, renderer=lambda: SimpleNamespace(set_zones=lambda *args: pushed.append(args)))
     chips.refresh()
-    button = chips.buttons["zones"]
+    button = chips.items["zones"]
     assert button.isEnabled() and "Phase 4" not in button.toolTip()
     before = hub.view.get("zones_visible")
-    button.click()
+    button.trigger()
     assert hub.view.get("zones_visible") is not before
     chips.deleteLater()
 

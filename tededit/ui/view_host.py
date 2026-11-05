@@ -397,8 +397,11 @@ class ViewportOverlays(QObject):
             step = self._device_step(stack.devicePixelRatioF())
             origin = stack.mapTo(stack.window(), QPoint(0, 0))
             top_rects = []
-            right_width = max((w.minimumWidth() for w, a in self.groups
-                               if a == "bottom-right" and shiboken6.isValid(w)), default=0)
+            # The bottom-right group (the minimap) scales with the view: its
+            # size hint, bounded, is what the bottom-left group must clear.
+            right_width = max((w.sizeHint().expandedTo(w.minimumSize()).boundedTo(w.maximumSize()).width()
+                               for w, a in self.groups
+                               if a == "bottom-right" and shiboken6.isValid(w) and not w.isHidden()), default=0)
             for widget, anchor in self.groups:
                 if not shiboken6.isValid(widget):
                     continue

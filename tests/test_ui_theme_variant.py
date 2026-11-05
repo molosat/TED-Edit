@@ -20,7 +20,9 @@ from editing_helpers import app, fake_3d, make_window, settings_map  # noqa: F40
 from test_ui_interface_switch import switch
 
 # Sheet roots a busy switch re-sheets: the shell trees, the chrome parts, the
-# hint, the thumbnail pill and the overlay groups (no hidden tree among them).
+# hint, the thumbnail pill and the overlay groups (no hidden tree among them);
+# the layer chip grid is gone from the view and the
+# shared menu bar takes the variant's sheet instead (item 21).
 SWITCH_SHEET_ROOTS = 13
 
 

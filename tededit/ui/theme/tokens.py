@@ -20,16 +20,17 @@ class Palette:
     success: str
     rail: str
     rail_active: str
+    track: str          # slider grooves, scrollbar handles and unchecked box borders
 
 
 DARK = Palette(window="#16191d", surface="#1d2126", surface_raised="#252a30", border="#323840",
                text="#e3e6ea", text_muted="#9aa3ad", accent="#4c9be8", accent_text="#0b1622",
                focus="#7cb8f2", danger="#e5534b", warning="#d9a33c", success="#57ab5a",
-               rail="#121417", rail_active="#2a3340")
+               rail="#121417", rail_active="#2a3340", track="#4f5864")
 LIGHT = Palette(window="#f4f5f7", surface="#ffffff", surface_raised="#eceef1", border="#cfd4da",
                 text="#1d2126", text_muted="#5b6570", accent="#1f6fc5", accent_text="#ffffff",
                 focus="#2f80d8", danger="#c9372c", warning="#a86f00", success="#2f7d32",
-                rail="#e6e8eb", rail_active="#d3dbe6")
+                rail="#e6e8eb", rail_active="#d3dbe6", track="#a9b1bb")
 
 SPACING = (0, 2, 4, 8, 12, 16, 24, 32)
 TYPE_SCALE = {"caption": 11, "body": 13, "title": 15, "heading": 18}

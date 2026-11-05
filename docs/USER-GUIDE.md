@@ -824,6 +824,10 @@ and the status bar says so once.
 
 ### Layers
 
+In Modern the rows below are the right panel's **Layers** tab. The 3D view's
+own layers, from Objects to AI Zones, are also in the **Layers** drop-down
+beside the camera chips at the view's top right, a checkable menu.
+
 The **Layers** dock has visibility checkboxes and opacity sliders for:
 
 - **Height**.

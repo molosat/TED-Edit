@@ -2,12 +2,14 @@
 from functools import partial
 
 from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QToolButton, QWidget
 from ..controls import build_control
 from ..theme import apply_theme, retag, theme_batch
 from ..timers import call_later
+from ..theme.widgets import ElidedLabel
 
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
+HINT_RESERVE = 200      # the most bar width the key hints keep from the settings
 
 HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
          "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate",
@@ -58,11 +60,12 @@ class ContextBar(QFrame):
         self._overflow_timer.setSingleShot(True)
         self._overflow_timer.timeout.connect(self._overflow)
         self.scope._links.connect(self.registry.setting("objects.mode")[0].changed, self._objects_changed)
-        self.hints = QLabel(self)
+        self.hints = ElidedLabel(self)    # shortens with an ellipsis, never cut at the bar's end
         self.hints.setProperty("role", "muted")
         self.more = QToolButton(self)
-        self.more.setText("More ▾")
+        self.more.setText("More")      # the menu button beside it draws the chevron
         self.more.clicked.connect(self._more_clicked)
+        self.more.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)   # never squeezed
         self.more_menu = QMenu(self.more)
         self.more.setMenu(self.more_menu)
         self.more.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -266,7 +269,10 @@ class ContextBar(QFrame):
         if self.controller_id not in self.pages:
             return
         self.more_menu.clear()
-        available = max(0, self.width()-self.more.sizeHint().width()-self.hints.sizeHint().width()-44)
+        # The hints give way before the settings do: they reserve at most
+        # HINT_RESERVE and elide in the rest.
+        available = max(0, self.width()-self.more.sizeHint().width()
+                        - min(HINT_RESERVE, self.hints.sizeHint().width())-44)
         commands = self.command_rows.get(self.controller_id)
         if commands is not None and not commands[0].isHidden():
             available = max(0, available - commands[0].sizeHint().width() - 6)

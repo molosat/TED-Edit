@@ -12,7 +12,7 @@ from tededit.controllers import Controllers
 from tededit.session import Session
 from tededit.ui.bindings import Binder
 from tededit.ui.controls import build_control
-from tededit.ui.shells.chips import CameraChips, LayerChips, LAYER_SUPPORT
+from tededit.ui.shells.chips import CameraChips, LayerMenu, LAYER_SUPPORT
 from tededit.ui.shells.modern import ModernShell
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_window, make_map, map_window, type_pending  # noqa: F401
@@ -92,15 +92,15 @@ def test_layer_chips_use_installed_adapter_despite_saved_preference(map_window):
     # The GL adapter supports only these generic toggles. The saved preference
     # deliberately remains D3D, exactly as after automatic renderer fallback.
     installed = SimpleNamespace(set_show_objects=lambda *_: None, set_overlay=lambda *_: None)
-    chips = LayerChips(hub, renderer=lambda: installed)
+    chips = LayerMenu(hub, renderer=lambda: installed)
     for key in LAYER_SUPPORT:
-        assert not chips.buttons[key].isEnabled(), key
-        assert "installed renderer" in chips.buttons[key].toolTip()
-    assert chips.buttons["objects"].isEnabled()
+        assert not chips.items[key].isEnabled(), key
+        assert "installed renderer" in chips.items[key].toolTip()
+    assert chips.items["objects"].isEnabled()
     installed = SimpleNamespace(**{method: lambda *_: None for method in LAYER_SUPPORT.values()})
     hub.session_controller.set("renderer", "OpenGL")
     chips.refresh()
-    assert chips.buttons["wireframe"].isEnabled()
+    assert chips.items["wireframe"].isEnabled()
     chips.deleteLater()
 
 

@@ -26,6 +26,7 @@ from tededit.d3d.camera import EditorCamera
 from tededit.tools.hotswap_spike import percentile
 from test_document_save import fx
 from test_native_d3d_lifecycle import make_map  # noqa: F401
+from layer_menu_pick import LayerMenuPick
 from test_native_ui_modern import (app, game_root, make_window, wait_for, switch,
     presents_again, qualify_d3d_scene)  # noqa: F401
 
@@ -305,7 +306,7 @@ def assert_overlay_pixels(window, view):
 
 # Where each native overlay group belongs (verification criteria), stated here rather than
 # read back from the shell's own registration.
-OVERLAY_ANCHORS = {"cameraChips": "top-right", "layerChips": "top-left", "keyHintStrip": "bottom-left",
+OVERLAY_ANCHORS = {"cameraChips": "top-right", "keyHintStrip": "bottom-left",
                    "minimap": "bottom-right", "toastHost": "top-center"}
 
 
@@ -378,7 +379,6 @@ def overlay_round_trip(window, view):
     user32.WindowFromPoint.argtypes = [POINT]; user32.WindowFromPoint.restype = ctypes.c_void_p
     user32.IsChild.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     for group, target in ((shell.camera_chips, shell.camera_chips.buttons["Overhead"]),
-                          (shell.layer_chips, shell.layer_chips.buttons["objects"]),
                           (shell.minimap, shell.minimap)):
         point = target.mapToGlobal(target.rect().center())
         ratio = target.devicePixelRatioF()
@@ -386,6 +386,13 @@ def overlay_round_trip(window, view):
         assert hit == int(group.winId()) or user32.IsChild(int(group.winId()), hit)
         QTest.mouseClick(target, Qt.LeftButton)
     assert window.controllers.camera.get("mode") == "Overhead"
+    # The layers are a menu on the camera chips' Layers button (no chip grid).
+    button = shell.camera_chips.layers_button
+    point = button.mapToGlobal(button.rect().center())
+    hit = user32.WindowFromPoint(POINT(round(point.x()*button.devicePixelRatioF()),
+                                       round(point.y()*button.devicePixelRatioF())))
+    assert hit == int(shell.camera_chips.winId()) or user32.IsChild(int(shell.camera_chips.winId()), hit)
+    LayerMenuPick(shell, "objects").run()
     assert window.controllers.view.get("objects_visible") is False
     assert tuple(view.camera.target[:2]) == pytest.approx((320, 320), abs=5)
     assert (map_bytes(doc), doc.history.labels) == before
@@ -405,6 +412,8 @@ def overlay_round_trip(window, view):
     assert switch(window, "modern") == (True, "")
     assert window.shell is shell
     toasts(); assert_overlay_pixels(window, view)
+    LayerMenuPick(shell, "objects").run()          # the menu still opens and acts after a shell swap
+    assert window.controllers.view.get("objects_visible") is True
     assert switch(window, "legacy") == (True, "")
     window.interface_switcher.faults["layout"] = "native overlay rollback"
     ok, message = switch(window, "modern")

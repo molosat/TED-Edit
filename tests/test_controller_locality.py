@@ -202,7 +202,8 @@ def test_a_playback_frame_re_syncs_only_the_cinematic_controls(make_window, app,
     hub.registry.run("cinematic.new")
     assert switch(window, app, "modern")[0]
     assert window.shell.activate_entry("Cinematics")
-    app.processEvents()
+    for _ in range(5):   # the view's move announcement (Cinematics folds the browser) lands first
+        app.processEvents()
     hub.cinematics.set("slot", 0)
     hub.cinematics.add_key()                                          # a key at frame 0
     synced = []

@@ -3,8 +3,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRunnable, QSize,
-                            QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
+from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF,
+                            QRunnable, QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
                                QMenu, QPushButton, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
@@ -304,23 +304,45 @@ class _AssetDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         return QSize(340, 30) if self.browser.list_mode else QSize(112, 122)
 
+    def _palette(self) -> "Palette":
+        from .theme import tokens as tk
+        return tk.tokens(self.browser.property("tedThemeVariant") or "dark").palette
+
+    def _thumbnail(self, painter: QPainter, image: QPixmap, x: int, y: int, size: int) -> None:
+        """The card's thumbnail; a card still waiting for one shows the theme's
+        placeholder (a raised tile and a diamond), in either variant."""
+        if image is not self.browser.model.generic:
+            painter.drawPixmap(x, y, size, size, image)
+            return
+        p = self._palette()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor(p.border))
+        painter.setBrush(QColor(p.surface_raised))
+        painter.drawRoundedRect(QRectF(x + .5, y + .5, size - 1, size - 1), 3, 3)
+        painter.setPen(QColor(p.text_muted))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        c, d = QPointF(x + size / 2, y + size / 2), size / 16
+        painter.drawPolygon(QPolygonF([c + QPointF(0, -d), c + QPointF(d, 0), c + QPointF(0, d), c + QPointF(-d, 0)]))
+
     def paint(self, painter, option, index):
         card = index.data(Qt.UserRole)
         image = self.browser.model.load_image(card)
         painter.save()
         from PySide6.QtWidgets import QStyle
         if option.state & QStyle.State_Selected:
-            painter.fillRect(option.rect, QColor("#42546c"))
+            painter.fillRect(option.rect, QColor(self._palette().rail_active))
         r = option.rect.adjusted(8, 4, -8, -4)
         painter.setPen(option.palette.text().color())
         if self.browser.list_mode:
-            painter.drawPixmap(r.x(), r.y(), 24, 24, image)
+            self._thumbnail(painter, image, r.x(), r.y(), 24)
+            painter.setPen(option.palette.text().color())
             text = f"{card.name}   ·   {card.category}   ·   {card.source}"
             if card.origin:
                 text += f"   ·   {card.origin}"
             r.adjust(32, 0, 0, 0)
         else:
-            painter.drawPixmap(r.x(), r.y(), 96, 96, image)
+            self._thumbnail(painter, image, r.x(), r.y(), 96)
+            painter.setPen(option.palette.text().color())
             if card.origin:
                 self._badge(painter, r.x(), r.y(), 96, card.origin)
             r.adjust(0, 98, 0, 0)

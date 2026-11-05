@@ -1,6 +1,8 @@
 """Small controller-bound viewport groups; refresh only reads cached state."""
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QGridLayout
+from collections.abc import Callable
+
+from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QWidget
 
 from ..theme import apply_theme
 from ...controllers.view import LAYER_LABELS
@@ -31,7 +33,9 @@ class _Group(QFrame):
 
 
 class CameraChips(_Group):
-    def __init__(self, hub, parent=None):
+    """The camera modes, then one Layers drop-down: the view's only chips
+   ."""
+    def __init__(self, hub, parent=None, *, renderer=None):
         super().__init__(hub, parent)
         self.setObjectName("cameraChips")
         row = QHBoxLayout(self)
@@ -48,6 +52,12 @@ class CameraChips(_Group):
             button.clicked.connect(lambda _checked=False, mode=mode: self.choose(mode))
             row.addWidget(button)
             self.buttons[mode] = button
+        self.layers_button = QPushButton("Layers", self)
+        self.layers_button.setObjectName("view.layers_menu")
+        self.layers_button.setToolTip("Show or hide the view's layers (also in View and the Layers tab)")
+        self.layer_menu = LayerMenu(hub, self.layers_button, renderer=renderer)
+        self.layers_button.setMenu(self.layer_menu)
+        row.addWidget(self.layers_button)
         apply_theme(self)
         self.refresh()
 
@@ -61,41 +71,41 @@ class CameraChips(_Group):
             enabled = self.hub.session.map_document is not None
             if button.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == enabled:
                 button.setEnabled(enabled)
+        self.layer_menu.refresh()
 
 
-class LayerChips(_Group):
-    def __init__(self, hub, parent=None, *, renderer=None):
-        super().__init__(hub, parent)
+class LayerMenu(QMenu):
+    """The view's layers as one vertical checkable menu, opened from the
+    camera chips' Layers button; a layer the map or the installed renderer
+    cannot show is disabled with its reason as the tooltip."""
+    def __init__(self, hub: object, parent: QWidget | None = None, *,
+                 renderer: Callable[[], object] | None = None) -> None:
+        super().__init__(parent)
+        self.hub = hub
         self.renderer = renderer or (lambda: None)
-        self.setObjectName("layerChips")
-        # Two compact rows keep the full ordered set clear of camera chips.
-        layout = QGridLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(2)
-        self.buttons = {}
-        for index, key in enumerate(LAYERS):
-            button = QPushButton("Ranges" if key == "ranges" else LAYER_LABELS[key], self)
-            button.setObjectName("view." + key + "_visible")
-            button.setCheckable(True)
-            button.clicked.connect(lambda checked=False, key=key: self.hub.view.set(key + "_visible", checked))
-            layout.addWidget(button, index // 4, index % 4)
-            self.buttons[key] = button
-        apply_theme(self)
+        self.setObjectName("layerMenu")
+        self.setToolTipsVisible(True)
+        self.items = {}
+        for key in LAYERS:
+            action = self.addAction("Ranges" if key == "ranges" else LAYER_LABELS[key])
+            action.setObjectName("view." + key + "_visible")
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, key=key: self.hub.view.set(key + "_visible", checked))
+            self.items[key] = action
+        self.aboutToShow.connect(self.refresh)
         self.refresh()
 
     def refresh(self, *_):
         controller = self.hub.view
         renderer = self.renderer()
-        for key, button in self.buttons.items():
+        for key, action in self.items.items():
             applicability = controller.layer_applicability(key, slider=False)
             reason = ("Unavailable in the installed renderer" if key in LAYER_SUPPORT
                       and not callable(getattr(renderer, LAYER_SUPPORT[key], None)) else
                       applicability.reason)
-            button.setChecked(controller.get(key + "_visible"))
-            enabled = bool(applicability.enabled and not reason)
-            if button.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == enabled:
-                button.setEnabled(enabled)
-            button.setToolTip(reason or applicability.tooltip or "")
+            action.setChecked(bool(controller.get(key + "_visible")))
+            action.setEnabled(bool(applicability.enabled and not reason))
+            action.setToolTip(reason or applicability.tooltip or "")
 
 
 class KeyHintStrip(_Group):

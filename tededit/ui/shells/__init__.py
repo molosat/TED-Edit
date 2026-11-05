@@ -105,6 +105,11 @@ class Shell(QObject):
     def unmount(self):
         pass
 
+    def reclaim_chrome(self) -> None:
+        """After a rolled-back switch: take back the window chrome shared
+        with other shells (the menu bar's corner) that the destination's
+        bind() changed, whether or not this shell was unmounted."""
+
     def layout_ready(self):
         pass
 

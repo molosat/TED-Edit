@@ -1,13 +1,15 @@
 """Token-painted controls used by the Modern editing shell."""
 
-from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (QColor, QCursor, QFocusEvent, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath,
+                           QPaintEvent, QPalette, QPen)
 from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox,
-                              QHBoxLayout, QLayout, QLineEdit, QPushButton, QSizePolicy,
-                              QSlider, QStyle, QStyleOptionFrame, QToolTip, QWidget)
+                              QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QSizePolicy,
+                              QSlider, QStyle, QStyleOptionFrame, QTabBar, QToolTip, QWidget)
 
 from . import tokens as tk
-from . import apply_theme
+from . import THEME_PROPERTY, apply_theme
+from .icons import paint_icon
 
 
 def _tokens(widget):
@@ -16,7 +18,8 @@ def _tokens(widget):
 
 
 class RailButton(QAbstractButton):
-    """A 56 px rail entry: a two-letter mark, the active bar, a deferred dot."""
+    """A 56 px rail entry: the tool's line icon (theme.icons), the active bar,
+    a deferred dot; the name and key show on hover."""
 
     def __init__(self, name, key, parent=None):
         super().__init__(parent)
@@ -48,15 +51,265 @@ class RailButton(QAbstractButton):
             painter.setPen(QPen(QColor(p.focus), 1))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(rect, t.radii["medium"], t.radii["medium"])
-        font = QFont(t.font_family)
-        font.setPixelSize(t.type_scale["title"])
-        painter.setFont(font)
-        painter.setPen(QColor(p.text if self.isEnabled() else p.text_muted))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.name[:2])
+        colour = (p.accent if self.isChecked() else p.text) if self.isEnabled() else p.text_muted
+        side = 22
+        icon = QRectF(rect.center().x() - side/2, rect.center().y() - side/2, side, side)
+        if not paint_icon(painter, self.name, icon, colour):
+            font = QFont(t.font_family)
+            font.setPixelSize(t.type_scale["title"])
+            painter.setFont(font)
+            painter.setPen(QColor(colour))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.name[:2])
         if self.deferred:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(p.warning))
             painter.drawEllipse(QRectF(rect.right() - 8, rect.top() + 3, 5, 5))
+        painter.end()
+
+
+class IconTabBar(QTabBar):
+    """The right panel's tabs (Modern): equal-width tabs that always fit the
+    panel, with no scroll arrows. Each shows its line icon (theme.icons); the
+    names show beside the icons when every tab has room for its own, else in
+    the tooltips. The tab texts stay the tab names (the shell reads them)."""
+    HEIGHT = 34
+    MIN_TAB = 28
+    ICON = 18
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("modernPanelTabs")
+        self.setUsesScrollButtons(False)
+        self.setExpanding(False)
+        self.setDrawBase(False)
+        self.setElideMode(Qt.TextElideMode.ElideNone)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setMouseTracking(True)
+        self._watched = None
+
+    def _available(self) -> int:
+        parent = self.parentWidget()
+        width = parent.width() if parent is not None else self.width()
+        return max(self.MIN_TAB * max(1, self.count()), width)
+
+    def _tab_width(self, index: int) -> int:
+        count = max(1, self.count())
+        base, extra = divmod(self._available(), count)
+        return base + (index < extra)
+
+    def labels_fit(self) -> bool:
+        """Whether every tab has room for its icon and its name."""
+        metrics = self.fontMetrics()
+        width = self._available() // max(1, self.count())
+        return all(self.ICON + 6 + metrics.horizontalAdvance(self.tabText(i)) + 16 <= width
+                   for i in range(self.count()))
+
+    def tabSizeHint(self, index: int) -> QSize:
+        return QSize(self._tab_width(index), self.HEIGHT)
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        return self.tabSizeHint(index)
+
+    def tabInserted(self, index: int) -> None:
+        super().tabInserted(index)
+        self.setTabToolTip(index, self.tabText(index))
+        self._relayout()
+
+    def tabRemoved(self, index: int) -> None:
+        super().tabRemoved(index)
+        self._relayout()
+
+    def _relayout(self) -> None:
+        # setIconSize marks the layout dirty and asks the tab widget for a
+        # new geometry: the tab widths follow its width.
+        self.setIconSize(self.iconSize())
+
+    def showEvent(self, event: QEvent) -> None:
+        parent = self.parentWidget()
+        if parent is not None and parent is not self._watched:
+            self._watched = parent
+            parent.installEventFilter(self)
+        self._relayout()
+        super().showEvent(event)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._watched and event.type() == QEvent.Type.Resize:
+            self._relayout()
+        return super().eventFilter(watched, event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        super().mouseMoveEvent(event)
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        t = _tokens(self)
+        p = t.palette
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor(p.surface))
+        painter.setPen(QColor(p.border))
+        painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+        hovered = self.tabAt(self.mapFromGlobal(QCursor.pos())) if self.underMouse() else -1
+        labels = self.labels_fit()
+        font = QFont(t.font_family)
+        font.setPixelSize(t.type_scale["body"])
+        painter.setFont(font)
+        for index in range(self.count()):
+            rect = self.tabRect(index)
+            current = index == self.currentIndex()
+            if index == hovered and not current:
+                painter.fillRect(rect.adjusted(2, 3, -2, -3), QColor(p.surface_raised))
+            colour = (p.accent if current else p.text if index == hovered else p.text_muted)
+            if not self.isTabEnabled(index):
+                colour = p.border
+            name = self.tabText(index)
+            text_width = painter.fontMetrics().horizontalAdvance(name) if labels else 0
+            content = self.ICON + (6 + text_width if labels else 0)
+            left = rect.center().x() - content / 2
+            icon = QRectF(left, rect.center().y() - self.ICON / 2, self.ICON, self.ICON)
+            if not paint_icon(painter, name, icon, colour):
+                painter.setPen(QColor(colour))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+                                 painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, rect.width() - 4))
+            elif labels:
+                painter.setPen(QColor(colour))
+                painter.drawText(QRectF(icon.right() + 6, rect.top(), text_width + 2, rect.height()),
+                                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
+            if current:
+                painter.fillRect(QRect(rect.left() + 4, rect.bottom() - 2, rect.width() - 8, 2), QColor(p.accent))
+                if self.hasFocus():
+                    painter.setPen(QPen(QColor(p.focus), 1))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    radius = t.radii["small"]
+                    painter.drawRoundedRect(QRectF(rect).adjusted(1.5, 2.5, -1.5, -3.5), radius, radius)
+        painter.end()
+
+
+class ElidedLabel(QLabel):
+    """One line of text that shortens with an ellipsis at its right end
+    instead of being cut when its row runs out of room (the context bar's
+    key hints); the full text stays in the tooltip."""
+    MINIMUM = 48
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(min(self.MINIMUM, super().sizeHint().width()), super().minimumSizeHint().height())
+
+    def elided_text(self) -> str:
+        return self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.contentsRect().width())
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        self.style().drawItemText(painter, self.contentsRect(), int(self.alignment() | Qt.AlignmentFlag.AlignVCenter),
+                                  self.palette(), self.isEnabled(), self.elided_text(), self.foregroundRole())
+        painter.end()
+
+
+class ProgressPill(QLabel):
+    """The title bar's progress pill (thumbnails, captures): a rounded pill
+    with the text and a thin progress fill, with a margin from the window
+    edge. Its width is fixed by TEMPLATE, never by the text: QMenuBar lays
+    out its corner only on resize, show/hide or setCornerWidget, and setting
+    the corner again closes keyboard navigation between open menus, so a
+    pill that grew would clip. Text wider than the template is elided; the
+    tooltip always shows the whole current text."""
+    TEMPLATE = "Thumbnails 00000 / 00000"
+    TEXT_INSET_PX = 12  # each side, between the pill's edge and its text
+    MARGIN = 10        # from the menu bar's right end
+    HEIGHT = 20
+    PADDING_PX = 4     # beyond the pill: past its margin, and above the text's line height
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.fraction: float | None = None
+        # The menu bar asks its corner widget for a size hint dozens of times
+        # per window relayout (a right-panel tab switch is one), so the hint
+        # is measured once per font, not at every ask.
+        self._measured_hint: tuple[QFont, QSize] | None = None
+
+    def set_progress(self, text: str, fraction: float | None = None) -> None:
+        self.fraction = None if fraction is None else max(0., min(1., float(fraction)))
+        self.setText(text)
+        self.update()
+
+    def event(self, event: QEvent) -> bool:
+        # Read at show time, so text set by any path (setText, a property
+        # write) is the tooltip; a stored tooltip would go stale.
+        if event.type() == QEvent.Type.ToolTip:
+            if not self.text():
+                event.ignore()      # Qt's rule for no tooltip: the parent may show its own
+                return True
+            QToolTip.showText(event.globalPos(), self.text(), self)
+            return True
+        return super().event(event)
+
+    def _pill_width(self) -> int:
+        return self.fontMetrics().horizontalAdvance(self.TEMPLATE) + 2 * self.TEXT_INSET_PX
+
+    def sizeHint(self) -> QSize:
+        # No taller than the bar's own items, so the bar keeps one height
+        # whichever corner widget it holds (a rolled-back switch leaves none).
+        font = self.font()
+        if self._measured_hint is not None:
+            cached_font, cached_hint = self._measured_hint
+            if cached_font == font:
+                return cached_hint
+        hint = QSize(self._pill_width() + self.MARGIN + self.PADDING_PX,
+                     max(self.HEIGHT, self.fontMetrics().height() + self.PADDING_PX))
+        self._measured_hint = (font, hint)
+        return hint
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
+    def pill_rect(self) -> QRectF:
+        width = self._pill_width()
+        return QRectF(self.width() - self.MARGIN - width, (self.height() - self.HEIGHT) / 2, width, self.HEIGHT)
+
+    def _painted_rect(self) -> QRectF:
+        # Inset half a pixel so the 1 px border lands on whole pixels.
+        return self.pill_rect().adjusted(.5, .5, -.5, -.5)
+
+    def _text_font(self) -> QFont:
+        t = _tokens(self)
+        font = QFont(t.font_family)
+        font.setPixelSize(t.type_scale["caption"])
+        return font
+
+    def shown_text(self) -> str:
+        """The text as painted: elided to the pill's inner width."""
+        text_width = int(self._painted_rect().width()) - 2 * self.TEXT_INSET_PX
+        return QFontMetrics(self._text_font()).elidedText(self.text(), Qt.TextElideMode.ElideRight, text_width)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        t = _tokens(self)
+        p = t.palette
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self._painted_rect()
+        radius = rect.height() / 2
+        painter.setPen(QPen(QColor(p.border), 1))
+        painter.setBrush(QColor(p.surface_raised))
+        painter.drawRoundedRect(rect, radius, radius)
+        if self.fraction:
+            fill = QPainterPath()
+            fill.addRoundedRect(rect, radius, radius)
+            painter.save()
+            painter.setClipRect(QRectF(rect.left(), rect.top(), rect.width() * self.fraction, rect.height()))
+            accent = QColor(p.accent)
+            accent.setAlpha(70)
+            painter.fillPath(fill, accent)
+            painter.restore()
+        painter.setFont(self._text_font())
+        painter.setPen(QColor(p.text))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.shown_text())
         painter.end()
 
 
@@ -235,6 +488,46 @@ class BoundControl(QWidget):
         painter.fillRect(self.rect(), QColor(_tokens(self).palette.window))
 
 
+def rounded_path(rect: QRectF, radius: float, corners: frozenset[str] | set[str]) -> QPainterPath:
+    """A rectangle path rounding only ``corners`` (of "tl", "tr", "bl", "br")."""
+    path = QPainterPath()
+    r = min(radius, rect.width()/2, rect.height()/2)
+    left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+    path.moveTo(left + (r if "tl" in corners else 0), top)
+    path.lineTo(right - (r if "tr" in corners else 0), top)
+    if "tr" in corners:
+        path.quadTo(right, top, right, top + r)
+    path.lineTo(right, bottom - (r if "br" in corners else 0))
+    if "br" in corners:
+        path.quadTo(right, bottom, right - r, bottom)
+    path.lineTo(left + (r if "bl" in corners else 0), bottom)
+    if "bl" in corners:
+        path.quadTo(left, bottom, left, bottom - r)
+    path.lineTo(left, top + (r if "tl" in corners else 0))
+    if "tl" in corners:
+        path.quadTo(left, top, left + r, top)
+    path.closeSubpath()
+    return path
+
+
+def join_segments(buttons: list["_SegmentButton"], columns: int | None = None) -> None:
+    """Join a row (or a grid of ``columns``) of abutting segments into one
+    control: only the outer corners are round, and each inner border is
+    drawn once (a segment leaves its left and top edges to its neighbours)."""
+    count = len(buttons)
+    columns = max(1, columns or count)
+    rows = (count + columns - 1) // columns
+    for index, button in enumerate(buttons):
+        row, column = divmod(index, columns)
+        right = column == columns - 1 or index == count - 1
+        below_empty = row == rows - 2 and index + columns >= count
+        corners = {name for name, on in (("tl", row == 0 and column == 0), ("tr", row == 0 and right),
+                                         ("bl", column == 0 and row == rows - 1),
+                                         ("br", right and (row == rows - 1 or below_empty))) if on}
+        shared = {name for name, on in (("left", column > 0), ("top", row > 0)) if on}
+        button.set_joint(corners, shared)
+
+
 class _SegmentButton(QAbstractButton):
     """Token-painted segment/swatch with Qt's keyboard and accessibility behavior."""
     def __init__(self, text="", parent=None):
@@ -245,14 +538,50 @@ class _SegmentButton(QAbstractButton):
     def sizeHint(self):
         return QSize(max(28, self.fontMetrics().horizontalAdvance(self.text())+20), 28)
 
-    def paintEvent(self, event):
+    # Alone, a segment rounds every corner. In a joined SegmentedControl
+    # (join_segments) it rounds only the outer corners of its row or grid,
+    # and leaves its left or top border to the neighbour that draws it.
+    corners = frozenset(("tl", "tr", "bl", "br"))
+    shared = frozenset()
+
+    def set_joint(self, corners: set[str], shared: set[str]) -> None:
+        corners, shared = frozenset(corners), frozenset(shared)
+        if (corners, shared) != (self.corners, self.shared):
+            self.corners, self.shared = corners, shared
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
         t = _tokens(self)
         p = t.palette
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(p.focus if self.hasFocus() else p.accent if self.isChecked() else p.border)))
+        if self.property(THEME_PROPERTY) != "modern":
+            # Outside the Modern theme (a Legacy dock's shared panel): the
+            # separate rounded segment, unchanged.
+            painter.setPen(QPen(QColor(p.focus if self.hasFocus() else p.accent if self.isChecked() else p.border)))
+            painter.setBrush(QColor(p.rail_active if self.isChecked() or self.underMouse() else p.surface))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), t.radii["small"], t.radii["small"])
+            self._paint_content(painter, p)
+            return
+        path = rounded_path(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), t.radii["small"], self.corners)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(p.rail_active if self.isChecked() or self.underMouse() else p.surface))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), t.radii["small"], t.radii["small"])
+        painter.drawPath(path)
+        marked = self.hasFocus() or self.isChecked()
+        clip = self.rect()
+        if "left" in self.shared and not marked:
+            clip.setLeft(1)
+        if "top" in self.shared and not marked:
+            clip.setTop(1)
+        painter.save()
+        painter.setClipRect(clip)
+        painter.setPen(QPen(QColor(p.focus if self.hasFocus() else p.accent if self.isChecked() else p.border)))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.restore()
+        self._paint_content(painter, p)
+
+    def _paint_content(self, painter: QPainter, p: tk.Palette) -> None:
         if not self.icon().isNull():
             self.icon().paint(painter, self.rect().adjusted(5, 5, -5, -5))
         else:
@@ -454,11 +783,56 @@ class _ChoiceCombo(QComboBox):
         super().showPopup()
 
 
+class _ElidingLineEdit(QLineEdit):
+    """A searchable choice's text. In the Modern theme, while it has no focus,
+    a name wider than the field shows its start and an ellipsis at the right
+    (a QLineEdit would scroll to the end and cut the name's start off);
+    editing shows the whole text as usual. Legacy paints it unchanged."""
+
+    def eliding(self) -> bool:
+        if self.hasFocus() or self.property(THEME_PROPERTY) != "modern" or not self.text():
+            return False
+        return self.fontMetrics().horizontalAdvance(self.text()) > self._text_rect().width()
+
+    def _text_rect(self) -> QRect:
+        option = QStyleOptionFrame()
+        self.initStyleOption(option)
+        rect = self.style().subElementRect(QStyle.SubElement.SE_LineEditContents, option, self)
+        margins = self.textMargins()
+        return rect.adjusted(margins.left() + 2, margins.top(), -margins.right() - 2, -margins.bottom())
+
+    def displayed_text(self) -> str:
+        """The text as painted: elided at the right while eliding()."""
+        if not self.eliding():
+            return self.text()
+        return self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self._text_rect().width())
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        if not self.eliding():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        option = QStyleOptionFrame()
+        self.initStyleOption(option)
+        self.style().drawPrimitive(QStyle.PrimitiveElement.PE_PanelLineEdit, option, painter, self)
+        painter.setPen(self.palette().color(QPalette.ColorRole.Text))
+        painter.drawText(self._text_rect(), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                         self.displayed_text())
+        painter.end()
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        super().focusOutEvent(event)
+        if self.property(THEME_PROPERTY) == "modern":
+            self.setCursorPosition(0)
+
+
 class SearchableChoice(BoundControl):
     def __init__(self, choices=(), parent=None):
         super().__init__(parent)
         self.combo = _ChoiceCombo(self)
         self.combo.setEditable(True)
+        # Long names keep their start: elided at the right, never cut from the left.
+        self.combo.setLineEdit(_ElidingLineEdit(self.combo))
         self.combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo.setMinimumContentsLength(6)
         self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -534,13 +908,16 @@ class SearchableChoice(BoundControl):
             self.combo.lineEdit().setPlaceholderText(state.value.title())
 
 
+LOOSE_GRID_SPACING = 4   # px between wrapped segments outside the Modern theme
+
+
 class _SegmentGrid(QLayout):
     """Height-for-width grid: one natural row, then compact wrapped columns."""
     def __init__(self):
         super().__init__()
         self.items = []
         self.setContentsMargins(0, 0, 0, 0)
-        self.setSpacing(4)
+        self.setSpacing(LOOSE_GRID_SPACING)   # SegmentedControl joins it (0) in the Modern theme
 
     def addItem(self, item):
         self.items.append(item)
@@ -574,17 +951,29 @@ class _SegmentGrid(QLayout):
         return True
 
     def _columns(self, width):
+        return self._grid(width)[0]
+
+    def _grid(self, width: int) -> tuple[int, bool]:
+        """(columns, regular): the most columns that fit ``width`` in regular
+        cells (each as wide as the widest segment), else in columns as wide
+        as their own widest segment (a narrow panel)."""
         sizes = self._sizes()
         if not sizes or self.sizeHint().width() <= width:
-            return max(1, len(sizes))
-        for columns in range((len(sizes)+1)//2, 1, -1):
-            if sum(self._column_widths(columns)) + (columns-1)*self.spacing() <= width:
-                return columns
-        return 1
+            return max(1, len(sizes)), False
+        parent = self.parentWidget()
+        modern = parent is not None and parent.property(THEME_PROPERTY) == "modern"
+        for regular in ((True, False) if modern else (False,)):
+            for columns in range((len(sizes)+1)//2, 1, -1):
+                if sum(self._column_widths(columns, regular)) + (columns-1)*self.spacing() <= width:
+                    return columns, regular
+        return 1, False
 
-    def _column_widths(self, columns):
+    def _column_widths(self, columns: int, regular: bool = False) -> list[int]:
+        sizes = self._sizes()
+        if regular:
+            return [max((size.width() for size in sizes), default=0)]*columns
         widths = [0]*columns
-        for index, size in enumerate(self._sizes()):
+        for index, size in enumerate(sizes):
             column = index % columns
             widths[column] = max(widths[column], size.width())
         return widths
@@ -597,9 +986,10 @@ class _SegmentGrid(QLayout):
     def setGeometry(self, rect):
         super().setGeometry(rect)
         items = [item for item in self.items if not item.isEmpty()]
-        columns = self._columns(rect.width())
+        columns, regular = self._grid(rect.width())
         natural = self.sizeHint().width() <= rect.width()
-        widths = self._column_widths(columns)
+        widths = ([item.sizeHint().width() for item in items] if natural
+                  else self._column_widths(columns, regular))
         if not natural:
             extra = max(0, rect.width()-sum(widths)-(columns-1)*self.spacing())
             widths = [width + extra//columns + (column < extra % columns)
@@ -609,6 +999,7 @@ class _SegmentGrid(QLayout):
             row, column = divmod(index, columns)
             x = rect.x()+sum(widths[:column])+column*self.spacing()
             item.setGeometry(QRect(x, rect.y()+row*(height+self.spacing()), widths[column], height))
+        join_segments([item.widget() for item in items if isinstance(item.widget(), _SegmentButton)], columns)
 
 
 class SegmentedControl(SearchableChoice):
@@ -617,6 +1008,23 @@ class SegmentedControl(SearchableChoice):
         self.buttons = []
         super().__init__(choices, parent)
         self.combo.hide()
+        self._loose_spacing = self.layout().spacing()
+
+    def event(self, event: QEvent) -> bool:
+        if (event.type() == QEvent.Type.DynamicPropertyChange
+                and bytes(event.propertyName()) == THEME_PROPERTY.encode()):
+            self._sync_joint()
+        return super().event(event)
+
+    def _sync_joint(self) -> None:
+        """In the Modern theme the segments abut as one joined control
+        (join_segments); elsewhere (a Legacy dock) they keep their gaps."""
+        modern = self.property(THEME_PROPERTY) == "modern"
+        layout = self.layout()
+        loose = LOOSE_GRID_SPACING if isinstance(layout, _SegmentGrid) else self._loose_spacing
+        spacing = 0 if modern else loose
+        if layout.spacing() != spacing:
+            layout.setSpacing(spacing)
 
     def set_wrapping(self):
         old = self.layout()
@@ -630,6 +1038,7 @@ class SegmentedControl(SearchableChoice):
         for item in items:
             layout.addItem(item)
         owner.deleteLater()
+        self._sync_joint()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -654,6 +1063,8 @@ class SegmentedControl(SearchableChoice):
             self.layout().addWidget(button)
             self.buttons.append(button)
             apply_theme(button)
+        if not isinstance(self.layout(), _SegmentGrid):
+            join_segments(self.buttons)
 
     def set_binding_value(self, value):
         super().set_binding_value(value)

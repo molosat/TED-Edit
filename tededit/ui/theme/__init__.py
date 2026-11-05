@@ -3,13 +3,18 @@
 from contextlib import contextmanager
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QDockWidget, QWidget
 
 from .qss import stylesheet
 from .style import modern_style
 from .tokens import tokens as make_tokens
 
 THEME_PROPERTY = "tedTheme"
+# DwmSetWindowAttribute ids for the window caption (set_title_bar_dark).
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20   # Windows 10 20H1 and later
+DWMWA_CAPTION_COLOR = 35             # Windows 11
+DWMWA_TEXT_COLOR = 36                # Windows 11
+DWM_COLOR_DEFAULT = 0xFFFFFFFF       # "the system's colour" for the two above
 _pending = None
 # The variant a tree gets when its caller names none (Decision 14, D10): the
 # Modern shell sets it to the session's theme, so widgets built later (pages,
@@ -81,15 +86,30 @@ def themed(widget, variant=None):
     return widget
 
 
+def legacy_hosted(widget: QWidget) -> bool:
+    """Whether ``widget`` lives in a dock: only Legacy has docks, and its
+    panels keep the stock look even where they share Modern's builders
+    (build_control, the Check and Gameplay panels)."""
+    parent = widget
+    while parent is not None:
+        if isinstance(parent, QDockWidget):
+            return True
+        parent = parent.parentWidget()
+    return False
+
+
 def apply_theme(root, variant=None, *, independent=False):
     """Theme a new tree, or re-theme a themed one to another variant;
     independent roots retain QSS when reparented. A variant of None follows
-    the parent's variant, else the default (set_default_variant)."""
+    the parent's variant, else the default (set_default_variant). A tree
+    inside a Legacy dock is left unthemed (legacy_hosted)."""
     variant = _resolve(root, variant)
     tokens = make_tokens(variant)
     if _pending is not None:
         previous = _pending.get(root, (None, False))
         _pending[root] = variant, independent or previous[1]
+        return tokens
+    if legacy_hosted(root):
         return tokens
     # Callers adding children to a themed tree theme only those new children.
     style = modern_style(variant)
@@ -147,6 +167,48 @@ def retag(root, variant):
         if widget.property("tedThemeSheet") not in (None, variant):
             widget.setProperty("tedThemeSheet", None)
             widget.setStyleSheet("")
+
+
+def _colorref(colour: str | None) -> int:
+    """A "#rrggbb" token as a Win32 COLORREF (0x00bbggrr); None is DWM's
+    "use the system default" value."""
+    if colour is None:
+        return DWM_COLOR_DEFAULT
+    red, green, blue = (int(colour[index:index + 2], 16) for index in (1, 3, 5))
+    return red | green << 8 | blue << 16
+
+
+def set_title_bar_dark(window: QWidget, dark: bool, caption: str | None = None, text: str | None = None) -> bool:
+    """Ask Windows for a dark or light caption on ``window`` (the Modern
+    variant's, Decision 14), painted ``caption`` with ``text`` ("#rrggbb";
+    None keeps the system's colour). The dark-mode flag alone does not show
+    under an accent-coloured caption, so the Modern shell passes its menu
+    bar's colours too. False where that is unavailable (another platform,
+    offscreen, an old Windows build)."""
+    import sys
+    from PySide6.QtGui import QGuiApplication
+    if sys.platform != "win32" or QGuiApplication.platformName() != "windows":
+        return False
+    import ctypes
+    try:
+        handle = ctypes.c_void_p(int(window.winId()))
+        dwm = ctypes.windll.dwmapi
+        mode = ctypes.c_int(1 if dark else 0)
+        if dwm.DwmSetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(mode), ctypes.sizeof(mode)):
+            return False
+        # The colour attributes need Windows 11; an older build keeps the flag.
+        for attribute, colour in ((DWMWA_CAPTION_COLOR, caption), (DWMWA_TEXT_COLOR, text)):
+            value = ctypes.c_uint(_colorref(colour))
+            dwm.DwmSetWindowAttribute(handle, attribute, ctypes.byref(value), ctypes.sizeof(value))
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def system_dark() -> bool:
+    """Whether the platform's own scheme is dark (Legacy's caption)."""
+    from PySide6.QtGui import QGuiApplication
+    return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
 
 
 def unthemed_widgets(root, exempt=()):

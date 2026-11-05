@@ -1,18 +1,51 @@
 """Bounded software overhead snapshots and replacement-safe viewport navigation."""
 from dataclasses import dataclass
 from copy import deepcopy
-import colorsys
 from threading import Event
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from ..d3d.camera import LookThroughCamera
 from ..tactical import clip_to_rect
 from .theme import apply_theme
+from .theme import tokens as tk
+
+# The minimap's longest side: 170 px at most (§3), about 28% of the view's
+# shorter side below that, never under MIN_SIDE, and never more than
+# MAX_AREA of the view's area; the other side follows the map's aspect.
+MAX_SIDE, MIN_SIDE, SIDE_FRACTION, MAX_AREA = 170, 96, .28, .15
+# The shortest side a very narrow map (12 x 1 land) may get, in px; the
+# longer side is sized with it so the shape stays the map's.
+MIN_SHORT_SIDE = 4
+ASPECT_TOLERANCE = .02   # an aspect this close (relative) takes the longest such sides
+
+
+def fit_shape(side: int, aspect: float, step: int) -> tuple[int, int]:
+    """The (long, short) sides for a map of ``aspect`` (long over short)
+    whose long side is at most ``side``: both whole multiples of ``step``
+    (the view host's device-pixel step: 4 at 125%, 2 at 150%), so its
+    snapping leaves them alone: the longest pair within ASPECT_TOLERANCE of
+    the aspect, else the closest pair."""
+    aspect = max(aspect, 1 / aspect)
+    longest = max(step, side - side % step)
+    shortest = -(-MIN_SHORT_SIDE // step) * step      # the floor, rounded up to a step
+    best_long, best_short, best_error = longest, shortest, float("inf")
+    long = longest
+    while long >= step:
+        short = max(shortest, round(long / aspect / step) * step)
+        error = abs(long / short - aspect) / aspect
+        if error <= ASPECT_TOLERANCE:
+            return long, short
+        if error < best_error - 1e-9:
+            best_long, best_short, best_error = long, short, error
+        long -= step
+    return best_long, best_short
+# The ground colour of a slot with no texture colour yet (or no name).
+NEUTRAL = (128., 120., 104.)
 
 
 @dataclass(frozen=True)
@@ -24,6 +57,9 @@ class MinimapSnapshot:
     layers: np.ndarray | None
     light: np.ndarray | None
     kind: str
+    # Each texture slot's mean colour (an RGB tuple, or None for a slot
+    # without one), from the slot pickers' thumbnails; None before any.
+    colours: tuple | None = None
 
 
 def _sample(array, *, scale=1.):
@@ -42,7 +78,26 @@ def _sample(array, *, scale=1.):
     return result
 
 
-def capture_minimap(document, revision):
+def slot_colours(texture: object, document: object) -> tuple | None:
+    """Each named slot's mean texture colour, from the texture controller's
+    slot thumbnails (loaded off the GUI thread for the slot pickers, X2);
+    None when there is none yet. A few dozen 32 x 32 means: cheap."""
+    names = tuple(getattr(document, "layer_names", None) or ())
+    thumbnail = getattr(texture, "thumbnail", None)
+    if not names or thumbnail is None:
+        return None
+    colours = []
+    for slot in range(len(names)):
+        image = thumbnail(slot) if names[slot] else None
+        if image is None:
+            colours.append(None)
+            continue
+        rgb = np.asarray(image)[..., :3].reshape(-1, 3).astype(np.float64)
+        colours.append(tuple(float(v) for v in rgb.mean(axis=0)) if rgb.size else None)
+    return tuple(colours) if any(colour is not None for colour in colours) else None
+
+
+def capture_minimap(document: object, revision: int, colours: tuple | None = None) -> MinimapSnapshot:
     """Read the live planes only. No model conversion, kernel or environment I/O."""
     if document is None:
         return MinimapSnapshot(0, revision, None, None, None, None, "none")
@@ -63,7 +118,8 @@ def capture_minimap(document, revision):
             bounds = (0., 0., float(cols-1)*20, float(rows-1)*20)
     return MinimapSnapshot(id(document), revision, bounds,
         _sample(raw, scale=getattr(document, "height_scale", 1.)),
-        _sample(getattr(document, "layers", None)), _sample(getattr(document, "light", None)), kind)
+        _sample(getattr(document, "layers", None)), _sample(getattr(document, "light", None)), kind,
+        colours if kind != "space" else None)
 
 
 def _resize(values, size=256):
@@ -79,19 +135,24 @@ def render_minimap(snapshot: MinimapSnapshot, cancelled: Callable[[], bool]):
         return None
     z = snapshot.heights
     rgba = np.empty((256, 256, 4), np.uint8)
-    rgba[:] = (54, 64, 67, 255)
+    rgba[:] = (14, 17, 22, 255)
     if z is None or snapshot.kind == "space":
-        rgba[::32, :, :3] = (72, 81, 85)
-        rgba[:, ::32, :3] = (72, 81, 85)
+        # Space: a dark plane with a faint grid (no terrain to show).
+        rgba[::32, :, :3] = (38, 44, 54)
+        rgba[:, ::32, :3] = (38, 44, 54)
         return None if cancelled() else rgba
     shape = z.shape
+    # The ground in its textures' own colours (each slot's mean texture
+    # colour), shaded by the terrain; one neutral ground colour while the
+    # textures are unknown. Never false colours per slot.
+    palette = np.tile(np.array(NEUTRAL), (256, 1))
+    for slot, colour in enumerate((snapshot.colours or ())[:256]):
+        if colour is not None:
+            palette[slot] = colour
     if snapshot.layers is not None:
-        slots = _resize(snapshot.layers).astype(int)
-        palette = np.rint(np.array([colorsys.hls_to_rgb((i*.618033988749895) % 1,
-                  .44 if i % 2 == 0 else .68, .72) for i in range(256)])*255)
-        rgb = palette[np.clip(slots, 0, 255)]
+        rgb = palette[np.clip(_resize(snapshot.layers).astype(int), 0, 255)]
     else:
-        rgb = np.full((256, 256, 3), (126., 141., 121.))
+        rgb = np.full((256, 256, 3), NEUTRAL)
     bounds = snapshot.bounds
     # Indexed downsampling can select alternating source strides. Reconstruct
     # those actual world coordinates instead of treating samples as 20 apart.
@@ -104,9 +165,9 @@ def render_minimap(snapshot: MinimapSnapshot, cancelled: Callable[[], bool]):
     az, alt = np.radians((315., 45.))
     shade = np.clip((-dx*np.sin(az)*np.cos(alt)-dy*np.cos(az)*np.cos(alt)+np.sin(alt)) /
                     np.sqrt(1+dx*dx+dy*dy), 0, 1)
-    illumination = .45 + .55*_resize(shade)
-    if snapshot.light is not None:
-        illumination *= _resize(snapshot.light)/255
+    # The light plane is not drawn: on shipped maps half of it can be zero
+    # (unbaked), which painted a black void the 3D view never shows.
+    illumination = .55 + .6*_resize(shade)
     for row in range(0, 256, 32):
         if cancelled():
             return None
@@ -200,6 +261,7 @@ class _Lifetime:
 
 def _same_image_data(a, b):
     return (a.document_token == b.document_token and a.bounds == b.bounds and a.kind == b.kind and
+            a.colours == b.colours and
             all((x is None and y is None) or (x is not None and y is not None and np.array_equal(x, y))
                 for x, y in ((a.heights, b.heights), (a.layers, b.layers), (a.light, b.light))))
 
@@ -211,7 +273,7 @@ class Minimap(QWidget):
     def __init__(self, hub, view_host, parent=None, worker_pool=None):
         super().__init__(parent)
         self.setObjectName("minimap")
-        self.setFixedSize(170, 170)
+        self.setMinimumSize(MIN_SHORT_SIDE, MIN_SHORT_SIDE)
         self.hub, self.host = hub, view_host
         self.pool = worker_pool if worker_pool is not None else QThreadPool.globalInstance()
         self.snapshot = capture_minimap(None, 0)
@@ -242,6 +304,35 @@ class Minimap(QWidget):
         self.destroyed.connect(lambda *_: lifetime.dispose())
         apply_theme(self)
 
+    def sizeHint(self) -> QSize:
+        """Scaled with the view (MAX_SIDE at most, about SIDE_FRACTION of its
+        shorter side, never over MAX_AREA of its area) and shaped like the
+        map, so no part of the minimap is empty."""
+        parent = self.parentWidget()
+        width, height = (parent.width(), parent.height()) if parent is not None else (800, 600)
+        side = min(MAX_SIDE, max(MIN_SIDE, round(SIDE_FRACTION*min(width, height))))
+        side = max(24, min(side, int((MAX_AREA*max(1, width)*max(1, height))**.5)))
+        bounds = self.snapshot.bounds
+        aspect = ((bounds[2]-bounds[0])/(bounds[3]-bounds[1])
+                  if bounds is not None and bounds[3] > bounds[1] and bounds[2] > bounds[0] else 1.)
+        # Both sides together, on whole device pixels (the view host snaps
+        # each side alone otherwise): the map's aspect, even 12 x 1, and
+        # never over ``side``.
+        from .view_host import ViewportOverlays
+        step = ViewportOverlays._device_step(self.devicePixelRatioF())
+        long, short = fit_shape(side, aspect, step)
+        return QSize(long, short) if aspect >= 1 else QSize(short, long)
+
+    def _texture_changed(self, *_: object) -> None:
+        """The slot thumbnails arrived or changed: the ground colours follow."""
+        texture = getattr(self.hub, "texture", None)
+        generation = getattr(texture, "thumbnail_generation", None)
+        if generation != getattr(self, "_colour_generation", None):
+            self._colour_generation = generation
+            self._dirty = True
+            if self.active:
+                self.refresh()
+
     @property
     def placeholder(self):
         return "No map" if not self.snapshot.document_token else "Minimap unavailable" if self.snapshot.bounds is None else ""
@@ -257,6 +348,9 @@ class Minimap(QWidget):
         tactical = getattr(self.hub, "tactical", None)
         if tactical is not None:
             tactical.footprint_changed.connect(self.update)
+        texture = getattr(self.hub, "texture", None)
+        if texture is not None:
+            texture.availability_changed.connect(self._texture_changed)
         source = self.host.widget_3d()
         self.camera = deepcopy(getattr(source, "effective_camera", None))
 
@@ -272,6 +366,9 @@ class Minimap(QWidget):
         tactical = getattr(self.hub, "tactical", None)
         if tactical is not None:
             tactical.footprint_changed.disconnect(self.update)
+        texture = getattr(self.hub, "texture", None)
+        if texture is not None:
+            texture.availability_changed.disconnect(self._texture_changed)
 
     def set_active(self, active):
         self.active = active
@@ -319,12 +416,16 @@ class Minimap(QWidget):
             return
         document = self.hub.session.map_document
         if self._dirty or self.snapshot.document_token != (id(document) if document is not None else 0):
-            candidate = capture_minimap(document, self._revision+1)
+            candidate = capture_minimap(document, self._revision+1,
+                                        slot_colours(getattr(self.hub, "texture", None), document))
             self._dirty = False
             if not _same_image_data(candidate, self.snapshot):
+                reshaped = candidate.bounds != self.snapshot.bounds
                 self._revision += 1
                 self.snapshot = candidate
                 self._cancel()
+                if reshaped:
+                    self.updateGeometry()     # the map's aspect sets the minimap's shape
         if self.snapshot.bounds is not None and (self._cached is None or not _same_image_data(self.snapshot, self._cached)):
             self.debounce.start()
         else:
@@ -402,13 +503,20 @@ class Minimap(QWidget):
         return self._frustum
 
     def paintEvent(self, event):
+        p = tk.tokens(self.property("tedThemeVariant") or "dark").palette
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(35, 43, 48))
+        painter.fillRect(self.rect(), QColor(p.surface))
         if self.image is not None:
             painter.drawImage(self.rect(), self.image)
         if self.placeholder:
-            painter.setPen(QColor(201, 211, 219))
+            painter.setPen(QColor(p.text_muted))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.placeholder)
+        # The frame, in the theme's border colour (both variants).
+        painter.save()
+        painter.setPen(QPen(QColor(p.border), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5))
+        painter.restore()
         if self.camera is None or self.snapshot.bounds is None:
             return
         polygon = self._camera_polygon()
