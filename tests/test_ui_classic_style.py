@@ -60,15 +60,16 @@ def first(root, kind):
 
 
 def shared_chrome(window: QMainWindow) -> tuple[QWidget, ...]:
-    """The menu bar, the status bar and the menu bar's menus (the window owns them)."""
+    """The menu bar, the status bar and the menu bar's menus (the window owns
+    them; the status bar is Legacy's, so legacy_parts exempts it from the plain checks)."""
     bar_menus = [action.menu() for action in window.menuBar().actions() if action.menu() is not None]
     return (window.menuBar(), window.statusBar(), *bar_menus)
 
 
 def legacy_parts(window: QMainWindow) -> tuple[QWidget, ...]:
-    """Legacy's own widgets inside the shared chrome, Classic under every shell:
-    the status panes (hidden under Modern), the profile combo and the view
-    host's tab bar (Modern hides it)."""
+    """Legacy's own widgets inside the window's chrome, Classic under every
+    shell: the status bar with its panes (Modern hides it), the profile combo
+    and the view host's tab bar (Modern hides it)."""
     return tuple(widget for widget in window.findChildren(QWidget)
                  if widget.property(OWNER_PROPERTY) == LEGACY_OWNER)
 
@@ -150,7 +151,8 @@ def test_child_built_and_polished_while_parked_gets_the_style(make_window, app):
 
 def test_windows_and_chrome_children_shown_late_in_a_swap_get_the_style(make_window, app, monkeypatch):
     """Nothing watches during a swap: what its last steps open (a dialog, a
-    QMenu(window), a status bar child) is styled when it finishes."""
+    QMenu(window), a status bar child) is styled when it finishes. The status
+    bar is Legacy's, so its child keeps Classic under Modern."""
     window = make_window()
     assert switch(window, app, "modern") == (True, "")
     late: dict[str, QWidget] = {}
@@ -172,7 +174,8 @@ def test_windows_and_chrome_children_shown_late_in_a_swap_get_the_style(make_win
     late["dialog"].close()
     monkeypatch.setattr(LegacyShell, "layout_ready", layout_ready)
     assert switch(window, app, "modern") == (True, "")
-    assert {name: is_classic(widget) for name, widget in late.items()} == dict.fromkeys(late, False)
+    assert {name: is_classic(widget) for name, widget in late.items()} == {
+        "dialog": False, "menu": False, "status child": True}
 
 
 def test_catch_up_skips_modern_trees_and_restyles_other_styles(make_window, app):
@@ -528,6 +531,52 @@ def test_completer_popup_gets_the_style(make_window, app):
     search.deleteLater()
 
 
+def test_open_windows_are_styled_after_the_swap_not_during_it(make_window, app, monkeypatch):
+    """Legacy's mount leaves the main window's open windows to the scan at the
+    end of the swap (outside its timing); they are Classic once it ends."""
+    window = make_window()
+    assert switch(window, app, "modern") == (True, "")
+    dialog = QDialog(window)
+    QVBoxLayout(dialog).addWidget(QPushButton("OK"))
+    dialog.show()
+    app.processEvents()
+    seen_during_swap: list[bool] = []
+    layout_ready = LegacyShell.layout_ready
+
+    def layout_ready_and_look(shell: LegacyShell) -> None:
+        layout_ready(shell)
+        seen_during_swap.append(is_classic(dialog))
+    monkeypatch.setattr(LegacyShell, "layout_ready", layout_ready_and_look)
+    assert switch(window, app, "legacy") == (True, "")
+    assert seen_during_swap == [False]
+    assert is_classic(dialog) and classic_widgets(dialog) == []
+    dialog.close()
+
+
+def test_status_bar_is_styled_once_not_per_swap(make_window, app, monkeypatch):
+    """The status bar is Legacy's (Modern hides it): a swap neither restyles
+    nor unstyles it."""
+    window = make_window()
+    restyled: list[QWidget] = []
+    original_style_widget = style_module._style_widget
+    original_unstyle_widget = style_module._unstyle_widget
+
+    def style_widget(widget: QWidget, palette: bool) -> None:
+        restyled.append(widget)
+        original_style_widget(widget, palette)
+
+    def unstyle_widget(widget: QWidget) -> None:
+        restyled.append(widget)
+        original_unstyle_widget(widget)
+    monkeypatch.setattr(style_module, "_style_widget", style_widget)
+    monkeypatch.setattr(style_module, "_unstyle_widget", unstyle_widget)
+    status_bar = window.statusBar()
+    for destination in ("modern", "legacy", "modern", "legacy"):
+        assert switch(window, app, destination) == (True, "")
+        assert has_classic_style(status_bar)
+    assert [widget for widget in restyled if widget is status_bar or status_bar.isAncestorOf(widget)] == []
+
+
 def test_widget_watch_runs_only_under_legacy_and_never_during_a_swap(make_window, app, monkeypatch):
     window = make_window()
     watcher = top_levels(window)
@@ -720,6 +769,8 @@ def test_shared_chrome_follows_the_active_shell(make_window, app):
         assert unclassic_widgets(window.view_host.frame, legacy_parts(window)) == []
         bar = window.view_host.tabs.tabBar()
         assert bar.isHidden() and has_classic_style(bar)          # Legacy's own; Modern hides it
+        status_bar = window.statusBar()
+        assert status_bar.isHidden() and classic_widgets(status_bar) == []    # likewise
         assert not window.testAttribute(Qt.WidgetAttribute.WA_SetPalette)
         assert switch(window, app, "legacy") == (True, "")
 

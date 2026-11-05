@@ -109,6 +109,11 @@ class LegacyShell(Shell):
         apply_classic(workspace_tabs)
         self.status = ClassicStatusBar(self)       # the eleven panes (§4.3), parented to the status bar
         self._allocations.extend(self.status.widgets())
+        # Modern hides the status bar for as long as it is mounted, so the bar
+        # is Legacy's like its panes: Classic once, never restyled per swap.
+        status_bar = window.statusBar()
+        mark_legacy_owned(status_bar)
+        apply_classic(status_bar, skip_hidden_windows=True)
         self.classic_menus = None                  # built at the first mount (it places the faction menu)
         self._corner_fit: tuple[tuple[int, str, int, int], int] | None = None   # (bar style, font, DPI, top-left corner height px), limit
         self._active_menu_at_unmount: QAction | None = None   # the bar's open menu when Legacy last unmounted
@@ -254,9 +259,7 @@ class LegacyShell(Shell):
         # them cost a swap about 6 ms. Never the views.
         apply_classic(window.view_host.tabs, palette=False)
         self._style_dock_tab_strips()
-        top_levels(window).mount()
-        # After the style: QStatusBar sizes itself when a widget is added, so
-        # the panes join a bar that already has the Classic metrics.
+        top_levels(window).mount()       # its windows are styled by _watch_new_widgets, after any swap
         self.status.mount()
         if window.interface_switcher.pending is None:      # mounted outside a swap (startup): nothing to wait for
             self._watch_new_widgets()
@@ -275,12 +278,13 @@ class LegacyShell(Shell):
     def _watch_new_widgets(self) -> None:
         """Style what was built or shown while nothing watched (Legacy away, or
         the swap running, whose late steps can open a window or add a status
-        bar child), then let TopLevels style each widget as it is polished or
-        shown. The scan (about 3 ms) runs once the swap is timed and done,
-        before a 2D swap paints; a 3D swap can paint first, so a widget built
-        meanwhile may show one frame unstyled."""
+        bar child) and the main window's open windows and hidden dialogs, then
+        let TopLevels style each widget as it is polished or shown. The scan
+        (about 3 ms) runs once the swap is timed and done, before a 2D swap
+        paints; a 3D swap can paint first, so a widget built meanwhile may show
+        one frame unstyled."""
         window = self.window
-        for root in (*self.docks.values(), *self._shared_chrome()):
+        for root in (*self.docks.values(), window.statusBar(), *self._shared_chrome()):
             restyle_unstyled_descendants(root)
         top_levels(window).style_windows()
         top_levels(window).start_watching()
@@ -291,13 +295,12 @@ class LegacyShell(Shell):
         window = self.window
         dock_tab_strips = window.findChildren(QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly)
         return [*self.docks.values(), *dock_tab_strips, self.profile_combo, window.view_host.tabs.tabBar(),
-                *self.status.widgets()]
+                window.statusBar()]
 
     def _shared_chrome(self) -> tuple[QWidget, ...]:
         """The shared surfaces that follow the mounted shell (§5.1): the menu
-        bar and its menus, and the status bar."""
-        window = self.window
-        return (window.menuBar(), window.statusBar())
+        bar and its menus. The status bar is Legacy's (build)."""
+        return (self.window.menuBar(),)
 
     def show_readout(self, text: str, hit: tuple[float, float, float] | None = None) -> None:
         self.status.show_readout(text, hit)
@@ -341,13 +344,12 @@ class LegacyShell(Shell):
                                      if dock.isFloating()}
         self._dock_visibility = {name: not self.docks[name].isHidden() for name, _ in DOCKS}
         # The shared chrome loses Classic before the destination mounts (§5.2, §5.3).
-        self.status.unmount()        # before the style goes, mirroring mount
+        self.status.unmount()
         top_levels(window).unmount()
         for root in self._shared_chrome():
             remove_classic(root)
         remove_classic_palette(window)
         remove_classic(window.view_host.tabs)
-        self.status.refit()          # the bar's height back to the destination's metrics
         if self.classic_menus is not None:
             self.classic_menus.remove()
         from ..main_window import TITLE_SEPARATOR

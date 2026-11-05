@@ -359,8 +359,8 @@ def _belongs_to(widget: QWidget, window: QWidget) -> bool:
 
 class TopLevels(QObject):
     """The main window's top-level windows follow the mounted shell (§5.3):
-    styled at each Legacy mount and when polished or shown under Legacy,
-    unstyled at each Legacy unmount. Windows inside Legacy-owned trees are
+    styled after each Legacy mount (style_windows) and when polished or
+    shown under Legacy, unstyled at each Legacy unmount. Windows inside Legacy-owned trees are
     never tracked here; as children of Classic widgets they are styled with
     their tree.
 
@@ -494,17 +494,18 @@ class TopLevels(QObject):
         self._watching.discard(pointer)
 
     def mount(self) -> None:
-        """Legacy mounted: style the open windows and hidden dialogs now, and
-        each menu bar menu as it opens."""
+        """Legacy mounted: style each menu bar menu as it opens. The open
+        windows and hidden dialogs wait for style_windows, which the shell
+        runs once the swap ends (at once outside a swap): a swap's timing
+        then never pays the scan of every top-level widget."""
         self.classic = True
-        self.style_windows()
         bar_menus = [action.menu() for action in self.window.menuBar().actions() if action.menu() is not None]
         self._watch_menus(bar_menus)
 
     def style_windows(self) -> None:
-        """Style the open windows and hidden dialogs of the main window; mount
-        runs it, and so does the end of a swap, for windows a late step opened
-        and for children added meanwhile to windows already Classic."""
+        """Style the open windows and hidden dialogs of the main window, and
+        the children added meanwhile to windows already Classic; the Legacy
+        shell runs it after each mount, once the swap ends."""
         for widget in self._candidates(include_hidden_dialogs=True):
             if is_classic(widget):
                 # A dialog inside it is scanned with it (_is_left_out enters hidden Classic windows).

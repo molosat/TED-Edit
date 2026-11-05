@@ -125,7 +125,7 @@ class ClassicStatusBar(QObject):
             pane.setMaximumHeight(WIDGET_SIZE_MAX_PX)
             pane.show()
         if self._panes_placed:
-            self._recompute_height()       # the bar has the Classic metrics now
+            self._recompute_height()       # the panes' heights are back (unmount set them to 0)
         else:
             for index, (name, _chars) in enumerate(PANES):
                 bar.insertPermanentWidget(index, self.panes[name], STRETCH.get(name, 0))
@@ -176,13 +176,6 @@ class ClassicStatusBar(QObject):
             if shiboken6.isValid(label):
                 label.show()
         self._hidden_labels = []
-
-    def refit(self) -> None:
-        """Recompute the status bar's height after the Classic style left it;
-        otherwise the bar kept the Classic height and moved Modern's layout
-        by a pixel."""
-        if not self.mounted:
-            self._recompute_height()
 
     def _recompute_height(self) -> None:
         """QStatusBar fixes its minimum height only when a widget joins or
