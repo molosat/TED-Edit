@@ -54,6 +54,8 @@ from .timers import call_later
 from ..controllers.terrain import BRUSH_SETTINGS
 # The brush image (X7) changes the brush the views draw.
 TIP_VIEW_KEYS = ("tip", "tip_enabled", "tip_angle")
+# The QAction property holding the gating reason _show_gate_reason last wrote as a tooltip.
+GATE_TOOLTIP_PROPERTY = "gateTooltip"
 from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE, layer_z_adjust
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
@@ -932,9 +934,7 @@ class MainWindow(QMainWindow):
         for key, action in self.grid_actions.items():
             action.setChecked(key == mode)
             action.setEnabled(land)
-            grid_tip: str = reason if not land else key
-            if action.toolTip() != grid_tip:
-                action.setToolTip(grid_tip)
+            self._show_gate_reason(action, "" if land else reason)
         with QSignalBlocker(self.compass_action):
             self.compass_action.setChecked(bool(view.get("compass")))
 
@@ -1173,10 +1173,26 @@ class MainWindow(QMainWindow):
         command: Command = self.controllers.registry.command(command_id)[1]
         viewport_ready: bool = self.view_host.three_d_active() and self.terrain_view is not None and not getattr(self.terrain_view, "rendering_suspended", False)
         action.setEnabled(state.enabled and (command.scope != "viewport" or viewport_ready))
-        tip: str = state.reason if not state.enabled else state.tooltip or command.description
-        # Every action syncs on each refresh (swaps included); setToolTip emits changed() even when equal.
-        if action.toolTip() != tip:
-            action.setToolTip(tip)
+        # Applicability leaves action-owned tooltips intact unless it supplies one.
+        if state.tooltip is not None and action.toolTip() != state.tooltip:
+            action.setToolTip(state.tooltip)
+        self._show_gate_reason(action, "" if state.enabled else state.reason)
+
+    @staticmethod
+    def _show_gate_reason(action: QAction, reason: str) -> None:
+        """A disabled entry's reason lives in its tooltip, which menus never show:
+        the status tips (Modern's status strip, the menu golden) stay as they were."""
+        last_gate: str = action.property(GATE_TOOLTIP_PROPERTY) or ""
+        current: str = action.toolTip()
+        # Qt's unset tooltip equals the stripped text (iconText); anything else
+        # that is not our last reason belongs to other code and is left alone.
+        if current not in (last_gate, action.iconText()):
+            return
+        wanted: str = reason or ""
+        # QAction emits changed() even for an equal tooltip; swaps refresh every action.
+        if current != (wanted or action.iconText()):
+            action.setToolTip(wanted)
+        action.setProperty(GATE_TOOLTIP_PROPERTY, reason)
 
     def _refresh_viewport_commands(self, *_):
         # Shell binding can run while the renderer is suspended. Restore the
@@ -2455,8 +2471,8 @@ class MainWindow(QMainWindow):
         for command_id in self.command_actions:
             self._sync_command(command_id)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
-        self.lighting_action.setToolTip(self.controllers.session_controller.applicability("recompute_lighting").reason
-                                       or self.lighting_action.text())
+        self._show_gate_reason(self.lighting_action,
+                               self.controllers.session_controller.applicability("recompute_lighting").reason)
         session = self.controllers.session_controller
         self.undo_action.setText(session.undo_text())
         self.redo_action.setText(session.redo_text())

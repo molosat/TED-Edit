@@ -1548,6 +1548,7 @@ class PlacementDock(QDockWidget):
         self._show_groups()
         self.setWidget(DockScroll(body))
         self.binder.bind(self.search, "objects.type_search")
+        self.search.textChanged.connect(self._on_search_text_changed)
         self.binder.bind(self.cell_snap, "objects.cell_snap")
         self.binder.bind(self.spacing, "objects.spacing")
         self.binder.register_editor("objects.placement_type", self.types)
@@ -1749,10 +1750,19 @@ class PlacementDock(QDockWidget):
         self.controller.set("placement_type", self.types.currentData())
         self.changed.emit()
 
+    def _on_search_text_changed(self, _text: str) -> None:
+        if self.provider is None or self.types.currentIndex() >= 0:
+            return
+        # The binding refreshes rows first. Only a search edit chooses a visible
+        # replacement; passive refreshes keep a valid choice outside the filter.
+        selected: int = next((i for i, row in enumerate(self._rows) if row[2]), -1)
+        self.types.setCurrentIndex(selected)
+
     def refresh(self, *_: object) -> None:
         if self.provider is None:
             return  # construction has no catalogue yet; keep controller state
         self.controller.provider = self.provider
+        self.controller._sync_placement_choice()
         previous: TemplateChoice | None = self.controller.get("placement_type")
         self.types.blockSignals(True)
         if self.provider is not None:

@@ -79,8 +79,12 @@ def _reachable_menu_actions(window: MainWindow) -> set[QAction]:
 def _assert_enabled_or_reason(control: QWidget | QAction, key: str, reason: str) -> None:
     if control.isEnabled():
         return
-    assert reason and reason in (control.toolTip() + "\n" + control.statusTip()).splitlines(), (
-        key, control.objectName(), "disabled without its gating reason", reason, control.toolTip()
+    # Menu actions can own their tooltip; command gates then explain themselves in the status bar.
+    explanations: tuple[str, ...] = (control.toolTip(), control.statusTip()) if isinstance(control, QAction) else tuple(
+        (control.toolTip() + "\n" + control.statusTip()).splitlines()
+    )
+    assert reason and reason in explanations, (
+        key, control.objectName(), "disabled without its gating reason", reason, explanations
     )
 
 

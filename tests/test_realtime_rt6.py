@@ -393,7 +393,12 @@ def test_the_placement_notice_and_rows_match_the_provider(objects_window, app, m
     assert rows == [(choice.label, choice.enabled) for choice in choices]
     current = dock.types.currentIndex()
     enabled = [i for i, (_, on) in enumerate(rows) if on]
-    assert current == (enabled[0] if enabled else -1) or current in enabled
+    selected: templates.TemplateChoice | None = window.controllers.objects.get("placement_type")
+    if selected is not None and query.casefold() not in selected.name.casefold():
+        # M2: Legacy search hides rows without changing the shared placement choice.
+        assert current == -1
+    else:
+        assert current == (enabled[0] if enabled else -1) or current in enabled
 
 
 def test_the_placement_list_asks_each_choice_once(objects_window, app, monkeypatch):

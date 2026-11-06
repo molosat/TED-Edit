@@ -66,10 +66,13 @@ def _cut(c):
     return Applicability.when(_selected(c) and c.capabilities()[2] and _verified(), SELECT_REASON)
 
 
-def _duplicate(c):
+def _duplicate(controller: "ObjectsController") -> Applicability:
     from ..templates import IN_MAP_NOTICE
-    return Applicability.when(_selected(c) and _verified(), SELECT_REASON,
-                              "Duplicate selected objects" if _verified() else IN_MAP_NOTICE)
+
+    if not _verified():
+        return Applicability.when(False, IN_MAP_NOTICE)
+    # Let the host own the gate tooltip so enabling the action clears it again.
+    return Applicability.when(_selected(controller), SELECT_REASON)
 
 
 def _paste(c):
