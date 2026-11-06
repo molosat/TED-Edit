@@ -17,6 +17,7 @@ from tededit import raster_import
 from tededit.raster_import import HeightImportOptions
 from editing_helpers import app, fake_3d, flat_map, make_window  # noqa: F401
 from test_ui_shaping import click, shape_window, shell, use  # noqa: F401
+from toolbar_assertions import assert_modern_has_no_toolbars
 from transfer_helpers import write_png16
 
 IMPORT_ORDER = ["transfer.import_heights", "transfer.import_mask", "height.load_tip", "transfer.import_objects",
@@ -63,7 +64,10 @@ def test_height_commands_in_both_shells(shape_window):
     reachable = window.shell.reachable()
     for command in IMPORT_ORDER + EXPORT_ORDER:
         assert command in reachable and command in window.command_actions
-    assert window.findChildren(QToolBar) == []
+    if window.shell.name == "modern":
+        assert_modern_has_no_toolbars(window)
+    assert not any(action.data() in IMPORT_ORDER + EXPORT_ORDER
+                   for bar in window.findChildren(QToolBar) for action in bar.actions())
 
 
 def test_polygon_target_survives_the_file_dialog(shape_window, flat_map, jobs, tmp_path, monkeypatch):

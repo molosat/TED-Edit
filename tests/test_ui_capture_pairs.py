@@ -133,3 +133,29 @@ def test_m2_capture_surfaces_include_every_page_and_space(
     assert "space_main_window" in capture_pairs.SURFACES
     from tededit.ui.classic.pages import PAGES
     assert {page_id for page_id, _reference in capture_pairs.MODE_SURFACES.values()} == {page.id for page in PAGES}
+
+
+def test_m3_capture_surfaces_include_chrome_and_only_toolbars(
+    make_capture: Callable[..., capture_pairs.Capture], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture: capture_pairs.Capture = make_capture(
+        True, "--surfaces", "chrome_menubar_toolbars,toolbars_original_only",
+    )
+    assert set(capture_pairs.CHROME_SURFACES) <= set(capture_pairs.SURFACES)
+    assert capture.surfaces == set(capture_pairs.CHROME_SURFACES)
+    menu_box = (0, 0, 1200, 20)
+    standard_box = (0, 20, 200, 48)
+    modes_box = (200, 20, 400, 48)
+    panels_box = (400, 20, 1200, 48)
+    boxes: dict[str, tuple[int, int, int, int]] = {
+        "menu": menu_box, "standard": standard_box, "modes": modes_box, "panels": panels_box,
+    }
+    capture.window = SimpleNamespace(
+        menuBar=lambda: "menu", shell=SimpleNamespace(toolbars=SimpleNamespace(bars=("standard", "modes", "panels"))),
+    )
+    grabs: list[tuple[str, tuple[int, int, int, int]]] = []
+    monkeypatch.setattr(capture, "widget_box", boxes.__getitem__)
+    monkeypatch.setattr(capture, "grab", lambda name, box: grabs.append((name, box)))
+    capture.capture_chrome()
+    assert grabs == [("legacy_chrome_menubar_toolbars", (0, 0, 1200, 48)),
+                     ("legacy_toolbars_original_only", (0, 20, 1200, 48))]

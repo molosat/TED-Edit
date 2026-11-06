@@ -27,8 +27,7 @@ if TYPE_CHECKING:
 
 INLINE_RECENT = 4                # the original's MRU list in File; the rest go to More recent files
 STATUS_BAR_SHORTCUT = "Ctrl+B"   # View > Status Bar; Legacy only, no registry binding uses it
-# Ctrl+T (View > Toolbar) arrives with the toolbars (M3); nothing binds it now.
-TOOLBAR_SHORTCUT = "Ctrl+T"
+TOOLBAR_SHORTCUT = "Ctrl+T"      # View > Toolbar; Legacy only
 RAIL_TOOL_COUNT = 10
 # These formerly had only shortcuts, but Classic's exposure contract includes them.
 ADDITIONAL_COMMANDS = ("brush.smaller", "brush.larger", "camera.centre_on", "objects.rotate_left",
@@ -193,7 +192,7 @@ class ClassicMenus(QObject):
                      command("objects.drop_to_terrain"), command("objects.raise_by"), window.select_by_menu,
                      *(command(c) for c in GROUP_COMMANDS), command("prefabs.save"),
                      window.object_layers_menu, window.scatter_field_menu]
-        view_menu = [self.status_bar_action, None,
+        view_menu = [self.shell.toolbars.toolbar_action, self.status_bar_action, None,
                      command("view.toggle_wireframe"), command("view.toggle_objects"),
                      command("view.toggle_passability"), command("view.toggle_water"), command("view.toggle_fog"),
                      self.proxies["camera.overhead"], self.shell.faction_menu, self.layer_actions["ranges_visible"],
@@ -257,6 +256,7 @@ class ClassicMenus(QObject):
             action = self._command(command_id)
             self._checkable[action] = (action.isCheckable(), action.isChecked())
             action.setCheckable(True)
+        window.addAction(self.shell.toolbars.toolbar_action)
         window.addAction(self.status_bar_action)
         self.status_bar_action.setChecked(not window.statusBar().isHidden())
         objects = self.shell.docks.get("objects")
@@ -278,6 +278,7 @@ class ClassicMenus(QObject):
             return
         window = self.window
         self._links.release()
+        window.removeAction(self.shell.toolbars.toolbar_action)
         window.removeAction(self.status_bar_action)
         # Legacy's own menus leave with their entries: one open across the swap
         # would stay up in Modern, unthemed and no longer reachable.

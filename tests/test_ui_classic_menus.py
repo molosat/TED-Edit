@@ -131,7 +131,7 @@ def test_inline_recent_files_four_then_more(make_window, app, tmp_path):
 def test_view_flat_list_and_panels_submenu(make_window, make_map, app):
     window = make_window()
     view = titles(window.view_menu)
-    assert view[:19] == ["&Status Bar", "---", "&Wireframe", "&Hide Objects", "View Passability", "View Water",
+    assert view[:20] == ["&Toolbar", "&Status Bar", "---", "&Wireframe", "&Hide Objects", "View Passability", "View Water",
                          "View Fog", "View &Map Overhead", "View By Faction", "Show Object &Ranges", "---",
                          "&Lock Camera", "&Reset Camera", "---", "&Soft Shadows", "&Bloom", "Heat Distortions",
                          "---", "Camera"]
@@ -208,7 +208,7 @@ def test_ctrl_t_ctrl_b_legacy_only_no_conflicts(make_window, app):
     bound = {QKeySequence(key).toString() for _id, (_c, spec) in window.controllers.registry.commands()
              for key in (spec.shortcut or ()) if not key.startswith("std:")}
     window_keys = {key.toString() for action in window.actions() for key in action.shortcuts()
-                   if action is not window.shell.classic_menus.status_bar_action}
+                   if action not in (window.shell.classic_menus.status_bar_action, window.shell.toolbars.toolbar_action)}
     for key in (STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT):
         assert QKeySequence(key).toString() not in bound and QKeySequence(key).toString() not in window_keys, key
     status = window.shell.classic_menus.status_bar_action

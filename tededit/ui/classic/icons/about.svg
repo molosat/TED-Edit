@@ -1,0 +1,4 @@
+<!-- New TED-Edit toolbar art; no external image references. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+<g stroke="#34495a" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"><circle fill="#bcd4e5" cx="8" cy="8" r="7"/><path fill="none" d="M5.5 5.5C5.5 2.5 10.5 2.5 10.5 5.5c0 2-2.5 2-2.5 4"/><circle fill="#34495a" stroke="none" cx="8" cy="12" r=".8"/></g>
+</svg>

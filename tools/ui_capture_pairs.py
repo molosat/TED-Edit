@@ -35,7 +35,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from PySide6.QtWidgets import QWidget
+    from PySide6.QtWidgets import QToolBar, QWidget
+
+    from tededit.ui.main_window import MainWindow
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 MODE_SURFACES = {"mode_texture": ("texture", "40_mode_texture.png"),
@@ -47,7 +49,8 @@ MODE_SURFACES = {"mode_texture": ("texture", "40_mode_texture.png"),
                  "mode_decal": ("decals", "40_mode_decal.png"),
                  "mode_tracks": ("tracks", "40_mode_tracks.png"),
                  "mode_cinematic": ("cinematics", "M_cinematic_panel.png")}
-SURFACES = ("startup", "main_window", "statusbar", "menus", *MODE_SURFACES, "space_main_window")
+CHROME_SURFACES = ("chrome_menubar_toolbars", "toolbars_original_only")
+SURFACES = ("startup", "main_window", "statusbar", "menus", *CHROME_SURFACES, *MODE_SURFACES, "space_main_window")
 DEFAULT_SURFACES = tuple(surface for surface in SURFACES if surface != "space_main_window")
 STEP_TIMEOUT_MS = 15 * 60 * 1000       # the whole run; a hung run exits with code 2
 RENDER_WAIT_STEPS = 40                  # one second each, for the 3D view to show something
@@ -75,6 +78,9 @@ BACKGROUND = (40, 40, 40)
 CAPTION = (255, 220, 120)
 # Crops of the reference captures (taken at about 150% display scale).
 REFERENCE_STATUS_BAR = (0, 1350, 2582, 1390)
+# Structural strips only: reference captures are about 150% display scale.
+REFERENCE_CHROME = (0, 0, 2582, 135)
+REFERENCE_TOOLBARS = (0, 60, 2582, 135)
 REFERENCE_MENUS = ("file", "edit", "view", "tools", "help")
 # Beside the shots: what the captures are valid evidence of, so a later
 # --pairs-only rebuild keeps the "3D NOT PRESENTED" captions.
@@ -212,6 +218,19 @@ class Capture:
         return (round(top_left.x() * ratio), round(top_left.y() * ratio),
                 round((top_left.x() + widget.width()) * ratio), round((top_left.y() + widget.height()) * ratio))
 
+    def capture_chrome(self) -> None:
+        window: MainWindow = self.window
+        bars: tuple[QToolBar, ...] = window.shell.toolbars.bars
+        menu_box: tuple[int, int, int, int] = self.widget_box(window.menuBar())
+        bottom_px: int = max(self.widget_box(bar)[3] for bar in bars)
+        if "chrome_menubar_toolbars" in self.surfaces:
+            self.grab("legacy_chrome_menubar_toolbars", (*menu_box[:3], bottom_px))
+        if "toolbars_original_only" in self.surfaces:
+            # "Original only" means the three original-style bars, excluding
+            # the profile corner and workspace, not a claim about copied art.
+            top_px: int = min(self.widget_box(bar)[1] for bar in bars)
+            self.grab("legacy_toolbars_original_only", (menu_box[0], top_px, menu_box[2], bottom_px))
+
     def view_is_flat(self) -> bool | None:
         from PIL import ImageGrab, ImageStat
         view = self.window.terrain_view
@@ -280,6 +299,8 @@ class Capture:
             self.grab("legacy_main_window", self.frame_rect())
         if "statusbar" in self.surfaces:
             self.grab("legacy_statusbar", self.widget_box(window.statusBar()))
+        if any(surface in self.surfaces for surface in CHROME_SURFACES):
+            self.capture_chrome()
         if "menus" in self.surfaces:
             yield from self.menus()
         for surface, (page_id, _reference) in MODE_SURFACES.items():
@@ -397,6 +418,11 @@ def build_pairs(shots: Path, reference: Path, pairs: Path, *, flat_3d: bool = Fa
             caption = f"LEGACY {ours_name}" + (" (3D NOT PRESENTED: chrome only)" if flat_3d else "")
             made.append(side(original, ours, "ORIGINAL 00_main_window.png", caption, pair,
                              MAIN_WINDOW_PAIR_SCALE_RATIO))
+    for surface, crop in zip(CHROME_SURFACES, (REFERENCE_CHROME, REFERENCE_TOOLBARS)):
+        ours = load(shots, f"legacy_{surface}.png")
+        if original is not None and ours is not None:
+            made.append(side(original.crop(crop), ours, "ORIGINAL chrome", "LEGACY " + surface,
+                             surface, vertical=True))
     for surface, (_page_id, reference_name) in MODE_SURFACES.items():
         ours = load(shots, f"legacy_{surface}.png")
         theirs = load(reference, reference_name)

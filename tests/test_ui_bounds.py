@@ -24,6 +24,7 @@ from tededit.object_layers import UserLayer
 from tededit.session import Session
 from tededit.ui.viewport_input import ViewportInput
 from editing_helpers import app, fake_3d, layered, make_window, mirror_map, object_map  # noqa: F401
+from toolbar_assertions import assert_modern_has_no_toolbars
 from test_viewport_objects import ObjectSurface, move, press, release
 from test_ui_shaping import shape_window, shell  # noqa: F401
 
@@ -375,7 +376,10 @@ def test_bounds_reachable_in_both_shells(shape_window, shell, app):
     assert actions.index(window.bounds_handles_action) == actions.index(window.check_map_action) + 1
     assert window.bounds_handles_action.text().replace("&", "") == "Drag playable bounds"
     assert hub.registry.gesture_conflicts() == []
-    assert window.findChildren(QToolBar) == []
+    if window.shell.name == "modern":
+        assert_modern_has_no_toolbars(window)
+    assert not any(action.data() == "bounds.toggle"
+                   for bar in window.findChildren(QToolBar) for action in bar.actions())
 
 
 def test_click_on_an_edge_writes_nothing(app, tmp_path):

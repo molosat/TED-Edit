@@ -1,6 +1,6 @@
 """Target-mod profiles in both shells (Phase 8 X6, Decision 14): the library
 loads at idle, a switch checks its folders before it writes QSettings, the
-commands re-read the file, and the switcher's places (no toolbar, A10)."""
+commands re-read the file, and the switcher's homes (never on a toolbar, LC-D23)."""
 
 import json
 import os
@@ -19,6 +19,7 @@ from tededit.controllers.base import Prompts
 from tededit.profiles import DEFAULT, Profile, Profiles
 from tededit.ui import main_window
 from editing_helpers import app, fake_3d, make_window  # noqa: F401
+from toolbar_assertions import assert_modern_has_no_toolbars
 from test_ui_interface_switch import switch
 
 
@@ -324,7 +325,9 @@ def test_switcher_places(window_for, folders, app):
     assert commands == ["profiles.save_as", "profiles.update", "profiles.rename", "profiles.delete"]
     keys = {"profiles.active", "profiles.save_as", "profiles.update", "profiles.rename", "profiles.delete"}
     assert keys <= window.shell.reachable(), keys - window.shell.reachable()
-    assert window.findChildren(QToolBar) == []
+    if window.shell.name == "modern":
+        assert_modern_has_no_toolbars(window)
+    assert all(not bar.findChildren(QComboBox, "legacyProfile") for bar in window.findChildren(QToolBar))
     checkable[1].trigger()
     assert window.controllers.profiles.get("active") == "Mod B"
     assert [a.isChecked() for a in window.profiles_menu.actions() if a.isCheckable()] == [False, True]

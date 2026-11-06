@@ -17,6 +17,7 @@ from ..classic.lazy_dock import LazyDock
 from ..classic.pane import PANE_WIDTH_PX, ToolPane
 from ..classic.pages import PAGES
 from ..classic.status import ClassicStatusBar
+from ..classic.toolbars import ClassicToolbars
 from ..classic.style import (TopLevels, apply_classic, apply_classic_palette, mark_legacy_owned,
                              reapply_classic_palette, refresh_classic_palette, remove_classic,
                              remove_classic_palette, restyle_unstyled_descendants)
@@ -92,6 +93,7 @@ class LegacyShell(Shell):
         # MainWindow._restore_layout writes the saved state for first-show reconciliation.
         self._initial_layout: QByteArray | None = None
         self._default_pane_width_pending = False
+        self._toolbar_layout: QByteArray | bytes | None = None
 
     def reachable(self) -> set[str]:
         # The Tools dock's lazy groups (the brush image, X7) expose their keys
@@ -131,6 +133,11 @@ class LegacyShell(Shell):
         self.reset_layout_action.setStatusTip(self.reset_layout_action.toolTip())
         self._register_handlers()
         self.tool_pane.sync()
+        self.toolbars: ClassicToolbars = ClassicToolbars(self)
+        # A replacement shell can be constructed inside a timed transaction;
+        # its bars wait for finished, just like the lazy page bodies.
+        if not self.binder.deferred:
+            self.toolbars.ensure_built()
         # The profile switcher (X6): a menu-bar corner combo, never a toolbar (A10).
         self.profile_combo = self.create_widget(CornerCombo, window)
         self.profile_combo.setObjectName("legacyProfile")
@@ -229,6 +236,8 @@ class LegacyShell(Shell):
             window.addDockWidget(area, dock)
             dock.setVisible(name == "tool_pane")
         window.tabifyDockWidget(self.docks["cinematics"], self.docks["events"])
+        self.toolbars.reset_layout()
+        self._toolbar_layout = None
         window.prefabs_placed = False
         self._dock_visibility = {name: name == "tool_pane" for name, _area in DOCKS}
         self._default_pane_width_pending = True
@@ -333,6 +342,7 @@ class LegacyShell(Shell):
         """Bespoke views missed notifications while parked; controllers stayed live."""
         docks = self.docks
         self.tool_pane.sync()
+        self.toolbars.sync()
         if self.needs_refresh("document.map", "session", "height", "texture", "passability", "water"):
             if docks["tools"].is_built:
                 docks["tools"].sync()
@@ -374,6 +384,7 @@ class LegacyShell(Shell):
             # (_prefabs_shown): a group with a hidden member still costs a
             # tab strip that every interface switch shows and hides again.
         self._docks_installed = True
+        self.toolbars.mount()
         self._layout_restored = False
         from ..controls import FactionMenu
         if not hasattr(self, "faction_menu"):
@@ -411,6 +422,16 @@ class LegacyShell(Shell):
         watch new widgets from now on (never during the swap itself)."""
         if self.window.shell is self and top_levels(self.window).classic:
             self.tool_pane.sync()
+            if not self.toolbars.bars:
+                self.toolbars.ensure_built()
+                self.toolbars.mount()
+                if self._toolbar_layout is not None and not self.restore_layout(self._toolbar_layout):
+                    self.reset_layout()
+                    # Commit preserved the pending snapshot before bars existed;
+                    # replace a rejected snapshot with the actual default state.
+                    self.window.settings.setValue(self.LAYOUT_KEY, self.save_layout())
+                self._toolbar_layout = None
+            self.toolbars.sync()
             for dock in self.docks.values():
                 if isinstance(dock, LazyDock) and not dock.isHidden():
                     dock.ensure_built()
@@ -426,7 +447,7 @@ class LegacyShell(Shell):
         paints; a 3D swap can paint first, so a widget built meanwhile may show
         one frame unstyled."""
         window = self.window
-        for root in (*self.docks.values(), window.statusBar(), *self._shared_chrome()):
+        for root in (*self.docks.values(), *self.toolbars.bars, window.statusBar(), *self._shared_chrome()):
             restyle_unstyled_descendants(root)
         top_levels(window).style_windows()
         top_levels(window).start_watching()
@@ -436,7 +457,7 @@ class LegacyShell(Shell):
         docks' tab strips (QMainWindow's, styled by _style_dock_tab_strips)."""
         window = self.window
         dock_tab_strips = window.findChildren(QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly)
-        return [*self.docks.values(), *dock_tab_strips, self.profile_combo, window.view_host.tabs.tabBar(),
+        return [*self.docks.values(), *self.toolbars.bars, *dock_tab_strips, self.profile_combo, window.view_host.tabs.tabBar(),
                 window.statusBar()]
 
     def _shared_chrome(self) -> tuple[QWidget, ...]:
@@ -490,6 +511,7 @@ class LegacyShell(Shell):
         # Capture before hiding any dock or changing the central chrome. Dock
         # sizes alone cannot describe splitters, tab groups or floating docks.
         self._unmounted_layout = self.save_layout()
+        self.toolbars.unmount()
         self._floating_geometries = {name: dock.geometry() for name, dock in self.docks.items()
                                      if dock.isFloating()}
         self._dock_visibility = {name: not self.docks[name].isHidden() for name, _ in DOCKS}
@@ -517,6 +539,8 @@ class LegacyShell(Shell):
         if self._parked:
             return
         super().park()
+        self.toolbars.links.pause()
+        self._parked_links.append(self.toolbars.links)
         for dock in self.docks.values():
             if isinstance(dock, LazyDock):
                 dock.initialization_links.pause()
@@ -534,6 +558,9 @@ class LegacyShell(Shell):
         status = getattr(self, "status", None)      # a build that failed part-way never set it
         if status is not None:
             status.unmount()
+        toolbars: ClassicToolbars | None = getattr(self, "toolbars", None)
+        if toolbars is not None:
+            toolbars.release()
         super().unbind()
 
     def retire(self):
@@ -547,6 +574,11 @@ class LegacyShell(Shell):
         combo, bar = getattr(self, "profile_combo", None), self.window.menuBar()
         if combo is not None and shiboken6.isValid(combo) and bar.cornerWidget(Qt.TopRightCorner) is combo:
             bar.setCornerWidget(None, Qt.TopRightCorner)
+        toolbars: ClassicToolbars | None = getattr(self, "toolbars", None)
+        if toolbars is not None:
+            toolbars.unmount()
+            for bar in toolbars.bars:
+                bar.setParent(None)
         for dock in self.docks.values():
             if shiboken6.isValid(dock):
                 self.window.removeDockWidget(dock)
@@ -560,6 +592,8 @@ class LegacyShell(Shell):
         from ..main_window import WINDOW_STATE_VERSION
         if self._parked:
             return QByteArray(self._unmounted_layout)
+        if not self.toolbars.bars and self._toolbar_layout is not None:
+            return QByteArray(self._toolbar_layout)
         if self.window.updatesEnabled():
             self._raised_docks = [name for name, dock in self.docks.items()
                                   if self.window.tabifiedDockWidgets(dock) and not dock.visibleRegion().isEmpty()]
@@ -582,7 +616,13 @@ class LegacyShell(Shell):
         if split is None:
             return False                            # a damaged envelope: keep the live layout and flag
         placed, state = split
-        if self.window.saveState(WINDOW_STATE_VERSION) == state:
+        if not self.toolbars.bars:
+            # Restore once, with every named bar present, after finished.
+            # Persist the original snapshot if the transaction saves sooner.
+            self._toolbar_layout = data
+            self._layout_restored = True
+            return True
+        if self._toolbar_layout is None and self.window.saveState(WINDOW_STATE_VERSION) == state:
             restored = True
             self.window.prefabs_placed = placed     # what restoreState would take back
         else:

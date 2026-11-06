@@ -14,7 +14,8 @@ a = Analysis(
     pathex=[str(root)],
     # renderer.py loads the DLL from tededit/native beside the package.
     binaries=[(str(root / "tededit" / "native" / "tedrender.dll"), "tededit/native")],
-    datas=[(str(root / "packaging" / "staging" / "kernel"), "kernel")],
+    datas=[(str(root / "packaging" / "staging" / "kernel"), "kernel"),
+           (str(root / "tededit" / "ui" / "classic" / "icons"), "tededit/ui/classic/icons")],
     hiddenimports=collect_submodules("OpenGL"),
     excludes=["PySide6." + name for name in qt_excludes],
     noarchive=False,

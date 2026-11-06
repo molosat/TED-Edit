@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QShowEvent
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFormLayout, QGroupBox,
                                QLabel, QLineEdit, QPushButton, QSizePolicy,
@@ -37,6 +37,8 @@ PAGE_MARGIN_PX = 6
 CHOICE_MIN_CHARACTERS = 6
 SIGNED_INT_MIN = -(2 ** 31)
 SIGNED_INT_MAX = 2 ** 31 - 1
+# Matches the original editor's tooltip.
+ENVIRONMENT_TOOLTIP = "Environment (Nature)"
 LAND_PAGE_REASON = "This page requires a land map"
 PASSABILITY_REASON = "Select Paint passability to edit the terrain passability code"
 # M4 replaces these generic entry points with embedded bespoke editors.
@@ -295,6 +297,9 @@ class ClassicPage(DockScroll):
 
 
 class ToolPane(QDockWidget):
+    # The pane announces page routing; the toolbar follows without building a page.
+    page_selected = Signal(str)
+
     def __init__(self, shell: LegacyShell) -> None:
         super().__init__("Tool pane", shell.window)
         self.shell: LegacyShell = shell
@@ -374,11 +379,13 @@ class ToolPane(QDockWidget):
         for name, action in self.page_actions.items():
             reason: str = self.page_reason(name)
             action.setEnabled(not reason)
-            action.setToolTip(reason or PAGE_BY_ID[name].label)
+            tooltip: str = ENVIRONMENT_TOOLTIP if name == "environment" else PAGE_BY_ID[name].label
+            action.setToolTip(reason or tooltip)
             action.setStatusTip(reason or PAGE_BY_ID[name].label)
         self._show_page(page_id)
 
     def _show_page(self, page_id: str) -> None:
+        page_changed: bool = self.current_page_id != page_id
         self.current_page_id = page_id
         self.page_actions[page_id].setChecked(True)
         switcher: InterfaceSwitcher = self.shell.window.interface_switcher
@@ -407,6 +414,8 @@ class ToolPane(QDockWidget):
             page = self.pages[page_id]
             if can_build or not page._dirty:
                 page.refresh()
+        if page_changed:
+            self.page_selected.emit(page_id)
 
     def release(self) -> None:
         links: Links | None = getattr(self, "_links", None)
