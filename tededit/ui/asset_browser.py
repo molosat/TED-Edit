@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
                                QMenu, QPushButton, QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
 
+from ..templates import BROWSER_SOURCE_PREFERENCE
 from .bindings import Links
 from .theme import apply_theme
 from .timers import call_later
@@ -664,7 +665,7 @@ class AssetBrowser(QWidget):
             failures = manager.cache.failures()
             # Metadata only. No type resolution, synthesis, asset read or image decode.
             choices = {}
-            for choice in sorted(provider.choices(), key=lambda c: ("map", "index", "game", "xml").index(c.source)):
+            for choice in sorted(provider.choices(), key=lambda c: BROWSER_SOURCE_PREFERENCE.index(c.source)):
                 choices.setdefault(choice.name, choice)
             values = list(choices.values())
             meta = provider.categories_and_chips(values)

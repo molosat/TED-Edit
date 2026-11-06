@@ -65,6 +65,10 @@ class ThumbnailCache:
     def failures(self) -> dict[tuple[str, str], str]:
         return {choice: reason for choice, (_digest, reason) in self._failure_records().items()}
 
+    def failure_snapshot(self) -> dict[tuple[str, str], str]:
+        # UI previews use only records already loaded or updated by the manager.
+        return {choice: reason for choice, (_digest, reason) in (self._failures or {}).items()}
+
     def _failure_records(self):
         """The saved records with this instance's unsaved changes applied."""
         self.flush()

@@ -1,6 +1,6 @@
 """Classic page inventory; the pane builds and binds these rows lazily.
 
-Presentation belongs here; controller behavior and bespoke M4/M5 editors do not.
+Presentation and widget ids belong here; controllers and widget systems own behavior.
 """
 
 from dataclasses import dataclass
@@ -53,7 +53,7 @@ HEIGHT_RADIUS_BINDINGS: tuple[tuple[str, str], ...] = (
 PAGES: tuple[Page, ...] = (
     Page("texture", "Texture", ("Paint texture", "Paint passability", "Measure"), (
         Group("Texture Set", (
-            Row("texture.slot", "Texture slot"),
+            Row("texture.slot", "Texture slot", "slot_grid"),
             Row("materials.load", "Load Material Set"),
             Row("materials.save", "Save Material Set"),
         )),
@@ -253,8 +253,8 @@ PAGES: tuple[Page, ...] = (
     ), controllers=("environment",)),
     Page("objects", "Objects", ("Select", "Place"), (
         Group("Add Object", (
-            Row("objects.type_search", "Filter"), Row("objects.placement_type", "Object Types"),
-            Row("objects.add_list", "Add List"), Row("objects.clear_add_list", "Clear Object List"),
+            Row("objects.type_search", "Filter"), Row("objects.placement_type", "Object Types", "object_type_tree"),
+            Row("objects.add_list", "Add List", "object_add_list"), Row("objects.clear_add_list", "Clear Object List"),
         )),
         Group("Preview", (Row(label="Preview", widget_id="object_preview"),)),
         Group("Object Add Tools", (

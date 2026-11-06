@@ -188,6 +188,8 @@ def model_text(widget, value, *, choices=False):
 
 
 def display_matches(widget, value, *, choices=False):
+    if hasattr(widget, "matches_value"):
+        return widget.matches_value(value)
     if isinstance(widget, (QLineEdit, QAbstractSpinBox)):
         text = widget.text()
     elif isinstance(widget, QComboBox):

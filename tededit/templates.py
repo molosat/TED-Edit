@@ -20,6 +20,7 @@ from .object_categories import browser_chip, editor_category
 
 IN_MAP_DUPLICATE_VERIFIED = True
 IN_MAP_NOTICE = "In-map duplication is disabled."
+BROWSER_SOURCE_PREFERENCE = ("map", "index", "game", "xml")
 
 
 @dataclass(frozen=True)

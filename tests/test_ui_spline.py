@@ -20,6 +20,7 @@ from tededit.document import MapDocument
 from tededit.palette import Palette
 from tededit.placement_tools import cell_free, footprint_cells, world_cell
 from tededit.session import Session
+from tededit.ui.classic.float_spin import STORED_VALUE_LABEL
 from tededit.ui.classic.pane import ClassicPage, PageRow
 from tededit.ui.main_window import MainWindow
 from PySide6.QtWidgets import QApplication
@@ -851,7 +852,9 @@ def test_settings_and_commands_reachable_in_both_shells(
         for row in spline_rows:
             assert row.control.isVisibleTo(window) and not row.control.isEnabled(), row.key
             if row.key in settings:
-                assert row.control.toolTip() == window.controllers.objects.applicability(row.key.split(".", 1)[1]).reason
+                # Classic spins retain the exact stored value after the refusal reason.
+                reason: str = window.controllers.objects.applicability(row.key.split(".", 1)[1]).reason
+                assert row.control.toolTip().partition(f"\n{STORED_VALUE_LABEL}")[0] == reason
             else:
                 assert row.control.statusTip() == registry.state(row.key).reason
 

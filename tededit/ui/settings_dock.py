@@ -98,8 +98,8 @@ class FieldEditor(QWidget):
                     spin.setDecimals(0)
                     spin.setRange(*spec.constraints.get("range", (0, 0xFFFFFFFF)))
                 else:
-                    spin = FloatSpin()
-                    if compact or getattr(dock, "modern_display", False):
+                    spin = getattr(dock, "float_spin_class", FloatSpin)()
+                    if (compact or getattr(dock, "modern_display", False)) and spin.display_decimals is None:
                         spin.display_decimals = MODERN_FLOAT_DECIMAL_PLACES
                     if codec == "vec3_rgb255":
                         spin.setRange(0, 255)

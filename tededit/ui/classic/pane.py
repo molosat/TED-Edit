@@ -1,5 +1,5 @@
 """Classic tool pages bind presentation rows to the shared controllers.
-The pane owns page/tool routing; bespoke editor fidelity belongs to later milestones.
+The pane owns page/tool routing; named widget systems own their editors.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from ...controllers.schema import Applicability, CommitPolicy, Registry, Setting
 from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
 from ...features import TOOLS as FEATURE_TOOLS
 from ..bindings import DockScroll, Links
-from ..settings_dock import FloatSpin
+from .float_spin import ClassicFloatSpin
 from .pages import PAGES, PAGE_BY_ID, Group, Page, Row
 from .style import apply_classic, mark_legacy_owned
 
@@ -131,8 +131,24 @@ class ClassicPage(DockScroll):
         registry: Registry = self.pane.shell.window.controllers.registry
         control: QWidget
         if row.widget_id == "texture_slot_search":
-            from ..docks import SlotSearch
-            control = SlotSearch(self.controls["texture.slot"][0], parent)
+            from .slot_grid import ClassicSlotSearch
+            control = ClassicSlotSearch(self.controls["texture.slot"][0], parent)
+        elif row.widget_id == "slot_grid":
+            from .slot_grid import SlotGrid
+            control = SlotGrid(self.pane.shell, self.scope, parent)
+        elif row.widget_id == "object_type_tree":
+            from .object_tree import ObjectTypeTree
+            control = ObjectTypeTree(self.pane.shell, self.scope, parent)
+        elif row.widget_id == "object_add_list":
+            from .object_tree import AddListCombo
+            control = AddListCombo(self.pane.shell, self.scope, parent)
+        elif row.widget_id == "object_preview":
+            from .object_tree import ObjectPreview
+            control = ObjectPreview(self.pane.shell, parent)
+        elif key == "decals.picker":
+            from .decal_picker import ClassicDecalPicker
+            control = ClassicDecalPicker(self.pane.shell, parent)
+            self.scope.register_editor(key, control)
         elif row.widget_id == "height_operation":
             control = QComboBox(parent)
             for tool in (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability"):
@@ -166,6 +182,12 @@ class ClassicPage(DockScroll):
 
     def _setting_control(self, key: str, setting: Setting, parent: QWidget) -> QWidget:
         control: QWidget
+        if setting.editor_id == "colour":
+            from .swatch_button import SwatchButton
+            controller: ToolController = self.pane.shell.window.controllers.registry.setting(key)[0]
+            control = SwatchButton(controller, controller.preview_field(setting.name), parent)
+            self.scope.bind(control, key, signal=control.colour_selected)
+            return control
         if setting.type is bool:
             control = QCheckBox(parent)
         elif setting.choices is not None:
@@ -174,7 +196,7 @@ class ClassicPage(DockScroll):
             control = QSpinBox(parent)
             control.setRange(SIGNED_INT_MIN, SIGNED_INT_MAX)
         elif setting.type is float:
-            control = FloatSpin(parent)
+            control = ClassicFloatSpin(parent, decimals=setting.decimals)
         elif setting.type is str:
             control = QLineEdit(parent)
         else:
@@ -182,7 +204,7 @@ class ClassicPage(DockScroll):
             control.setProperty("editorKey", key)
             self.scope.register_editor(key, control)
             return control
-        if isinstance(control, (QSpinBox, FloatSpin)):
+        if isinstance(control, (QSpinBox, ClassicFloatSpin)):
             control.setKeyboardTracking(setting.commit_policy is not CommitPolicy.EDITING_FINISHED)
         self.scope.bind(control, key)
         return control
@@ -203,7 +225,7 @@ class ClassicPage(DockScroll):
                 links.connect(row.control.activated, partial(self._on_brush_style_activated, row.control))
             elif row.key in registry._commands:
                 links.connect(row.control.clicked, partial(self._on_command_clicked, row.key))
-            elif isinstance(row.control, QPushButton):
+            elif isinstance(row.control, QPushButton) and row.control.property("editorKey"):
                 links.connect(row.control.clicked, partial(self._on_editor_clicked, row.key))
 
     def _on_objects_changed(self, _name: str) -> None:
@@ -292,8 +314,15 @@ class ClassicPage(DockScroll):
         scope: _BindingScope | None = getattr(self, "scope", None)
         if scope is not None:
             scope.release()
+        # A field can fail midway through construction, before it becomes a row.
         for field in self.findChildren(ClassicField):
             field.release()
+        for row in getattr(self, "rows", ()):
+            if isinstance(row.control, ClassicField):
+                continue
+            release: Callable[[], None] | None = getattr(row.control, "release", None)
+            if release is not None:
+                release()
 
 
 class ToolPane(QDockWidget):

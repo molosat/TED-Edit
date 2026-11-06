@@ -12,6 +12,8 @@ from ... import fields
 from ..bindings import Links, PendingEdit, document_edit, values_equal
 from ..settings_dock import FieldEditor, prepare_material_edit
 from .style import apply_classic
+from .float_spin import ClassicFloatSpin
+from .swatch_button import SwatchButton, RGB
 
 if TYPE_CHECKING:
     from ...controllers import Controllers
@@ -21,10 +23,13 @@ if TYPE_CHECKING:
     from ..shells.legacy import LegacyShell
 
 FIELD_MARGIN_PX = 0
+# Terrain diffuse/specular store RGB colours as vec3_f32 rather than vec3_rgb255.
+COLOUR_FIELD_NAMES = {"terrain.layer_diffuse", "terrain.layer_specular"}
 
 
 class ClassicField(QWidget):
     _compact = True
+    float_spin_class = ClassicFloatSpin
 
     def __init__(self, shell: LegacyShell, name: str, key: str, parent: QWidget, links: Links) -> None:
         super().__init__(parent)
@@ -35,6 +40,7 @@ class ClassicField(QWidget):
         self.controller: EnvironmentController = shell.window.controllers.environment
         self.document: MapDocument | None = None
         self.editor: FieldEditor | None = None
+        self.swatch: SwatchButton | None = None
         self._loading = False
         self._refusal_reason = ""
         self._signature: tuple[object, ...] | None = None
@@ -116,18 +122,47 @@ class ClassicField(QWidget):
             if self.editor is None:
                 self.editor = FieldEditor(self, spec, read)
                 self.layout_box.addWidget(self.editor)
+                self._build_colour_swatch(spec)
                 apply_classic(self.editor)
             self.editor.spec = spec
             self.setEnabled(True)
+            if self.swatch is not None and self.swatch.dialog is not None:
+                self.swatch.dialog.reject()
             self.editor.load(read)
+            if self.swatch is not None:
+                self.swatch.set_binding_value(read.value)
+                self.swatch.setEnabled(self.editor.isEnabled())
             self.notice.setText(self._refusal_reason)
             self.notice.setVisible(bool(self._refusal_reason))
             self.setToolTip(self.editor.toolTip())
         finally:
             self._loading = False
 
+    def _build_colour_swatch(self, spec: fields.Field) -> None:
+        if spec.codec_name != "vec3_rgb255" and spec.name not in COLOUR_FIELD_NAMES:
+            return
+        assert self.editor is not None
+        self.swatch = SwatchButton(self.controller, spec.name, self,
+                                   commit=self._on_swatch_colour_selected, numeric=self._on_swatch_numeric_requested)
+        self.swatch.setAccessibleName(spec.label)
+        self.layout_box.insertWidget(0, self.swatch)
+        self.editor.hide()
+        if self.editor.colour is not None:
+            self.editor.colour.hide()
+
+    def _on_swatch_colour_selected(self, rgb: RGB) -> None:
+        assert self.editor is not None
+        self.commit(self.editor.spec, rgb)
+
+    def _on_swatch_numeric_requested(self) -> None:
+        assert self.editor is not None
+        self.editor.show()
+        self.editor.spins[0].setFocus()
+
     def commit(self, spec: fields.Field, value: object) -> None:
         if self._loading:
+            return
+        if values_equal(value, fields.read_value(self.document, spec.name, self.target(spec))):
             return
         if self.key == "texture.layer_material":
             accepted: bool = self.shell.window.controllers.texture.commit_material(spec.name, value)
@@ -162,4 +197,6 @@ class ClassicField(QWidget):
 
 
     def release(self) -> None:
+        if self.swatch is not None:
+            self.swatch.release()
         self.scope.release()
