@@ -235,6 +235,13 @@ def test_schema_coverage_in_both_shells(make_window):
     missing = keys - window.shell.reachable()
     assert not missing, f"not reachable in Legacy: {sorted(missing)}"
     assert "view.faction_filter" in window.shell.reachable()
+    from tededit.ui.classic.pages import PAGES
+
+    page_keys: set[str] = {row.key for page in PAGES for group in page.groups for row in group.rows if row.key}
+    page_keys.update(key for page in PAGES for group in page.groups for row in group.rows
+                     for _tool, key in row.bind_by_tool)
+    assert page_keys <= window.shell.reachable()
+    assert len(window.shell.tool_pane.pages) == 1
     window._replace_shell("modern")
     shell = window.shell
     modern = ({key for key, (_, s) in registry.settings() if s.modern}
@@ -400,6 +407,8 @@ def test_layouts_are_saved_per_shell(make_window):
 
 
 def test_generated_deferred_spinboxes_declare_editing_finished(map_window):
+    for name in ("events", "tools", "features"):
+        map_window.shell.docks[name].ensure_built()
     deferred = set()
     for binding in map_window.shell.binder._bindings:
         widget = binding.widget

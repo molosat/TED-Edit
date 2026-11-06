@@ -2,17 +2,20 @@
 numbers add to each selected object's own value; land z is editable in the
 ± mode only."""
 import os
+from collections.abc import Callable
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QDoubleSpinBox
 
 from tededit import object_fields, object_ops
 from tededit.object_fields import ground_height
-from tededit.templates import TemplateChoice
+from tededit.document import MapDocument
+from tededit.templates import TemplateChoice, TemplateProvider
+from tededit.ui.main_window import MainWindow
 from tededit.ui.docks import RELATIVE_PREFIX
 from editing_helpers import app, make_window, object_map, retype_provider, seated_map, fake_3d  # noqa: F401
 from test_ui_shaping import shell  # noqa: F401
@@ -21,7 +24,10 @@ HS = 25 / 512
 HEALTH = object_fields.field_for("health")
 
 
-def show(make_window, app, shell, doc, selection, provider=None):
+def show(
+    make_window: Callable[[], MainWindow], app: QApplication, shell: str,
+    doc: MapDocument, selection: tuple[int, ...], provider: TemplateProvider | None = None,
+) -> MainWindow:
     from test_ui_interface_switch import switch
     window = make_window()
     window.show_document(doc)
@@ -32,6 +38,8 @@ def show(make_window, app, shell, doc, selection, provider=None):
         assert switch(window, app, "modern") == (True, "")
         window.shell.activate_entry("Objects")
     window.controllers.objects.select(selection)
+    if shell == "legacy":
+        window.properties_dock.show()
     sync(window, app)
     return window
 

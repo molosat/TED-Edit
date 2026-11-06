@@ -14,6 +14,9 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QWidget
+
+from tededit.ui.main_window import MainWindow
 
 from tededit import kernel, scatter
 from tededit.controllers import Controllers
@@ -1093,18 +1096,20 @@ def test_space_map_disables_terrain_filters_with_reason(make_window, app, shell)
     assert widgets["objects.scatter_spacing"].isEnabled()
 
 
-def controls(window, app):
+def controls(window: MainWindow, app: QApplication) -> dict[str, QWidget]:
     """The bound control of each Density key in the current shell."""
     if window.shell.name == "modern":
         window.shell.right_panel.focus_details("objects")
         app.processEvents()
         return dict(window.shell.right_panel.controls)
+    dock = window.placement_dock
+    dock.show()
+    app.processEvents()
     binder = window.shell.binder
-    return {key: widgets[0] for key, widgets in binder.widgets.items()}
+    return {key: widget for key, widgets in binder.widgets.items() for widget in widgets if dock.isAncestorOf(widget)}
 
 
-def test_settings_and_commands_reachable_in_both_shells(density_window, app):
-    from PySide6.QtWidgets import QWidget
+def test_settings_and_commands_reachable_in_both_shells(density_window: MainWindow, app: QApplication) -> None:
     window = density_window
     registry = window.controllers.registry
     settings = {k for k, _ in registry.settings() if k in DENSITY_KEYS}
@@ -1117,6 +1122,9 @@ def test_settings_and_commands_reachable_in_both_shells(density_window, app):
         shell.right_panel.focus_details("objects")
         app.processEvents()
         built = set(shell.right_panel.controls) | set(shell.context_bar.controls)
+    else:
+        window.placement_dock.show()
+        app.processEvents()
     binder = shell.binder
     assert not {k for k in settings if not (binder.widgets.get(k) or binder.editors.get(k) or k in built)}
     assert not {c for c in commands if not (binder.triggers.get(c) or c in window.command_actions

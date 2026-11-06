@@ -406,6 +406,7 @@ def test_the_placement_list_asks_each_choice_once(objects_window, app, monkeypat
     dock = window.placement_dock
     dock.provider = provider
     objects = window.controllers.objects
+    dock.ensure_built()
     asked, listed = [], []
     real_enabled, real_choices = provider.enabled, provider.choices
     monkeypatch.setattr(provider, "enabled", lambda choice: asked.append(choice) or real_enabled(choice))

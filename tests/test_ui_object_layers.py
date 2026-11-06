@@ -256,6 +256,8 @@ def test_layers_list_reachable_in_both_shells(make_window, app, shell):
         "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked"))}
     assert keys <= window.shell.reachable(), keys - window.shell.reachable()
     if shell == "legacy":
+        window.layers_dock.show()
+        app.processEvents()
         lists = window.layers_dock.findChildren(ObjectLayersList)
     else:
         panel = window.shell.right_panel

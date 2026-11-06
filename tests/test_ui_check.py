@@ -510,6 +510,6 @@ def test_refusal_without_a_map_is_visible(make_window, app):
 def test_legacy_dock_hidden_by_default_and_named(make_window):
     window = make_window()
     dock = window.check_dock
-    assert isinstance(dock, CheckDock) and dock.objectName() == "checkDock" and not dock.isVisible()
+    assert isinstance(dock.ensure_built(), CheckDock) and dock.objectName() == "checkDock" and not dock.isVisible()
     assert dock.windowTitle() == "Check Map" and isinstance(dock.panel, CheckPanel)
     assert dock.toggleViewAction() in window.shell.classic_menus.panels_menu.actions()   # View > Panels

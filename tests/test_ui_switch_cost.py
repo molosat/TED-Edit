@@ -1,6 +1,8 @@
 """Deterministic hot-switch work budgets; native latency is measured separately."""
 
 from collections import Counter
+from collections.abc import Callable
+from typing import Any
 import importlib
 from time import perf_counter
 
@@ -9,9 +11,12 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSize, Qt
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QDockWidget, QWidget
+from PySide6.QtWidgets import QApplication, QDockWidget, QWidget
 
 from tededit.ui.bindings import Binder
+from tededit.ui.classic.lazy_dock import LazyDock
+from tededit.ui.classic.pane import PANE_WIDTH_PX
+from tededit.ui.main_window import MainWindow
 from tededit.ui.shells import legacy
 from tededit.ui.shells.modern import ModernShell
 from tededit.ui.terrain3d import Terrain3DView
@@ -22,8 +27,13 @@ from test_ui_shells import (app, fake_3d, make_window, make_map, map_window, obj
 from test_ui_shells import run_until, type_pending
 
 
-def test_round_trip_work_budgets(make_window, make_map, app, monkeypatch):
-    constructions, calls, applies = Counter(), Counter(), Counter()
+def test_round_trip_work_budgets(
+    make_window: Callable[[], MainWindow], make_map: Callable[..., Any],
+    app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructions: Counter[str] = Counter()
+    calls: Counter[str] = Counter()
+    applies: Counter[int] = Counter()
 
     def count(owner, name, key, *, static=False):
         original = getattr(owner, name)
@@ -58,15 +68,22 @@ def test_round_trip_work_budgets(make_window, make_map, app, monkeypatch):
         count(type(controller), "refresh", controller.id + ".refresh")
     count(type(window), "_update_actions", "actions")
     count(type(window), "_update_object_actions", "object_actions")
-    samples = []
+    initial_constructions: Counter[str] = constructions.copy()
+    auxiliary_docks: tuple[LazyDock, ...] = tuple(
+        dock for dock in window.shell.docks.values() if isinstance(dock, LazyDock)
+    )
+    assert all(not dock.is_built for dock in auxiliary_docks)
+    samples: list[dict[str, int]] = []
     for destination in ("modern", "legacy", "modern"):
         calls.clear()
         applies.clear()
         assert switch(window, app, destination) == (True, "")
         assert all(value == 1 for value in applies.values())
         samples.append(dict(calls))
+        assert constructions == initial_constructions
+        assert all(not dock.is_built for dock in auxiliary_docks)
     print("SWITCH_WORK", samples, "DOCK_CONSTRUCTIONS", dict(constructions))
-    assert set(constructions.values()) == {1}
+    assert constructions == initial_constructions
     assert not samples[0].get("modern_build") and not samples[2].get("modern_build")
     for sample in samples:
         assert sample.get("actions", 0) <= 1
@@ -423,13 +440,17 @@ def test_invalid_parked_shell_is_rebuilt(map_window, make_map, app, change):
     assert not shiboken6.isValid(retired)
 
 
-def test_parked_callbacks_are_detached_and_resync_current_values(map_window, app, monkeypatch):
+def test_parked_callbacks_are_detached_and_resync_current_values(
+    map_window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     window = map_window
     window.controllers.cinematics.new()
     window.controllers.events.new()
     legacy_shell = window.shell
-    assert switch(window, app, "modern") == (True, "")
     docks = legacy_shell.docks
+    for name in ("settings", "cinematics", "events", "tools"):
+        docks[name].ensure_built()
+    assert switch(window, app, "modern") == (True, "")
     assert docks["settings"].refresh not in window.document.callbacks
     for name in ("cinematics", "events"):
         assert docks[name]._document_changed not in docks[name].document.callbacks
@@ -457,20 +478,27 @@ def test_parked_callbacks_are_detached_and_resync_current_values(map_window, app
         assert dock.document.callbacks.count(dock._document_changed) == 1
 
 
-def test_repeated_parking_has_bounded_widgets_and_callbacks(map_window, app):
+def test_repeated_parking_has_bounded_widgets_and_callbacks(map_window: MainWindow, app: QApplication) -> None:
     window = map_window
     window.controllers.events.new()
     doc = window.session.replay_document
     legacy_shell = window.shell
+    legacy_shell.docks["events"].ensure_built()
+    owned_docks: set[QDockWidget] = set(window.findChildren(QDockWidget))
+    built_docks: set[str] = {name for name, dock in legacy_shell.docks.items()
+                             if isinstance(dock, LazyDock) and dock.is_built}
     for _ in range(8):
         assert switch(window, app, "modern") == (True, "")
         assert len(window.interface_switcher.parked) == 1
-        assert len(window.findChildren(QDockWidget)) == len(legacy.DOCKS)   # nine before Phase 7 M5
+        assert set(window.findChildren(QDockWidget)) == owned_docks
+        assert {name for name, dock in legacy_shell.docks.items()
+                if isinstance(dock, LazyDock) and dock.is_built} == built_docks
         assert not any(dock.isVisible() for dock in legacy_shell.docks.values())
         assert legacy_shell.docks["events"]._document_changed not in doc.callbacks
         assert switch(window, app, "legacy", workspace="2d") == (True, "")
         assert window.shell is legacy_shell
         assert doc.callbacks.count(window.events_dock._document_changed) == 1
+        assert set(window.findChildren(QDockWidget)) == owned_docks
 
 
 def test_close_releases_parked_shell(map_window, app):
@@ -499,9 +527,13 @@ def test_pending_edit_on_reused_shell_commits_once(map_window, app):
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_parked_layout_restores_saved_bytes_after_activation(map_window, app, monkeypatch, changed):
+def test_parked_layout_restores_saved_bytes_after_activation(
+    map_window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
     window = map_window
     shell = window.shell
+    for name in ("cinematics", "events"):
+        shell.docks[name].show()
     dock = shell.docks["properties"]
     dock.hide()
     window.cinematics_dock.raise_()
@@ -526,9 +558,9 @@ def test_parked_layout_restores_saved_bytes_after_activation(map_window, app, mo
     monkeypatch.setattr(window, "restoreState", restore)
     assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.shell is shell
-    # This fixture changes tab exposure as well as the saved preference;
-    # either change can require restoration after activation.
-    assert len(calls) == 1
+    # Qt retains the unchanged parked geometry; only a changed saved layout
+    # needs restoration after the destination layout has activated.
+    assert len(calls) == int(changed)
     assert dock.isHidden() == changed
     app.processEvents()
     assert window.cinematics_dock.visibleRegion().isEmpty() != changed
@@ -537,13 +569,14 @@ def test_parked_layout_restores_saved_bytes_after_activation(map_window, app, mo
     assert window.settings.value("windowState") == shell.save_layout()
 
 
-def test_parked_hidden_and_floating_docks_keep_layout(map_window, app):
+def test_parked_hidden_and_floating_docks_keep_layout(map_window: MainWindow, app: QApplication) -> None:
     window = map_window
     shell = window.shell
     hidden = shell.docks["properties"]
     floating = shell.docks["settings"]
     hidden.hide()
     floating.setFloating(True)
+    floating.show()
     app.processEvents()
     # At least the dock's minimum: the Classic style's controls are wider than
     # Fusion's, and a later layout pass would widen a narrower window anyway.
@@ -599,14 +632,18 @@ def test_dock_mount_batches_layout_and_enables_before_present(map_window, app, m
 
 
 @pytest.mark.parametrize("change", ["none", "edit", "undo", "edit_undo", "selection", "tool", "settings"])
-def test_parked_refresh_generations(map_window, app, monkeypatch, change):
+def test_parked_refresh_generations(
+    map_window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
     window = map_window
     doc = window.document
     if change == "undo":
         brushes.raise_height(doc, Brush(radius=55, strength=25), (60, 40))
     shell = window.shell
+    for name in ("settings", "features", "tools"):
+        shell.docks[name].ensure_built()
     assert switch(window, app, "modern") == (True, "")
-    calls = Counter()
+    calls: Counter[str] = Counter()
     for name, method in (("settings", "refresh"), ("features", "sync"), ("tools", "sync")):
         dock = shell.docks[name]
         original = getattr(dock, method)
@@ -748,10 +785,16 @@ def test_opengl_resume_coalesces_resize_without_synchronous_repaint(app, monkeyp
 
 
 @pytest.mark.parametrize("rearranged", [False, True])
-def test_switch_resizes_view_once_at_final_geometry(make_window, app, monkeypatch, rearranged):
+def test_switch_resizes_view_once_at_final_geometry(
+    make_window: Callable[[], MainWindow], app: QApplication,
+    monkeypatch: pytest.MonkeyPatch, rearranged: bool,
+) -> None:
     window = make_window()
     assert switch(window, app, "modern") == (True, "")
     assert switch(window, app, "legacy", workspace="3d") == (True, "")
+    for name in ("layers", "objects", "properties"):
+        window.shell.docks[name].show()
+    app.processEvents()
     # Renderer initialization expands the fixture's original left column.
     # Its natural width is retained across an unchanged round trip.
     if not rearranged:
@@ -843,7 +886,10 @@ def test_d3d_resume_resizes_once_before_its_only_frame(app, monkeypatch):
 
 
 @pytest.fixture(params=["d3d", "opengl"])
-def geometry_window(request, make_window, make_map, app, monkeypatch):
+def geometry_window(
+    request: pytest.FixtureRequest, make_window: Callable[[], MainWindow],
+    make_map: Callable[..., Any], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> MainWindow:
     from tededit.ui import main_window, d3d_view
     from test_d3d_view_lifecycle import FakeRenderer
 
@@ -879,8 +925,7 @@ def geometry_window(request, make_window, make_map, app, monkeypatch):
     window.show_document(doc)
     window.view_host.show_workspace("3d")
     window.view_host.show_workspace("2d")
-    window.resizeDocks([window.layers_dock], [window.layers_dock.minimumSizeHint().width()],
-                       Qt.Orientation.Horizontal)
+    window.resizeDocks([window.shell.tool_pane], [PANE_WIDTH_PX], Qt.Orientation.Horizontal)
     for _ in range(3):
         app.processEvents()
     return window
@@ -898,17 +943,22 @@ def assert_view_geometry(window):
 
 @pytest.mark.parametrize("workspace", ["2d", "3d"])
 @pytest.mark.parametrize("arrangement", ["unchanged", "moved", "resized"])
-def test_switch_applies_container_geometry_before_present(geometry_window, app, monkeypatch,
-                                                        workspace, arrangement):
+def test_switch_applies_container_geometry_before_present(
+    geometry_window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch,
+    workspace: str, arrangement: str,
+) -> None:
     window = geometry_window
     if arrangement == "moved":
+        window.properties_dock.show()
         window.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, window.properties_dock)
     elif arrangement == "resized":
+        window.objects_dock.show()
         window.resizeDocks([window.objects_dock], [310], Qt.Orientation.Horizontal)
     window.view_host.show_workspace(workspace)
     for _ in range(3):
         app.processEvents()
     legacy_size = window.tabs.currentWidget().size()
+    modern_size: QSize | None = None
     saved = window.shell.save_layout()
     view = window.terrain_view
     resizes, device_resizes, resumed, presented = [], [], [], []
@@ -966,7 +1016,10 @@ def test_switch_applies_container_geometry_before_present(geometry_window, app, 
                           else QSize(*view._pixel_size()))
             assert all(size == pixel_size for size in device_resizes)
             if destination == "modern":
-                assert final.width() > legacy_size.width()
+                assert final != legacy_size
+                if modern_size is None:
+                    modern_size = final
+                assert final == modern_size
                 assert presented and presented[0] == final
                 # The hidden page must already fit before it is shown later.
                 window.view_host.show_workspace(workspace)
@@ -1022,11 +1075,12 @@ def test_rollback_applies_container_geometry(geometry_window, app, monkeypatch,
         assert assert_view_geometry(window) == expected
 
 
-def test_recovery_applies_container_geometry_and_retry_fits(geometry_window, app):
+def test_recovery_applies_container_geometry_and_retry_fits(geometry_window: MainWindow, app: QApplication) -> None:
     window = geometry_window
     legacy_size = window.view.size()
     assert switch(window, app, "modern") == (True, "")
-    assert assert_view_geometry(window).width() > legacy_size.width()
+    modern_size: QSize = assert_view_geometry(window)
+    assert modern_size != legacy_size
     window.terrain_view.failed.emit("geometry recovery")
     run_until(app, lambda: bool(window.renderer_recovery.recoveries))
     assert window.shell.name == "legacy" and window.view_host.current_workspace() == "2d"

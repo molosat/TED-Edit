@@ -11,6 +11,9 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QApplication
+from tededit.ui.main_window import MainWindow
+
 from tededit import balance, kernel, openness, placement_tools, symmetry_check
 from tededit.controllers import view as view_module
 from tededit.ui.map_view import TINT_LAYERS
@@ -83,7 +86,9 @@ def edit_for(window, key):
         stroke(hub, "Raise", [(6, 9)], radius=60.0, strength=25.0)
 
 
-def test_layers_off_by_default_listed_and_explained(shape_window, shell, app):
+def test_layers_off_by_default_listed_and_explained(
+    shape_window: MainWindow, shell: str, app: QApplication,
+) -> None:
     window = shape_window
     hub = window.controllers
     overlays, view = hub.overlays, hub.view
@@ -96,9 +101,11 @@ def test_layers_off_by_default_listed_and_explained(shape_window, shell, app):
         assert state.enabled and note in state.tooltip
     if shell == "legacy":
         dock = window.layers_dock
+        dock.show()
+        app.processEvents()
         for key, note in (("openness", openness.NOTE), ("symmetry", symmetry_check.NOTE)):
             assert key in dock.checkboxes and not dock.checkboxes[key].isChecked()
-            assert dock.sliders[key].isHidden()
+            assert not dock.sliders[key].isVisibleTo(dock)
             assert note in dock.checkboxes[key].toolTip()
         combo = dock.openness_class
         assert combo.count() == len(balance.CLASSES)

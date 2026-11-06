@@ -12,7 +12,12 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QApplication
+
 from tededit.controllers.protect import MASK_PREVIEW_POINTS
+from tededit.document import MapDocument
+from tededit.ui.classic.pane import ToolPane
+from tededit.ui.main_window import MainWindow
 from tededit.d3d import overlays
 from editing_helpers import (app, fake_3d, make_window, make_map, flat_map, bumpy_map,  # noqa: F401
                              make_editable_map, selected_document)
@@ -75,16 +80,30 @@ def test_mask_polygon_drawn_in_2d_and_3d(shape_window, flat_map, app):
 
 
 @pytest.mark.parametrize("shell", ["legacy"])
-def test_legacy_mask_group_follows_the_family(shape_window, flat_map, app):
-    window = shape_window
-    dock = window.tools_dock
-    def shown():
-        return {f for f, group in dock.mask_groups.items() if group.isVisibleTo(dock)}
-    for tool, expected in (("Raise", {"height"}), ("Paint texture", {"texture"}), ("Ramp", {"height"}),
-                           ("Paint passability", {"passability"}), ("Select", set())):
-        dock.buttons[tool].click()
-        assert shown() == expected, tool
-    assert dock.mask_groups["height"].objectName() == "heightMaskGroup"
+def test_legacy_mask_group_follows_the_family(
+    shape_window: MainWindow, flat_map: MapDocument, app: QApplication,
+) -> None:
+    window: MainWindow = shape_window
+    pane: ToolPane = window.shell.tool_pane
+    # Masks moved into each page's Advanced group in Classic M2.
+    for page_id, tool, family in (("height", "Raise", "height"), ("texture", "Paint texture", "texture"),
+                                  ("height", "Ramp", "height"),
+                                  ("texture", "Paint passability", "passability"), ("objects", "Select", "")):
+        pane.page_actions[page_id].trigger()
+        assert window.controllers.session_controller.set("tool", tool)
+        pane.pages[page_id].groups["Advanced"].setChecked(True)
+        app.processEvents()
+        shown: set[str] = {
+            row.key for page in pane.pages.values() for row in page.rows
+            if any(row.key.startswith(owner + ".mask_") for owner in FAMILIES)
+            and row.control.isVisibleTo(window)
+        }
+        expected: set[str] = {f"{family}.{name}" for name in NAMES} if family else set()
+        assert shown == expected, tool
+        for row in pane.pages[page_id].rows:
+            if row.key in expected:
+                assert row.label is not None and row.label.isVisibleTo(window), row.key
+    assert pane.pages["height"].groups["Advanced"].objectName() == "classicGroup_height_Advanced"
 
 
 @pytest.mark.parametrize("shell", ["legacy"])

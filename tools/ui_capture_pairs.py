@@ -11,7 +11,8 @@ foreground calls); needs Pillow.
 
     py -3.12 tools/ui_capture_pairs.py --map <map.ted> --out <folder>
         [--game <game folder>] [--reference <folder of REF captures>]
-        [--renderer Direct3D9|OpenGL] [--scale 1.5] [--surfaces main_window,menus,statusbar,startup]
+        [--renderer Direct3D9|OpenGL] [--scale 1.5] [--surfaces main_window,mode_*]
+        [--space-map <space.ted> --surfaces main_window,mode_*,space_main_window]
     py -3.12 tools/ui_capture_pairs.py --pairs-only --out <folder> --reference <folder> --map <map.ted>
 
 Exit codes: 0 every capture is valid evidence; 1 a step failed, the map did
@@ -37,7 +38,17 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-SURFACES = ("startup", "main_window", "statusbar", "menus")
+MODE_SURFACES = {"mode_texture": ("texture", "40_mode_texture.png"),
+                 "mode_height": ("height", "40_mode_height.png"),
+                 "mode_water": ("water", "M_water_panel.png"),
+                 "mode_environment": ("environment", "M_nature_panel.png"),
+                 "mode_objects": ("objects", "40_mode_objects.png"),
+                 "mode_aidata": ("zones", "M_aidata_panel.png"),
+                 "mode_decal": ("decals", "40_mode_decal.png"),
+                 "mode_tracks": ("tracks", "40_mode_tracks.png"),
+                 "mode_cinematic": ("cinematics", "M_cinematic_panel.png")}
+SURFACES = ("startup", "main_window", "statusbar", "menus", *MODE_SURFACES, "space_main_window")
+DEFAULT_SURFACES = tuple(surface for surface in SURFACES if surface != "space_main_window")
 STEP_TIMEOUT_MS = 15 * 60 * 1000       # the whole run; a hung run exits with code 2
 RENDER_WAIT_STEPS = 40                  # one second each, for the 3D view to show something
 FLAT_STDDEV = 3.0                       # a 3D view this flat has not rendered yet
@@ -90,12 +101,13 @@ def read_flat_3d(shots: Path) -> bool:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--map", required=True, type=Path, help="the reference map (.ted) to open")
+    parser.add_argument("--space-map", type=Path, help="space map for the space_main_window surface")
     parser.add_argument("--out", required=True, type=Path, help="captures, pairs and the isolated profile go here")
     parser.add_argument("--game", type=Path, help="the game folder (for textures and objects)")
     parser.add_argument("--reference", type=Path, help="the original editor's captures; pairs are built when given")
     parser.add_argument("--renderer", default="Direct3D9", choices=("Direct3D9", "OpenGL"))
     parser.add_argument("--scale", type=float, help="QT_SCALE_FACTOR for the run (1.5 approximates the reference)")
-    parser.add_argument("--surfaces", default=",".join(SURFACES),
+    parser.add_argument("--surfaces", default=",".join(DEFAULT_SURFACES),
                         help="comma-separated: " + ", ".join(SURFACES))
     parser.add_argument("--pairs-only", action="store_true", help="only rebuild the pairs from earlier shots")
     parser.add_argument("--allow-flat-3d", action="store_true",
@@ -146,7 +158,10 @@ class Capture:
         self.main_window = main_window
         self.app = QApplication.instance() or QApplication(["tededit-capture"])
         self.window = None
-        self.surfaces = set(args.surfaces.split(","))
+        self.surfaces: set[str] = {surface for surface in args.surfaces.split(",") if surface}
+        if "mode_*" in self.surfaces:
+            self.surfaces.remove("mode_*")
+            self.surfaces.update(MODE_SURFACES)
         self.flat_3d = False
 
     def log(self, *parts: object) -> None:
@@ -267,6 +282,22 @@ class Capture:
             self.grab("legacy_statusbar", self.widget_box(window.statusBar()))
         if "menus" in self.surfaces:
             yield from self.menus()
+        for surface, (page_id, _reference) in MODE_SURFACES.items():
+            if surface in self.surfaces:
+                if not window.shell.tool_pane.select_page(page_id):
+                    raise CaptureInvalid(f"page {page_id} is unavailable for the capture map")
+                yield SETTLE_MS
+                self.grab("legacy_" + surface, self.frame_rect())
+        if "space_main_window" in self.surfaces:
+            if self.args.space_map is None:
+                raise CaptureInvalid("space_main_window needs --space-map")
+            if not window.open_map(str(self.args.space_map)):
+                raise CaptureInvalid("the space capture map did not open")
+            if window.document.kind != "space":
+                raise CaptureInvalid("--space-map must name a space map")
+            yield OPEN_WAIT_MS
+            yield from self.wait_render()
+            self.grab("legacy_space_main_window", self.frame_rect())
         if self.args.reference is not None:
             for path in build_pairs(self.shots, self.args.reference, self.args.out / "pairs", flat_3d=self.flat_3d):
                 self.log("PAIR", path)
@@ -366,6 +397,17 @@ def build_pairs(shots: Path, reference: Path, pairs: Path, *, flat_3d: bool = Fa
             caption = f"LEGACY {ours_name}" + (" (3D NOT PRESENTED: chrome only)" if flat_3d else "")
             made.append(side(original, ours, "ORIGINAL 00_main_window.png", caption, pair,
                              MAIN_WINDOW_PAIR_SCALE_RATIO))
+    for surface, (_page_id, reference_name) in MODE_SURFACES.items():
+        ours = load(shots, f"legacy_{surface}.png")
+        theirs = load(reference, reference_name)
+        if ours is not None and theirs is not None:
+            made.append(side(theirs, ours, f"ORIGINAL {reference_name}", f"LEGACY {surface}", surface,
+                             MAIN_WINDOW_PAIR_SCALE_RATIO))
+    space = load(shots, "legacy_space_main_window.png")
+    space_reference = load(reference, "space_main_window.png")
+    if space is not None and space_reference is not None:
+        made.append(side(space_reference, space, "ORIGINAL space", "LEGACY space", "space_main_window",
+                         MAIN_WINDOW_PAIR_SCALE_RATIO))
     status = load(shots, "legacy_statusbar.png")
     if original is not None and status is not None:
         made.append(side(original.crop(REFERENCE_STATUS_BAR), status, "ORIGINAL status bar",

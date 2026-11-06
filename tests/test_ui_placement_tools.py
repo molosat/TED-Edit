@@ -6,15 +6,20 @@ pytest.importorskip('PySide6')
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
 from test_ui_editor import app, window
 from test_ui_objects import show_objects, click
 from test_objects import object_map
 from tededit.placement_tools import facing_angle
 
 
-def setup_place(window, app, object_map):
-    doc = show_objects(window, app, object_map)
+def setup_place(window: MainWindow, app: QApplication, object_map: tuple[MapDocument, bytes]) -> MapDocument:
+    doc: MapDocument = show_objects(window, app, object_map)
     window.placement_dock.search.setText('PROP_A')
+    # Filtering no longer arms a different type; the gesture fixture must choose its row.
+    window.placement_dock.types.setCurrentIndex(0)
     window.tools_dock.set_tool('Place')
     app.processEvents()
     return doc

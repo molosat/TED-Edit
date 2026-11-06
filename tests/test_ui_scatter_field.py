@@ -10,6 +10,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import hashlib
 import math
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -18,7 +19,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QFocusEvent, QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGroupBox, QPushButton
+from PySide6.QtWidgets import QApplication, QGroupBox, QPushButton, QWidget
 
 from tededit import scatter, symmetry, terrain_surface
 from tededit.controllers.density_tool import LABEL
@@ -27,6 +28,7 @@ from tededit.d3d.camera import EditorCamera
 from tededit.object_layers import UserLayer
 from tededit.palette import Palette
 from tededit.terrain import sample_height
+from tededit.ui.main_window import MainWindow
 from editing_helpers import (app, fake_3d, make_window, object_map, fake_provider, bumpy_map,  # noqa: F401
                              event_pixel, layered, TerrainPickingD3DView)
 from gameplay_helpers import crc, record, space_catalogue, space_gameplay_map
@@ -494,7 +496,10 @@ FIELD_ORDER = ("objects.scatter_shape", "objects.scatter_ring_inner", "objects.s
                "objects.scatter_z_min", "objects.scatter_z_max", "objects.palette_load")
 
 
-def test_field_rows_in_the_same_order_in_both_shells(make_window, monkeypatch, app, shell, close_views):
+def test_field_rows_in_the_same_order_in_both_shells(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    shell: str, close_views: list[MainWindow],
+) -> None:
     """Final review 4: Shape, Ring inner, Depth, Z min, Z max, Saved palettes."""
     from PySide6.QtWidgets import QFormLayout
     from test_ui_scatter_zspread import field_box
@@ -505,8 +510,12 @@ def test_field_rows_in_the_same_order_in_both_shells(make_window, monkeypatch, a
         app.processEvents()
         controls = window.shell.right_panel.controls
     else:
-        controls = {key: window.shell.binder.widgets[key][0] for key in FIELD_ORDER}
+        window.placement_dock.show()
+        app.processEvents()
+        controls = {key: widget for key in FIELD_ORDER for widget in window.shell.binder.widgets[key]
+                    if window.placement_dock.isAncestorOf(widget)}
     box = field_box(window)
+    assert box is not None
     layout = box.layout()
 
     def row(widget):
@@ -720,7 +729,10 @@ def test_2d_drag_interrupted_closes(make_window, monkeypatch, app, shell, how, c
 
 # -- both shells ---------------------------------------------------------------------------
 
-def test_commands_reach_both_shells(make_window, monkeypatch, app, shell, close_views):
+def test_commands_reach_both_shells(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    shell: str, close_views: list[MainWindow],
+) -> None:
     from tededit.ui.shells import right_panel
     window, objects, drive = open_field(make_window, monkeypatch, app, shell, "2d", "space")
     close_views.append(window)
@@ -741,7 +753,10 @@ def test_commands_reach_both_shells(make_window, monkeypatch, app, shell, close_
     apply.trigger()
     assert window.document.history.labels[-1] == LABEL
     if shell == "legacy":
+        window.placement_dock.show()
+        app.processEvents()
         group = window.placement_dock.findChild(QGroupBox, "fieldGroup")
+        assert group is not None
         buttons = {b.objectName(): b for b in group.findChildren(QPushButton)}
         assert {"objects.field_apply", "objects.field_cancel"} <= set(buttons)
         assert buttons["objects.field_apply"].isVisibleTo(group)

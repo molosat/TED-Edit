@@ -283,9 +283,9 @@ def test_the_prefabs_dock_joins_place_type_when_first_shown(make_window, app):
 
     def strips(window):
         bars = window.findChildren(QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly)
-        return sorted(tuple(bar.tabText(i) for i in range(bar.count())) for bar in bars)
+        return sorted(tuple(bar.tabText(i) for i in range(bar.count())) for bar in bars if bar.count() and bar.isVisibleTo(window))
     assert dock.isHidden() and not window.prefabs_placed
-    assert strips(window) == [("Cinematics", "Events")]   # no strip for Place type and a hidden dock
+    assert strips(window) == []   # All optional Classic docks start hidden.
     dock.show(); app.processEvents()
     assert placement in window.tabifiedDockWidgets(dock)
     dock.hide(); window.removeDockWidget(dock)

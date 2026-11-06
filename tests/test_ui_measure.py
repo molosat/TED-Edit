@@ -10,7 +10,10 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QApplication, QLabel
+
+from tededit.ui.feature_editors import MeasureSegments
+from tededit.ui.main_window import MainWindow
 
 from tededit import terrain_surface
 from tededit.d3d import overlays
@@ -77,10 +80,12 @@ def test_clicks_build_polyline_and_text(shape_window, flat_map):
     assert text.startswith("grid 10 10") and "|| Measure: " in text
 
 
-def segment_table(window):
+def segment_table(window: MainWindow) -> MeasureSegments:
     if window.shell.name == "modern":
         window.shell.right_panel.focus_details("measure")
         return window.shell.right_panel.controls["measure.segments"]
+    window.tools_dock.show()
+    QApplication.processEvents()
     return window.tools_dock.measure_segments
 
 
@@ -144,6 +149,8 @@ def test_m_selects_measure_and_rail_entry_exists(shape_window, flat_map, app):
     key(window, Qt.Key_M)
     assert hub.tool() == "Measure"
     if window.shell.name == "legacy":
+        window.tools_dock.show()
+        app.processEvents()
         names = list(window.tools_dock.buttons)
         assert names[names.index("AI Zones") + 1] == "Measure"
         assert window.tools_dock.measure_clear.isVisibleTo(window.tools_dock)

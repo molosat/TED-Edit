@@ -1,14 +1,23 @@
 """The interface switch transaction (§2.4) with a substitute 3D view (offscreen)."""
 
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pytest
 
 from PySide6.QtCore import QByteArray, QEvent, QPointF, Qt, QTimer
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QDockWidget, QMessageBox, QWidget
 
 from tededit import brushes
 from tededit.brushes import Brush
+from tededit.document import MapDocument
+from tededit.cinematic import CinematicDocument
+from tededit.controllers.sequences import EventsController
+from tededit.replay import ReplayDocument
+from tededit.session import SessionSnapshot
 from tededit.ui import main_window
 from tededit.ui.main_window import MainWindow
 from tededit.ui.d3d_view import D3DView
@@ -17,6 +26,10 @@ from test_ui_shells import (DOCK_NAMES, FakeTerrainView, app, fake_3d, make_map,
                             map_window, run_until, object_map, settings_map, legacy_editor_case,
                             document_bytes, type_pending, set_nondefault_panel_state, panel_state)
 
+
+ROLLBACK_ENTRY_FRAME = 5
+ROLLBACK_CINEMATIC_FRAME = 13
+ROLLBACK_REPLAY_FRAME = 7
 
 class ShellD3DView(D3DView):
     def editing_capabilities(self):
@@ -47,7 +60,9 @@ def switch(window, app, name, **options):
 
 
 @pytest.mark.parametrize("typed, expected", [(None, 1.25), ("1.2", 1.2), ("8.4", 8.4)])
-def test_switch_replay_position_uses_qt_baselines_and_preserves_untouched_axes(make_window, app, typed, expected):
+def test_switch_replay_position_uses_qt_baselines_and_preserves_untouched_axes(
+    make_window: Callable[[], MainWindow], app: QApplication, typed: str | None, expected: float,
+) -> None:
     window = make_window()
     controller = window.controllers.events
     controller.new()
@@ -58,7 +73,10 @@ def test_switch_replay_position_uses_qt_baselines_and_preserves_untouched_axes(m
     # quantization on decode, retaining the exact values under review.
     doc._saved = doc.to_bytes()
     doc._undo.clear()
-    dock = window.events_dock
+    window.events_dock.show()
+    window.events_dock.raise_()
+    app.processEvents()
+    dock: QDockWidget = window.events_dock.ensure_built()
     assert dock.x.value() == 1.3 and doc.entry(0).position == (1.25, 2.125, 3.125)
     changed = typed is not None and float(typed) != dock.x.value()
     expected = expected if changed else 1.25
@@ -82,10 +100,15 @@ def test_switch_replay_position_uses_qt_baselines_and_preserves_untouched_axes(m
 
 @pytest.mark.parametrize("typed", [None, "1.2"])
 @pytest.mark.parametrize("finish", [False, True])
-def test_switch_features_float_uses_qt_baseline(map_window, app, typed, finish):
+def test_switch_features_float_uses_qt_baseline(
+    map_window: MainWindow, app: QApplication, typed: str | None, finish: bool,
+) -> None:
     window = map_window
     controller = window.controllers.decals
     assert controller.set("scale_x", 1.25)
+    window.features_dock.show()
+    window.features_dock.tabs.setCurrentIndex(0)
+    app.processEvents()
     spin = window.features_dock.controls["decals"]["scale_x"]
     # Exercise an actual half-decimal Qt display on a generated Features field.
     blocked = spin.blockSignals(True)
@@ -103,7 +126,9 @@ def test_switch_features_float_uses_qt_baseline(map_window, app, typed, finish):
 
 
 @pytest.mark.parametrize("finish", [False, True])
-def test_properties_float_edit_preserves_exact_untouched_axes(make_window, object_map, app, finish):
+def test_properties_float_edit_preserves_exact_untouched_axes(
+    make_window: Callable[[], MainWindow], object_map: tuple[MapDocument, bytes], app: QApplication, finish: bool,
+) -> None:
     window = make_window()
     window.show_document(object_map[0])
     doc = window.document
@@ -111,6 +136,9 @@ def test_properties_float_edit_preserves_exact_untouched_axes(make_window, objec
     window._set_selection([11])
     window.flush_chrome()
     original = doc.object(11).position
+    window.properties_dock.show()
+    window.properties_dock.raise_()
+    app.processEvents()
     spin = window.properties_dock.x
     type_pending(spin, "35")
     if finish:
@@ -121,56 +149,59 @@ def test_properties_float_edit_preserves_exact_untouched_axes(make_window, objec
 
 
 @pytest.mark.parametrize("name, phase", [(name, phase) for phase in ("early", "body", "complete")
-                                       for name, _ in LegacyShell.DOCKS]
+                                       for name, _ in LegacyShell.DOCKS if name != "tool_pane"]
                          + [(name, phase) for phase in ("attachment", "factory")
                             for name in ("cinematics", "events")])
-def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_window, app, monkeypatch,
-                                                                         name, phase):
+def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+    name: str, phase: str,
+) -> None:
     from PySide6.QtCore import QCoreApplication
-    from PySide6.QtWidgets import QDockWidget
     import shiboken6
     from tededit.ui.shells import legacy
+    from tededit.ui.classic.lazy_dock import LazyDock
 
-    window = make_window()
-    controller = window.controllers.events
+    window: MainWindow = make_window()
+    controller: EventsController = window.controllers.events
     controller.new()
     controller.document.add_entry("Move", 10, 0, [])
     window.controllers.cinematics.new()
     controller.set("frame", 7)
     assert switch(window, app, "modern") == (True, "")
-    # Force the construction path; ordinary return visits reuse parked docks.
+    # A fresh shell creates envelopes during the swap, never their editor bodies.
     window.interface_switcher.release_parked()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    doc = controller.document
-    documents = (doc, window.session.cinematic_document)
-    callbacks = [tuple(d.callbacks) for d in documents]
-    cls = getattr(legacy, {"layers": "LayersDock", "tools": "ToolsDock", "objects": "ObjectsDock",
-                          "properties": "PropertiesDock", "placement": "PlacementDock",
-                          "cinematics": "CinematicsDock", "events": "EventsDock",
-                          "settings": "SettingsDock", "features": "FeaturesDock",
-                          "gameplay": "GameplayDock", "check": "CheckDock",
-                          "game_log": "GameLogDock",
-                          "prefabs": "PrefabsDock", "console": "ConsoleDock"}[name])
-    allocated = []
-    original = cls.__init__
+    doc: ReplayDocument = controller.document
+    documents: tuple[ReplayDocument, CinematicDocument] = (doc, window.session.cinematic_document)
+    callbacks: list[tuple[Callable[..., object], ...]] = [tuple(document.callbacks) for document in documents]
+    session_before: SessionSnapshot = window.session.snapshot()
+    cls: type[QDockWidget] = getattr(legacy, {
+        "layers": "LayersDock", "tools": "ToolsDock", "objects": "ObjectsDock",
+        "properties": "PropertiesDock", "placement": "PlacementDock",
+        "cinematics": "CinematicsDock", "events": "EventsDock",
+        "settings": "SettingsDock", "features": "FeaturesDock", "gameplay": "GameplayDock",
+        "check": "CheckDock", "game_log": "GameLogDock", "prefabs": "PrefabsDock", "console": "ConsoleDock",
+    }[name])
+    allocated: list[QDockWidget] = []
+    original: Callable[..., None] = cls.__init__
 
-    def initialize(dock, *args, **kwargs):
+    def initialize(dock: QDockWidget, *args: Any, **kwargs: Any) -> None:
         allocated.append(dock)
         original(dock, *args, **kwargs)
         if phase == "complete":
             raise RuntimeError("constructor failure")
 
-    method = {"early": "setObjectName", "attachment": "_attach"}.get(phase, "setWidget")
-    owner = cls
-    if phase == "attachment":   # the shared editor attaches the document (Phase 4 verification criteria)
+    method: str = {"early": "setObjectName", "attachment": "_attach"}.get(phase, "setWidget")
+    owner: type[Any] = cls
+    if phase == "attachment":
         owner = cls.__init__.__globals__[cls.__name__.replace("Dock", "Editor")]
-    original_method = getattr(owner, method)
+    original_method: Callable[..., None] = getattr(owner, method)
 
-    def fail_inside(dock, *args, **kwargs):
+    def fail_inside(dock: QDockWidget, *args: Any, **kwargs: Any) -> None:
         original_method(dock, *args, **kwargs)
         raise RuntimeError("constructor failure")
 
-    def fail_factory(*args, **kwargs):
+    def fail_factory(*args: Any, **kwargs: Any) -> None:
         cls(*args, **kwargs)
         raise RuntimeError("constructor failure")
 
@@ -180,15 +211,28 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
             patch.setattr(legacy, cls.__name__, fail_factory)
         elif phase != "complete":
             patch.setattr(owner, method, fail_inside)
-        ok, message = switch(window, app, "legacy", workspace="2d")
-        assert not ok and "constructor failure" in message
-        assert window.shell.name == "modern" and window.session.playback["replay"] == 7
-        assert [tuple(d.callbacks) for d in documents] == callbacks
+        assert switch(window, app, "legacy", workspace="2d") == (True, "")
+        shell: LegacyShell = window.shell
+        envelope: LazyDock = shell.docks[name]
+        assert allocated == [] and not envelope.is_built
+        assert [tuple(document.callbacks) for document in documents] == callbacks
+        allocations_before: tuple[QWidget, ...] = tuple(shell._allocations)
+        with pytest.raises(RuntimeError, match="constructor failure"):
+            envelope.ensure_built()
+        assert window.shell is shell and window.session.snapshot() == session_before
+        assert window.session.playback["replay"] == 7 and not envelope.is_built
+        assert [tuple(document.callbacks) for document in documents] == callbacks
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert allocated and all(not shiboken6.isValid(dock) for dock in allocated)
-        assert window.findChildren(QDockWidget) == []
+        assert tuple(shell._allocations) == allocations_before
+        assert set(window.findChildren(QDockWidget)) == set(shell.docks.values())
+    # A patched factory is captured by its envelope; a new shell retries the normal factory.
+    assert switch(window, app, "modern") == (True, "")
+    window.interface_switcher.release_parked()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert switch(window, app, "legacy", workspace="2d") == (True, "")
-    live = window.events_dock
+    live: LazyDock = window.events_dock
+    live.ensure_built()
     assert sum(callback == live._document_changed for callback in doc.callbacks) == 1
     assert len(doc.callbacks) == len(callbacks[0]) + 1
     live.show()
@@ -200,7 +244,46 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
     type_pending(live.pending_delegate.active[0], "30")
     assert switch(window, app, "modern") == (True, "")
     assert doc.entry(0).frame == 30 and window.session.playback["replay"] == 7
-    assert [tuple(d.callbacks) for d in documents] == callbacks
+    assert [tuple(document.callbacks) for document in documents] == callbacks
+
+
+@pytest.mark.parametrize("phase", ["early", "complete"])
+def test_failed_legacy_dock_envelope_constructor_deletes_partial_shell(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from PySide6.QtCore import QCoreApplication
+    import shiboken6
+    from tededit.ui.classic.lazy_dock import LazyDock
+
+    window: MainWindow = make_window()
+    assert switch(window, app, "modern") == (True, "")
+    window.interface_switcher.release_parked()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    before: SessionSnapshot = window.session.snapshot()
+    allocated: list[LazyDock] = []
+    original: Callable[..., None] = LazyDock.__init__
+    original_name: Callable[..., None] = LazyDock.setObjectName
+
+    def initialize(envelope: LazyDock, *args: Any, **kwargs: Any) -> None:
+        allocated.append(envelope)
+        original(envelope, *args, **kwargs)
+        raise RuntimeError("envelope constructor failure")
+
+    def fail_name(envelope: LazyDock, name: str) -> None:
+        original_name(envelope, name)
+        raise RuntimeError("envelope constructor failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LazyDock, "__init__", initialize)
+        if phase == "early":
+            patch.setattr(LazyDock, "setObjectName", fail_name)
+        ok, message = switch(window, app, "legacy", workspace="2d")
+        assert not ok and "envelope constructor failure" in message
+        assert window.shell.name == "modern" and window.session.snapshot() == before
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert allocated and all(not shiboken6.isValid(envelope) for envelope in allocated)
+        assert window.findChildren(QDockWidget) == []
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
 
 
 @pytest.mark.parametrize("part", ["root", "context", "rail", "viewport", "status"])
@@ -324,9 +407,11 @@ def test_input_is_blocked_while_pending(map_window, app, fake_3d):
     assert not switcher.blocker.active
 
 
-def test_invalid_field_aborts_and_focuses_it(map_window, app):
+def test_invalid_field_aborts_and_focuses_it(map_window: MainWindow, app: QApplication) -> None:
     window = map_window
     window.controllers.session_controller.set("tool", "Raise", force=True)   # brush fields enabled
+    window.tools_dock.show()
+    app.processEvents()
     radius = window.tools_dock.radius
     radius.lineEdit().setText("")
     ok, message = switch(window, app, "modern")
@@ -336,11 +421,15 @@ def test_invalid_field_aborts_and_focuses_it(map_window, app):
 
 
 @pytest.mark.parametrize("stage", [None, "binding", "layout", "initialization"])
-def test_pending_input_stroke_gestures_and_track_are_handled(map_window, app, stage):
+def test_pending_input_stroke_gestures_and_track_are_handled(
+    map_window: MainWindow, app: QApplication, stage: str | None,
+) -> None:
     window = map_window
     hub = window.controllers
     hub.session_controller.set("tool", "Raise", force=True)
     assert hub.height.set("radius", 45.0) and hub.height.set("strength", 25.0)
+    window.tools_dock.show()
+    app.processEvents()
     labels = list(window.document.history.labels)
     before = window.document.heights.copy()
     window._begin_stroke(3, 3)
@@ -432,43 +521,104 @@ def test_switch_preserves_pending_hard_point_name_and_typed_total_frames(map_win
     assert window.events_dock.hard_point.value() == hard_point_crc(name)
 
 
-def test_playback_survives_real_destination_construction_and_failure(map_window, app, monkeypatch):
-    window = map_window
-    c, e = window.controllers.cinematics, window.controllers.events
-    c.new()
-    e.new()
-    e.document.add_entry("Move", 5, 0, [])
+def test_playback_survives_real_shell_construction_rollback(
+    map_window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window: MainWindow = map_window
+    window.controllers.cinematics.new()
+    window.controllers.events.new()
+    window.controllers.events.document.add_entry("Move", ROLLBACK_ENTRY_FRAME, 0, [])
     window.session.set_record("replay.row", 0)
-    c.set("frame", 13)
-    e.set("frame", 7)
+    window.controllers.cinematics.set("frame", ROLLBACK_CINEMATIC_FRAME)
+    window.controllers.events.set("frame", ROLLBACK_REPLAY_FRAME)
     assert switch(window, app, "modern") == (True, "")
-    before = window.session.snapshot()
-    writes = []
-    window.session.playback_changed.connect(lambda kind, frame: writes.append((kind, frame)))
-    build = LegacyShell.build
+    before: SessionSnapshot = window.session.snapshot()
+    writes: list[tuple[str, int]] = []
+    build: Callable[[LegacyShell], None] = LegacyShell.build
 
-    def build_then_fail(shell):
-        build(shell)  # actually construct Events with selected event 5 and playback 7
-        assert window.session.playback == {"cinematic": 13, "replay": 7}
-        raise RuntimeError("after real record dock construction")
+    def _on_session_playback_changed(kind: str, frame: int) -> None:
+        writes.append((kind, frame))
 
+    def build_then_fail(shell: LegacyShell) -> None:
+        build(shell)
+        assert not shell.docks["events"].is_built and not shell.docks["cinematics"].is_built
+        assert window.session.playback == {"cinematic": ROLLBACK_CINEMATIC_FRAME, "replay": ROLLBACK_REPLAY_FRAME}
+        raise RuntimeError("after real shell construction")
+
+    window.session.playback_changed.connect(_on_session_playback_changed)
     window.interface_switcher.release_parked()
     with monkeypatch.context() as patch:
         patch.setattr(LegacyShell, "build", build_then_fail)
-        ok, message = switch(window, app, "legacy", workspace="2d")
-        assert not ok and "after real record dock construction" in message
-        assert window.shell.name == "modern" and window.session.snapshot() == before and writes == []
+        result: tuple[bool, str] = switch(window, app, "legacy", workspace="2d")
+        assert not result[0] and "after real shell construction" in result[1]
+        assert window.shell.name == "modern"
+        assert window.session.snapshot() == before and writes == []
     assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.session.snapshot() == before and writes == []
-    assert window.events_dock.current_frame.value() == 7 and e.document.entry(0).frame == 5
+    assert window.events_dock.current_frame.value() == ROLLBACK_REPLAY_FRAME
+    assert window.controllers.events.document.entry(0).frame == ROLLBACK_ENTRY_FRAME
+    assert window.cinematics_dock.current_frame.value() == ROLLBACK_CINEMATIC_FRAME
+
+
+@pytest.mark.parametrize("dock_name", ["events", "cinematics"])
+def test_playback_survives_real_destination_construction_and_failure(
+    map_window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch, dock_name: str,
+) -> None:
+    window: MainWindow = map_window
+    window.controllers.cinematics.new()
+    window.controllers.events.new()
+    window.controllers.events.document.add_entry("Move", 5, 0, [])
+    window.session.set_record("replay.row", 0)
+    window.session.set_record("cinematic.slot", 0)
+    window.session.set_record("cinematic.row", -1)
+    window.controllers.cinematics.set("frame", 13)
+    window.controllers.events.set("frame", 7)
+    assert switch(window, app, "modern") == (True, "")
+    before: SessionSnapshot = window.session.snapshot()
+    writes: list[tuple[str, int]] = []
+
+    def _on_session_playback_changed(kind: str, frame: int) -> None:
+        writes.append((kind, frame))
+
+    window.session.playback_changed.connect(_on_session_playback_changed)
+    window.interface_switcher.release_parked()
+    assert switch(window, app, "legacy", workspace="2d") == (True, "")
+    shell: LegacyShell = window.shell
+    assert not shell.docks["events"].is_built and not shell.docks["cinematics"].is_built
+    from tededit.ui.events_dock import EventsDock
+    from tededit.ui.cinematics import CinematicsDock
+
+    editor_class: type[QDockWidget] = EventsDock if dock_name == "events" else CinematicsDock
+    initialize: Callable[..., None] = editor_class.__init__
+
+    def construct_then_fail(editor: QDockWidget, *args: Any, **kwargs: Any) -> None:
+        initialize(editor, *args, **kwargs)
+        raise RuntimeError("after real editor construction")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(editor_class, "__init__", construct_then_fail)
+        with pytest.raises(RuntimeError, match="after real editor construction"):
+            shell.docks[dock_name].ensure_built()
+        assert not shell.docks[dock_name].is_built
+        assert window.session.snapshot() == before and writes == []
+    shell.docks["events"].ensure_built()
+    shell.docks["cinematics"].ensure_built()
+    assert window.events_dock.current_frame.value() == 7
+    assert window.controllers.events.document.entry(0).frame == 5
     assert window.cinematics_dock.current_frame.value() == 13
+    assert window.session.snapshot() == before and writes == []
 
 
 @pytest.mark.parametrize("text, valid", [("23", True), ("", False), ("999999999", False)])
-def test_switch_handles_empty_replay_frame_pending_text(map_window, app, text, valid):
+def test_switch_handles_empty_replay_frame_pending_text(
+    map_window: MainWindow, app: QApplication, text: str, valid: bool,
+) -> None:
     window = map_window
     window.controllers.events.new()
     dock, doc = window.events_dock, window.session.replay_document
+    dock.show()
+    dock.raise_()
+    app.processEvents()
     before = doc.to_bytes(), len(doc._undo)
     assert dock.current_frame.isEnabled() and dock.selected_entry() is None
     type_pending(dock.current_frame, text)
@@ -511,8 +661,11 @@ def test_nondefault_panel_state_survives_success_and_rollback(make_window, app, 
     assert {g: s.currentData() for g, s in window.settings_dock.selectors.items()} == expected["targets"]
 
 
-def test_injected_failures_roll_back(map_window, app):
+def test_injected_failures_roll_back(map_window: MainWindow, app: QApplication) -> None:
     window = map_window
+    window.layers_dock.show()
+    window.tools_dock.show()
+    app.processEvents()
     for stage in ("construction", "binding", "layout", "initialization"):
         window.interface_switcher.faults[stage] = f"{stage} boom"
         ok, message = switch(window, app, "modern")
@@ -1472,7 +1625,8 @@ def test_a_catalogue_categorizes_each_occurrence_of_a_shared_id(
 
 @pytest.mark.parametrize("seed", range(8))
 def test_a_legacy_roster_remounted_after_parked_edits_equals_a_fresh_build(
-        make_window, app, fake_3d, monkeypatch, tmp_path, seed):
+        make_window: Callable[[], MainWindow], app: QApplication, fake_3d: type[FakeTerrainView],
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seed: int) -> None:
     """Edits, deletes, deletes undone, places, duplicates (some reusing a
     live id), undos, redos, team changes, a late catalogue, type-name loads
     and maps whose records share ids (of different types), made while
@@ -1491,6 +1645,8 @@ def test_a_legacy_roster_remounted_after_parked_edits_equals_a_fresh_build(
     window = make_window()
     window.show_document(dense_map(count=12) if seed % 2 == 0 else duplicate_id_map(tmp_path / "start.ted"))
     window.set_type_names({crc(n): n for n in ("PROP_A", "PROP_B")})
+    window.objects_dock.show()
+    app.processEvents()
     window.objects_dock.filter.setText("prop_a")
     monkeypatch.setattr(window, "_start_task", lambda *args: None)
     monkeypatch.setattr(window, "_start_thumbnails", lambda catalogue: None)

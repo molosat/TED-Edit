@@ -761,6 +761,8 @@ def test_the_first_object_edit_refreshes_the_placement_catalogue(objects_window,
     doc.delete_objects([o.objectid for o in doc.objects if o.type_crc == crc])
     settle(window, app)
     assert crc not in {o.type_crc for o in doc.objects}
+    window.placement_dock.show()
+    app.processEvents()
     assert window.placement_dock._template_inputs == window._template_inputs()
 
 

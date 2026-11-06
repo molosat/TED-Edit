@@ -1,12 +1,14 @@
 """Parked UI is inert; complete Legacy layouts survive activation and saving."""
 
+from collections.abc import Callable
+
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMenu, QTabBar
+from PySide6.QtWidgets import QApplication, QMenu, QTabBar
 
-from tededit.ui.main_window import WINDOW_STATE_VERSION
+from tededit.ui.main_window import MainWindow, WINDOW_STATE_VERSION
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_window, make_map, map_window  # noqa: F401
 
@@ -17,9 +19,10 @@ def settle(window, app):
         app.processEvents()
 
 
-def test_parked_docks_absent_from_real_popup_and_view_menu(map_window, app):
+def test_parked_docks_absent_from_real_popup_and_view_menu(map_window: MainWindow, app: QApplication) -> None:
     window, shell = map_window, map_window.shell
     toggles = {dock.toggleViewAction() for dock in shell.docks.values()}
+    enabled_before: dict[QAction, bool] = {action: action.isEnabled() for action in toggles}
     old_popup = window.createPopupMenu()
     assert toggles <= set(old_popup.actions())
     assert toggles <= set(window.shell.classic_menus.panels_menu.actions())        # View > Panels (the recorded test results)
@@ -36,7 +39,7 @@ def test_parked_docks_absent_from_real_popup_and_view_menu(map_window, app):
     restored = window.createPopupMenu()
     assert toggles <= set(restored.actions())
     assert toggles <= set(window.shell.classic_menus.panels_menu.actions())
-    assert all(action.isEnabled() and action.isVisible() for action in toggles)
+    assert all(action.isVisible() and action.isEnabled() == enabled_before[action] for action in toggles)
     dock = shell.docks["placement"]
     dock.hide()
     dock.toggleViewAction().trigger()
@@ -46,9 +49,13 @@ def test_parked_docks_absent_from_real_popup_and_view_menu(map_window, app):
             menu.deleteLater()
 
 
-def test_parked_dock_inputs_and_application_shortcuts_do_nothing(map_window, app):
+def test_parked_dock_inputs_and_application_shortcuts_do_nothing(
+    map_window: MainWindow, app: QApplication,
+) -> None:
     window, shell = map_window, map_window.shell
     dock = shell.docks["placement"]
+    dock.show()
+    shell.docks["tools"].ensure_built()
     controller = window.controllers.objects
     shortcut = QShortcut(QKeySequence("Ctrl+Alt+9"), dock)
     shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -176,21 +183,27 @@ def assert_layout(window, expected):
 
 
 @pytest.mark.parametrize("arrangement", ["moved", "tabified", "floating", "resized"])
-def test_rearranged_layout_survives_round_trips_and_new_window(make_window, app, arrangement):
+def test_rearranged_layout_survives_round_trips_and_new_window(
+    make_window: Callable[[], MainWindow], app: QApplication, arrangement: str,
+) -> None:
     window = make_window()
     # Rearrange after an initial round trip, as in the review reproduction.
     assert switch(window, app, "modern") == (True, "")
     assert switch(window, app, "legacy", workspace="2d") == (True, "")
     docks = window.shell.docks
+    for name in ("objects", "properties"):
+        docks[name].show()
     if arrangement == "moved":
         window.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, docks["properties"])
     elif arrangement == "resized":
         docks["properties"].hide()
     elif arrangement == "tabified":
+        docks["features"].show()
         window.tabifyDockWidget(docks["objects"], docks["properties"])
         window.tabifyDockWidget(docks["objects"], docks["features"])
         docks["properties"].raise_()
     else:
+        docks["settings"].show()
         docks["settings"].setFloating(True)
         docks["settings"].setGeometry(50, 60, 360, 430)
     settle(window, app)

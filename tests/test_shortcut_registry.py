@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QLineEdit, QPlainTextEdit, QTextEdit
 from tededit.controllers.schema import SchemaError
+from tededit.ui.classic.pane import ToolPane
 from editing_helpers import app, fake_3d, make_window, flat_map, hub, legacy_window, settings_map, land_map  # noqa: F401
 
 
@@ -203,10 +204,11 @@ def test_session_tools_without_legacy_buttons(legacy_window, land_map, app, tool
         assert switch(w, app, "modern")[0] and switch(w, app, "legacy")[0]
         assert h.tool() == tool and set(w.tools_dock.buttons) == keys
         assert not any(b.isChecked() for b in w.tools_dock.buttons.values())
-        dock = w.cinematics_dock if tool == "Cinematics" else w.settings_dock
-        assert not dock.isHidden()
-        if tool != "Cinematics":
-            assert dock.tabs.tabText(dock.tabs.currentIndex()) == ("Water" if tool == "Water" else "Environment")
+        pane: ToolPane = w.shell.tool_pane
+        expected_page: str = {"Water": "water", "Environment": "environment", "Cinematics": "cinematics"}[tool]
+        assert pane.current_page_id == expected_page and pane.isVisibleTo(w)
+        assert pane.stack.currentWidget() is pane.pages[expected_page]
+        assert w.cinematics_dock.isHidden() and w.settings_dock.isHidden()
 
 
 def test_placement_choices_filter_disabled_wrap_and_do_not_edit(hub, flat_map):

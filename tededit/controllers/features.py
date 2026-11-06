@@ -85,7 +85,8 @@ def _field(name, type, default, label, order, *, range=None, choices=None, tool=
 def _view(name, label, group, order, editor_id, *, surface="details"):
     """A setting whose bespoke editor reads and sets controller state (the record
     list, the picker, the point list, the hint table) rather than a draft value."""
-    return Setting(name, object, None, label, group, order, editor_id=editor_id, surface=surface)
+    return Setting(name, object, None, label, group, order, editor_id=editor_id, surface=surface,
+                   applicability=lambda controller: controller.selector_applicability(name))
 
 
 def _zone_mode_choices(controller):
@@ -128,6 +129,14 @@ class FeatureController(ToolController):
             return None
 
     # Records and selection.
+    def selector_applicability(self, name: str) -> Applicability:
+        if name == "record":
+            return Applicability.when(bool(self.records()), self.error() or "No records")
+        if name == "point":
+            return Applicability.when(self.current() is not None and bool(self.current().points),
+                                      "Select a track with control points")
+        return Applicability()
+
     def records(self):
         return getattr(self.model, self.family, None) or ()
 

@@ -239,7 +239,7 @@ def test_f5_binding_menu_and_panels(loop_window, app):
     assert isinstance(panel, GameLogPanel) and panel.objectName() == "gameLogPanel"
     if window.shell.name == "legacy":
         dock = window.game_log_dock
-        assert isinstance(dock, GameLogDock) and dock.objectName() == "gameLogDock"
+        assert isinstance(dock.ensure_built(), GameLogDock) and dock.objectName() == "gameLogDock"
         assert not dock.isVisible()                                     # hidden at first
         assert dock.toggleViewAction() in window.shell.classic_menus.panels_menu.actions()
     else:

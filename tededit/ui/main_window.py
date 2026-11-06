@@ -20,7 +20,7 @@ import numpy as np
 import shiboken6
 from PySide6.QtCore import QByteArray, QEvent, QSettings, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMenu,
+from PySide6.QtWidgets import (QDockWidget, QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMenu,
                                QMessageBox, QPushButton, QTabWidget)
 
 from .. import brushes, collector, grid_lines, kernel, terrain_surface
@@ -38,6 +38,7 @@ from ..preview import export_preview, preview_path, render_preview
 from ..session import Session
 from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
+from ..controllers.schema import Applicability, Command
 from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
 from ..controllers.tactical import RENDERER_SWITCH
@@ -79,7 +80,7 @@ BLOCKER_IDLE_MS = 150          # the cursor at rest this long builds the "blocke
 # then even if the 3D view stopped presenting (its uploads end only while
 # it presents).
 LOAD_RESUME_FALLBACK_MS = 10_000
-WINDOW_STATE_VERSION = 1
+WINDOW_STATE_VERSION = 2
 # The window title's separator (A2): Modern keeps the em dash; Legacy sets a
 # plain hyphen while it is mounted (the recorded test results LC-D9, LC-D15).
 TITLE_SEPARATOR = " \u2014 "
@@ -259,6 +260,12 @@ class MainWindow(QMainWindow):
     def _dock(self, name):
         shell = self.__dict__.get("shell")
         return None if shell is None else shell.docks.get(name)
+
+    def _built_dock(self, name: str) -> QDockWidget | None:
+        dock: QDockWidget | None = self._dock(name)
+        if dock is not None and not getattr(dock, "is_built", True):
+            return None
+        return dock
 
     layers_dock = property(lambda self: self._dock("layers"))
     objects_dock = property(lambda self: self._dock("objects"))
@@ -917,13 +924,17 @@ class MainWindow(QMainWindow):
             self.controllers.view.set("compass", checked)
         self._sync_grid_actions()
 
-    def _sync_grid_actions(self):
+    def _sync_grid_actions(self) -> None:
         view = self.controllers.view
         land = self._grid_land()
         mode = view.get("grid")
+        reason: str = view.applicability("grid").reason
         for key, action in self.grid_actions.items():
             action.setChecked(key == mode)
             action.setEnabled(land)
+            grid_tip: str = reason if not land else key
+            if action.toolTip() != grid_tip:
+                action.setToolTip(grid_tip)
         with QSignalBlocker(self.compass_action):
             self.compass_action.setChecked(bool(view.get("compass")))
 
@@ -1156,14 +1167,16 @@ class MainWindow(QMainWindow):
     def _dispatch_command_action(self, _checked=False):
         self.command_dispatcher.dispatch(self.sender().data())
 
-    def _sync_command(self, command_id):
-        state = self.controllers.registry.state(command_id)
-        action = self.command_actions[command_id]
-        _, command = self.controllers.registry.command(command_id)
-        viewport_ready = self.view_host.three_d_active() and self.terrain_view is not None and not getattr(self.terrain_view, "rendering_suspended", False)
+    def _sync_command(self, command_id: str) -> None:
+        state: Applicability = self.controllers.registry.state(command_id)
+        action: QAction = self.command_actions[command_id]
+        command: Command = self.controllers.registry.command(command_id)[1]
+        viewport_ready: bool = self.view_host.three_d_active() and self.terrain_view is not None and not getattr(self.terrain_view, "rendering_suspended", False)
         action.setEnabled(state.enabled and (command.scope != "viewport" or viewport_ready))
-        if state.tooltip is not None:
-            action.setToolTip(state.tooltip)
+        tip: str = state.reason if not state.enabled else state.tooltip or command.description
+        # Every action syncs on each refresh (swaps included); setToolTip emits changed() even when equal.
+        if action.toolTip() != tip:
+            action.setToolTip(tip)
 
     def _refresh_viewport_commands(self, *_):
         # Shell binding can run while the renderer is suspended. Restore the
@@ -1710,8 +1723,9 @@ class MainWindow(QMainWindow):
         self._refresh_templates()
         if not document.editable and document.heights is not None:
             self.controllers.view.notice = "This is not a land map; editing is read-only."
-            if self.layers_dock is not None:
-                self.layers_dock.notice.setText(self.controllers.view.notice)
+            layers: QDockWidget | None = self._built_dock("layers")
+            if layers is not None:
+                layers.notice.setText(self.controllers.view.notice)
         # A replaced map's chrome is refreshed at once: none of it may show
         # the previous map once the new one is on screen.
         self._request_actions()
@@ -1761,8 +1775,9 @@ class MainWindow(QMainWindow):
         self.controllers.zones.set("zone_mode", "")
         self.view.set_type_names(self.type_names)
         self._configure_layers(model)
-        if self.objects_dock is not None:
-            self.objects_dock.configure(model)
+        objects: QDockWidget | None = self._built_dock("objects")
+        if objects is not None:
+            objects.configure(model)
         self._terrain_dirty = True
         if self.terrain_view is not None:
             self.terrain_view.set_textures({})
@@ -1840,7 +1855,7 @@ class MainWindow(QMainWindow):
         return affected
 
     def _layer_state(self, key):
-        dock = self.layers_dock
+        dock = self._built_dock("layers")
         return dock.state(key) if dock is not None else self.controllers.view.state(key)
 
     def _update_raster(self, window=None):
@@ -2033,8 +2048,9 @@ class MainWindow(QMainWindow):
                 self.view.set_decal_selection(self.view.decal_selection)
         if change.objects:
             self.view.sync_objects(self.model, self.session.selection, changed=change.objects)
-            if self.objects_dock is not None:
-                self.objects_dock.sync_objects(self.model, change.objects)
+            objects: QDockWidget | None = self._built_dock("objects")
+            if objects is not None:
+                objects.sync_objects(self.model, change.objects)
             self._set_selection(self.session.selection)
             if change.objects_added or change.objects_removed or change.objects_changed:
                 # The baseline is set whenever the catalogue is refreshed
@@ -2104,8 +2120,9 @@ class MainWindow(QMainWindow):
         self._configure_features(self.model, document.editable)
         self._request_feature_textures()
         self.update_layers()
-        if self.objects_dock is not None:
-            self.objects_dock.configure(self.model)
+        objects: QDockWidget | None = self._built_dock("objects")
+        if objects is not None:
+            objects.configure(self.model)
         self._refresh_height_map()
         self._refresh_templates()
         self._set_selection(self.session.selection)
@@ -2159,9 +2176,10 @@ class MainWindow(QMainWindow):
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
         if previous_objects != self.model.objects:
             self.view.sync_objects(self.model, self.session.selection)
-            if self.objects_dock is not None:
+            objects: QDockWidget | None = self._built_dock("objects")
+            if objects is not None:
                 added, removed, changed = object_delta(previous_objects, self.model.objects)
-                self.objects_dock.sync_objects(self.model, added | removed | changed)
+                objects.sync_objects(self.model, added | removed | changed)
             self._set_selection(self.session.selection)
             if frozenset(o.type_crc for o in self.model.objects) != self._object_types:
                 self._refresh_templates()
@@ -2191,9 +2209,9 @@ class MainWindow(QMainWindow):
         if self.controllers.tool() != "AI Zones":
             self.controllers.zones.set("zone_mode", "")
             self.view._zone_drag = None
-        self._sync_tool_views(activate=True)
+        self._sync_tool_views()
 
-    def _sync_tool_views(self, *, activate=False):
+    def _sync_tool_views(self) -> None:
         from ..features import TOOLS
         from ..controllers.terrain import view_tool
 
@@ -2203,34 +2221,18 @@ class MainWindow(QMainWindow):
                             and self.document.editable and tool not in ("Select", "Place", *TOOLS) else None)
         self.view.object_tool = tool
         self._sync_terrain_tool()
-        dock = self.features_dock
+        dock = self._built_dock("features")
         if tool in TOOLS and dock is not None:
             dock.tabs.setCurrentIndex(tuple(TOOLS).index(tool))
-            if activate:
-                dock.show()
-                dock.raise_()
-            if tool == "AI Zones":
-                self.view.select_feature("zones", self.controllers.zones.record, center=False)
-        self._route_session_tool(activate=activate)
+        if tool == "AI Zones":
+            self.view.select_feature("zones", self.controllers.zones.record, center=False)
+        self._route_session_tool()
         self._request_object_actions()
 
-    def _route_session_tool(self, *, activate=True):
+    def _route_session_tool(self) -> None:
         if self.shell is None or self.shell.name != "legacy":
             return
-        tool = self.controllers.tool()
-        dock = self.cinematics_dock if tool == "Cinematics" else self.settings_dock if tool in ("Water", "Environment") else None
-        if dock is None:
-            return
-        if tool in ("Water", "Environment"):
-            index = next((i for i in range(dock.tabs.count()) if dock.tabs.tabText(i) == tool), -1)
-            if index >= 0:
-                dock.tabs.setCurrentIndex(index)
-        dock.show()
-        if activate:
-            dock.raise_()
-
-
-
+        self.shell.tool_pane.sync()
 
     def _end_stroke(self):
         return self.controllers.end_stroke()
@@ -2446,12 +2448,15 @@ class MainWindow(QMainWindow):
 
     def _sync_actions(self):
         doc = self.document
-        if self.tools_dock is not None:
-            self.tools_dock.height_map.set_available()
+        tools: QDockWidget | None = self._built_dock("tools")
+        if tools is not None:
+            tools.height_map.set_available()
         self.update_title()
         for command_id in self.command_actions:
             self._sync_command(command_id)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
+        self.lighting_action.setToolTip(self.controllers.session_controller.applicability("recompute_lighting").reason
+                                       or self.lighting_action.text())
         session = self.controllers.session_controller
         self.undo_action.setText(session.undo_text())
         self.redo_action.setText(session.redo_text())
@@ -2732,8 +2737,9 @@ class MainWindow(QMainWindow):
         ids = set(ids)
         rows = [i for i, obj in enumerate(self.model.objects) if obj.objectid in ids]
         self.view.select_objects(rows)
-        if self.objects_dock is not None:
-            self.objects_dock.select_objectids(ids)
+        objects: QDockWidget | None = self._built_dock("objects")
+        if objects is not None:
+            objects.select_objectids(ids)
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_selection"):
             self.terrain_view.set_selection(self._selection_order)
         self._push_ranges()          # "Selection only", and moved objects' rings (X8)
@@ -3170,8 +3176,9 @@ class MainWindow(QMainWindow):
             self.view.objects_editable = bool(can_place)
         ids = objects.selected_ids()
         obj = next((obj for obj in self.model.objects if obj.objectid in ids), None) if self.model and len(ids) == 1 else None
-        if self.properties_dock is not None:
-            self.properties_dock.configure(obj, self.type_names, bool(editable and not objects.active()),
+        properties: QDockWidget | None = self._built_dock("properties")
+        if properties is not None:
+            properties.configure(obj, self.type_names, bool(editable and not objects.active()),
                                            move_enabled=writes, space=objects.space())
 
     def _update_replay_view(self):
@@ -3270,11 +3277,11 @@ class MainWindow(QMainWindow):
 
     def _property_move(self, oid, x, y, z=None):
         if self.controllers.objects.move_object(oid, x, y, z) is not None:
-            self.properties_dock.refresh_values()
+            self._built_dock("properties").refresh_values()
 
     def _property_rotate(self, oid, heading):
         if self.controllers.objects.rotate_object(oid, heading) is not None:
-            self.properties_dock.refresh_values()
+            self._built_dock("properties").refresh_values()
 
     def _occupancy(self, type_crc):
         """A type's runtime occupancy (placement_tools.occupancy) once the
@@ -3376,10 +3383,11 @@ class MainWindow(QMainWindow):
         # The object types the catalogue was built for; a delta that
         # changes them refreshes it again.
         self._object_types = frozenset(o.type_crc for o in getattr(self.document, "objects", ()))
-        if self.placement_dock is not None:
-            self.placement_dock.provider = self.template_provider
-            self.placement_dock.refresh()
-            self.placement_dock._template_inputs = self._template_inputs()
+        placement: QDockWidget | None = self._built_dock("placement")
+        if placement is not None:
+            placement.provider = self.template_provider
+            placement.refresh()
+            placement._template_inputs = self._template_inputs()
         self.controllers.objects.catalogue_changed()
         self.controllers.gameplay.catalogue_changed()
         self.controllers.overlays.catalogue_changed()      # the Symmetry layer's match keys (M6)
@@ -4320,8 +4328,9 @@ class MainWindow(QMainWindow):
                 # interface switch, a brush stamp). Freeze it with the heap,
                 # as a published read-only parse is (collector.retain).
                 collector.retain()
-                if self.objects_dock is not None:
-                    self.objects_dock.sync_categories()
+                objects: QDockWidget | None = self._built_dock("objects")
+                if objects is not None:
+                    objects.sync_categories()
                 self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types{self._mod_status()}")
                 self._start_thumbnails(result)
         elif key[0] == "range_radii":
@@ -4454,8 +4463,9 @@ class MainWindow(QMainWindow):
             resolved.update({crc(name): name for name in self.template_provider.index.templates})
         resolved.update(names)
         self.type_names = resolved
-        if self.objects_dock is not None:
-            self.objects_dock.set_type_names(resolved)
+        objects: QDockWidget | None = self._built_dock("objects")
+        if objects is not None:
+            objects.set_type_names(resolved)
         self.view.set_type_names(resolved)
         self.template_provider.names = dict(resolved)
         self._refresh_templates()
@@ -5044,7 +5054,11 @@ class MainWindow(QMainWindow):
         if isinstance(geometry, (QByteArray, bytes)) and geometry:
             restored[0] = self.restoreGeometry(QByteArray(geometry))
         if isinstance(state, (QByteArray, bytes)) and state:
-            restored[1] = self.restoreState(QByteArray(state), WINDOW_STATE_VERSION)
+            restored[1] = self.shell.restore_layout(QByteArray(state))
+            if restored[1] and self.shell.name == "legacy":
+                self.shell._initial_layout = QByteArray(state)
+        if not restored[1] and self.shell.name == "legacy":
+            self.shell.reset_layout()
         # A stored layout Qt cannot read leaves the default one in place.
         self.layout_restored = tuple(restored)
 
@@ -5442,7 +5456,7 @@ class MainWindow(QMainWindow):
             self.shell.sync()
         elif self.shell.entry != "Settings":
             self.shell.sync_tool_presentation()
-        objects = self.objects_dock
+        objects = self._built_dock("objects")
         if objects is not None:
             names_changed = objects.names != self.type_names
             if names_changed:
@@ -5468,14 +5482,14 @@ class MainWindow(QMainWindow):
                 _added, _removed, changed = object_delta(previous.objects, self.model.objects)
                 objects.sync_objects(self.model, changed)
             objects.sync_categories()     # a catalogue that arrived while the roster was parked
-        layers = self.layers_dock
+        layers = self._built_dock("layers")
         if layers is not None and self.model is not None:
             notice = self.controllers.view.notice   # show_document may have set a read-only notice
             if getattr(layers, "_legend_model", None) is not self.model:
                 layers.configure(self.model, configure_controller=False)
             self.controllers.view.notice = notice
             layers.notice.setText(notice)
-        placement = self.placement_dock
+        placement = self._built_dock("placement")
         if placement is not None and getattr(placement, "_template_inputs", None) != self._template_inputs():
             self._refresh_templates()
         if self.model is not None and self.shell.needs_refresh("document.map", "selection", "objects"):
@@ -5487,7 +5501,7 @@ class MainWindow(QMainWindow):
         return tuple(view for view in (self.view, self.terrain_view) if view is not None)
 
     def _select_feature(self, family, index, point=-1):
-        dock = self.features_dock
+        dock = self._built_dock("features")
         if dock is not None:
             dock.select(family, index, point)
             return
@@ -5496,7 +5510,7 @@ class MainWindow(QMainWindow):
             self.controllers.tracks.select_point(point)
 
     def _configure_tools(self, document, codes):
-        dock = self.tools_dock
+        dock = self._built_dock("tools")
         if dock is not None:
             dock.configure(document, codes)
         else:
@@ -5504,7 +5518,7 @@ class MainWindow(QMainWindow):
         self._tool_changed()  # the old dock's changed signal did this after every configure
 
     def _configure_features(self, model, editable_land):
-        dock = self.features_dock
+        dock = self._built_dock("features")
         if dock is not None:
             dock.configure(model, editable_land=editable_land)
         else:
@@ -5512,14 +5526,14 @@ class MainWindow(QMainWindow):
                 self.controllers.by_id(family).configure_model(model, editable_land)
 
     def _configure_layers(self, model):
-        dock = self.layers_dock
+        dock = self._built_dock("layers")
         if dock is not None:
             dock.configure(model)
         else:
             self.controllers.view.configure_model(model)
 
     def _configure_settings_panel(self, document):
-        dock = self.settings_dock
+        dock = self._built_dock("settings")
         if dock is not None:
             dock.configure(document, defer=dock.isHidden())
         else:
@@ -5528,7 +5542,7 @@ class MainWindow(QMainWindow):
     def _refresh_height_map(self):
         # Called only by _document_changed; shell sync uses panel.refresh().
         self.controllers.height.refresh_range()
-        dock = self.tools_dock
+        dock = self._built_dock("tools")
         if dock is not None:
             dock.height_map.refresh()
 

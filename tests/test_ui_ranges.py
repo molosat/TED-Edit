@@ -65,6 +65,9 @@ def toggle(window, app, key, on):
     hub = window.controllers
     if window.shell.name == "legacy":
         dock = window.layers_dock
+        dock.show()
+        window.activateWindow()
+        app.processEvents()
         control = dock.checkboxes["ranges"] if key == "ranges_visible" else dock.ranges_selection
     else:
         panel = window.shell.right_panel

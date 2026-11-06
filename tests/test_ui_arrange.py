@@ -1,6 +1,7 @@
 """Phase 8 M3 verification criteria: align, distribute, arrange, snap, face, drop and raise
 as commands in both shells (X3, G31, G32)."""
 import os
+from collections.abc import Callable
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -8,9 +9,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QGroupBox, QPushButton
+from PySide6.QtWidgets import QApplication, QGroupBox, QPushButton
 
 from tededit import arrange, object_ops
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
 from tededit.object_fields import ground_height
 from tededit.placement_tools import facing_angle
 from editing_helpers import app, make_window, object_map, seated_map, fake_3d  # noqa: F401
@@ -226,7 +229,9 @@ def test_hidden_objects_are_not_arranged(app):
     assert after[11][1] == after[13][1] == 90.0
 
 
-def test_arrange_reachable_in_both_shells(make_window, seated_map, app, shell):
+def test_arrange_reachable_in_both_shells(
+    make_window: Callable[[], MainWindow], seated_map: MapDocument, app: QApplication, shell: str,
+) -> None:
     from test_ui_interface_switch import switch
     window = make_window()
     window.show_document(seated_map)
@@ -243,6 +248,8 @@ def test_arrange_reachable_in_both_shells(make_window, seated_map, app, shell):
         assert set(COMMANDS) <= names
     else:
         dock = window.shell.docks["properties"]
+        dock.show()
+        app.processEvents()
         assert dock.findChild(QGroupBox, "arrangeGroup") is not None
     assert keys <= window.shell.reachable(), keys - window.shell.reachable()
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")

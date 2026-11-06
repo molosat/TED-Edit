@@ -23,6 +23,7 @@ from tededit.controllers.schema import Setting
 from tededit.d3d.camera import EditorCamera
 from tededit.ui import d3d_view, main_window
 from tededit.ui.bindings import Binder
+from tededit.ui.classic.lazy_dock import LazyDock
 from editing_helpers import (TerrainPickingD3DView, app, fake_3d, fake_provider,  # noqa: F401
                              make_window, object_map)
 from test_d3d_view_lifecycle import FakeRenderer
@@ -145,6 +146,20 @@ def placement_window(make_window, app, monkeypatch, kind, shell):
     hub.objects.provider = window.template_provider
     if shell == "modern":
         assert switch(window, app, "modern")[0]
+    else:
+        # This consistency check includes the editors that were eager before M2.
+        for dock in window.shell.docks.values():
+            if isinstance(dock, LazyDock):
+                dock.ensure_built()
+        # Compare each command's own availability without a collapsed
+        # checkable container imposing an unrelated disabled state.
+        for page in window.shell.tool_pane.pages.values():
+            for group in page.groups.values():
+                if group.isCheckable():
+                    group.setChecked(True)
+        window.placement_dock.show()
+        window.cinematics_dock.show()
+        app.processEvents()
     assert isinstance(window.terrain_view, TerrainPickingD3DView), window.renderer_failure
     window.terrain_view.camera = EditorCamera((320, 320, 0), 80, 0, 900)
     assert hub.objects.set("placement_type", hub.objects.provider.choices()[0])

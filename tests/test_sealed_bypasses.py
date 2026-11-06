@@ -125,6 +125,9 @@ ALLOWED = Counter({
      "object.__setattr__(self, '_total', sum((weight for _name, weight in order)))"): 1,
     ("tededit/palette.py", "Palette.__post_init__", "attr:__setattr__",
      "object.__setattr__(self, 'entries', entries)"): 1,
+    # Qt attribute forwarding writes only a dock, never a sealed kernel tree.
+    ("tededit/ui/classic/lazy_dock.py", "LazyDock.__setattr__", "attr:__setattr__",
+     "super().__setattr__(name, value)"): 1,
     ("tededit/ui/check_panel.py", "CheckPanel.show_findings", "list.clear",
      "self.list.clear()"): 1,
     ("tededit/ui/prefab_panel.py", "PrefabPanel._fill", "list.clear",

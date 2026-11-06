@@ -924,6 +924,7 @@ class ObjectsController(ToolController):
         """The host's game data or template catalogue changed (the Spline
         mode's and the Density fill's retained footprints and types are read
         again at idle)."""
+        self._sync_placement_choice()
         self.spline.catalogue_changed()
         self.density.catalogue_changed()
         prefabs = getattr(self.hub, "prefabs", None)
@@ -1339,8 +1340,24 @@ class ObjectsController(ToolController):
         return getattr(self.host, "template_provider", None) or getattr(self, "_provider", None)
 
     @provider.setter
-    def provider(self, value):
+    def provider(self, value: object) -> None:
+        # Selection-only providers need no placement catalogue. Reconcile the
+        # choice when the host announces a catalogue refresh, not on assignment.
         self._provider = value
+
+    def _sync_placement_choice(self) -> None:
+        from ..templates import TemplateChoice
+
+        previous: TemplateChoice | None = self.get("placement_type")
+        # A Legacy search narrows the picker, never the shared selection's validity.
+        enabled: tuple[TemplateChoice, ...] = tuple(
+            choice for choice in self.provider.choices() if self.provider.enabled(choice)
+        ) if self.provider is not None else ()
+        selected: TemplateChoice | None = previous if previous in enabled else next(iter(enabled), None)
+        # Choosing a default belongs to the controller; opening a lazy panel
+        # must not be required before Place or Scatter becomes available.
+        if selected != previous:
+            self.set("placement_type", selected)
 
     def placement_choices(self):
         from ..templates import IN_MAP_NOTICE

@@ -139,8 +139,11 @@ def test_view_flat_list_and_panels_submenu(make_window, make_map, app):
     panels = window.shell.classic_menus.panels_menu
     assert [action for action in panels.actions()] == [
         window.shell.docks[name].toggleViewAction()
-        for name in ("tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
-                     "features", "gameplay", "check", "game_log", "prefabs", "console")]
+        for name in ("tool_pane", "tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
+                     "features", "gameplay", "check", "game_log", "prefabs", "console")] + [
+                         window.shell.classic_menus.pages_menu.menuAction(),
+                         window.shell.classic_menus.additional_menu.menuAction(),
+                         window.shell.classic_menus.panel_separator, window.shell.reset_layout_action]
     hide = command(window, "view.toggle_objects")
     assert hide.isCheckable() and not hide.isChecked()
     hide.trigger()

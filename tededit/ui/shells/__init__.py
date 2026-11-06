@@ -133,6 +133,8 @@ class Shell(QObject):
                                                     ("events", "_document_changed", "_attached")):
             dock = self.docks.get(name)
             document = getattr(dock, document_name, None)
+            if document is None:
+                continue
             callback = getattr(dock, callback_name, None)
             if document is not None and callback in document.callbacks:
                 document.callbacks.remove(callback)

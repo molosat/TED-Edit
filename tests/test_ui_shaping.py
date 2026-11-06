@@ -24,6 +24,9 @@ from test_ui_interface_switch import switch
 from test_viewport_input import mouse_move
 
 from tededit import shaping
+from tededit.ui.classic.pane import ClassicPage, ToolPane
+from tededit.ui.main_window import MainWindow
+from PySide6.QtWidgets import QApplication
 from tededit.d3d import overlays
 
 HS = 25 / 512
@@ -427,18 +430,23 @@ def test_update_passability_equals_kernel_reset_in_area(shape_window, flat_map, 
 
 
 @pytest.mark.parametrize("shell", ["legacy"])
-def test_legacy_buttons_and_modern_operations_list_ramp_and_plateau(shape_window, flat_map, app):
+def test_legacy_buttons_and_modern_operations_list_ramp_and_plateau(
+    shape_window: MainWindow, flat_map: MapDocument, app: QApplication,
+) -> None:
     window = shape_window
     names = list(window.tools_dock.buttons)
     # Phase 8 adds Terrace after Noise, Protect after Plateau and Path after Protect (an order change, A9).
     assert names[names.index("Ramp"):names.index("Ramp") + 4] == ["Ramp", "Plateau", "Protect", "Path"]
     window.tools_dock.buttons["Ramp"].click()
-    assert window.controllers.tool() == "Ramp" and window.tools_dock.shape_box.isVisibleTo(window.tools_dock)
-    assert window.tools_dock.shape_controls["shape.ramp_width"].isVisibleTo(window.tools_dock)
-    assert not window.tools_dock.shape_controls["shape.plateau_mode"].isVisibleTo(window.tools_dock)
+    pane: ToolPane = window.shell.tool_pane
+    page: ClassicPage = pane.pages["height"]
+    assert window.controllers.tool() == "Ramp" and page.groups["Ramp"].isVisibleTo(window)
+    assert pane.current_page_id == "height" and page.controls["shape.ramp_width"][0].isVisibleTo(window)
+    assert not page.controls["shape.plateau_mode"][0].isVisibleTo(window)
     assert {"shape.apply", "shape.cancel", "shape.ramp_width", "shape.update_passability"} <= window.shell.reachable()
     window.tools_dock.buttons["Raise"].click()
-    assert not window.tools_dock.shape_box.isVisibleTo(window.tools_dock)
+    assert not page.groups["Ramp"].isVisibleTo(window)
+    assert not page.groups["Plateau"].isVisibleTo(window)
     assert switch(window, app, "modern") == (True, "")
     shell = window.shell
     hub = window.controllers

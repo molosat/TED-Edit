@@ -4,6 +4,7 @@
 import math
 import os
 from time import monotonic
+from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -19,6 +20,8 @@ from tededit import brushes, grey_images, raster_import
 from tededit.brush_outline import brush_outline
 from tededit.brushes import Brush, BrushTip
 from tededit.sidecar import ProtectRegion, Sidecar
+from tededit.ui.main_window import MainWindow
+from PySide6.QtWidgets import QApplication
 from editing_helpers import app, fake_3d, flat_map, make_editable_map, make_window  # noqa: F401
 from test_mirror_strokes import stroke
 from test_ui_shaping import pixel, shape_window, shell, use  # noqa: F401
@@ -232,7 +235,9 @@ def test_one_stamp_per_click(shape_window, flat_map, monkeypatch, tmp_path):
     QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, pixel(window, 320.0, 320.0))
 
 
-def test_settings_hidden_until_loaded(shape_window, monkeypatch, tmp_path):
+def test_settings_hidden_until_loaded(
+    shape_window: MainWindow, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, app: QApplication,
+) -> None:
     window = shape_window
     hub = window.controllers
     use(window, "Raise")
@@ -247,6 +252,8 @@ def test_settings_hidden_until_loaded(shape_window, monkeypatch, tmp_path):
         assert not set(TIP_KEYS) & set(controls)
         assert not [box for box in panel.pages["height"][0].findChildren(QGroupBox) if box.title() == "Brush image"]
     else:
+        window.tools_dock.show()
+        app.processEvents()
         assert window.tools_dock.findChild(QGroupBox, "brushImageGroup") is None
     _load(window, monkeypatch, tmp_path)
     for key in TIP_KEYS:

@@ -12,7 +12,12 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QApplication
+
 from tededit import brushes
+from tededit.document import MapDocument
+from tededit.ui.classic.pane import ClassicPage, ToolPane
+from tededit.ui.main_window import MainWindow
 from tededit.brushes import Brush
 from tededit.seeded import rng_for
 from tededit.sidecar import ProtectRegion, Sidecar
@@ -96,7 +101,9 @@ def test_terrace_respects_mask_protection_and_mirror(slope_map):
     assert changed[:, 17:].any()          # the mirrored image changed the right half
 
 
-def test_terrace_reachable_in_both_shells(shape_window, flat_map, app, shell):
+def test_terrace_reachable_in_both_shells(
+    shape_window: MainWindow, flat_map: MapDocument, app: QApplication, shell: str,
+) -> None:
     window = shape_window
     keys = {"height.terrace_step", "height.terrace_jitter", "height.terrace_corner", "height.terrace_seed",
             "height.terrace_reroll"}
@@ -108,7 +115,13 @@ def test_terrace_reachable_in_both_shells(shape_window, flat_map, app, shell):
     if shell == "legacy":
         names = list(window.tools_dock.buttons)
         assert names[names.index("Noise") + 1] == "Terrace"
-        assert window.tools_dock.terrace_box.isVisibleTo(window.tools_dock)
+        pane: ToolPane = window.shell.tool_pane
+        page: ClassicPage = pane.pages["height"]
+        assert pane.current_page_id == "height" and page.groups["Terrace"].isVisibleTo(window)
+        for key in keys:
+            assert all(control.isVisibleTo(window) for control in page.controls[key]), key
+        assert window.controllers.session_controller.set("tool", "Raise")
+        assert not page.groups["Terrace"].isVisibleTo(window)
 
 
 def test_reroll_changes_the_seed(flat_map):

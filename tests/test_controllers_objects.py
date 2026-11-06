@@ -9,12 +9,17 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("PySide6")
+from PySide6.QtWidgets import QApplication, QDockWidget
 
 from tededit import kernel, templates
 from tededit.controllers import Controllers
 from tededit.controllers.base import Prompts
+from tededit.controllers.objects import ObjectsController
+from tededit.document import MapDocument
 from tededit.session import Session
-from tededit.templates import TemplateProvider
+from tededit.templates import TemplateChoice, TemplateProvider
+from tededit.ui.docks import PlacementDock
+from tededit.ui.main_window import MainWindow
 from test_objects import NAMES, object_map  # noqa: F401
 from test_ui_editor import app, window  # noqa: F401
 from test_ui_objects import show_objects
@@ -67,12 +72,18 @@ def test_refused_edit_is_reported_not_raised(objects_hub, monkeypatch):
     assert "delete-refused" in messages[-1][1] and len(doc.objects) == 2
 
 
-def test_placement_dock_binds_to_the_controller(window, app, object_map):
+def test_placement_dock_binds_to_the_controller(
+    window: MainWindow, app: QApplication, object_map: tuple[MapDocument, bytes],
+) -> None:
     show_objects(window, app, object_map)
-    objects = window.controllers.objects
-    dock = window.placement_dock
+    objects: ObjectsController = window.controllers.objects
+    dock: PlacementDock = window.placement_dock
+    selected: TemplateChoice = next(choice for choice in objects.provider.choices() if choice.name == "DEFENDING FORCES POSITION")
+    assert objects.set("placement_type", selected)
     dock.search.setText("PROP_A")
     assert objects.get("type_search") == "PROP_A" and dock.types.count() == 1
+    assert objects.get("placement_type") == selected and dock.types.currentIndex() == -1
+    dock.types.setCurrentIndex(0)
     assert objects.get("placement_type") == dock.choice
     dock.cell_snap.setChecked(True)
     dock.spacing.setValue(5)
@@ -80,8 +91,9 @@ def test_placement_dock_binds_to_the_controller(window, app, object_map):
     objects.set("spacing", 7.5)
     assert dock.spacing.value() == 7.5
     assert window.object_clipboard is objects.clipboard
-    assert window.binder.editors["objects.properties"] == [window.properties_dock]
-    assert window.binder.editors["objects.placement_type"] == [dock.types]
+    properties: QDockWidget = window.properties_dock.ensure_built()
+    assert properties in window.binder.editors["objects.properties"]
+    assert dock.types in window.binder.editors["objects.placement_type"]
 
 
 def test_rebuilt_placement_picker_restores_and_follows_controller(window, app, object_map, monkeypatch):

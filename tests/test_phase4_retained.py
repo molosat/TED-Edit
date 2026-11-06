@@ -142,7 +142,7 @@ DELIVERED = {
                ("test_ui_asset_browser.py", "test_feature_card_double_click_never_edits")),
  "3-palette": (("test_ui_palette.py", "test_palette_ai_data_alias_and_assets"),
                ("test_ui_tool_details.py", "test_events_through_cinematics_and_palette"),
-               ("test_ui_cinematics.py", "test_legacy_replay_events_command_shows_the_events_dock")),
+               ("test_ui_cinematics.py", "test_legacy_replay_events_command_selects_the_cinematic_page")),
  "3.2-place-decal-at-centre": (("test_decal_tools.py", "test_place_centre_refuses_off_terrain"),
                                ("test_ui_asset_browser.py", "test_decal_card_places_at_view_centre"),
                                ("test_ui_d3d_wiring.py", "test_view_centre_uses_active_workspace")),

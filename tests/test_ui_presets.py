@@ -5,6 +5,7 @@ read at idle, a read-only file never rewritten."""
 import hashlib
 import json
 import os
+from collections.abc import Callable
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -14,9 +15,11 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox, QGroupBox
+from PySide6.QtWidgets import QApplication, QComboBox, QGroupBox
 
 from tededit import brush_presets
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
 from tededit.controllers.base import Prompts
 from tededit.ui import main_window
 from tededit.ui.shells import right_panel
@@ -32,7 +35,9 @@ def shell(request):
 
 
 @pytest.fixture
-def window(make_window, app, shell, flat_map):
+def window(
+    make_window: Callable[[], MainWindow], app: QApplication, shell: str, flat_map: MapDocument,
+) -> MainWindow:
     window = make_window()
     window.show_document(flat_map)
     app.processEvents()
@@ -40,6 +45,8 @@ def window(make_window, app, shell, flat_map):
         assert switch(window, app, "modern") == (True, "")
     window.controllers.prompts = Prompts()
     assert window.controllers.session_controller.set("tool", "Raise")
+    if shell == "legacy":
+        window.tools_dock.show()
     app.processEvents()
     return window
 

@@ -118,16 +118,17 @@ def test_hidden_settings_build_on_show_and_follow_latest_document(make_window, a
     dock = window.settings_dock
     dock.hide()
     window.show_document(doc)
-    assert dock.document is doc and not dock.editors
+    assert not dock.is_built and window.session.map_document is doc
     assert window.controllers.environment.environment_count() == (2, "")
-    assert dock.prepare_pending() == []
+    assert window.shell.validate_pending() is None
     replacement = MapDocument.from_bytes(raw)
     window.show_document(replacement)
-    assert dock.document is replacement and not dock.editors
+    assert not dock.is_built and window.session.map_document is replacement
     assert doc.set_field("map.name", None, "Retired map")
     assert replacement.set_field("map.name", None, "Latest map")
     dock.show()
     app.processEvents()
+    assert dock.is_built and dock.document is replacement
     assert set(dock.editors) == {spec.name for spec in fields.list_fields(replacement)}
     assert dock.editors["map.name"].line.text() == "Latest map"
     assert dock.refresh not in doc.callbacks and dock.refresh in replacement.callbacks

@@ -102,6 +102,8 @@ def test_frames_and_options_in_both_shells(make_window, app, flat_map):
     window.show_document(flat_map)
     hub = window.controllers
     hub.registry.run("cinematic.new")
+    window.cinematics_dock.show()
+    app.processEvents()
     legacy = window.cinematics_dock.editor
     for name in ("total_frames", "start_frame", "end_frame", "auto_key", "preserve_z", "key_strip"):
         assert getattr(legacy, name) is not None, name
@@ -137,6 +139,8 @@ def test_frames_and_options_in_both_shells(make_window, app, flat_map):
     assert all(bar.rect().contains(holder.geometry().translated(page.pos()))
                for _, holder in bar.pages["cinematics"][2] if holder.isVisible())
     assert switch(window, app, "legacy")[0]
+    app.processEvents()
+    window.cinematics_dock.show()
     app.processEvents()
     legacy = window.cinematics_dock.editor
     assert legacy.total_frames.value() == 900 and legacy.end_frame.value() == 400

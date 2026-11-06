@@ -10,11 +10,13 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QFileDialog
+from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QFileDialog
 
 from tededit.cinematic import CinematicDocument, codec
+from tededit.document import MapDocument
 from tededit.cinematic_eval import evaluate
 from tededit.ui.cinematics import CinematicsDock
+from tededit.ui.main_window import MainWindow
 from test_ui_editor import app, window
 from test_objects import object_map
 from test_cinematic_actors import actor_data
@@ -27,6 +29,8 @@ def load(window, object_map):
     doc, _ = object_map
     window.show_document(doc)
     dock = window.cinematics_dock
+    dock.show()
+    QApplication.processEvents()
     dock.new_cinematic()
     return dock, doc
 
@@ -111,7 +115,7 @@ def test_main_window_actor_context_replay_changes_frame_and_missing_data(window,
 
 def test_dock_builds_add_edit_undo_redo_and_overlay(window, app, object_map):
     dock, _ = load(window, object_map)
-    assert isinstance(dock, CinematicsDock)
+    assert isinstance(dock.ensure_built(), CinematicsDock)
     assert not dock.link_button.isEnabled()
     QTest.mouseClick(dock.add_button, Qt.MouseButton.LeftButton)
     assert len(dock.document.slot(0).records) == dock.table.rowCount() == 1
@@ -318,9 +322,13 @@ def test_legacy_edit_undo_follows_the_last_edited_document(window, app, object_m
     assert not dock.document.slot(0).records and doc.history.labels == labels
 
 
-def test_legacy_replay_events_command_shows_the_events_dock(window, app, object_map):
+def test_legacy_replay_events_command_selects_the_cinematic_page(
+    window: MainWindow, app: QApplication, object_map: tuple[MapDocument, bytes],
+) -> None:
     doc, _ = object_map
     window.show_document(doc)
     window.events_dock.hide()
     assert window.command_dispatcher.dispatch("tool.events")
-    assert window.controllers.tool() == "Cinematics" and window.events_dock.isVisible()
+    assert window.controllers.tool() == "Cinematics"
+    assert window.shell.tool_pane.current_page_id == "cinematics"
+    assert window.shell.tool_pane.isVisibleTo(window) and window.events_dock.isVisibleTo(window)

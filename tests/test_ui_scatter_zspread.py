@@ -16,6 +16,9 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QApplication, QGroupBox, QWidget
+from tededit.ui.main_window import MainWindow
+
 from tededit import kernel, templates
 from tededit.controllers import Controllers
 from tededit.controllers.base import Prompts
@@ -357,23 +360,27 @@ def test_place_objects_zs_rules():
 
 # -- both shells ------------------------------------------------------------------------
 
-def field_box(window):
-    from PySide6.QtWidgets import QGroupBox
+def field_box(window: MainWindow) -> QGroupBox | None:
     shell = window.shell
     if shell.name == "modern":
         page = shell.right_panel.pages.get("objects", (None,))[0]
         return next((box for box in page.findChildren(QGroupBox) if box.title() == "Field"), None)
+    window.placement_dock.show()
+    QApplication.processEvents()
     return window.placement_dock.findChild(QGroupBox, "fieldGroup")
 
 
-def field_controls(window, app):
+def field_controls(window: MainWindow, app: QApplication) -> dict[str, QWidget]:
     if window.shell.name == "modern":
         window.shell.right_panel.focus_details("objects")
         app.processEvents()
         controls = window.shell.right_panel.controls
         return {key: controls[key] for key in FIELD_KEYS if key in controls}
+    dock = window.placement_dock
+    dock.show()
+    app.processEvents()
     widgets = window.shell.binder.widgets
-    return {key: widgets[key][0] for key in FIELD_KEYS if widgets.get(key)}
+    return {key: widget for key in FIELD_KEYS for widget in widgets.get(key, ()) if dock.isAncestorOf(widget)}
 
 
 def field_labels(window):

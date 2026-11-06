@@ -270,6 +270,7 @@ class FeaturesDock(QDockWidget):
                 selector.addItems(labels)
             selector.setCurrentIndex(controller.record)
             selector.setEnabled(bool(labels))
+            selector.setStatusTip(controller.applicability("record").reason)
             selector.blockSignals(blocked)
             self.notices[family].setText(controller.notice())
             selector.setToolTip(controller.error() or f"{controller.title} record the fields below edit")
@@ -294,6 +295,7 @@ class FeaturesDock(QDockWidget):
                 points.addItems(labels)
             points.setCurrentIndex(controller.point)
             points.setEnabled(bool(record and record.points))
+            points.setStatusTip(controller.applicability("point").reason)
             points.blockSignals(blocked)
         elif family == "zones":
             blocked = self.hints.blockSignals(True)

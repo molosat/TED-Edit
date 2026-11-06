@@ -235,6 +235,8 @@ def test_legacy_2d_shift_place_ctrl_toggle_and_delete(window, app, feature_map):
     QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, at(12, 12))
     app.processEvents()
     assert set(decals.selection) == {0, count}
+    window.activateWindow()
+    app.processEvents()
     view.setFocus()
     QTest.keyClick(view, Qt.Key.Key_Delete)
     app.processEvents()

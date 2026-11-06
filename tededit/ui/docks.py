@@ -78,6 +78,21 @@ class LayersDock(QDockWidget):
                 self.ranges_selection.setToolTip(self.controller.setting("ranges_selection").tooltip)
                 layout.addWidget(self.ranges_selection)
                 self.binder.bind(self.ranges_selection, "view.ranges_selection")
+        # The old coverage union counted these sliders even while permanently
+        # hidden. Keep their disabled reasons inspectable in a collapsed group.
+        opacity_group = QGroupBox("Advanced opacity", body)
+        opacity_group.setCheckable(True)
+        opacity_group.setChecked(False)
+        opacity_body = QWidget(opacity_group)
+        opacity_form = QFormLayout(opacity_body)
+        for key in TOGGLE_ONLY_LAYERS:
+            opacity_form.addRow(LAYER_LABELS[key], self.sliders[key])
+            self.sliders[key].show()
+        opacity_layout = QVBoxLayout(opacity_group)
+        opacity_layout.addWidget(opacity_body)
+        opacity_body.hide()
+        self._links.connect(opacity_group.toggled, opacity_body.setVisible)
+        layout.addWidget(opacity_group)
         self.elevation = QCheckBox("Elevation colours")
         self.binder.bind(self.elevation, "view.elevation")
         layout.addWidget(self.elevation)
@@ -1734,26 +1749,23 @@ class PlacementDock(QDockWidget):
         self.controller.set("placement_type", self.types.currentData())
         self.changed.emit()
 
-    def refresh(self, *_):
+    def refresh(self, *_: object) -> None:
         if self.provider is None:
             return  # construction has no catalogue yet; keep controller state
         self.controller.provider = self.provider
-        previous = self.controller.get("placement_type")
+        previous: TemplateChoice | None = self.controller.get("placement_type")
         self.types.blockSignals(True)
         if self.provider is not None:
             self._replace_rows(self.controller.placement_choices())
-            # The rows the list shows (_replace_rows keeps them with its items).
-            enabled = [i for i, row in enumerate(self._rows) if row[2]]
-            selected = next((i for i in enabled if self._rows[i][1] == previous), enabled[0] if enabled else -1)
+            # A search may hide the controller's choice without invalidating it.
+            selected: int = next((i for i, row in enumerate(self._rows) if row[1] == previous), -1)
             self.types.setCurrentIndex(selected)
         self.types.blockSignals(False)
         if self.controller.get("type_search").strip():
-            disabled = any(not self.provider.enabled(choice) for choice in self.provider.choices())
+            disabled: bool = any(not self.provider.enabled(choice) for choice in self.provider.choices())
         else:
             disabled = any(not row[2] for row in self._rows)   # the rows are every choice
         self.notice.setText(IN_MAP_NOTICE if disabled else "")
-        if self.types.currentData() != previous:
-            self.controller.set("placement_type", self.types.currentData())
         self.changed.emit()
 
     def _replace_rows(self, choices):

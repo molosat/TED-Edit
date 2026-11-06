@@ -19,7 +19,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QEvent, QPoint, SIGNAL, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -168,7 +168,9 @@ def test_lazy_and_no_golden_shift(rig):
     else:
         dock = window.console_dock
         assert dock.isHidden() and not dock.toggleViewAction().isChecked()
-        toggles = [a for a in window.shell.classic_menus.panels_menu.actions() if a.text() and not a.menu()]
+        dock_toggles: set[QAction] = {panel.toggleViewAction() for panel in window.shell.docks.values()}
+        toggles: list[QAction] = [action for action in window.shell.classic_menus.panels_menu.actions()
+                   if action in dock_toggles]
         names = [a.text() for a in toggles]
         assert names[-1] == "Python Console"
         from tededit.ui.shells import legacy

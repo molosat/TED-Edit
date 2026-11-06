@@ -4,11 +4,12 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QMessageBox
 
 from tededit import kernel
 from tededit.controllers.search import fuzzy_score
 from tededit.ui.palette import CommandPalette
+from tededit.ui.main_window import MainWindow
 from editing_helpers import (app, fake_3d, make_window, flat_map, two_layer_map,
     legacy_window, settings_map, material_map, map_with_locked_slot, tem_file,
     LOCKED, land_map, make_map)  # noqa: F401
@@ -272,13 +273,15 @@ def density_window(make_window, app, shell, *, space=True, saved=()):
     return window, objects
 
 
-def load_combo(window, app):
+def load_combo(window: MainWindow, app: QApplication) -> QComboBox:
     """The bound "Saved palettes" combo of the shell."""
     if window.shell.name == "modern":
         window.shell.right_panel.focus_details("objects")
         app.processEvents()
         return window.shell.right_panel.controls["objects.palette_load"].combo
-    return window.shell.binder.widgets["objects.palette_load"][0]
+    window.placement_dock.show()
+    app.processEvents()
+    return window.placement_dock.palette_load
 
 
 def combo_items(combo):
@@ -372,7 +375,7 @@ def test_loading_a_builtin_never_writes_qsettings(make_window, app, shell):
     assert palette_keys(settings) == before
     # A new name saves the edited palette under it.
     edited = objects.get("palette")
-    name_edit = window.shell.binder.widgets["objects.palette_name"][0] if shell == "legacy" else \
+    name_edit = window.placement_dock.palette_name if shell == "legacy" else \
         window.shell.right_panel.controls["objects.palette_name"]
     name_edit.setFocus()
     name_edit.selectAll()

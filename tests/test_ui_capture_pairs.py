@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from collections.abc import Callable
 from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -121,3 +122,14 @@ def test_rebuilt_pairs_keep_the_recorded_validity(monkeypatch, tmp_path, recorde
                                "--reference", str(tmp_path / "reference")]) == 0
     # A missing record is not evidence of a presented 3D view.
     assert calls == [True if recorded is None else recorded]
+
+
+def test_m2_capture_surfaces_include_every_page_and_space(
+    make_capture: Callable[..., capture_pairs.Capture],
+) -> None:
+    capture: capture_pairs.Capture = make_capture(True, "--surfaces", "main_window,mode_*,space_main_window")
+    assert capture.surfaces == {"main_window", "space_main_window", *capture_pairs.MODE_SURFACES}
+    assert "main_window" in capture_pairs.SURFACES
+    assert "space_main_window" in capture_pairs.SURFACES
+    from tededit.ui.classic.pages import PAGES
+    assert {page_id for page_id, _reference in capture_pairs.MODE_SURFACES.values()} == {page.id for page in PAGES}

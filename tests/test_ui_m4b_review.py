@@ -149,6 +149,8 @@ def test_feature_visibility_and_tab_stack_survive_switch(map_window, app, hidden
     window = map_window
     window.controllers.session_controller.set("tool", "Tracks", force=True)
     features, settings = window.features_dock, window.settings_dock
+    settings.show()
+    app.processEvents()
     window.tabifyDockWidget(settings, features)
     settings.raise_()
     features.setVisible(not hidden)

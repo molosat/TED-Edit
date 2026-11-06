@@ -588,7 +588,7 @@ def test_properties_dock_connects_no_closures(m1_window):
     import gc
     import inspect
     w, doc = m1_window
-    dock = w.properties_dock
+    dock = w.properties_dock.ensure_built()
     editors = {"x": dock.x, "y": dock.y, "z": dock.z, **dock.editors}
     links = tuple(dock._links._items)
     assert links

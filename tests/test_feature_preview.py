@@ -252,11 +252,6 @@ def test_feature_loader_uses_own_game_data_and_reports_failures(monkeypatch):
 
 def test_feature_tasks_ignore_stale_maps_games_and_clear_folder(qt_app, monkeypatch):
     from tededit.ui import main_window
-    values = {}
-    settings = SimpleNamespace(value=lambda key, default=None: values.get(key, default),
-                               setValue=lambda key, value: values.update({key: value}),
-                               remove=lambda key: values.pop(key, None))
-    monkeypatch.setattr(main_window, "QSettings", lambda *args: settings)
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
     window = main_window.MainWindow()
     requested = []
@@ -483,7 +478,6 @@ def test_mapview_decal_composition_paints_terrain(qt_app, mode, expected):
 def test_terrain_composite_family_visibility_opacity_and_stale_results(qt_app, monkeypatch):
     from tededit.ui import main_window
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
-    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, setValue=lambda *a: None, remove=lambda *a: None))
     window = main_window.MainWindow()
     jobs, received = [], []
     monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
@@ -520,7 +514,6 @@ def test_terrain_composite_family_visibility_opacity_and_stale_results(qt_app, m
 def test_3d_composite_excludes_visible_tracks_and_forwards_layer_state(qt_app, monkeypatch):
     from tededit.ui import main_window
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
-    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, setValue=lambda *a: None, remove=lambda *a: None))
     window = main_window.MainWindow()
     jobs, tracks = [], []
     monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
@@ -548,7 +541,6 @@ def test_3d_composite_excludes_visible_tracks_and_forwards_layer_state(qt_app, m
 def test_terrain_composite_rebuilds_when_textures_arrive_later(qt_app, monkeypatch, mode):
     from tededit.ui import main_window
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
-    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, setValue=lambda *a: None, remove=lambda *a: None))
     window = main_window.MainWindow()
     jobs = []
     monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
@@ -600,7 +592,6 @@ def test_feature_texture_task_renders_the_previews_off_the_gui_thread(qt_app, mo
     then lays the features out without rendering any preview itself."""
     from tededit.ui import main_window, map_view
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
-    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, setValue=lambda *a: None, remove=lambda *a: None))
     window = main_window.MainWindow()
     jobs = []
     monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))

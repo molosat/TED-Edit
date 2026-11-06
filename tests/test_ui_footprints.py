@@ -13,6 +13,10 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QApplication
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
+
 from tededit import footprints, placement_tools
 from tededit.d3d import overlays as d3d_overlays
 from editing_helpers import (app, fake_3d, make_editable_map, make_window, object_map,  # noqa: F401
@@ -69,7 +73,9 @@ def yellow_rows(state):
     return int((rows[:, 3].copy().view(np.uint32) == d3d_overlays.YELLOW).sum()) if len(rows) else 0
 
 
-def test_layer_is_off_by_default_listed_and_explained(shape_window, seated_map, shell, app):
+def test_layer_is_off_by_default_listed_and_explained(
+    shape_window: MainWindow, seated_map: MapDocument, shell: str, app: QApplication,
+) -> None:
     window = shape_window
     view = window.controllers.view
     assert view.get("footprints_visible") is False
@@ -78,8 +84,10 @@ def test_layer_is_off_by_default_listed_and_explained(shape_window, seated_map, 
     assert state.enabled and footprints.NOTE in state.tooltip
     if shell == "legacy":
         dock = window.layers_dock
+        dock.show()
+        app.processEvents()
         assert "footprints" in dock.checkboxes and not dock.checkboxes["footprints"].isChecked()
-        assert dock.sliders["footprints"].isHidden()
+        assert not dock.sliders["footprints"].isVisibleTo(dock)
         assert footprints.NOTE in dock.checkboxes["footprints"].toolTip()
     else:
         right = window.shell.right_panel

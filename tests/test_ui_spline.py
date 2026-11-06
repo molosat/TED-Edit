@@ -20,6 +20,9 @@ from tededit.document import MapDocument
 from tededit.palette import Palette
 from tededit.placement_tools import cell_free, footprint_cells, world_cell
 from tededit.session import Session
+from tededit.ui.classic.pane import ClassicPage, PageRow
+from tededit.ui.main_window import MainWindow
+from PySide6.QtWidgets import QApplication
 from editing_helpers import (app, fake_3d, make_window, object_map, fake_provider,  # noqa: F401
                              settings_map, TerrainPickingD3DView)
 from test_ui_interface_switch import switch
@@ -810,7 +813,9 @@ def test_fixed_height_range_survives_a_switch_to_modern(spline_window, app):
     assert objects.get("spline_height") == -7000.5
 
 
-def test_settings_and_commands_reachable_in_both_shells(spline_window, app):
+def test_settings_and_commands_reachable_in_both_shells(
+    spline_window: MainWindow, app: QApplication,
+) -> None:
     from PySide6.QtWidgets import QWidget
     from test_ui_shells import PHASE7_OBJECT_KEYS
     window = spline_window
@@ -832,10 +837,23 @@ def test_settings_and_commands_reachable_in_both_shells(spline_window, app):
                                             or window.findChild(QWidget, c))}
     assert "Spline" in [c.value for c in window.controllers.objects.choices("mode")]
     if window.shell.name == "legacy":
-        dock = window.placement_dock
-        assert dock.spline_group.isVisibleTo(dock)
-        window.controllers.objects.set("mode", "Place")
-        assert not dock.spline_group.isVisibleTo(dock)
+        page: ClassicPage = shell.tool_pane.pages["objects"]
+        assert not page.groups["Advanced"].isChecked()
+        page.groups["Advanced"].setChecked(True)
+        spline_rows: list[PageRow] = [row for row in page.rows if row.key.startswith("objects.spline_")]
+        assert {row.key for row in spline_rows} == {key for key in PHASE7_OBJECT_KEYS
+                                                   if key.startswith("objects.spline_")}
+        for row in spline_rows:
+            assert row.control.isVisibleTo(window), row.key
+            assert row.label is not None and row.label.isVisibleTo(window), row.key
+        assert window.controllers.objects.set("mode", "Place")
+        # M2 keeps READ_ONLY rows visible with the controller's refusal reason.
+        for row in spline_rows:
+            assert row.control.isVisibleTo(window) and not row.control.isEnabled(), row.key
+            if row.key in settings:
+                assert row.control.toolTip() == window.controllers.objects.applicability(row.key.split(".", 1)[1]).reason
+            else:
+                assert row.control.statusTip() == registry.state(row.key).reason
 
 
 def test_palette_editor_edits_weights(spline_window, app):

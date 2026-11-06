@@ -129,7 +129,8 @@ def test_modern_cinematic_empty_actions_and_document_transition(
 
 def test_legacy_cinematic_empty_presentation_unchanged(modern_objects: MainWindow, app: QApplication) -> None:
     assert switch(modern_objects, app, "legacy")[0]
-    editor: CinematicsEditor = modern_objects.cinematics_dock.editor
+    # Legacy Classic M2 builds the Cinematics dock lazily; build it as a first visit would.
+    editor: CinematicsEditor = modern_objects.cinematics_dock.ensure_built().editor
     assert editor.empty_state is None and editor.document_controls is None
     assert editor.filename.text() == "No cinematic open"
     assert not editor.timeline.isHidden() and not editor.key_strip.isHidden()

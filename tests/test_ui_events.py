@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from tededit.replay import OpaqueEntry, ReplayDocument, codec, hard_point_crc
 from tededit.ui.events_dock import EventsDock
@@ -26,6 +26,8 @@ def load(window, object_map):
     doc, _ = object_map
     window.show_document(doc)
     dock = window.events_dock
+    dock.show()
+    QApplication.processEvents()
     dock.new_replay()
     return dock, doc
 
@@ -54,8 +56,10 @@ def test_frame_editor_tracks_undo_redo_before_stepping(app):
 
 def test_dock_buttons_fields_history_and_overlay(window, app, object_map):
     dock, _ = load(window, object_map)
-    assert isinstance(dock, EventsDock)
+    assert isinstance(dock.ensure_built(), EventsDock)
     assert dock.objectName() == "eventsDock"
+    window.cinematics_dock.show()
+    app.processEvents()
     assert dock in window.tabifiedDockWidgets(window.cinematics_dock)
     assert dock.add_button.isEnabled() and not dock.delete_button.isEnabled()
     assert not dock.objects_button.isEnabled() and not dock.position_button.isEnabled()

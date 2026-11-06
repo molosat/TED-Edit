@@ -10,6 +10,10 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QApplication
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
+
 from tededit import brushes
 from tededit.brushes import Brush
 from editing_helpers import (app, bumpy_map, fake_3d, make_editable_map, make_map, make_window,  # noqa: F401
@@ -39,13 +43,17 @@ def turn_on(window, jobs):
     return jobs.pop()
 
 
-def test_layer_is_off_by_default_and_listed(shape_window, bumpy_map, shell, app):
+def test_layer_is_off_by_default_and_listed(
+    shape_window: MainWindow, bumpy_map: MapDocument, shell: str, app: QApplication,
+) -> None:
     window = shape_window
     assert window.controllers.view.get("slope_visible") is False
     if shell == "legacy":
         dock = window.layers_dock
+        dock.show()
+        app.processEvents()
         assert "slope" in dock.checkboxes and not dock.checkboxes["slope"].isChecked()
-        assert dock.sliders["slope"].isHidden()
+        assert not dock.sliders["slope"].isVisibleTo(dock)
     else:
         right = window.shell.right_panel
         right.tabs.setCurrentWidget(right.layers)

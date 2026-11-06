@@ -970,6 +970,8 @@ class Binder(QObject):
             widget.setEnabled(state.enabled)
         if isinstance(widget, QLineEdit):
             widget.setReadOnly(not state.enabled)
+        # Keep the gate inspectable even when an informative tooltip takes precedence.
+        widget.setStatusTip("" if state.enabled else state.reason)
         # The applicability's tooltip, else its reason while disabled; when
         # neither applies the control's own tooltip returns (A15: a control
         # never ends up without one). A tooltip set by the dock meanwhile is
@@ -990,6 +992,9 @@ class Binder(QObject):
         state = command.state(controller)
         if trigger.isEnabled() != state.enabled:
             trigger.setEnabled(state.enabled)
+        # Only a gate is a status tip: an enabled trigger's description on hover
+        # would flood Modern's status strip, which mirrors the status bar.
+        trigger.setStatusTip("" if state.enabled else state.reason)
         tip = state.tooltip or ("" if state.enabled else state.reason) or command.description
         if trigger.toolTip() != tip:
             trigger.setToolTip(tip)

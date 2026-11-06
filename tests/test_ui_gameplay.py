@@ -82,7 +82,7 @@ def test_panel_lists_rows_by_player_with_counts(gameplay_window):
     codes = [panel.warnings.item(i).data(Qt.UserRole + 1) for i in range(panel.warnings.count())]
     assert sorted(codes) == ["team-owner", "team-owner", "team-spawn-owner"]
     assert any("no starting units" in t and t.endswith(f"[{gameplay.OWNER_SPLIT}]") for t in panel.warning_texts())
-    assert window.gameplay_dock is None if window.shell.name == "modern" else isinstance(window.gameplay_dock,
+    assert window.gameplay_dock is None if window.shell.name == "modern" else isinstance(window.gameplay_dock.ensure_built(),
                                                                                           GameplayDock)
 
 

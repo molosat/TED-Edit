@@ -22,12 +22,18 @@ from PySide6.QtWidgets import QMenu, QWidget
 from ..bindings import Links
 
 if TYPE_CHECKING:
+    from ...controllers.schema import Command
     from ..shells.legacy import LegacyShell
 
 INLINE_RECENT = 4                # the original's MRU list in File; the rest go to More recent files
 STATUS_BAR_SHORTCUT = "Ctrl+B"   # View > Status Bar; Legacy only, no registry binding uses it
 # Ctrl+T (View > Toolbar) arrives with the toolbars (M3); nothing binds it now.
 TOOLBAR_SHORTCUT = "Ctrl+T"
+RAIL_TOOL_COUNT = 10
+# These formerly had only shortcuts, but Classic's exposure contract includes them.
+ADDITIONAL_COMMANDS = ("brush.smaller", "brush.larger", "camera.centre_on", "objects.rotate_left",
+                       "objects.rotate_right", "palette.open", "measure.tool", "measure.clear",
+                       *(f"rail.{index}" for index in range(RAIL_TOOL_COUNT)))
 
 # The original's labels for shared actions (applied at mount, restored at unmount).
 LABELS = {
@@ -59,7 +65,7 @@ LAYER_TOGGLES = (("ranges_visible", "Show Object &Ranges"), ("soft_shadows_visib
                  ("bloom_visible", "&Bloom"))
 HEAT_TOGGLES = (("heat_visible", "Heat &Distortions"), ("heat_debug_visible", "Heat De&bug"))
 # The Panels submenu's order (§4.2); docks M2 adds join it then.
-PANEL_ORDER = ("tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
+PANEL_ORDER = ("tool_pane", "tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
                "features", "gameplay", "check", "game_log", "prefabs", "console")
 EDIT_EXTRAS = ("passability.reset_slopes", "checkpoints.create", "checkpoints.list", "objects.delete")
 TOOLS_EXTRAS = ("map.shift", "map.resize", "map.mirror_half", "map.check", "bounds.toggle", "space.backdrop",
@@ -108,6 +114,21 @@ class ClassicMenus(QObject):
         self.more_recent_menu.setObjectName("classicMoreRecent")
         self.panels_menu = QMenu("Panels", window)
         self.panels_menu.setObjectName("classicPanels")
+        self.panel_separator = QAction(self)
+        self.panel_separator.setSeparator(True)
+        self.additional_menu = QMenu("Additional commands", window)
+        self.additional_menu.setObjectName("classicAdditionalCommands")
+        for command_id in ADDITIONAL_COMMANDS:
+            action: QAction | None = window.command_actions.get(command_id)
+            if action is None:
+                command: Command = window.controllers.registry.command(command_id)[1]
+                action = QAction(command.label, self.additional_menu)
+                shell.binder.bind_command(action, command_id)
+            self.additional_menu.addAction(action)
+        self.pages_menu = QMenu("Tool pages", window)
+        self.pages_menu.setObjectName("classicPageChooser")
+        for action in shell.tool_pane.page_actions.values():
+            self.pages_menu.addAction(action)
         self.heat_menu = QMenu("Heat Distortions", window)
         self.heat_menu.setObjectName("classicHeat")
         self.status_bar_action = QAction("&Status Bar", self)
@@ -190,7 +211,9 @@ class ClassicMenus(QObject):
                       *(command(c) for c in TOOLS_EXTRAS), window.brush_presets_menu,
                       command("scripting.console"), window.macros_menu]
         panel_toggles = [docks[name].toggleViewAction() for name in PANEL_ORDER if name in docks]
-        _arrange_actions(self.panels_menu, panel_toggles)
+        _arrange_actions(self.panels_menu, [*panel_toggles, self.pages_menu.menuAction(),
+                                                   self.additional_menu.menuAction(), self.panel_separator,
+                                                   self.shell.reset_layout_action])
         return {window.file_menu: file_menu, window.edit_menu: edit_menu,
                 window.view_menu: view_menu, window.tools_menu: tools_menu}
 
@@ -283,7 +306,7 @@ class ClassicMenus(QObject):
             menu.deleteLater()
 
     def _own_menus(self) -> list[QMenu]:
-        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.heat_menu)
+        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.pages_menu, self.additional_menu, self.heat_menu)
                 if shiboken6.isValid(menu)]
 
     # -- dynamic parts ------------------------------------------------------

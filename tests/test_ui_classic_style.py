@@ -219,6 +219,7 @@ def test_palette_change_reaches_the_widgets_kept_classic(make_window, app, monke
     monkeypatch.setattr(style_module, "_build_classic_palette", build_with_new_highlight)
     assert switch(window, app, "legacy") == (True, "")
     shell = window.shell
+    strip = next(bar for bar in window.findChildren(QTabBar, options=DIRECT_CHILDREN) if bar.isVisible())
     kept = {"dock": shell.docks["tools"], "combo": shell.profile_combo,
             "tab bar": window.view_host.tabs.tabBar(), "pane": shell.status.panes["classicStatsPane"],
             "menu bar": window.menuBar(),
@@ -562,11 +563,13 @@ def test_status_bar_is_styled_once_not_per_swap(make_window, app, monkeypatch):
     original_unstyle_widget = style_module._unstyle_widget
 
     def style_widget(widget: QWidget, palette: bool) -> None:
-        restyled.append(widget)
+        if widget is status_bar or status_bar.isAncestorOf(widget):
+            restyled.append(widget)
         original_style_widget(widget, palette)
 
     def unstyle_widget(widget: QWidget) -> None:
-        restyled.append(widget)
+        if widget is status_bar or status_bar.isAncestorOf(widget):
+            restyled.append(widget)
         original_unstyle_widget(widget)
     monkeypatch.setattr(style_module, "_style_widget", style_widget)
     monkeypatch.setattr(style_module, "_unstyle_widget", unstyle_widget)
@@ -574,7 +577,7 @@ def test_status_bar_is_styled_once_not_per_swap(make_window, app, monkeypatch):
     for destination in ("modern", "legacy", "modern", "legacy"):
         assert switch(window, app, destination) == (True, "")
         assert has_classic_style(status_bar)
-    assert [widget for widget in restyled if widget is status_bar or status_bar.isAncestorOf(widget)] == []
+    assert restyled == []
 
 
 def test_widget_watch_runs_only_under_legacy_and_never_during_a_swap(make_window, app, monkeypatch):

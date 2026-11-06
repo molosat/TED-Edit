@@ -11,7 +11,9 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+
+from tededit.ui.main_window import MainWindow
 
 from tededit.controllers.session_controller import SHAPE_UNAVAILABLE
 from tededit.d3d import overlays
@@ -158,9 +160,13 @@ def test_focus_loss_mid_drag_reverts(shape_window, flat_map):
 
 
 @pytest.mark.parametrize("shell", ["legacy"])
-def test_legacy_path_group_follows_the_kind(shape_window, flat_map):
+def test_legacy_path_group_follows_the_kind(
+    shape_window: MainWindow, flat_map: MapDocument, app: QApplication,
+) -> None:
     window = shape_window
     dock, paths = window.tools_dock, window.controllers.paths
+    dock.show()
+    app.processEvents()
     group = dock.findChild(QWidget, "pathGroup")
     assert group is dock.path_box
     use(window, "Raise")

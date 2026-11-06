@@ -352,6 +352,7 @@ def source_settings(window, app, direction):
         dock.hide()
     else:
         dock = window.settings_dock
+        dock.ensure_built()
     return dock
 
 
