@@ -14,11 +14,11 @@ class SelectionTab(QWidget):
         self.primary_type.setWordWrap(True)
         layout.addWidget(self.count)
         layout.addWidget(self.primary_type)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        self.editor = ObjectPropertiesEditor(self.scope, parent=scroll)
-        scroll.setWidget(self.editor)
-        layout.addWidget(scroll)
+        self.scroll: QScrollArea = QScrollArea(self)
+        self.scroll.setWidgetResizable(True)
+        self.editor = ObjectPropertiesEditor(self.scope, parent=self.scroll)
+        self.scroll.setWidget(self.editor)
+        layout.addWidget(self.scroll)
         self.scope._links.connect(window.session.selection_changed, self.refresh)
         self.scope._links.connect(self.controller.objects_changed, self.refresh)
         self.scope._links.connect(window.session.document_replaced, self.refresh)
@@ -37,8 +37,10 @@ class SelectionTab(QWidget):
             return
         self._stale = False
         ids = self.controller.selected_ids()
+        self.scroll.setVisible(bool(ids))
+        self.count.setVisible(bool(ids))
         self.count.setText(f"{len(ids)} selected")
         doc = self.controller.session.map_document
         obj = self.controller._roster.get(ids[-1]) if ids and doc else None
         names = getattr(self.controller.provider, "names", {})
-        self.primary_type.setText(names.get(obj.type_crc, f"0x{obj.type_crc:08X}") if obj else "Select an object")
+        self.primary_type.setText(names.get(obj.type_crc, f"0x{obj.type_crc:08X}") if obj else "Select an object to view its properties.")

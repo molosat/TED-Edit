@@ -1,9 +1,10 @@
 """Modern editing chrome: schema controls, core tools and viewport overlays."""
 
 import json
+import re
 from functools import partial
 
-from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
                                QVBoxLayout, QWidget)
@@ -29,6 +30,12 @@ from ..idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
         "Environment", "Measure")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
+STATUS_MESSAGE_DURATION_MS = 6000
+# Notices that only confirm internal state; the texts come from main_window.py
+# (track placement) and interface_switch.py (swap timing), so keep them in step.
+INTERNAL_STATUS_NOTICES = frozenset({"Track placement cleared"})
+SWAP_TIMING_NOTICE_PATTERN = re.compile(r"(?:Modern|Legacy) interface \(\d+ ms\)")
+
 WELCOME = "Choose a tool in the rail to edit. Search commands with Ctrl+K."
 # Decision 15 (D9): the one-line first-run banner above the context bar.
 BANNER_TEXT = "New interface. Switch to Legacy any time with Ctrl+Shift+L"
@@ -210,10 +217,16 @@ class ModernShell(Shell):
         bottom_layout.setSpacing(0)
         self.browser = self.create_widget(AssetBrowser, self.window, self.bottom)
         self.status = self.create_widget(StatusStrip, self.bottom)
-        self.status.segments = dict.fromkeys(("renderer", "render", "modifiers", "objects", "budget", "selection",
+        self.status.segments = dict.fromkeys(("renderer", "render", "modifiers", "budget", "selection",
                                               "hover", "ruler", "message"), "")
         bottom_layout.addWidget(self.browser)
         bottom_layout.addWidget(self.status)
+        self._message_expires = True
+        self._status_message_text = ""
+        self._message_timer: QTimer = QTimer(self.status)
+        self._message_timer.setSingleShot(True)
+        self._message_timer.setInterval(STATUS_MESSAGE_DURATION_MS)
+        self._message_timer.timeout.connect(self._on_status_message_timeout)
 
         if not regions:
             for name, widget in self.chrome().items():
@@ -611,7 +624,9 @@ class ModernShell(Shell):
             self.sync_tool_presentation()
             self._session_changed("renderer")
             self.status.set_segment("selection", f"{len(self.window.session.selection)} selected")
-            self.status.set_segment("message", self.window.statusBar().currentMessage())
+            current_message: str = self.window.statusBar().currentMessage()
+            if current_message != self._status_message_text:
+                self._on_status_bar_message_changed(current_message)
             return
         self.ever_bound = True
         window, binder, links = self.window, self.binder, self.links
@@ -633,11 +648,13 @@ class ModernShell(Shell):
         if self.browser.prefab_panel is not None:
             self._bind_prefab_panel(self.browser.prefab_panel)
         links.connect(self.verification_button.clicked, window.request_replay)
-        links.connect(window.statusBar().messageChanged, self._status_message)
+        links.connect(window.statusBar().messageChanged, self._on_status_bar_message_changed)
         links.connect(window.controllers.session_controller.changed, self._session_changed)
         links.connect(window.session.selection_changed, self._selection_readout)
         for controller in window.controllers.all():
+            links.connect(controller.status, self._on_controller_status_reported)
             links.connect(controller.status, self.toasts.show_status)
+        links.connect(window.thumbnail_manager.status, self._on_controller_status_reported)
         for controller in (window.controllers.view, window.controllers.camera, window.controllers.session_controller):
             links.connect(controller.changed, self._refresh_overlays)
             links.connect(controller.availability_changed, self._refresh_overlays)
@@ -665,8 +682,26 @@ class ModernShell(Shell):
     def _rail_clicked(self, _checked=False):
         self.activate_entry(self.sender().property("railEntry"))
 
-    def _status_message(self, text):
-        self.status.set_segment("message", "" if text == self.window.controllers.objects.ruler_text() else text)
+    def _on_controller_status_reported(self, level: str, text: str) -> None:
+        if text and level in ("info", "warning", "error"):
+            # The status bar's messageChanged omits severity, and does not fire
+            # again when a report repeats the same text with a different level.
+            self._on_status_bar_message_changed(text, level)
+
+    def _on_status_bar_message_changed(self, text: str, level: str = "info") -> None:
+        self._status_message_text = text
+        self._message_expires = level not in ("warning", "error")
+        is_repeated_ruler: bool = text == self.window.controllers.objects.ruler_text()
+        is_internal_notice: bool = (text in INTERNAL_STATUS_NOTICES
+                                    or SWAP_TIMING_NOTICE_PATTERN.fullmatch(text) is not None)
+        self.status.set_segment("message", "" if is_repeated_ruler or is_internal_notice else text)
+        self._message_timer.stop()
+        if text and self._message_expires:
+            self._message_timer.start()
+
+    def _on_status_message_timeout(self) -> None:
+        if self._message_expires:
+            self.status.set_segment("message", "")
 
     def _selection_readout(self, ids):
         self.status.set_segment("selection", f"{len(ids)} selected")
@@ -674,7 +709,6 @@ class ModernShell(Shell):
     def _object_readout(self, *_):
         c = self.window.controllers.objects
         self.status.set_segment("hover", c.hover_text(c.hovered_id))
-        self.status.set_segment("objects", c.count_text())
         self.status.set_segment("ruler", c.ruler_text())
 
     def _budget_readout(self, text, tooltip):

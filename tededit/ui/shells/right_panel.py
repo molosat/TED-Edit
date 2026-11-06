@@ -15,8 +15,10 @@ from ..gameplay_panel import GameplayPanel
 from ..theme import apply_theme, retag, theme_batch
 from ..theme.widgets import IconTabBar, SegmentedControl, ValueSlider
 from ..timers import call_later
+from .detail_scroll import DetailContentHeight
 
 from ...controllers.features import ZONE_MODES
+from ...controllers.terrain import WaterController
 
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
 
@@ -354,8 +356,19 @@ class RightPanel(QWidget):
                 groups[setting.group].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
                 groups[setting.group].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
                 layout.addWidget(box)
-            groups[setting.group].addRow(controller.label_for(setting.name), control)
-            labels[key] = groups[setting.group].labelForField(control)
+            caption: str = controller.label_for(setting.name)
+            row_control: QWidget = control
+            if controller_id == "water":
+                # _sync_water_rows hides this wrapper, so the control keeps its own visibility.
+                row_control = QWidget(page)
+                row_layout: QVBoxLayout = QVBoxLayout(row_control)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                row_layout.addWidget(control)
+            if caption.casefold() == setting.group.casefold():
+                groups[setting.group].addRow(row_control)
+            else:
+                groups[setting.group].addRow(caption, row_control)
+            labels[key] = groups[setting.group].labelForField(row_control)
         from .context_bar import BAR_TRAIL
         for key in BAR_TRAIL.get(controller_id, ()):
             # Another controller's setting on this tool's bar (the live mirror,
@@ -367,8 +380,8 @@ class RightPanel(QWidget):
             form = QFormLayout(box)
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
             form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-            form.addRow(owner.label_for(setting.name), control)
-            labels[key] = form.labelForField(control)
+            form.addRow(control)
+            labels[key] = None
             layout.addWidget(box)
         if controller.RELABEL_ON:
             self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
@@ -388,6 +401,10 @@ class RightPanel(QWidget):
                 layout.addWidget(button)
         layout.addStretch(1)
         self.pages[controller_id] = page, controls
+        if controller_id == "water":
+            self._sync_water_rows()
+        if controller_id != "cinematics":
+            DetailContentHeight.fit_descendants(page)
         # A lazy group the controller already had at build time: its rows'
         # captions and its box follow the rows, as a group built later does.
         for group, form in groups.items():
@@ -423,6 +440,7 @@ class RightPanel(QWidget):
         layout.insertWidget(layout.indexOf(after) + 1 if after is not None else 0, box)
         apply_theme(box)
         self._follow_rows(box, [(labels[key], controls[key]) for key, _setting in members])
+        DetailContentHeight.fit_descendants(box)
 
     @staticmethod
     def _follow_rows(box, rows):
@@ -439,8 +457,21 @@ class RightPanel(QWidget):
             return
         for key, label in self.labels.get(controller_id, {}).items():
             text = controller.label_for(key.split(".", 1)[1])
-            if label.text() != text:
+            if label is not None and label.text() != text:
                 label.setText(text)
+        if controller_id == "water":
+            self._sync_water_rows()
+
+    def _sync_water_rows(self) -> None:
+        water: WaterController = self.window.controllers.water
+        key: str
+        control: QWidget
+        for key, control in self.pages["water"][1].items():
+            visible: bool = not water.is_unused(key.split(".", 1)[1])
+            control.parentWidget().setVisible(visible)
+            label: QLabel | None = self.labels["water"].get(key)
+            if label is not None:
+                label.setVisible(visible)
 
     def target_text(self, controller_id=None):
         """The document the shown page edits: "Cinematic: name.tec",
@@ -457,6 +488,7 @@ class RightPanel(QWidget):
     def _target_changed(self, *_):
         if self.controller_id:
             self.target_label.setText(self.target_text())
+            self.target_label.setVisible(self.controller_id in PAGE_TARGETS)
 
     def _dispatch_command(self, _checked=False):
         self.window.command_dispatcher.dispatch(self.sender().objectName(), parent=self)

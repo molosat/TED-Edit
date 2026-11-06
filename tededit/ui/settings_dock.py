@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtGui import QColor, QIcon, QPixmap, QValidator
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFileDialog,
-                              QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
+                              QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                               QLineEdit, QPushButton, QScrollArea, QSpinBox,
                               QTabWidget, QVBoxLayout, QWidget)
 
@@ -16,6 +16,9 @@ from .bindings import (THUMBNAIL_ICON, ForwardingDock, Links, PendingIdentity, _
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
 from .timers import call_later
 from .command_dispatch import CommandDispatcher
+
+
+MODERN_FLOAT_DECIMAL_PLACES = 3
 
 
 class FloatSpin(QDoubleSpinBox):
@@ -96,6 +99,8 @@ class FieldEditor(QWidget):
                     spin.setRange(*spec.constraints.get("range", (0, 0xFFFFFFFF)))
                 else:
                     spin = FloatSpin()
+                    if compact or getattr(dock, "modern_display", False):
+                        spin.display_decimals = MODERN_FLOAT_DECIMAL_PLACES
                     if codec == "vec3_rgb255":
                         spin.setRange(0, 255)
                     elif "range" in spec.constraints:
@@ -380,6 +385,16 @@ class EnvironmentEditor(QWidget):
         """Select the page of a field group ("Map", "Water", ...); False when
         the current document has no such group."""
         self.realize()
+        if self._compact:
+            page: QWidget | None = self.groups.get(group)
+            if page is None:
+                return False
+            ancestor: QWidget | None = self.parentWidget()
+            while ancestor is not None and not isinstance(ancestor, QScrollArea):
+                ancestor = ancestor.parentWidget()
+            if ancestor is not None:
+                ancestor.ensureWidgetVisible(page)
+            return True
         tabs = getattr(self, "tabs", None)
         if tabs is None:
             return False
@@ -413,10 +428,13 @@ class EnvironmentEditor(QWidget):
             self._layout.removeWidget(old)
         body = QWidget()
         layout = QVBoxLayout(body)
-        self.tabs = QTabWidget()
+        self.tabs: QTabWidget | None = None if self._compact else QTabWidget()
+        self.groups: dict[str, QWidget] = {}
+        self.group_layout: QVBoxLayout = layout
         self.notice = QLabel()
         self.notice.setWordWrap(True)
-        layout.addWidget(self.tabs)
+        if self.tabs is not None:
+            layout.addWidget(self.tabs)
         layout.addWidget(self.notice)
         self.body = body
         self._layout.addWidget(body)
@@ -434,7 +452,7 @@ class EnvironmentEditor(QWidget):
             self._build_environments()
             # Keep real registrations for coverage without changing Legacy's
             # empty panel or its initial layout/viewport size.
-            while self.tabs.count():
+            while self.tabs is not None and self.tabs.count():
                 page = self.tabs.widget(0)
                 self.tabs.removeTab(0)
                 page.hide()
@@ -464,7 +482,8 @@ class EnvironmentEditor(QWidget):
         for spec in specs:
             groups.setdefault(spec.group, []).append(spec)
         for group, specs in groups.items():
-            page = QWidget()
+            page: QWidget = QGroupBox(group.replace("/", " \u00b7 ")) if self._compact else QWidget()
+            self.groups[group] = page
             form = QFormLayout(page)
             if self._compact:
                 form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
@@ -500,7 +519,7 @@ class EnvironmentEditor(QWidget):
                     continue
                 form.addRow(spec.label, editor)
             if self._compact:
-                self.tabs.addTab(page, group.replace("/", " · "))
+                self.group_layout.addWidget(page)
                 continue
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
@@ -533,7 +552,8 @@ class EnvironmentEditor(QWidget):
         self.slot_usage = usage
 
     def _build_environments(self):
-        page = QWidget()
+        page: QWidget = QGroupBox("Environment") if self._compact else QWidget()
+        self.groups["Environment"] = page
         form = QFormLayout(page)
         if self._compact:
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
@@ -555,7 +575,10 @@ class EnvironmentEditor(QWidget):
                 self._page_binder._links.connect(button.clicked, lambda checked=False, action=key: self._environment_action(action))
             else:
                 self._page_binder.bind_command(button, f"environment.{key}")
-        self.tabs.addTab(page, "Environment")
+        if self._compact:
+            self.group_layout.addWidget(page)
+        else:
+            self.tabs.addTab(page, "Environment")
 
 
 
@@ -638,6 +661,10 @@ class EnvironmentEditor(QWidget):
             text = water.label_for(name)
             if label.text() != text:
                 label.setText(text)
+            if self._compact:
+                visible: bool = not water.is_unused(name)
+                label.setVisible(visible)
+                self.editors[water.field_for(name)].setVisible(visible)
             adapter = getattr(self.editors.get(water.field_for(name)), "water_adapter", None)
             if adapter is not None and not self._loading:
                 adapter.apply_state()

@@ -51,7 +51,28 @@ class CinematicsEditor(QWidget):
         self._attached = None
         self._refreshing = self._editing_field = False
         self._syncing_playback = False
-        layout = QVBoxLayout(self)
+        self._compact: bool = compact
+        outer_layout: QVBoxLayout | None = QVBoxLayout(self) if compact else None
+        self.empty_state: QWidget | None = None
+        self.document_controls: QWidget | None = None
+        if compact:
+            self.empty_state = QWidget(self)
+            empty_layout: QVBoxLayout = QVBoxLayout(self.empty_state)
+            title: QLabel = QLabel("No cinematic open", self.empty_state)
+            title.setProperty("role", "title")
+            explanation: QLabel = QLabel("Open a cinematic (.tec) or create one to edit camera tracks and keys.", self.empty_state)
+            explanation.setWordWrap(True)
+            empty_layout.addWidget(title)
+            empty_layout.addWidget(explanation)
+            for label, command_id in (("Open cinematic", "cinematic.open"), ("Create cinematic", "cinematic.new")):
+                button: QPushButton = QPushButton(label, self.empty_state)
+                self.binder.bind_command(button, command_id)
+                empty_layout.addWidget(button)
+            empty_layout.addStretch()
+            self.document_controls = QWidget(self)
+            outer_layout.addWidget(self.empty_state)
+            outer_layout.addWidget(self.document_controls)
+        layout: QVBoxLayout = QVBoxLayout(self.document_controls if compact else self)
         # Compact (Modern Tool Details): button rows become two-column grids.
         columns = 2 if compact else None
         file_buttons = []
@@ -350,6 +371,9 @@ class CinematicsEditor(QWidget):
         undo costs the rows it adds, not a rebuild of every spin box (the
         marker-drop budget, Decision 3). The widgets' callbacks carry a row
         position, so a kept widget at row i reports row i's key."""
+        if self._compact:
+            self.empty_state.setVisible(self.document is None)
+            self.document_controls.setVisible(self.document is not None)
         selected = self.table.currentRow() if self.table.rowCount() else self.session.record("cinematic.row", -1)
         self.table.blockSignals(True)
         if self.document is not None:

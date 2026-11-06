@@ -1065,7 +1065,8 @@ def test_first_modern_switch_binds_the_idle_prebuilt_shell(make_window, make_map
     assert window.shell is prebuilt and builds == [prebuilt]
     assert prebuilt.ever_bound and not prebuilt._parked and prebuilt.minimap._bound
     assert "interface.legacy" in prebuilt.binder.triggers and prebuilt.overlays.active
-    assert prebuilt.status.segments["objects"] == window.controllers.objects.count_text()
+    assert prebuilt.status.segment("objects") == ""
+    assert prebuilt.status.segment("budget") == window.budget().text
     window.statusBar().showMessage("prebuilt links are live")
     assert prebuilt.status.segments["message"] == "prebuilt links are live"
     assert switch(window, app, "legacy", workspace="2d") == (True, "")

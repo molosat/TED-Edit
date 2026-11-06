@@ -5,7 +5,8 @@ import json
 import numpy as np
 import pytest
 from PySide6.QtGui import QColor, QFontDatabase, QFontMetrics, QImage, QPainter
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton
+from tededit.ui.settings_dock import EnvironmentEditor
 from tededit.tools import golden
 from tededit.tools import ui_font
 from test_ui_shells import app  # noqa: F401
@@ -45,7 +46,7 @@ BAR_SCENES = ("decals_bar", "tracks_pending", "cinematics_bar_options", "cinemat
 
 
 @pytest.mark.parametrize("name", golden.SCENES)
-def test_every_scene_builds_its_modern_state(name, app):
+def test_every_scene_builds_its_modern_state(name: str, app: QApplication) -> None:
     """Without local references the comparison above skips, so build each scene
     here: a refused Modern swap or a missing Phase 3 surface fails, never skips."""
     variant, name = golden.scene_variant(name), golden.base_name(name)
@@ -79,8 +80,9 @@ def test_every_scene_builds_its_modern_state(name, app):
                     assert window.controllers.water.render_mode() == "Lava"
                     assert panel.labels["water"]["water.color_1"].text() == "Crust Specular"
                 if name == "environment_map_group":
-                    editor = panel.controls["environment.fields"]
-                    assert editor.tabs.tabText(editor.tabs.currentIndex()) == "Map"
+                    editor: EnvironmentEditor = panel.controls["environment.fields"]
+                    assert editor.tabs is None
+                    assert not editor.groups["Map"].visibleRegion().isEmpty()
                 return
             if name not in golden.OBJECT_SCENES:
                 return

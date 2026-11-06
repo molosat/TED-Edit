@@ -21,6 +21,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QScrollBar, QWidget
 
+from tededit.ui.settings_dock import EnvironmentEditor
 from tededit.ui.shells.modern import BANNER_HEIGHT, BANNER_SEEN_KEY, FirstRunBanner
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for, presents_again  # noqa: F401
 from test_native_tools import RENDERERS, settled, tools_window, use_tool  # noqa: F401
@@ -193,8 +194,10 @@ def test_native_shortcuts_and_status_readouts(make_window, renderer, game_root, 
     QApplication.processEvents()
     panel = shell.right_panel
     assert hub.tool() == "Environment" and panel.controller_id == "environment"
-    editor = panel.controls["environment.fields"]
-    assert editor.isVisibleTo(panel) and editor.tabs.tabText(editor.tabs.currentIndex()) == "Map"
+    editor: EnvironmentEditor = panel.controls["environment.fields"]
+    assert editor.isVisibleTo(panel) and editor.tabs is None
+    map_group: QWidget = editor.groups["Map"]
+    assert not map_group.visibleRegion().isEmpty()
 
     view.setFocus(); QApplication.processEvents()
     assert hub.registry.state("map.compute_shadows").enabled, hub.registry.state("map.compute_shadows").reason

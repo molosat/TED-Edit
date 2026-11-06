@@ -1,13 +1,14 @@
 """Virtual asset catalogue. Only painted cards request images."""
 from collections import OrderedDict
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF,
                             QRunnable, QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
-                               QMenu, QPushButton, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QMenu, QPushButton, QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from .bindings import Links
 from .theme import apply_theme
@@ -261,6 +262,9 @@ def _card_fields(card):
             card.failure, card.feature, card.origin)
 
 
+# Scrolling and typing change what is in view many times a second.
+PRIORITY_DELAY_MS = 50
+
 FAVOURITES = "Favourites"      # the chip of the pinned types (Phase 8 X8)
 
 
@@ -343,8 +347,9 @@ class _AssetDelegate(QStyledItemDelegate):
         else:
             self._thumbnail(painter, image, r.x(), r.y(), 96)
             painter.setPen(option.palette.text().color())
-            if card.origin:
-                self._badge(painter, r.x(), r.y(), 96, card.origin)
+            badge: str = self.browser.badge_text(card)
+            if badge:
+                self._badge(painter, r.x(), r.y(), 96, badge)
             r.adjust(0, 98, 0, 0)
             text = card.name
         painter.drawText(r, Qt.AlignVCenter, painter.fontMetrics().elidedText(text, Qt.ElideRight, r.width()))
@@ -489,10 +494,12 @@ class AssetBrowser(QWidget):
                      "Prefabs", FAVOURITES):
             button = QPushButton(chip, self.body)
             button.setCheckable(True)
+            button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             button.setProperty("assetChip", chip)
             button.clicked.connect(self.chip_clicked)
             self.chips[chip] = button
             chips.addWidget(button)
+        chips.addStretch()
         body.addLayout(chips)
         self.view = QListView(self.body)
         self.view.setObjectName("thumbnailCards")
@@ -549,6 +556,7 @@ class AssetBrowser(QWidget):
         self._dirty_rows = set()
         self._flush_scheduled = False
         self._priority_scheduled = False
+        self._base_game_chips: set[str] = set()
         self._arrange_mode()
         self.set_collapsed(False)
         self.favourites_changed()       # the Favourites chip (X8) shows only while a type is pinned
@@ -596,6 +604,8 @@ class AssetBrowser(QWidget):
         if watched is self.view and event.type() == QEvent.Type.Show:
             # Catch up after the shell's first frame, not inside the swap.
             self._schedule_flush()
+        if watched is self.view and event.type() in (QEvent.Type.Show, QEvent.Type.Resize):
+            self._schedule_priority()
         return super().eventFilter(watched, event)
 
     def _shows_cards(self):
@@ -673,6 +683,7 @@ class AssetBrowser(QWidget):
         textures.update(getattr(game, "texture_catalog", ()) or ())
         cards.extend(card(name, "texture", category="Texture", source="Material / game", chip="Textures")
                      for name in sorted(textures))
+        self._base_game_chips = {card.chip for card in cards if card.origin == "Base game"}
         if incremental:
             self.model.update(cards, keep_features=keep_features)
         else:
@@ -681,21 +692,59 @@ class AssetBrowser(QWidget):
         self._restore_cards()
         self._schedule_priority()
 
-    def _schedule_priority(self, *_):
-        # Scrolling and typing change what is in view many times a second.
+    def badge_text(self, card: AssetCard) -> str:
+        # Expansion XML often supplies the entire category; repeating that
+        # baseline adds no distinction. Full provenance stays in the tooltip.
+        if card.origin == "Base game":
+            return ""
+        if card.origin == "Expansion" and card.chip not in self._base_game_chips:
+            return ""
+        return card.origin
+
+    def _schedule_priority(self, *_: object) -> None:
         if not self._priority_scheduled:
             self._priority_scheduled = True
-            call_later(50, self, self._send_priority)
+            call_later(PRIORITY_DELAY_MS, self, self._send_priority)
 
-    def _send_priority(self):
-        """Thumbnail the cards in view first, then the rest of the filter, then the others."""
+    def _send_priority(self) -> None:
+        """Put intersecting cards ahead of the filter and background catalogue."""
         self._priority_scheduled = False
-        cards = [card for card in self.model.cards if card.choice is not None]
-        shown = [card for card in cards if self.proxy.accepts(card)]
-        top = self.view.indexAt(QPoint(4, 4)).data(Qt.UserRole)
-        first = next((row for row, card in enumerate(shown) if card is top), 0)
-        order = shown[first:] + shown[:first] + cards
-        self.window.thumbnail_manager.prioritize([(card.name, card.kind) for card in order])
+        cards: list[AssetCard] = [card for card in self.model.cards if card.choice is not None]
+        # Filtering Python cards avoids a Qt model round trip for every catalogue row.
+        shown: list[AssetCard] = [card for card in cards if self.proxy.accepts(card)]
+        visible: list[AssetCard] = []
+        viewport: QRect = self.view.viewport().rect()
+        first_row = 0
+        last_row = 0
+        if self.view.isVisible():
+            # Rectangle tops and bottoms are monotonic in this flow layout.
+            # Search both edges so spacing and partial rows keep their priority.
+            lower = 0
+            upper: int = self.proxy.rowCount()
+            while lower < upper:
+                middle: int = (lower + upper) // 2
+                if self.view.visualRect(self.proxy.index(middle, 0)).bottom() < viewport.top():
+                    lower = middle + 1
+                else:
+                    upper = middle
+            first_row = lower
+            upper = self.proxy.rowCount()
+            while lower < upper:
+                middle = (lower + upper) // 2
+                if self.view.visualRect(self.proxy.index(middle, 0)).top() <= viewport.bottom():
+                    lower = middle + 1
+                else:
+                    upper = middle
+            last_row = lower
+        for row in range(first_row, last_row):
+            index: QModelIndex = self.proxy.index(row, 0)
+            card: AssetCard = index.data(Qt.UserRole)
+            if card.choice is None:
+                continue
+            if self.view.visualRect(index).intersects(viewport):
+                visible.append(card)
+        order: dict[AssetCard, None] = dict.fromkeys(chain(visible, shown, cards))
+        self.window.thumbnail_manager.prioritize((card.name, card.kind) for card in order)
 
     def _feature_cards(self, card=AssetCard):
         """Sixteen decal atlas cells and one card per track texture (§3.2)."""

@@ -37,6 +37,7 @@ class PathList(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.rows = QListWidget(self)
         self.rows.setObjectName("pathRows")
+        self.rows.setUniformItemSizes(True)
         self.rows.setMaximumHeight(110)
         self.rows.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
                                   | QAbstractItemView.EditTrigger.EditKeyPressed)

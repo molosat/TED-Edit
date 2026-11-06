@@ -1,6 +1,7 @@
 """The live interface swap as a transaction with rollback (§2.4)."""
 
 from dataclasses import dataclass
+import logging
 from time import perf_counter
 
 import shiboken6
@@ -419,7 +420,12 @@ class InterfaceSwitcher(QObject):
         message = f"{p.destination.title()} interface ({ms:.0f} ms)"
         if cleanup_errors:
             message += "; cleanup: " + "; ".join(cleanup_errors)
-        window.controllers.session_controller.report("error" if cleanup_errors else "info", message)
+        # Modern's status strip hides swap timing (it reads as debug output);
+        # Legacy's classic status bar keeps showing it.
+        if p.destination == "modern" and not cleanup_errors:
+            logging.getLogger(__name__).info(message)
+        else:
+            window.controllers.session_controller.report("error" if cleanup_errors else "info", message)
         self.last_failure_stage = None
         self.finished.emit(p.destination, True, message if cleanup_errors else "")
         return True

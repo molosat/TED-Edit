@@ -2,6 +2,7 @@
 Remove All Teams closed as N/A with its K3 test (J8); Decisions 9 and 10."""
 
 import os
+from collections.abc import Callable
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -10,6 +11,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QWidget
 
 from tededit import brushes, kernel
 from tededit.brushes import Brush
@@ -17,6 +19,8 @@ from tededit.controllers import Controllers
 from tededit.controllers.base import Prompts
 from tededit.document import MapDocument
 from tededit.session import Session
+from tededit.ui.main_window import MainWindow
+from tededit.ui.settings_dock import EnvironmentEditor
 from editing_helpers import app, fake_3d, fake_provider, make_window, make_map, object_map, settings_map  # noqa: F401
 from test_map_transform import canvas_map  # noqa: F401
 from test_ui_interface_switch import switch
@@ -35,7 +39,8 @@ def statuses(controller):
     return entries
 
 
-def test_ctrl_m_shows_map_settings_in_both_shells(make_window, app):
+def test_ctrl_m_shows_map_settings_in_both_shells(
+        make_window: Callable[[], MainWindow], app: QApplication) -> None:
     window = make_window()
     window.show_document(object_map())
     registry = window.controllers.registry
@@ -53,8 +58,10 @@ def test_ctrl_m_shows_map_settings_in_both_shells(make_window, app):
     assert window.controllers.tool() == "Environment"
     panel = window.shell.right_panel
     assert panel.controller_id == "environment" and panel.tabs.currentWidget() is panel.details
-    editor = panel.controls["environment.fields"]
-    assert editor.isVisibleTo(panel) and editor.tabs.tabText(editor.tabs.currentIndex()) == "Map"
+    editor: EnvironmentEditor = panel.controls["environment.fields"]
+    assert editor.isVisibleTo(panel) and editor.tabs is None
+    map_group: QWidget = editor.groups["Map"]
+    assert not map_group.visibleRegion().isEmpty()
 
 
 def test_map_properties_refuses_inverted_bounds(settings_map):

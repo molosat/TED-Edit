@@ -331,10 +331,10 @@ class StatusStrip(QWidget):
     def segment_tooltip(self, key):
         return self.segment_tooltips.get(key, "")
 
-    def _font(self):
+    def _font(self) -> tuple[tk.Tokens, QFont]:
         t = _tokens(self)
         font = QFont(t.font_family)
-        font.setPixelSize(t.type_scale["caption"])
+        font.setPixelSize(t.type_scale["body"])
         return t, font
 
     def _segment_rects(self):
@@ -420,7 +420,7 @@ class StatusStrip(QWidget):
     def minimumSizeHint(self):
         return QSize(0, tk.STATUS_HEIGHT)
 
-    def paintEvent(self, event):
+    def paintEvent(self, event: QPaintEvent) -> None:
         t = _tokens(self)
         p = t.palette
         painter = QPainter(self)
@@ -429,14 +429,14 @@ class StatusStrip(QWidget):
         painter.drawLine(0, 0, self.width(), 0)
         _t, font = self._font()
         painter.setFont(font)
-        painter.setPen(QColor(p.text_muted))
-        x = t.spacing[4]
-        for text in self.segments.values():
-            if not text:
-                continue
-            width = painter.fontMetrics().horizontalAdvance(text)
-            painter.drawText(x, 0, width, self.height(), Qt.AlignmentFlag.AlignVCenter, text)
-            x += width + t.spacing[6]
+        segment_rects: dict[str, QRect] = self._segment_rects()
+        for index, (key, rect) in enumerate(segment_rects.items()):
+            if index:
+                separator_x: int = rect.left() - t.spacing[6] // 2
+                painter.setPen(QColor(p.border))
+                painter.drawLine(separator_x, t.spacing[2], separator_x, self.height() - t.spacing[2])
+            painter.setPen(QColor(p.text))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter, self.segments[key])
         painter.end()
 
 

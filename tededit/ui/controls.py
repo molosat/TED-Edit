@@ -1,16 +1,18 @@
 """Modern setting editors, generated from the shared controller schema."""
 import math
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QLocale, QObject, Qt, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QCheckBox, QMenu, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QMenu, QStyledItemDelegate, QVBoxLayout
 from PySide6.QtWidgets import QBoxLayout, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
 
 from .theme import apply_theme, theme_batch
 from .theme.widgets import (ColourSwatch, SearchableChoice, SegmentedControl,
                             SwatchStrip, ToggleSwitch, ValueSlider)
-from .settings_dock import FieldEditor, FloatSpin, prepare_material_edit
+from .settings_dock import FieldEditor, FloatSpin, MODERN_FLOAT_DECIMAL_PLACES, prepare_material_edit
 from .bindings import BoundControl, ChoiceControl, values_equal
 from .. import fields
+from ..controllers.features import ZonesController
+from ..features import ZoneInfo, connection_types
 
 
 def explicitly_hidden(widget):
@@ -51,8 +53,63 @@ class RowCaptions(QObject):
         return False
 
 
+class HintValueDelegate(QStyledItemDelegate):
+    def displayText(self, value: object, locale: QLocale) -> str:
+        try:
+            number: float = float(value)
+        except (TypeError, ValueError):
+            return super().displayText(value, locale)
+        return f"{number:.{MODERN_FLOAT_DECIMAL_PLACES}f}".rstrip("0").rstrip(".")
+
+
+class ZoneReadout(QLineEdit):
+    """Render zone geometry and links without parsing or changing model text."""
+
+    def __init__(self, controller: ZonesController, name: str, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.controller: ZonesController = controller
+        self.name: str = name
+        self.setReadOnly(True)
+
+    def binding_value(self) -> str:
+        return self.controller.get(self.name)
+
+    def set_binding_value(self, value: object) -> None:
+        record: ZoneInfo | None = self.controller.current()
+        if record is None:
+            self.clear()
+            return
+        if self.name == "centre":
+            coordinates: str = ", ".join(
+                f"{axis}: {number:.{MODERN_FLOAT_DECIMAL_PLACES}f}".rstrip("0").rstrip(".")
+                for axis, number in zip(("X", "Y", "Z"), (record.centre or ())))
+            self.setText(coordinates or "Unavailable")
+            return
+        zones: dict[int | None, str] = {zone.zone_id: f"{index}: {zone.name or '(unnamed)'}"
+                                 for index, zone in enumerate(self.controller.records())}
+        kinds: dict[int, str] = connection_types()
+        known_flags: int = 0
+        bit: int
+        for bit in kinds:
+            known_flags |= bit
+        connections: list[str] = []
+        zone_id: int
+        flags: int
+        for zone_id, flags in record.connections:
+            target: str = zones.get(zone_id, f"Unknown zone (ID {zone_id})")
+            names: list[str] = [name for bit, name in kinds.items() if flags & bit]
+            unknown_flags: int = flags & ~known_flags
+            if unknown_flags:
+                names.append(f"unknown flags {unknown_flags:#x}")
+            connections.append(f"{target} ({', '.join(names) or 'no flags'})")
+        self.setText("; ".join(connections) or "No connections")
+        self.setToolTip(self.text())
+
+
 class MaterialBundle(QWidget):
     """Reuse the Legacy FieldEditor codecs with an explicit texture-slot target."""
+    # FieldEditor reads this to show floats at the Modern decimal places.
+    modern_display = True
     def __init__(self, scope, key, setting, parent):
         super().__init__(parent)
         self.scope, self.key = scope, key
@@ -349,9 +406,13 @@ def build_control(scope, key, setting, parent, *, surface="details"):
             control.set_preview_source(controller, controller.preview_field(setting.name))
         elif setting.editor_id in BESPOKE:
             control = BESPOKE[setting.editor_id](scope, key, setting, parent)
+            if key == "zones.hints":
+                control.setItemDelegateForColumn(1, HintValueDelegate(control))
             bespoke = True
         else:
             raise ValueError(f"Unsupported editor {setting.editor_id!r} for {key}")
+    elif key in ("zones.centre", "zones.connections"):
+        control = ZoneReadout(controller, setting.name, parent)
     elif setting.type is bool:
         control = ToggleSwitch(parent)
     elif setting.choices is not None:

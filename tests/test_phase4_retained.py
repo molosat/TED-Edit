@@ -9,10 +9,15 @@ control for them and that Legacy's stand-ins stay reachable in both shells.
 """
 import ast
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from PySide6.QtWidgets import QApplication
 
+from tededit.document import MapDocument
+from tededit.ui.cinematics import CinematicsEditor
+from tededit.ui.main_window import MainWindow
 from editing_helpers import app, fake_3d, make_window  # noqa: F401
 from test_features import feature_map, settings_map  # noqa: F401
 from test_ui_interface_switch import switch
@@ -262,16 +267,21 @@ def test_scale_lock_in_both_shells(make_window, app, feature_map):
         assert hub.decals.set("scale_lock", False)
 
 
-def test_cinematic_page_controls_in_modern(make_window, app, feature_map):
+def test_cinematic_page_controls_in_modern(
+        make_window: Callable[[], MainWindow], app: QApplication,
+        feature_map: tuple[MapDocument, bytes]) -> None:
     window = _modern(make_window, app, feature_map[0])
     shell = window.shell
     assert shell.activate_entry("Cinematics")
     shell.right_panel.focus_details("cinematics")
-    editor = shell.right_panel.controls["cinematics.keys"]
+    editor: CinematicsEditor = shell.right_panel.controls["cinematics.keys"]
+    assert editor.empty_state is not None and editor.empty_state.isVisibleTo(shell.right_panel)
+    assert not editor.timeline.isVisibleTo(shell.right_panel)
+    window.controllers.registry.run("cinematic.new")
+    app.processEvents()
     for attr in ("timeline", "current_frame", "add_button", "delete_button", "link_button", "unlink_button",
                  "look_through", "preview_actor_animations", "tracks"):
         assert getattr(editor, attr).isVisibleTo(shell.right_panel), attr
-    window.controllers.registry.run("cinematic.new")
     window.controllers.registry.run("cinematic.add_key")
     assert editor.table.rowCount() == 1
     window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"

@@ -423,6 +423,8 @@ def first_control(page):
 @pytest.mark.parametrize("backward", (False, True), ids=("Tab", "ShiftTab"))
 def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode, backward):
     window = modern_objects
+    # The empty Selection tab intentionally has no editors in Modern M2.
+    window.controllers.objects.select([window.document.objects[0].objectid])
     shell = window.shell
     controller = window.controllers.objects
     controller.set("placement_type", controller.placement_choices()[0].value)
@@ -551,6 +553,8 @@ def browser_layout_errors(window, browser):
 @pytest.mark.parametrize("size", ((1024, 768), (1280, 800), (1280, 684)))
 def test_objects_minimum_window_child(layout_font, modern_objects, app, size, monkeypatch):
     window = modern_objects
+    # Exercise Selection's property controls rather than its empty-state label.
+    window.controllers.objects.select([window.document.objects[0].objectid])
     # The widest chip row: a pinned type shows the Favourites chip (Phase 8 X8).
     pinned = window.controllers.objects.placement_choices()[0].value.name
     monkeypatch.setattr(window.controllers.favourites, "names", lambda kind: (pinned,))
@@ -643,7 +647,7 @@ def test_keyboard_reaches_phase4_tool_chrome(modern_tools, app, entry, backward)
     bar._overflow(); bar.more.click(); shell.hint.close_hint(); app.processEvents()
     page = panel.pages[PHASE4_TOOLS[entry]][0]
     if entry == "Environment":   # the fixture map has no environments: open the first field group
-        panel.controls["environment.fields"].tabs.setCurrentIndex(1); app.processEvents()
+        assert panel.controls["environment.fields"].show_group("Map"); app.processEvents()
     internal = ("qt_tableview_cornerbutton", "ScrollLeftButton", "ScrollRightButton")   # Qt's own, not editors
     editors = {w for root in (bar, page, panel.pin_button) for w in (root, *root.findChildren(QWidget))
                if isinstance(w, (*EDITOR_TYPES, QTabBar)) and w.isVisibleTo(root) and w.isEnabled()
@@ -669,7 +673,7 @@ def test_keyboard_reaches_a_rebuilt_environment_page(modern_tools, app):
     window.show_document(MapDocument(window.document.path))
     app.processEvents()
     assert editor.body is not old
-    editor.tabs.setCurrentIndex(1); app.processEvents()
+    assert editor.show_group("Map"); app.processEvents()
     internal = ("qt_tableview_cornerbutton", "ScrollLeftButton", "ScrollRightButton")
     editors = {w for w in editor.body.findChildren(QWidget)
                if isinstance(w, (*EDITOR_TYPES, QTabBar)) and w.isVisibleTo(editor.body) and w.isEnabled()
@@ -785,7 +789,8 @@ def phase5_controls(window, app, home, monkeypatch, tmp_path):
         panel.focus_details("environment", "environment.fields"); app.processEvents()
         editor = panel.controls["environment.fields"]
         assert editor.show_group("Map"); app.processEvents()
-        group = editor.tabs.currentWidget()
+        group: QGroupBox = editor.groups["Map"]
+        assert group.isVisible()
         controls = {w for w in group.findChildren(QWidget)
                     if isinstance(w, EDITOR_TYPES) and w.isVisibleTo(group) and w.isEnabled()}
         assert len(controls) > 3, sorted(editor_name(w) for w in controls)

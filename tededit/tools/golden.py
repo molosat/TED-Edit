@@ -16,6 +16,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 import zlib
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt, Signal
@@ -23,6 +24,10 @@ from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QFrame, QWidget
 
 from .ui_font import FontUnavailable, real_ui_font
+
+if TYPE_CHECKING:
+    from tededit.ui.main_window import MainWindow
+    from tededit.ui.shells.modern import ModernShell
 
 MANIFEST = Path(__file__).resolve().parents[2] / "tests" / "golden" / "modern_shell.json"
 OBJECT_SCENES = ("objects_select", "objects_place", "objects_scatter", "browser_grid", "browser_list",
@@ -345,7 +350,7 @@ def feature_document(directory: Path):
     return MapDocument(path)
 
 
-def _tool_scene(name, window, shell, temporary):
+def _tool_scene(name: str, window: MainWindow, shell: ModernShell, temporary: str) -> None:
     hub = window.controllers
     window.show_document(feature_document(Path(temporary)))
     panel = shell.right_panel
@@ -404,7 +409,7 @@ def _tool_scene(name, window, shell, temporary):
             raise RuntimeError(f"{name}: Render Mode Lava refused")
         panel.focus_details("water", "water.color_1")   # scrolled to the relabelled fields
     elif name == "environment_map_group":
-        # Phase 5 M3 (J1): Ctrl+M's destination, the Environment page on its Map group.
+        # Phase 5 M3 (J1): Ctrl+M's destination, the flat Environment page scrolled to its Map group.
         shell.activate_entry("Environment")
         panel.focus_details("environment", "environment.fields")
         if not panel.controls["environment.fields"].show_group("Map"):
@@ -424,7 +429,6 @@ def _tool_scene(name, window, shell, temporary):
     else:
         shell.activate_entry("Environment")
         panel.focus_details("environment")
-        panel.controls["environment.fields"].tabs.setCurrentIndex(1)
 
 
 def fake_thumbnail(name: str, path: Path) -> Path:

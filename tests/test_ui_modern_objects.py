@@ -102,7 +102,10 @@ def test_status_texts_both_shells(modern_objects, app, shell_name, monkeypatch):
     controller.ruler_click((0, 0, 0))
     controller.ruler_hover((60, 80, 0))
     text = window.object_status.text() if shell_name == "legacy" else " | ".join(window.shell.status.segments.values())
-    assert "PROP_A" in text and "2 of 3" in text and "6 Objects" in text
+    count_text: str = "6 Objects" if shell_name == "legacy" else "6 objects"
+    assert "PROP_A" in text and "2 of 3" in text and count_text in text
+    if shell_name == "modern":
+        assert text.casefold().count("6 objects") == 1
     assert "Ruler: 100.00 (2D 100.00)" in text and "5.00 cells" in text
     controller.report("info", controller.ruler_text())
     controller.ruler_clear()
