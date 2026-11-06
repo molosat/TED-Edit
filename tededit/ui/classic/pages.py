@@ -15,6 +15,13 @@ class Row:
     widget_id: str = ""
     show_when: frozenset[str] | None = None
     bind_by_tool: tuple[tuple[str, str], ...] = ()
+    # band groups horizontal columns; band_title supplies their optional heading.
+    band: str = ""
+    # Self-labelled controls can suppress the separate form caption.
+    show_label: bool = True
+    # A section frames this row inside a named subgroup.
+    section: str = ""
+    band_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -33,6 +40,7 @@ class Page:
     groups: tuple[Group, ...]
     land_only: bool = False
     controllers: tuple[str, ...] = ()
+    source: str = ""
 
 
 HEIGHT_BRUSH_TOOLS: frozenset[str] = frozenset(HEIGHT_TOOLS)
@@ -49,22 +57,27 @@ HEIGHT_RADIUS_BINDINGS: tuple[tuple[str, str], ...] = (
     ("Paint passability", "passability.radius"),
 )
 
+# SS §6.7: names of the shared Properties fields on the original page.
+OBJECT_PROPERTY_ROWS: dict[str, str] = {
+    "Type": "Object Name", "x": "Position X", "y": "Position Y", "z": "Position Z",
+}
+
 # Field rows bind through their existing aggregate editor key, never a new setting.
 PAGES: tuple[Page, ...] = (
     Page("texture", "Texture", ("Paint texture", "Paint passability", "Measure"), (
         Group("Texture Set", (
-            Row("texture.slot", "Texture slot", "slot_grid"),
-            Row("materials.load", "Load Material Set"),
-            Row("materials.save", "Save Material Set"),
+            Row("texture.slot", "Texture slot", "slot_grid", show_label=False),
+            Row("materials.load", "Load Material Set", band="material_set"),
+            Row("materials.save", "Save Material Set", band="material_set"),
         )),
         Group("Material Settings", (
             Row("texture.layer_material", "Texture Path:", "field:terrain.layer_color"),
             Row("texture.layer_material", "Bump Texture:", "field:terrain.layer_normal"),
             Row("texture.layer_material", "Surface Type:", "field:terrain.layer_surface_type"),
-            Row("texture.layer_material", "Material Diffuse Color:", "field:terrain.layer_diffuse"),
-            Row("texture.layer_material", "Material Specular Color:", "field:terrain.layer_specular"),
-            Row("texture.layer_material", "Material Shininess:", "field:terrain.layer_shininess"),
-            Row("texture.layer_material", "Texture Scale:", "field:terrain.layer_texture_scale"),
+            Row("texture.layer_material", "Material Diffuse Color :", "field:terrain.layer_diffuse"),
+            Row("texture.layer_material", "Material Specular Color :", "field:terrain.layer_specular"),
+            Row("texture.layer_material", "Material Shininess :", "field:terrain.layer_shininess"),
+            Row("texture.layer_material", "Texture Scale :", "field:terrain.layer_texture_scale"),
             Row("texture.layer_material", "Z Angle:", "field:terrain.layer_z_angle"),
             Row("texture.layer_material", "Tilt Angle:", "field:terrain.layer_tilt_angle"),
             Row("texture.layer_material", "Lock Settings", "field:terrain.layer_lock"),
@@ -73,10 +86,10 @@ PAGES: tuple[Page, ...] = (
         )),
         Group("Brush Style", (
             Row("texture.shape", "Brush Style", "texture_brush_style", TEXTURE_TOOLS,
-                (("Paint texture", "texture.shape"), ("Paint passability", "passability.shape"))),
-            Row("texture.radius", "Brush Radius:", show_when=TEXTURE_TOOLS,
+                (("Paint texture", "texture.shape"), ("Paint passability", "passability.shape")), show_label=False),
+            Row("texture.radius", "Brush Radius :", show_when=TEXTURE_TOOLS,
                 bind_by_tool=(("Paint texture", "texture.radius"), ("Paint passability", "passability.radius"))),
-            Row("passability.code", "TerrainPassability:", show_when=TEXTURE_TOOLS),
+            Row("passability.code", "TerrainPassability :", show_when=TEXTURE_TOOLS),
             Row("texture.strength", "Strength", show_when=TEXTURE_DRAW),
             Row("texture.falloff", "Falloff", show_when=TEXTURE_DRAW),
         )),
@@ -112,7 +125,7 @@ PAGES: tuple[Page, ...] = (
             Row("passability.preset", show_when=PASSABILITY_DRAW),
             Row("session.mirror"), Row("passability.reset_slopes"),
         ), advanced=True),
-    ), land_only=True, controllers=("texture", "passability")),
+    ), land_only=True, controllers=("texture", "passability"), source="SS §6.3; REF:40_mode_texture.png, 41_texture_panel_widened.png"),
     Page("height", "Height", (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability", "Measure"), (
         Group("Brush Style", (
             Row("height.operation", "Operation", "height_operation"),
@@ -121,7 +134,7 @@ PAGES: tuple[Page, ...] = (
         Group("Height Brush Settings", (
             Row("height.radius", "Radius:", show_when=HEIGHT_AND_PASSABILITY, bind_by_tool=HEIGHT_RADIUS_BINDINGS),
             Row("height.strength", "Intensity:", show_when=HEIGHT_BRUSH_TOOLS),
-            Row("passability.code", "Terrain Passability:", show_when=HEIGHT_AND_PASSABILITY),
+            Row("passability.code", "Terrain Passability :", show_when=HEIGHT_AND_PASSABILITY),
             Row("height.falloff", "Falloff", show_when=HEIGHT_BRUSH_TOOLS),
             Row("height.target", "Target height", show_when=frozenset(("Set height",))),
             Row("height.seed", "Noise seed", show_when=frozenset(("Noise",))),
@@ -169,7 +182,7 @@ PAGES: tuple[Page, ...] = (
             Row("measure.segments", show_when=frozenset({"Measure"})),
             Row("measure.clear", show_when=frozenset({"Measure"})),
         ), advanced=True),
-    ), land_only=True, controllers=("height", "shape", "protect", "paths", "measure")),
+    ), land_only=True, controllers=("height", "shape", "protect", "paths", "measure", "passability"), source="SS §6.4; REF:71b_height_panel.png, 40_mode_height.png"),
     Page("water", "Water", ("Water", "Measure"), (
         Group("Water Settings", (
             Row("water.table_height", "Water Table Height"), Row("water.render_mode", "Render Mode"),
@@ -190,15 +203,15 @@ PAGES: tuple[Page, ...] = (
             Row("water.water_scroll_size", "Size"), Row("water.water_scroll_tilt", "Tilt Angle"),
             Row("water.water_scroll_velocity", "Velocity"), Row("water.water_scroll_direction", "Direction"),
         )),
-    ), land_only=True, controllers=("water",)),
+    ), land_only=True, controllers=("water",), source="SS §6.5; REF:M_water_panel.png"),
     Page("environment", "Environment", ("Environment",), (
         Group("Environment Settings", (
             Row(label="Available", widget_id="environment_available"), Row("environment.add", "Add"),
             Row("environment.remove", "Remove"), Row("environment.environment", "Current"),
             Row("environment.fields", "Weather", "field:env.weather"),
-            Row("environment.fields", "Sun Intensity", "field:env.sun_intensity"),
-            Row("environment.fields", "Sun Z Angle", "field:env.sun_z"),
-            Row("environment.fields", "Sun Tilt Angle", "field:env.sun_tilt"),
+            Row("environment.fields", "Intensity", "field:env.sun_intensity", band="Sun Settings", band_title="Sun Settings"),
+            Row("environment.fields", "Z Angle", "field:env.sun_z", band="Sun Settings"),
+            Row("environment.fields", "Tilt Angle", "field:env.sun_tilt", band="Sun Settings"),
             Row("environment.fields", "Ambient Color", "field:env.sun_ambient"),
             Row("environment.fields", "Specular Color", "field:env.sun_specular"),
             Row("environment.fields", "Diffuse Color", "field:env.sun_diffuse"),
@@ -207,32 +220,32 @@ PAGES: tuple[Page, ...] = (
             Row("environment.fields", "Fog End", "field:env.fog_end"),
             Row("environment.fields", "Fog Color", "field:env.fog_color"),
             Row("environment.fields", "Fog Enabled", "field:env.fog_enabled"),
-            Row("environment.fields", "Weather Scenario", "field:env.weather_scenario"),
+            Row("environment.fields", "Weather", "field:env.weather_scenario", section="Weather Scenario"),
         )),
         Group("Fill Light Settings", (
-            Row("environment.fields", "Intensity 1", "field:env.fill1_intensity"),
-            Row("environment.fields", "Z Angle 1", "field:env.fill1_z"),
-            Row("environment.fields", "Tilt Angle 1", "field:env.fill1_tilt"),
-            Row("environment.fields", "Diffuse Color 1", "field:env.fill1_diffuse"),
+            Row("environment.fields", "Intensity 1", "field:env.fill1_intensity", band="fill1"),
+            Row("environment.fields", "Z Angle 1", "field:env.fill1_z", band="fill1"),
+            Row("environment.fields", "Tilt Angle 1", "field:env.fill1_tilt", band="fill1"),
+            Row("environment.fields", "Diffuse Color", "field:env.fill1_diffuse"),
             Row("environment.mirror_sun", "Mirror Sun"),
-            Row("environment.fields", "Intensity 2", "field:env.fill2_intensity"),
-            Row("environment.fields", "Z Angle 2", "field:env.fill2_z"),
-            Row("environment.fields", "Tilt Angle 2", "field:env.fill2_tilt"),
-            Row("environment.fields", "Diffuse Color 2:", "field:env.fill2_diffuse"),
+            Row("environment.fields", "Intensity 2", "field:env.fill2_intensity", band="fill2"),
+            Row("environment.fields", "Z Angle 2", "field:env.fill2_z", band="fill2"),
+            Row("environment.fields", "Tilt Angle 2", "field:env.fill2_tilt", band="fill2"),
+            Row("environment.fields", "Diffuse Color:", "field:env.fill2_diffuse"),
         )),
         Group("Sky Dome", (
             Row("environment.fields", "Dome1", "field:env.skydome_primary"),
-            Row("environment.fields", "Z Angle 1", "field:env.dome1_z"),
-            Row("environment.fields", "Tilt Angle 1", "field:env.dome1_tilt"),
+            Row("environment.fields", "Z", "field:env.dome1_z", band="dome1", band_title="Angles"),
+            Row("environment.fields", "Tilt", "field:env.dome1_tilt", band="dome1"),
             Row("environment.fields", "Dome2", "field:env.skydome_secondary"),
-            Row("environment.fields", "Z Angle 2", "field:env.dome2_z"),
-            Row("environment.fields", "Tilt Angle 2", "field:env.dome2_tilt"),
+            Row("environment.fields", "Z", "field:env.dome2_z", band="dome2", band_title="Angles"),
+            Row("environment.fields", "Tilt", "field:env.dome2_tilt", band="dome2"),
         )),
         Group("Weather Settings", (
-            Row("environment.fields", "Wind Heading", "field:env.wind_heading"),
-            Row("environment.fields", "Wind Speed", "field:env.wind_speed"),
-            Row("environment.fields", "Cloud Size", "field:env.wind_size"),
-            Row("environment.fields", "Cloud Speed", "field:env.wind_speed2"),
+            Row("environment.fields", "Heading", "field:env.wind_heading", band="Wind Settings", band_title="Wind Settings"),
+            Row("environment.fields", "Speed", "field:env.wind_speed", band="Wind Settings"),
+            Row("environment.fields", "Size", "field:env.wind_size", band="Cloud Settings", band_title="Cloud Settings"),
+            Row("environment.fields", "Speed", "field:env.wind_speed2", band="Cloud Settings"),
             Row("environment.fields", "Cloud Texture", "field:env.cloud_texture"),
         )),
         Group("Bloom", (
@@ -250,19 +263,19 @@ PAGES: tuple[Page, ...] = (
             Row("environment.fields", "Constant 0x1c", "field:env.const_0x1c"),
             Row("environment.fields", "Cloud texture", "field:terrain.cloud_texture"), Row("environment.targets"),
         ), advanced=True),
-    ), controllers=("environment",)),
+    ), controllers=("environment",), source="SS §6.6; REF:M_nature_panel.png, M_nature_panel_scrolled.png"),
     Page("objects", "Objects", ("Select", "Place"), (
         Group("Add Object", (
             Row("objects.type_search", "Filter"), Row("objects.placement_type", "Object Types", "object_type_tree"),
             Row("objects.add_list", "Add List", "object_add_list"), Row("objects.clear_add_list", "Clear Object List"),
         )),
-        Group("Preview", (Row(label="Preview", widget_id="object_preview"),)),
+        Group("Preview", (Row(label="Preview", widget_id="object_preview", show_label=False),)),
         Group("Object Add Tools", (
-            Row("objects.mode", "Mode"), Row("objects.scatter_radius", "Scatter Radius"),
+            Row("objects.mode", "Mode", "object_mode"), Row("objects.scatter_radius", "Scatter Radius"),
             Row("objects.scatter_rate", "Objects per second"), Row("objects.spacing", "Spacing"),
             Row("objects.cell_snap", "Cell Snap"), Row("objects.random_angle", "Random Angle"),
         )),
-        Group("Selected Object", (Row("objects.properties"),)),
+        Group("Selected Object", (Row("objects.properties", widget_id="object_properties", show_label=False),)),
         Group("Advanced", (
             Row("objects.relative_edit"), Row("objects.spline_types"), Row("objects.spline_interval"),
             Row("objects.spline_jitter_along"), Row("objects.spline_jitter_across"), Row("objects.spline_heading"),
@@ -288,21 +301,21 @@ PAGES: tuple[Page, ...] = (
             Row("prefabs.rotate_quarter"), Row("prefabs.rename"), Row("prefabs.delete"),
             Row("favourites.pin"), Row("favourites.unpin"), Row("objects.place_at_centre"),
         ), advanced=True),
-    ), controllers=("objects", "prefabs", "favourites")),
+    ), controllers=("objects", "prefabs", "favourites"), source="SS §6.7; REF:40_mode_objects.png, M_objects_type_selected_panel.png"),
     Page("zones", "AI Data", ("AI Zones",), (
         Group("Auto Zoning", (
             Row("zones.preserve", "Preserve Existing User Defined Zones"),
             Row("zones.generate", "Automatically Generate AI Hint Zones"),
         )),
         Group("AI Zone Editing", (
-            Row("zones.record", "Zones"), Row("zones.add", "Add Zone"), Row("zones.zone_mode", "Paint Zone"),
+            Row("zones.record", "Zones", "zone_list"), Row("zones.add", "Add Zone"), Row("zones.zone_mode", "Paint Zone", "zone_paint_toggle"),
             Row("zones.delete", "Delete Zone"), Row("zones.brush", "Brush Type"), Row("zones.cell_radius", "Cell Radius"),
         )),
         Group("AI Zone Parameters", (
-            Row("zones.name", "Current Zone Name"), Row("zones.centre", "Current Zone Center Point"),
-            Row("zones.connection_type", "Connection Type:"), Row("zones.connect", "Connect Zone"),
-            Row("zones.connections", "Current Zone Connections"), Row("zones.auto_connect", "Auto Connect Zones"),
-            Row("zones.hints", "Hint List:"), Row("zones.add_hint", "Add Hint"), Row("zones.remove_hint", "Delete Hint"),
+            Row("zones.name", "Current Zone Name"), Row("zones.centre", "Current Zone Center Point", "zone_centre"),
+            Row("zones.connection_type", "Connection Type:"), Row("zones.connect", "Connect Zone", "zone_connect_toggle"),
+            Row("zones.connections", "Current Zone Connections", "zone_connections"), Row("zones.auto_connect", "Auto Connect Zones"),
+            Row("zones.hints", "Hint List:", "zone_hints"), Row("zones.add_hint", "Add Hint"), Row("zones.remove_hint", "Delete Hint"),
             Row("zones.token", "Hint Token:"), Row("zones.value", "Hint Value:"),
         )),
         Group("Advanced", (
@@ -310,9 +323,9 @@ PAGES: tuple[Page, ...] = (
             Row("zones.set_centre"), Row("zones.reset_connections"), Row("zones.replace_hint"),
             Row("zones.set_hint_value"), Row("zones.paint_cells"), Row("zones.erase_cells"),
         ), advanced=True),
-    ), land_only=True, controllers=("zones",)),
+    ), land_only=True, controllers=("zones",), source="SS §6.8; REF:M_aidata_panel.png"),
     Page("decals", "Decal", ("Decals",), (
-        Group("Decals", (Row("decals.picker"),)),
+        Group("Decals", (Row("decals.picker", show_label=False),)),
         Group("Decal Properties", (
             Row("decals.render_mode", "Render Mode"), Row("decals.scale_lock", "Scale X and Y Simultaneously"),
             Row("decals.scale_x", "Scale X"), Row("decals.scale_y", "Scale Y"), Row("decals.angle", "Angle"),
@@ -323,27 +336,28 @@ PAGES: tuple[Page, ...] = (
             Row("decals.add"), Row("decals.place_centre"), Row("decals.move"), Row("decals.rotate"),
             Row("decals.scale"), Row("decals.set"), Row("decals.delete"),
         ), advanced=True),
-    ), land_only=True, controllers=("decals",)),
+    ), land_only=True, controllers=("decals",), source="SS §6.9; REF:40_mode_decal.png, M_decal_panel.png"),
     Page("tracks", "Tracks", ("Tracks",), (
         Group("Track", (
-            Row("tracks.track_type", "Type"), Row("tracks.texture", "Texture"), Row("tracks.set_texture", "Set texture"),
+            Row("tracks.track_type", "Type"), Row("tracks.texture", "Texture", band="track_texture"),
+            Row("tracks.set_texture", "Set texture", band="track_texture"),
             Row("tracks.track_width", "Track Width"), Row("tracks.segment_width", "Segment Width"),
             Row("tracks.u_scroll", "U Scroll"), Row("tracks.v_scroll", "V Scroll"), Row("tracks.opacity", "Opacity"),
             Row("tracks.start_opacity", "Start Opacity"), Row("tracks.end_opacity", "End Opacity"),
             Row("tracks.edge1_opacity", "Edge1 Opacity"), Row("tracks.edge2_opacity", "Edge2 Opacity"),
-            Row("tracks.u_stretch", "U Stretch (Texture Tiling)"), Row("tracks.clamp_u", "Clamp Texture U"),
-            Row("tracks.clamp_v", "Clamp Texture V"), Row("tracks.z_adjust", "Z Adjust (Rivers only)"),
+            Row("tracks.u_stretch", "U Stretch (Texture Tiling)"), Row("tracks.clamp_u", "Clamp Texture U", "track_clamp"),
+            Row("tracks.clamp_v", "Clamp Texture V", "track_clamp"), Row("tracks.z_adjust", "Z Adjust (Rivers only)"),
             Row("tracks.apply_river_passability", "Apply River Passability"), Row("tracks.delete", "Remove"),
         )),
         Group("Current Control Point", (Row("tracks.point_width", "Width"), Row("tracks.delete_point", "Remove"))),
         Group("", (Row(label="Ctrl + Shift + Left Click to start a new track. "
-                       "Shift + Left Click to add a point to the track.", widget_id="track_instructions"),)),
+                       "Shift + Left Click to add a point to the track.", widget_id="track_instructions", show_label=False),)),
         Group("Advanced", (
-            Row("tracks.record"), Row("tracks.counts"), Row("tracks.point"), Row("tracks.point_position"),
+            Row("tracks.record"), Row("tracks.counts", widget_id="track_counts"), Row("tracks.point"), Row("tracks.point_position"),
             Row("tracks.new_track"), Row("tracks.finish_track"), Row("tracks.cancel_track"), Row("tracks.add"),
             Row("tracks.add_point"), Row("tracks.move_point"), Row("tracks.set"), Row("tracks.set_point"), Row("tracks.set_width"),
         ), advanced=True),
-    ), land_only=True, controllers=("tracks",)),
+    ), land_only=True, controllers=("tracks",), source="SS §6.10; REF:40_mode_tracks.png, M_tracks_panel.png, T_01b_panel_with_track.png"),
     Page("cinematics", "Cinematic", ("Cinematics",), (
         Group("Cinematics", (
             Row("cinematics.frame", "Timeline"), Row(widget_id="cinematic_key_strip"),

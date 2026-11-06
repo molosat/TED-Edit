@@ -1,8 +1,11 @@
 """Registry-generated settings widgets. All writes go through MapDocument."""
 
+from __future__ import annotations
+
 import math
 from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtGui import QColor, QIcon, QPixmap, QValidator
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFileDialog,
@@ -16,6 +19,9 @@ from .bindings import (THUMBNAIL_ICON, ForwardingDock, Links, PendingIdentity, _
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
 from .timers import call_later
 from .command_dispatch import CommandDispatcher
+
+if TYPE_CHECKING:
+    from ..document import MapDocument
 
 
 MODERN_FLOAT_DECIMAL_PLACES = 3
@@ -61,6 +67,18 @@ def prepare_material_edit(widget, controller, name, value, *, document=None, tar
             return document.set_field(name, target, value)
     return document_edit(widget, "texture.layer_material", controller, doc, "map", operation,
                          identity=PendingIdentity(doc, name, tuple(sorted(target.items()))), value=value)
+
+
+def field_tooltip(spec: fields.Field) -> str:
+    return f"{spec.name}\nEvidence grade: {spec.grade}\nAccess: {spec.access}"
+
+
+def is_field_writable(spec: fields.Field, read: Any, document: MapDocument) -> bool:
+    # Editable only when the value is readable, the field allows writes, the
+    # map is editable, and the field applies to this map kind.
+    available: bool = read.state in ("value", "unset")
+    return (available and spec.access == "read-write" and document.settings_editable
+            and spec.applicability in ("both", document.kind))
 
 
 class FieldEditor(QWidget):
@@ -140,7 +158,7 @@ class FieldEditor(QWidget):
             layout.addWidget(self.line)
         self.state = QLabel()
         layout.addWidget(self.state)
-        tip = f"{spec.name}\nEvidence grade: {spec.grade}\nAccess: {spec.access}"
+        tip = field_tooltip(spec)
         self.setToolTip(tip)
         for control in self.findChildren(QWidget):
             control.setToolTip(tip)
@@ -151,9 +169,7 @@ class FieldEditor(QWidget):
         target = self.dock.target(self.spec)
         self.displayed_target = dict(target) if target is not None else None
         available = read.state in ("value", "unset")
-        writable = (available and self.spec.access == "read-write"
-                    and self.dock.document.settings_editable
-                    and self.spec.applicability in ("both", self.dock.document.kind))
+        writable: bool = is_field_writable(self.spec, read, self.dock.document)
         self.setEnabled(writable)
         self.state.setText("" if available else read.state + (
             f" ({read.ambiguous_kind})" if read.ambiguous_kind else ""))

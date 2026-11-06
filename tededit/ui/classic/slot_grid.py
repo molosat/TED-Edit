@@ -36,7 +36,7 @@ class SlotDelegate(QStyledItemDelegate):
         name: str = grid.texture_name(slot)
         rect: QRect = option.rect.adjusted(CELL_INSET_PX, CELL_INSET_PX, -CELL_INSET_PX, -CELL_INSET_PX)
         painter.save()
-        painter.fillRect(rect, QColor(*map(int, slot_palette()[slot])))
+        painter.fillRect(rect, grid.colours[slot])
         image: QImage | None = grid.loader.images.get(name)
         if image is not None:
             painter.drawImage(rect, image)
@@ -58,6 +58,8 @@ class SlotGrid(QListView):
         super().__init__(parent)
         self.shell: LegacyShell = shell
         self._choices: tuple[Choice, ...] = ()
+        # Slot colours are format constants; each painted cell reuses the same palette.
+        self.colours: tuple[QColor, ...] = tuple(QColor(*map(int, colour)) for colour in slot_palette())
         self._links: Links = Links()
         self.loader: TextureLoader = TextureLoader(shell, self)
         self.setModel(QStandardItemModel(self))
@@ -120,7 +122,10 @@ class SlotGrid(QListView):
     def _on_loader_textures_loaded(self) -> None:
         for row, choice in enumerate(self._choices):
             reason: str = self.loader.reasons.get(self.texture_name(choice.value), "")
-            self.model().item(row).setToolTip(reason or (NO_GAME_REASON if self.loader._game is None else choice.label))
+            tooltip: str = reason or (NO_GAME_REASON if self.loader._game is None else choice.label)
+            item: QStandardItem = self.model().item(row)
+            if item.toolTip() != tooltip:
+                item.setToolTip(tooltip)
         self.viewport().update()
 
     def resizeEvent(self, event: QResizeEvent) -> None:

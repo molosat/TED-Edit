@@ -465,6 +465,21 @@ class LegacyShell(Shell):
         bar and its menus. The status bar is Legacy's (build)."""
         return (self.window.menuBar(),)
 
+    def focus_pending(self, widget: QWidget) -> None:
+        for page_id, page in self.tool_pane.pages.items():
+            if not page.isAncestorOf(widget):
+                continue
+            self.tool_pane.select_page(page_id)
+            # A pending editor already exists, but its group may have been collapsed since editing.
+            for row in page.rows:
+                if row.control is widget or row.control.isAncestorOf(widget):
+                    group_label: str = next(group.label for group in page.spec.groups
+                                            if any(declared is row.spec for declared in group.rows))
+                    page.reveal_setting(row.spec.widget_id or row.key, group_label=group_label)
+                    break
+            break
+        super().focus_pending(widget)
+
     def show_readout(self, text: str, hit: tuple[float, float, float] | None = None) -> None:
         self.status.show_readout(text, hit)
 
@@ -546,6 +561,8 @@ class LegacyShell(Shell):
                 dock.initialization_links.pause()
                 self._parked_links.append(dock.initialization_links)
         for page in self.tool_pane.pages.values():
+            # Paused producers cannot mark edits stale until this shell resumes.
+            page.mark_stale()
             page._links.pause()
             self._parked_links.append(page._links)
 

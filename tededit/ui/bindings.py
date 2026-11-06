@@ -5,31 +5,41 @@ setting key so coverage checks can find them. A shell owns one Binder and
 releases it when the shell is retired, so no signal reaches a retired widget.
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from functools import partial
 from math import isfinite, isnan
 from numbers import Real
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QDockWidget, QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
-                               QLineEdit, QScrollArea, QSpinBox)
+                               QLineEdit, QScrollArea, QSpinBox, QWidget)
 
-from ..controllers.schema import CommitPolicy, StateSource, ValueState
+from ..controllers.schema import Applicability, CommitPolicy, StateSource, ValueState
+
+if TYPE_CHECKING:
+    from ..raster import RGBA
+    from ..controllers.base import ToolController
+    from ..controllers.schema import Command
 
 
 SWATCH = 16
 THUMBNAIL_ICON = QSize(2 * SWATCH, SWATCH)     # the colour swatch, then the slot's thumbnail (X2)
+_ChoiceSignature = tuple[tuple[object, str, bool, str], ...]
 
 
-def _swatch(slot, controller=None):
+def _swatch(slot: int, controller: ToolController | None = None, *, palette: RGBA | None = None) -> QIcon:
     """The slot's colour swatch (16 x 16), followed by its texture thumbnail
     (32 x 16 in all) when ``controller`` has one for the slot."""
     from ..raster import slot_palette
-    colour = QColor(*map(int, slot_palette()[slot]))
+    colour: QColor = QColor(*map(int, (slot_palette() if palette is None else palette)[slot]))
     thumbnail = getattr(controller, "thumbnail", None)
     image = thumbnail(slot) if thumbnail is not None and slot is not None else None
     if image is None:
@@ -354,19 +364,41 @@ class _Binding:
         self.provided_range = (callable(setting.range) and isinstance(widget, (QAbstractSpinBox, QAbstractSlider))
                                and not hasattr(widget, "set_binding_range"))
         self.shown_bounds = None
+        self.scope: _BindingScope | None = None
+        self.stale = True
+        self.choice_signature: _ChoiceSignature | None = None
+        self.applied_state: Applicability | None = None
 
 
 class _BindingScope:
     """One dock's registrations in a shared Binder."""
 
-    def __init__(self, binder, owner):
+    def __init__(self, binder: Binder, owner: QObject, active: Callable[[], bool] | None = None,
+                 parent_scope: _BindingScope | None = None) -> None:
         self._binder = binder
+        self._active = active
+        self._parent_scope = parent_scope
+        self._stale = True
         self._releases = set()
         self._links = Links()
         self._links.connect(owner.destroyed, lambda: self.release(_destroyed=True))
 
-    def scope(self, owner):
-        return self._binder.scope(owner)
+    def scope(self, owner: QObject) -> _BindingScope:
+        return self._binder.scope(owner, active=self._active, parent_scope=self)
+
+    def contains(self, scope: _BindingScope | None) -> bool:
+        while scope is not None:
+            if scope is self:
+                return True
+            scope = scope._parent_scope
+        return False
+
+    def is_gated(self) -> bool:
+        # Only Classic page scopes defer work while their presentation is inactive.
+        return self._active is not None
+
+    def is_active(self) -> bool:
+        return self._active is None or self._active()
 
     def bind(self, widget, key, **kwargs):
         return self._binder.bind(widget, key, _scope=self, **kwargs)
@@ -377,8 +409,13 @@ class _BindingScope:
     def register_editor(self, key, widget, **kwargs):
         return self._binder.register_editor(key, widget, _scope=self, **kwargs)
 
-    def refresh(self, *_):
-        self._binder.request_refresh()
+    def refresh(self, *_events: object) -> None:
+        # Gated pages catch up synchronously only when stale; ungated docks keep
+        # request_refresh coalescing so Modern retains its existing update order.
+        if not self.is_gated():
+            self._binder.request_refresh()
+        elif any(scope._stale for scope in self._binder._scopes if self.contains(scope)):
+            self._binder.refresh(scope=self)
 
     def release(self, *, _destroyed=False):
         self._links.release(destroyed=_destroyed)
@@ -478,6 +515,8 @@ class Binder(QObject):
         self.registry = registry
         self.widgets, self.triggers, self.editors = {}, {}, {}
         self._bindings, self._commands = [], []
+        self._command_scopes: dict[object, _BindingScope] = {}
+        self._command_states: dict[object, Applicability] = {}
         self._editor_preparers = []
         self._prepared = None
         self._links = Links()
@@ -499,8 +538,9 @@ class Binder(QObject):
         self.hold = None
         self.schedule = None
 
-    def scope(self, owner):
-        scope = _BindingScope(self, owner)
+    def scope(self, owner: QObject, *, active: Callable[[], bool] | None = None,
+              parent_scope: _BindingScope | None = None) -> _BindingScope:
+        scope: _BindingScope = _BindingScope(self, owner, active, parent_scope)
         self._scopes.add(scope)
         return scope
 
@@ -539,6 +579,7 @@ class Binder(QObject):
         self._watch(controller)
         binding = _Binding(widget, key, controller, setting,
                            read or _reader(widget, setting), write or _writer(widget, setting))
+        binding.scope = _scope
         self._bindings.append(binding)
         self.widgets.setdefault(key, []).append(widget)
         if hasattr(widget, "toolTip") and not widget.toolTip():
@@ -587,7 +628,7 @@ class Binder(QObject):
                 controller.cancel_preview(setting.name)
 
         self._track(widget, links, cleanup, _scope)
-        if not self.deferred:
+        if not self.deferred and (_scope is None or _scope.is_active()):
             self._sync_choices(binding)
             self._to_widget(binding)
             self._apply(binding)
@@ -603,6 +644,8 @@ class Binder(QObject):
             trigger.setStatusTip(command.description)
         registration = (trigger, controller, command)
         self._commands.append(registration)
+        if _scope is not None:
+            self._command_scopes[trigger] = _scope
         links = Links()
         if run:
             signal = trigger.triggered if isinstance(trigger, QAction) else trigger.clicked
@@ -610,11 +653,13 @@ class Binder(QObject):
 
         def cleanup():
             self._commands.remove(registration)
+            self._command_scopes.pop(trigger, None)
+            self._command_states.pop(trigger, None)
             self._unregister(self.triggers, command_id, trigger)
 
         self._track(trigger, links, cleanup, _scope)
-        if not self.deferred:
-            self._apply_command(trigger, controller, command)
+        if not self.deferred and (_scope is None or _scope.is_active()):
+            self._apply_scoped_command(trigger, controller, command, _scope)
         return trigger
 
     def register_editor(self, key, widget, *, prepare=None, _scope=None):
@@ -670,27 +715,63 @@ class Binder(QObject):
                 if not self.deferred and not self._suspended and self._dirty:
                     self.refresh()
 
-    def refresh(self, *_):
+    def refresh(self, *_events: object, scope: _BindingScope | None = None) -> None:
         if self.deferred or self._suspended:
             return
-        dirty, self._dirty = self._dirty, set()
-        resync, self._resync = self._resync, False
+        dirty: set[ToolController] = self._dirty
+        resync: bool = self._resync
+        # A page-only catch-up must leave dirty/resync pending for other scopes.
+        if scope is None:
+            self._dirty = set()
+            self._resync = False
         # An explicit refresh remains a full invalidation. Availability signals
         # only invalidate their controller, leaving unrelated inputs alone.
-        all_bindings = resync or not dirty
-        states = {}
+        all_bindings: bool = resync or not dirty
+        states: dict[tuple[ToolController, object], Applicability] = {}
         for binding in self._bindings:
-            if not all_bindings and binding.controller not in dirty:
+            if scope is not None and not scope.contains(binding.scope):
                 continue
-            choices_changed = self._sync_choices(binding)
+            if binding.scope is not None and not binding.scope.is_active():
+                binding.stale = True
+                binding.scope._stale = True
+                continue
+            needs_controller_refresh: bool = all_bindings or binding.controller in dirty
+            needs_binding_refresh: bool = scope is not None or binding.stale or needs_controller_refresh
+            if not needs_binding_refresh:
+                continue
+            choices_changed: bool = self._sync_choices(binding)
             self._sync_composite_range(binding)
-            if resync or choices_changed or binding.value_state is not binding.setting.state_of(binding.controller) \
-                    or binding.provided_range and binding.setting.bounds(binding.controller) != binding.shown_bounds:
+            state_changed: bool = binding.value_state is not binding.setting.state_of(binding.controller)
+            bounds_changed: bool = (binding.provided_range
+                                    and binding.setting.bounds(binding.controller) != binding.shown_bounds)
+            needs_reload: bool = binding.stale or resync or choices_changed or state_changed or bounds_changed
+            if needs_reload:
                 self._to_widget(binding)
             self._apply(binding, states)
         for trigger, controller, command in self._commands:
-            if all_bindings or controller in dirty:
-                self._apply_command(trigger, controller, command)
+            command_scope: _BindingScope | None = self._command_scopes.get(trigger)
+            if scope is not None and not scope.contains(command_scope):
+                continue
+            if command_scope is not None and not command_scope.is_active():
+                command_scope._stale = True
+                continue
+            stale_command: bool = (command_scope is not None and command_scope.is_gated()
+                                   and command_scope._stale)
+            needs_command_refresh: bool = scope is not None or stale_command or all_bindings or controller in dirty
+            if not needs_command_refresh:
+                continue
+            # Modern shares controls with other writers and must reapply its gates.
+            # Classic skips unchanged enabled/visibility/tooltip writes; writes made
+            # outside the binder are not repaired.
+            if command_scope is not None and command_scope.is_gated():
+                state: Applicability = command.state(controller)
+                if self._command_states.get(trigger) == state:
+                    continue
+            self._apply_scoped_command(trigger, controller, command, command_scope)
+        for registered_scope in self._scopes:
+            is_included: bool = scope is None or scope.contains(registered_scope)
+            if is_included and registered_scope.is_active():
+                registered_scope._stale = False
 
     def release(self):
         self.cancel_pending()
@@ -713,6 +794,10 @@ class Binder(QObject):
         key = f"{controller.id}.{name}"
         for binding in self._bindings:
             if binding.key == key:
+                if binding.scope is not None and not binding.scope.is_active():
+                    binding.stale = True
+                    binding.scope._stale = True
+                    continue
                 self._sync_choices(binding)
                 self._to_widget(binding)
         # One setting can gate another (the tool gates Target height), in any
@@ -728,8 +813,11 @@ class Binder(QObject):
             self.request_refresh(controller)
             return
         for trigger, owner, command in self._commands:
+            scope: _BindingScope | None = self._command_scopes.get(trigger)
+            if scope is not None and not scope.is_active():
+                continue
             if owner is controller and command.reads_view:
-                self._apply_command(trigger, owner, command)
+                self._apply_scoped_command(trigger, owner, command, scope)
 
     def _mark_edited(self, binding):
         if not self._writing:
@@ -861,6 +949,7 @@ class Binder(QObject):
         self._writing += 1
         blocked = widget.blockSignals(True)
         try:
+            binding.stale = False
             bounds = binding.setting.bounds(binding.controller)
             binding.shown_bounds = bounds
             if bounds is not None and isinstance(widget, (QAbstractSpinBox, QAbstractSlider)) \
@@ -882,7 +971,9 @@ class Binder(QObject):
             placeholder = binding.placeholder if state is ValueState.CONCRETE else state.value.title()
             if isinstance(widget, QCheckBox):
                 widget.setTristate(binding.tristate or state is ValueState.MIXED)
-                widget.setText(binding.button_text + (" (Unset)" if state is ValueState.UNSET else ""))
+                text: str = binding.button_text + (" (Unset)" if state is ValueState.UNSET else "")
+                if widget.text() != text:
+                    widget.setText(text)
                 if state is not ValueState.CONCRETE:
                     widget.setCheckState(Qt.CheckState.PartiallyChecked if state is ValueState.MIXED
                                          else Qt.CheckState.Unchecked)
@@ -920,11 +1011,20 @@ class Binder(QObject):
         if not isinstance(widget, QComboBox) or widget.isEditable() or setting.choices is None:
             return False
         choices = setting.choice_list(binding.controller)
-        current = [(widget.itemData(i), widget.itemText(i)) for i in range(widget.count())]
-        rebuild = current != [(choice.value, choice.label) for choice in choices]
+        signature: _ChoiceSignature = tuple((choice.value, choice.label, choice.enabled, choice.reason) for choice in choices)
+        previous: _ChoiceSignature | None = binding.choice_signature
+        # Only value/label changes rebuild items; enabled/reason changes restyle in place.
+        rebuild: bool = previous is None or tuple(item[:2] for item in previous) != tuple(item[:2] for item in signature)
         decorate = DECORATIONS.get(setting.editor_id)
         generation = decoration_generation(binding.controller) if decorate is not None else None
         redecorate = decorate is not None and widget.property("decorationGeneration") != generation
+        if signature == previous and not redecorate:
+            return False
+        is_classic_swatch: bool = binding.scope is not None and binding.scope.is_gated() and decorate is _swatch
+        if is_classic_swatch:
+            from ..raster import slot_palette
+            # One Classic combo needs one palette, rather than regenerating it per item.
+            decorate = partial(_swatch, palette=slot_palette())
         self._writing += 1
         blocked = widget.blockSignals(True)
         try:
@@ -949,6 +1049,7 @@ class Binder(QObject):
         finally:
             widget.blockSignals(blocked)
             self._writing -= 1
+        binding.choice_signature = signature
         return rebuild
 
     @staticmethod
@@ -960,6 +1061,13 @@ class Binder(QObject):
             if key not in states:
                 states[key] = binding.setting.applies(binding.controller)
             state = states[key]
+        # Modern shares controls with other writers and must reapply its gates.
+        # Classic skips unchanged enabled/visibility/tooltip writes; writes made
+        # outside the binder are not repaired.
+        if binding.scope is not None and binding.scope.is_gated():
+            if binding.applied_state == state:
+                return
+            binding.applied_state = state
         widget = binding.widget
         if state.hidden:
             if not widget.isHidden():
@@ -973,7 +1081,9 @@ class Binder(QObject):
         if isinstance(widget, QLineEdit):
             widget.setReadOnly(not state.enabled)
         # Keep the gate inspectable even when an informative tooltip takes precedence.
-        widget.setStatusTip("" if state.enabled else state.reason)
+        status: str = "" if state.enabled else state.reason
+        if widget.statusTip() != status:
+            widget.setStatusTip(status)
         # The applicability's tooltip, else its reason while disabled; when
         # neither applies the control's own tooltip returns (A15: a control
         # never ends up without one). A tooltip set by the dock meanwhile is
@@ -989,17 +1099,34 @@ class Binder(QObject):
                 widget.setToolTip(getattr(binding, "base_tooltip", "") or binding.setting.label)
             binding.applied_tooltip = None
 
+    def _apply_scoped_command(self, trigger: QAction | QWidget, controller: ToolController,
+                              command: Command, scope: _BindingScope | None) -> None:
+        is_gated_widget: bool = (scope is not None and scope.is_gated()
+                                 and isinstance(trigger, QWidget))
+        if is_gated_widget:
+            # Collapsed Classic groups disable children by inheritance. Store
+            # the command's own gate before expansion can reveal the control.
+            state: Applicability = command.state(controller)
+            if trigger.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == state.enabled:
+                trigger.setEnabled(state.enabled)
+        # Cache the actual applied state, including view moves, for refresh's comparison.
+        self._command_states[trigger] = self._apply_command(trigger, controller, command)
+
     @staticmethod
-    def _apply_command(trigger, controller, command):
-        state = command.state(controller)
-        if trigger.isEnabled() != state.enabled:
+    def _apply_command(trigger: QAction | QWidget, controller: ToolController, command: Command) -> Applicability:
+        state: Applicability = command.state(controller)
+        is_enabled: bool = trigger.isEnabled()
+        if is_enabled != state.enabled:
             trigger.setEnabled(state.enabled)
         # Only a gate is a status tip: an enabled trigger's description on hover
         # would flood Modern's status strip, which mirrors the status bar.
-        trigger.setStatusTip("" if state.enabled else state.reason)
+        status: str = "" if state.enabled else state.reason
+        if trigger.statusTip() != status:
+            trigger.setStatusTip(status)
         tip = state.tooltip or ("" if state.enabled else state.reason) or command.description
         if trigger.toolTip() != tip:
             trigger.setToolTip(tip)
+        return state
 
 
     def pending_invalid(self):

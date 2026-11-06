@@ -4,7 +4,8 @@ Schema additions must choose a page row or an explicit existing Legacy home.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -14,9 +15,10 @@ import pytest
 from PySide6.QtCore import QModelIndex, QPoint, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QGroupBox, QLabel,
+                               QLayout, QLayoutItem, QLineEdit, QListWidget, QPushButton, QWidget)
 
-from tededit.controllers import CONTROLLER_CLASSES
+from tededit.controllers import CONTROLLER_CLASSES, Controllers
 from tededit.controllers.base import ToolController
 from tededit.controllers.objects import ObjectsController
 from tededit import fields
@@ -25,14 +27,17 @@ from tededit.templates import TemplateChoice, TemplateProvider
 from tededit.thumbnails.cache import YAWS
 from tededit.thumbnails.identity import ThumbnailKey
 from tededit.controllers.features import ATLAS_CELLS
+from tededit.controllers.schema import Setting, ValueState
+from tededit.controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
 from tededit.ui.asset_browser import _TextureSources
-from tededit.ui.bindings import pending_value
+from tededit.ui.bindings import _Binding, pending_value
 from tededit.ui.classic.decal_picker import ATLAS_NAME, ClassicDecalPicker
 from tededit.ui.classic.field_row import ClassicField
 from tededit.ui.classic.float_spin import DISPLAY_DECIMAL_PLACES, ClassicFloatSpin
 from tededit.ui.classic.object_tree import AddListCombo, ObjectPreview, ObjectTypeTree
-from tededit.ui.classic.pages import PAGES, PAGE_BY_ID, Page, Row
-from tededit.ui.classic.pane import ClassicPage
+from tededit.ui.classic.pages import PAGES, PAGE_BY_ID, Group, Page, Row
+from tededit.ui.classic.pane import ClassicPage, ToolPane
+from tededit.ui.classic.page_editors import BrushGlyph, ClampCheckBox, ClassicObjectProperties, TextureResource
 from tededit.ui.classic.slot_grid import COLUMN_COUNT, NO_GAME_REASON, SlotGrid
 from tededit.ui.classic.swatch_button import RGB, SwatchButton
 from tededit.ui.colour_dialog import LiveColourDialog
@@ -42,6 +47,7 @@ from editing_helpers import fake_provider, object_map
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_window, settings_map, run_until  # noqa: F401
 from test_environments import environment_map  # noqa: F401
+from test_features import feature_map, zone_geometry_map  # noqa: F401
 
 PRECISE_VALUE = 0.05000000074505806
 TYPED_VALUE = 0.051234567
@@ -56,6 +62,65 @@ LARGE_VALUE = 1000000.1250001
 HIGHER_DECIMAL_PLACES = 3
 OUT_OF_RANGE_SHININESS = 512.125
 SHININESS_EDIT_RANGE = (1., 256.)
+PASSABILITY_RADIUS_WORLD_UNITS = 173.12
+
+# These independent captions pin the SS templates, including deliberate omissions
+# and TED-Edit additions specified in legacy-classic §3.3–3.9.
+PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
+    ("texture", "SS §6.3", (
+        ("Texture Set", ("Texture slot", "Load Material Set", "Save Material Set")),
+        ("Material Settings", ("Texture Path:", "Bump Texture:", "Surface Type:", "Material Diffuse Color :",
+            "Material Specular Color :", "Material Shininess :", "Texture Scale :", "Z Angle:", "Tilt Angle:",
+            "Lock Settings", "Hard Edge", "Hole")),
+        ("Brush Style", ("Brush Style", "Brush Radius :", "TerrainPassability :", "Strength", "Falloff")),
+    )),
+    ("height", "SS §6.4", (
+        ("Brush Style", ("Operation", "Shape")),
+        ("Height Brush Settings", ("Radius:", "Intensity:", "Terrain Passability :", "Falloff", "Target height", "Noise seed")),
+        ("Water Settings", ("Water Table Height",)),
+        ("Height Map", ("Min:", "Max:", "Recompute Height Map", "Load", "Save As")),
+    )),
+    ("water", "SS §6.5", (
+        ("Water Settings", ("Water Table Height", "Render Mode", "Opacity", "Fallback Opacity", "Edge Fade Depth",
+            "Edge Fade Opacity", "Reflection Distortion", "Refraction Distortion")),
+        ("Texture/Color", ("Sky Color", "Water Color 1", "Water Color 2", "Water Texture 1", "Water Texture 2", "Water Texture 3")),
+        ("Behavior", ("Size", "Tilt Angle", "Velocity", "Direction", "Size", "Tilt Angle", "Velocity", "Direction")),
+    )),
+    ("environment", "SS §6.6", (
+        ("Environment Settings", ("Available", "Add", "Remove", "Current", "Weather", "Intensity", "Z Angle", "Tilt Angle",
+            "Ambient Color", "Specular Color", "Diffuse Color", "Shadow Color:", "Fog Start", "Fog End", "Fog Color",
+            "Fog Enabled", "Weather")),
+        ("Fill Light Settings", ("Intensity 1", "Z Angle 1", "Tilt Angle 1", "Diffuse Color", "Mirror Sun",
+            "Intensity 2", "Z Angle 2", "Tilt Angle 2", "Diffuse Color:")),
+        ("Sky Dome", ("Dome1", "Z", "Tilt", "Dome2", "Z", "Tilt")),
+        ("Weather Settings", ("Heading", "Speed", "Size", "Speed", "Cloud Texture")),
+        ("Bloom", ("Cutoff", "Strength", "Size")),
+        ("Environment Set Operations", ("Save", "Load", "Merge")),
+    )),
+    ("objects", "SS §6.7", (
+        ("Add Object", ("Filter", "Object Types", "Add List", "Clear Object List")),
+        ("Preview", ("Preview",)),
+        ("Object Add Tools", ("Mode", "Scatter Radius", "Objects per second", "Spacing", "Cell Snap", "Random Angle")),
+        ("Selected Object", ("Properties",)),
+    )),
+    ("zones", "SS §6.8", (
+        ("Auto Zoning", ("Preserve Existing User Defined Zones", "Automatically Generate AI Hint Zones")),
+        ("AI Zone Editing", ("Zones", "Add Zone", "Paint Zone", "Delete Zone", "Brush Type", "Cell Radius")),
+        ("AI Zone Parameters", ("Current Zone Name", "Current Zone Center Point", "Connection Type:", "Connect Zone",
+            "Current Zone Connections", "Auto Connect Zones", "Hint List:", "Add Hint", "Delete Hint", "Hint Token:", "Hint Value:")),
+    )),
+    ("decals", "SS §6.9", (
+        ("Decals", ("Decal texture",)),
+        ("Decal Properties", ("Render Mode", "Scale X and Y Simultaneously", "Scale X", "Scale Y", "Angle", "Intensity")),
+    )),
+    ("tracks", "SS §6.10", (
+        ("Track", ("Type", "Texture", "Set texture", "Track Width", "Segment Width", "U Scroll", "V Scroll", "Opacity",
+            "Start Opacity", "End Opacity", "Edge1 Opacity", "Edge2 Opacity", "U Stretch (Texture Tiling)",
+            "Clamp Texture U", "Clamp Texture V", "Z Adjust (Rivers only)", "Apply River Passability", "Remove")),
+        ("Current Control Point", ("Width", "Remove")),
+        ("", ("Ctrl + Shift + Left Click to start a new track. Shift + Left Click to add a point to the track.",)),
+    )),
+)
 
 
 @dataclass
@@ -199,7 +264,14 @@ def test_two_decimal_display_never_writes(
     for page_id in ("texture", "height", "water", "environment"):
         window.shell.tool_pane.select_page(page_id)
         app.processEvents()
-        for control in window.shell.tool_pane.pages[page_id].findChildren(ClassicFloatSpin):
+        # Precision applies to deferred operation and advanced controls as well.
+        page: ClassicPage = window.shell.tool_pane.pages[page_id]
+        for spec in page.spec.groups:
+            page.ensure_group_built(spec.label)
+        for group in page.groups.values():
+            if group.isCheckable():
+                group.setChecked(True)
+        for control in page.findChildren(ClassicFloatSpin):
             assert control.display_decimals >= DISPLAY_DECIMAL_PLACES and control.suffix() == ""
             assert repr(control.value()) in control.toolTip()
     assert window.shell.validate_pending() is None
@@ -563,3 +635,580 @@ def test_decal_picker_without_atlas(
     app.processEvents()
     assert picker._image is None and "D_MASTER_DECAL was not found" in picker.toolTip()
     assert not picker.grab().isNull()
+
+
+@pytest.mark.parametrize("page_id, citation, groups", PAGE_INVENTORY, ids=[row[0] for row in PAGE_INVENTORY])
+def test_groups_labels_and_order_match_the_inventory(
+    make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
+    page_id: str, citation: str, groups: tuple[tuple[str, tuple[str, ...]], ...],
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(environment_map[0])
+    window.shell.tool_pane.select_page(page_id)
+    page: ClassicPage = window.shell.tool_pane.pages[page_id]
+    assert citation in page.spec.source and "REF:" in page.spec.source
+    fixed_groups: tuple[Group, ...] = tuple(group for group in page.spec.groups if not group.advanced and group.show_when is None)
+    assert tuple(group.label for group in fixed_groups) == tuple(name for name, _labels in groups)
+    expected_groups: list[str] = [name for name, _labels in groups]
+    if page_id == "height":
+        expected_groups[2:2] = ["Terrace", "Ramp", "Plateau", "Protect", "Path"]
+    if page_id != "water":
+        expected_groups.append("Advanced")
+    assert list(page.groups) == expected_groups
+    for group, (_name, labels) in zip(fixed_groups, groups):
+        assert tuple(row.label or page._label_for(row.key) for row in group.rows) == labels
+    assert tuple(page.groups) == tuple(group.label for group in page.spec.groups)
+    # This inventory assertion covers the controls inside collapsed groups too.
+    for spec in page.spec.groups:
+        page.ensure_group_built(spec.label)
+    expected_rows: list[Row] = []
+    for group in page.spec.groups:
+        for row in group.rows:
+            bindings: tuple[str, ...] = tuple(dict.fromkeys(key for _tool, key in row.bind_by_tool)) or (row.key,)
+            expected_rows.extend([row] * len(bindings))
+    assert [row.spec for row in page.rows] == expected_rows
+    for row in page.rows:
+        expected_caption: str = row.spec.label or page._label_for(row.key)
+        if page_id == "water" and row.key.split(".")[-1] in ("color_1", "color_2", "bump_high", "bump_low", "texture_2"):
+            expected_caption = window.controllers.water.label_for(row.key.split(".")[-1])
+        assert row.control.accessibleName() == expected_caption
+        if row.label is not None:
+            assert row.label.text() == expected_caption
+        if row.key in window.controllers.registry._commands and row.spec.widget_id != "zone_connect_toggle":
+            assert isinstance(row.control, QPushButton)
+        elif row.spec.widget_id.startswith("field:"):
+            assert isinstance(row.control, ClassicField)
+            field: ClassicField = row.control
+            if field.editor is not None and field.editor.combo is not None:
+                assert tuple(field.editor.combo.itemText(index) for index in range(field.editor.combo.count())) == tuple(
+                    str(field.editor.combo.itemData(index)) for index in range(field.editor.combo.count()))
+            if field.name in {"terrain.layer_lock", "terrain.layer_hard_edge", "terrain.layer_hole", "env.fog_enabled"}:
+                assert isinstance(field.checkbox, QCheckBox) and field.editor is None
+            elif field.name in {"terrain.layer_color", "terrain.layer_normal", "env.cloud_texture"}:
+                assert isinstance(field.resource, TextureResource) and field.resource.name.isReadOnly()
+            elif field.name in {"env.skydome_primary", "env.skydome_secondary", "env.weather_scenario"}:
+                assert isinstance(field.choice, QComboBox) and field.editor is None
+            elif field.swatch is not None:
+                assert isinstance(field.swatch, SwatchButton) and field.editor is None
+        elif row.spec.widget_id in ("zone_list", "zone_connections", "zone_hints"):
+            assert isinstance(row.control, QListWidget)
+        elif row.spec.widget_id == "track_clamp":
+            assert isinstance(row.control, QCheckBox) and row.control.isTristate()
+        elif row.key == "objects.properties":
+            assert isinstance(row.control, ClassicObjectProperties)
+    if page_id != "water":
+        assert not page.groups["Advanced"].isChecked()
+    if page_id == "height":
+        assert page.operation_stack is not None
+        assert all(page.operation_stack.indexOf(page.groups[group.label]) >= 0
+                   for group in page.spec.groups if group.show_when is not None)
+    elif page_id == "objects":
+        mode: QComboBox = page.controls["objects.mode"][0]
+        assert tuple(mode.itemText(row) for row in range(mode.count())) == ("Select", "Place", "Spline")
+    elif page_id == "environment":
+        available: QLineEdit = page.controls["environment_available"][0]
+        assert available.isReadOnly() and available.text() == str(len(window.controllers.environment.environment_choices()))
+        weather: Group = next(group for group in page.spec.groups if group.label == "Weather Settings")
+        assert tuple((row.band, row.label, row.widget_id) for row in weather.rows) == (
+            ("Wind Settings", "Heading", "field:env.wind_heading"),
+            ("Wind Settings", "Speed", "field:env.wind_speed"),
+            ("Cloud Settings", "Size", "field:env.wind_size"),
+            ("Cloud Settings", "Speed", "field:env.wind_speed2"),
+            ("", "Cloud Texture", "field:env.cloud_texture"),
+        )
+
+
+def test_resource_and_checkbox_fields_commit_only_explicit_edits(
+    make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument = environment_map[0]
+    window.show_document(document)
+    window.shell.tool_pane.select_page("texture")
+    page: ClassicPage = window.shell.tool_pane.pages["texture"]
+    texture: ClassicField = next(field for field in page.findChildren(ClassicField) if field.name == "terrain.layer_color")
+    lock: ClassicField = next(field for field in page.findChildren(ClassicField) if field.name == "terrain.layer_lock")
+    assert texture.resource.name.isReadOnly()
+    before: tuple[bytes, tuple[str, ...]] = document.preview_bytes, document.history.labels
+    monkeypatch.setattr(TextureResource, "choose_name", lambda _control: None)
+    texture.resource.choose.click()
+    assert (document.preview_bytes, document.history.labels) == before
+    assert isinstance(lock.checkbox, QCheckBox)
+    lock.checkbox.click()
+    assert fields.read_value(document, lock.name, {"slot": 0}) == int(lock.checkbox.isChecked())
+    assert len(document.history.labels) == len(before[1]) + 1
+    assert texture.resource.isEnabled()  # Lock Settings remains cosmetic (F22).
+    window.shell.tool_pane.select_page("water")
+    resource: TextureResource = window.shell.tool_pane.pages["water"].controls["water.bump_high"][0]
+    assert resource.name.isReadOnly()
+    monkeypatch.setattr(TextureResource, "choose_name", lambda _control: "CLASSIC_BUMP.TGA")
+    resource.choose.click()
+    assert fields.read_value(document, "terrain.water_bump_high") == "CLASSIC_BUMP.TGA"
+    assert resource.name.text() == "CLASSIC_BUMP.TGA" and resource.name.isReadOnly()
+
+
+def test_visiting_every_page_then_saving_writes_the_same_bytes(
+    make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes], app: QApplication,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument
+    raw: bytes
+    document, raw = environment_map
+    window.show_document(document)
+    writes: list[str] = []
+    set_field: Callable[..., object] = document.set_field
+
+    def observe_write(name: str, target: dict[str, int] | None, value: object) -> object:
+        writes.append(name)
+        return set_field(name, target, value)
+
+    monkeypatch.setattr(document, "set_field", observe_write)
+    before: tuple[bytes, tuple[str, ...], bool] = document.preview_bytes, document.history.labels, document.dirty
+    for spec in PAGES:
+        window.shell.tool_pane.select_page(spec.id)
+        page: ClassicPage = window.shell.tool_pane.pages[spec.id]
+        # Unchanged drafts must stay harmless in unvisited operation editors too.
+        for group_spec in page.spec.groups:
+            page.ensure_group_built(group_spec.label)
+        for group in page.groups.values():
+            if group.isCheckable():
+                group.setChecked(True)
+        app.processEvents()
+        settings_before: dict[str, dict[str, object]] = {
+            controller.id: deepcopy(controller.values()) for controller in window.controllers.all()
+        }
+        for spin in page.findChildren(ClassicFloatSpin):
+            spin.setFocus()
+            spin.clearFocus()
+            spin.editingFinished.emit()
+        assert window.shell.validate_pending() is None
+        assert {controller.id: controller.values() for controller in window.controllers.all()} == settings_before
+    assert switch(window, app, "modern") == (True, "")
+    assert switch(window, app, "legacy") == (True, "")
+    assert writes == []
+    assert (document.preview_bytes, document.history.labels, document.dirty) == before
+    output: Path = tmp_path / "visited.ted"
+    assert not document.save().written
+    assert document.path.read_bytes() == raw
+    assert document.save_copy(output).written
+    assert output.read_bytes() == raw
+
+
+def test_ai_centre_and_connections_are_formatted(
+    make_window: Callable[[], MainWindow], zone_geometry_map: tuple[MapDocument, bytes], app: QApplication,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument = zone_geometry_map[0]
+    window.show_document(document)
+    window.shell.tool_pane.select_page("zones")
+    page: ClassicPage = window.shell.tool_pane.pages["zones"]
+    zones: QListWidget = page.controls["zones.record"][0]
+    centre: QLineEdit = page.controls["zones.centre"][0]
+    connections: QListWidget = page.controls["zones.connections"][0]
+    assert [zones.item(row).text() for row in range(zones.count())] == ["Alpha", "Beta"]
+    assert centre.text() == "1.25, -2.50" and centre.isReadOnly()
+    assert [connections.item(row).text() for row in range(connections.count())] == ["Beta (Water)"]
+    before: bytes = document.preview_bytes
+    zones.setCurrentRow(1)
+    app.processEvents()
+    assert window.controllers.zones.record == 1
+    assert centre.text() == "10.00, 10.00"
+    assert connections.item(0).text() == "Alpha (Steep, Water)"
+    assert document.preview_bytes == before
+
+
+def test_track_clamp_checkbox_partial_never_writes(
+    make_window: Callable[[], MainWindow], feature_map: tuple[MapDocument, bytes], app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument = feature_map[0]
+    window.show_document(document)
+    window.shell.tool_pane.select_page("tracks")
+    page: ClassicPage = window.shell.tool_pane.pages["tracks"]
+    writes: list[tuple[str, object]] = []
+    original_set: Callable[..., bool] = window.controllers.tracks.set
+
+    def observe_set(name: str, value: object, *, force: bool = False) -> bool:
+        writes.append((name, value))
+        return original_set(name, value, force=force)
+
+    monkeypatch.setattr(window.controllers.tracks, "set", observe_set)
+    before: tuple[bytes, tuple[str, ...], bool] = document.preview_bytes, document.history.labels, document.dirty
+    for key in ("tracks.clamp_u", "tracks.clamp_v"):
+        checkbox: ClampCheckBox = page.controls[key][0]
+        assert isinstance(checkbox, QCheckBox)
+        binding: _Binding = next(binding for binding in window.shell.binder._bindings if binding.widget is checkbox)
+        original_setting: Setting = binding.setting
+        for state in (ValueState.UNSET, ValueState.MIXED):
+            binding.setting = replace(original_setting, value_state=lambda _controller, displayed=state: displayed)
+            window.shell.binder.refresh()
+            assert checkbox.checkState() is Qt.CheckState.PartiallyChecked
+            checkbox.setFocus()
+            checkbox.clearFocus()
+            app.processEvents()
+            assert window.shell.validate_pending() is None
+            assert switch(window, app, "modern") == (True, "")
+            assert switch(window, app, "legacy") == (True, "")
+            assert checkbox.checkState() is Qt.CheckState.PartiallyChecked
+            assert writes == []
+        binding.setting = original_setting
+        checkbox.set_binding_value(None)
+        assert checkbox.binding_value() is None
+        checkbox.click()
+        assert checkbox.checkState() is Qt.CheckState.Checked
+        assert writes.pop() == (key.split(".")[1], 1)
+        checkbox.click()
+        assert writes.pop() == (key.split(".")[1], 0)
+    assert switch(window, app, "modern") == (True, "")
+    assert switch(window, app, "legacy") == (True, "")
+    assert writes == []
+    # Feature properties remain drafts until Apply properties, as before M4.
+    assert (document.preview_bytes, document.history.labels, document.dirty) == before
+
+
+def test_brush_style_passability_entry_selects_paint_passability(
+    make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(settings_map[0])
+    window.shell.tool_pane.select_page("texture")
+    style: QComboBox = window.shell.tool_pane.pages["texture"].controls["texture.shape"][0]
+    before: bytes = window.document.preview_bytes
+    style.activated.emit(style.findText("Passability"))
+    assert window.controllers.tool() == "Paint passability"
+    assert style.currentText() == "Passability"
+    assert window.document.preview_bytes == before
+
+
+def test_embedded_object_fields_keep_the_original_order_and_unchanged_values(
+    make_window: Callable[[], MainWindow], app: QApplication,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument = object_map()
+    window.show_document(document)
+    window.template_provider = fake_provider(document)
+    window.controllers.objects.provider = window.template_provider
+    window.controllers.objects.catalogue_changed()
+    window.shell.tool_pane.select_page("objects")
+    window.session.set_selection((document.objects[0].objectid,))
+    app.processEvents()
+    editor: ClassicObjectProperties = window.shell.tool_pane.pages["objects"].controls["objects.properties"][0]
+    form: QFormLayout = editor.x.parentWidget().layout()
+    captions: list[str] = [form.itemAt(row, QFormLayout.ItemRole.LabelRole).widget().text()
+        for row in range(form.rowCount()) if form.itemAt(row, QFormLayout.ItemRole.LabelRole) is not None
+        and form.isRowVisible(row)]
+    assert captions == ["Object Name", "Position X", "Position Y", "Position Z", "Object Type Z Layer Adjust",
+        "X Angle", "Y Angle", "Z Angle", "Vertical Offset", "Initial Health", "Enable Level", "Reflection", "Refraction",
+        "Player Owner", "Marker Hint", "Starting Object", "Spawns Garrisons", "AI Usable"]
+    before: tuple[bytes, tuple[str, ...], bool] = document.preview_bytes, document.history.labels, document.dirty
+    for spin in editor.findChildren(ClassicFloatSpin):
+        assert spin.text() == spin.textFromValue(spin.value()) or not spin.text()
+        spin.setFocus()
+        spin.clearFocus()
+        spin.editingFinished.emit()
+    assert window.shell.validate_pending() is None
+    assert switch(window, app, "modern") == (True, "")
+    assert switch(window, app, "legacy") == (True, "")
+    assert (document.preview_bytes, document.history.labels, document.dirty) == before
+
+
+def test_height_operation_selector_lists_every_operation(
+    make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(settings_map[0])
+    window.shell.tool_pane.select_page("height")
+    operation: QComboBox = window.shell.tool_pane.pages["height"].controls["height.operation"][0]
+    assert tuple(operation.itemText(row) for row in range(operation.count())) == (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Passability")
+    assert tuple(operation.itemData(row) for row in range(operation.count())) == (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability")
+
+
+def test_operation_projection_follows_the_session_tool(
+    make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes], app: QApplication,
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(settings_map[0])
+    window.shell.tool_pane.select_page("height")
+    operation: QComboBox = window.shell.tool_pane.pages["height"].controls["height.operation"][0]
+    before: tuple[bytes, tuple[str, ...], bool] = window.document.preview_bytes, window.document.history.labels, window.document.dirty
+    for tool in (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability"):
+        snapshots: dict[str, dict[str, object]] = {controller.id: deepcopy(controller.values()) for controller in window.controllers.all()}
+        previous: str = window.controllers.height.get("operation")
+        operation.activated.emit(operation.findData(tool))
+        app.processEvents()
+        assert window.controllers.tool() == tool and operation.currentData() == tool
+        expected: str = previous if tool == "Paint passability" else tool
+        assert window.controllers.height.get("operation") == expected
+        snapshots["height"]["operation"] = expected
+        snapshots["session"]["tool"] = tool
+        assert {controller.id: controller.values() for controller in window.controllers.all()} == snapshots
+        assert (window.document.preview_bytes, window.document.history.labels, window.document.dirty) == before
+    for tool in reversed((*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability")):
+        window.controllers.session_controller.set("tool", tool)
+        assert operation.currentData() == tool
+
+
+def test_height_page_passability_edits_passability_shape_and_radius_only(
+    make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(settings_map[0])
+    window.shell.tool_pane.select_page("height")
+    window.controllers.session_controller.set("tool", "Paint passability")
+    page: ClassicPage = window.shell.tool_pane.pages["height"]
+    snapshots: dict[str, dict[str, object]] = {controller.id: deepcopy(controller.values()) for controller in window.controllers.all()}
+    before: bytes = window.document.preview_bytes
+    assert page.controls["height.shape"][0].isHidden() and page.controls["height.radius"][0].isHidden()
+    for key in ("height.strength", "height.falloff", "height.target", "height.seed"):
+        assert page.controls[key][0].isHidden()
+    shape: QComboBox = page.controls["passability.shape"][0]
+    radius: ClassicFloatSpin = page.controls["passability.radius"][0]
+    assert shape.isVisibleTo(window) and radius.isVisibleTo(window)
+    shape.setCurrentIndex(shape.findData("square"))
+    radius.setValue(PASSABILITY_RADIUS_WORLD_UNITS)
+    radius.editingFinished.emit()
+    snapshots["passability"].update(shape="square", radius=PASSABILITY_RADIUS_WORLD_UNITS)
+    assert {controller.id: controller.values() for controller in window.controllers.all()} == snapshots
+    assert window.document.preview_bytes == before
+
+
+def test_texture_brush_style_in_passability_writes_passability_shape(
+    make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(settings_map[0])
+    window.shell.tool_pane.select_page("texture")
+    window.controllers.session_controller.set("tool", "Paint passability")
+    page: ClassicPage = window.shell.tool_pane.pages["texture"]
+    style: QComboBox = page.controls["passability.shape"][0]
+    texture_before: dict[str, object] = deepcopy(window.controllers.texture.values())
+    before: bytes = window.document.preview_bytes
+    for shape in ("square", "circle"):
+        style.activated.emit(style.findData(shape))
+        assert window.controllers.passability.get("shape") == shape
+        assert window.controllers.tool() == "Paint passability"
+        assert window.controllers.texture.values() == texture_before
+        assert style.currentText() == "Passability"
+    assert window.document.preview_bytes == before
+
+
+def test_coordinate_drafts_display_without_float_noise_or_unchanged_writes(
+    make_window: Callable[[], MainWindow], feature_map: tuple[MapDocument, bytes], app: QApplication,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument = feature_map[0]
+    window.show_document(document)
+    before: tuple[bytes, tuple[str, ...], bool] = document.preview_bytes, document.history.labels, document.dirty
+    for page_id, key in (("decals", "decals.position"), ("tracks", "tracks.point_position")):
+        window.shell.tool_pane.select_page(page_id)
+        page: ClassicPage = window.shell.tool_pane.pages[page_id]
+        page.groups["Advanced"].setChecked(True)
+        controller: ToolController = window.controllers.by_id(key.split(".")[0])
+        name: str = key.split(".")[1]
+        stored: str = str((PRECISE_VALUE, PRECISE_VALUE, PRECISE_VALUE))
+        controller.set(name, stored)
+        position: QLineEdit = page.controls[key][0]
+        assert position.text() == "0.05, 0.05, 0.05"
+        position.setFocus()
+        position.clearFocus()
+        assert controller.get(name) == stored
+        position.setFocus()
+        position.selectAll()
+        QTest.keyClicks(position, "1, 2, 3")
+        assert controller.get(name) == "1, 2, 3"
+        position.clearFocus()
+        app.processEvents()
+        assert position.text() == "1.00, 2.00, 3.00"
+        assert window.shell.validate_pending() is None
+    assert (document.preview_bytes, document.history.labels, document.dirty) == before
+
+
+@pytest.mark.parametrize("field_name", ("env.skydome_primary", "env.skydome_secondary", "env.weather_scenario"))
+def test_environment_name_combos_preserve_values_until_edited(
+    make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes], app: QApplication,
+    field_name: str,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument = environment_map[0]
+    window.show_document(document)
+    window.shell.tool_pane.select_page("environment")
+    page: ClassicPage = window.shell.tool_pane.pages["environment"]
+    field: ClassicField = next(field for field in page.findChildren(ClassicField) if field.name == field_name)
+    choice: QComboBox = field.choice
+    before: tuple[bytes, tuple[str, ...], bool] = document.preview_bytes, document.history.labels, document.dirty
+    choice.lineEdit().setFocus()
+    choice.lineEdit().clearFocus()
+    choice.lineEdit().editingFinished.emit()
+    assert window.shell.validate_pending() is None
+    assert (document.preview_bytes, document.history.labels, document.dirty) == before
+    choice.lineEdit().setFocus()
+    choice.lineEdit().selectAll()
+    QTest.keyClicks(choice.lineEdit(), "CLASSIC_TEST")
+    assert window.shell.validate_pending() is None
+    QTest.keyClick(choice.lineEdit(), Qt.Key.Key_Return)
+    app.processEvents()
+    assert fields.read_value(document, field_name, {"env": 0}) == "CLASSIC_TEST"
+    assert len(document.history.labels) == len(before[1]) + 1
+    choice.setCurrentIndex(0)
+    choice.activated.emit(0)
+    assert fields.read_value(document, field_name, {"env": 0}) is None
+
+
+def _visible_inventory_widgets(layout: QLayout, group: QWidget, controls: set[QWidget]) -> list[QWidget | str]:
+    widgets: list[QWidget | str] = []
+    for index in range(layout.count()):
+        item: QLayoutItem = layout.itemAt(index)
+        widget: QWidget | None = item.widget()
+        if widget is not None:
+            if not widget.isVisibleTo(group):
+                continue
+            if widget in controls or isinstance(widget, BrushGlyph):
+                widgets.append(widget)
+            elif isinstance(widget, QLabel):
+                widgets.append(widget.text())
+            elif widget.layout() is not None:
+                widgets.extend(_visible_inventory_widgets(widget.layout(), group, controls))
+            else:
+                widgets.append(widget)
+        elif item.layout() is not None:
+            widgets.extend(_visible_inventory_widgets(item.layout(), group, controls))
+    return widgets
+
+
+def _expected_group_widgets(page: ClassicPage, spec: Group, hub: Controllers, tool: str) -> list[QWidget | str]:
+    expected: list[QWidget | str] = []
+    bands: set[str] = set()
+    controller: ToolController
+    setting: Setting
+    for row in page.rows:
+        # Equal row declarations can belong to different operation groups.
+        if not any(row.spec is declared for declared in spec.rows):
+            continue
+        shown: bool = row.spec.show_when is None or tool in row.spec.show_when
+        if row.spec.bind_by_tool:
+            shown = shown and (tool, row.key) in row.spec.bind_by_tool
+        if row.key in hub.registry._settings:
+            controller, setting = hub.registry.setting(row.key)
+            shown = shown and not setting.applies(controller).hidden
+        if not shown:
+            continue
+        if row.spec.band and row.spec.band not in bands:
+            bands.add(row.spec.band)
+            if row.spec.band_title:
+                expected.append(row.spec.band_title)
+        if page.spec.id == "water" and row.key in ("water.bump_scroll_size", "water.water_scroll_size"):
+            bank: str = "bump" if row.key == "water.bump_scroll_size" else "water"
+            expected.append(page.water_headings[bank].text())
+        if row.label is not None:
+            expected.append(row.label)
+        if row.control in page.brush_rows:
+            expected.extend(page.brush_rows[row.control].findChildren(BrushGlyph))
+        expected.append(row.control)
+    return expected
+
+
+@pytest.mark.parametrize("page_id", [entry[0] for entry in PAGE_INVENTORY])
+def test_rendered_group_widgets_follow_inventory(
+    make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
+    app: QApplication, page_id: str,
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(environment_map[0])
+    pane: ToolPane = window.shell.tool_pane
+    pane.select_page(page_id)
+    page: ClassicPage = pane.pages[page_id]
+    # The rendered inventory includes every operation and advanced control.
+    for spec in page.spec.groups:
+        page.ensure_group_built(spec.label)
+    group: QGroupBox
+    for group in page.groups.values():
+        if group.isCheckable():
+            group.setChecked(True)
+    controls: set[QWidget] = {row.control for row in page.rows}
+    controls.update(row.label for row in page.rows if row.label is not None)
+    for tool in page.spec.tools:
+        window.controllers.session_controller.set("tool", tool)
+        app.processEvents()
+        for spec in page.spec.groups:
+            group = page.groups[spec.label]
+            if not group.isVisibleTo(page.widget()):
+                continue
+            expected: list[QWidget | str] = _expected_group_widgets(page, spec, window.controllers, tool)
+            actual: list[QWidget | str] = _visible_inventory_widgets(group.layout(), group, controls)
+            assert actual == expected, (page_id, tool, spec.label, actual)
+
+
+@pytest.mark.parametrize("park_legacy", [False, True], ids=["hidden-objects-page", "parked-legacy"])
+def test_hidden_classic_object_editor_defers_edits_and_deleted_selection(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+    park_legacy: bool,
+) -> None:
+    from tededit import space_props
+    from test_ui_modern_objects import count_calls
+
+    window: MainWindow = make_window()
+    document: MapDocument = object_map()
+    window.show_document(document)
+    pane: ToolPane = window.shell.tool_pane
+    pane.select_page("objects")
+    controller: ObjectsController = window.controllers.objects
+    selected_id: int = document.objects[0].objectid
+    controller.select([selected_id])
+    app.processEvents()
+    editor: ClassicObjectProperties = pane.pages["objects"].controls["objects.properties"][0]
+    assert editor.isVisible() and editor._displayed_target.objectids == (selected_id,)
+    if park_legacy:
+        assert switch(window, app, "modern") == (True, "")
+    else:
+        pane.select_page("height")
+    app.processEvents()
+    assert not editor.isVisible()
+    calls: list[str] = []
+    with monkeypatch.context() as probe:
+        for name in ("_inputs", "configure"):
+            count_calls(probe, editor, name, calls)
+        count_calls(probe, space_props, "layer_depth", calls)
+        count_calls(probe, editor.layer_adjust, "setText", calls)
+        assert controller.set_field("health", 1)
+        assert controller.delete([selected_id])
+        # The stale displayed id has now disappeared from the document.
+        editor.refresh()
+        app.processEvents()
+        assert calls == []
+    if park_legacy:
+        assert switch(window, app, "legacy") == (True, "")
+    pane.select_page("objects")
+    app.processEvents()
+    assert editor.isVisible() and not editor._stale
+    assert editor._displayed_target.objectids == ()
+    assert editor.layer_adjust.text() == ""
+
+
+@pytest.mark.parametrize("tool, family", [("Paint texture", "texture"), ("Paint passability", "passability")])
+def test_visible_brush_glyph_updates_with_its_controller(
+    make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
+    app: QApplication, monkeypatch: pytest.MonkeyPatch, tool: str, family: str,
+) -> None:
+    from test_ui_modern_objects import count_calls
+
+    window: MainWindow = make_window()
+    window.show_document(settings_map[0])
+    pane: ToolPane = window.shell.tool_pane
+    pane.select_page("texture")
+    window.controllers.session_controller.set("tool", tool)
+    controller: ToolController = window.controllers.by_id(family)
+    controller.set("shape", "circle")
+    app.processEvents()
+    glyphs: list[QWidget] = [glyph for glyph in pane.pages["texture"].brush_glyphs if glyph.isVisible()]
+    assert len(glyphs) == 1
+    glyph: QWidget = glyphs[0]
+    before: QImage = glyph.grab().toImage()
+    calls: list[str] = []
+    count_calls(monkeypatch, glyph, "update", calls)
+    controller.set("shape", "square")
+    assert calls
+    app.processEvents()
+    assert glyph.grab().toImage() != before

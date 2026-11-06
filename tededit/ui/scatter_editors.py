@@ -19,6 +19,8 @@ class _Control:
 
 class OptionalNumber(_Control, QWidget):
     """A checkbox (the bound is on) and its value in world units; None when off."""
+    # Classic opts into its precise spin without changing the shared default.
+    float_spin_class: type[QDoubleSpinBox] = QDoubleSpinBox
     edited = Signal()
     committed = Signal()
     cancelled = Signal()
@@ -28,9 +30,10 @@ class OptionalNumber(_Control, QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         self.check = QCheckBox(label, self)
-        self.spin = QDoubleSpinBox(self)
+        self.spin: QDoubleSpinBox = self.float_spin_class(self)
         self.spin.setRange(low, high)
-        self.spin.setDecimals(1)
+        if self.float_spin_class is QDoubleSpinBox:
+            self.spin.setDecimals(1)
         self.spin.setKeyboardTracking(False)
         self.spin.setEnabled(False)
         row.addWidget(self.check)

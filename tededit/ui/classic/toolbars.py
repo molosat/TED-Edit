@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QSize, Qt
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
 from PySide6.QtWidgets import QToolBar
 
-from ...controllers.schema import Choice
+from ...controllers.session_controller import _tool_available
 from ..bindings import Links
 from .menus import TOOLBAR_SHORTCUT
 from .pages import PAGES
@@ -241,10 +241,6 @@ class ClassicToolbars(QObject):
             checked = "Ruler"
         elif page_id == "texture" and controllers.tool() == PAINT_TEXTURE_TOOL:
             checked = controllers.texture.get("mode")
-        tool_choices: dict[str, Choice] = {
-            choice.value: choice
-            for choice in controllers.session_controller.choices("tool")
-        }
         for name, action in self.mode_actions.items():
             reason: str = self.shell.tool_pane.page_reason(page_id) if page_id else ""
             if name not in PAGE_MODES.get(page_id, ()):
@@ -253,9 +249,11 @@ class ClassicToolbars(QObject):
                 reason = "Open a map to use this sub-mode"
             elif page_id != "objects":
                 tool: str = MEASURE_TOOL if name == "Ruler" else PAINT_TEXTURE_TOOL
-                choice: Choice = tool_choices[tool]
-                if controllers.tool() != tool and not choice.enabled:
-                    reason = choice.reason or f"{tool} is unavailable"
+                # These two tools use the shared provider directly: enumerating every
+                # tool also walks unrelated environment fields on each page visit.
+                is_tool_available: bool = _tool_available(controllers.session_controller, tool, place=False)
+                if controllers.tool() != tool and not is_tool_available:
+                    reason = controllers.session_controller.tool_tooltip(tool) or f"{tool} is unavailable"
             tip: str = reason or name
             if action.isEnabled() != (not reason):
                 action.setEnabled(not reason)
@@ -303,7 +301,8 @@ class ClassicToolbars(QObject):
         self._sync_modes()
 
     def _on_session_changed(self, name: str) -> None:
-        if name == "tool":
+        # page_selected runs once after batched routing has settled on the target page.
+        if name == "tool" and not self.shell.tool_pane._selecting:
             self._sync_modes()
 
     def _on_texture_changed(self, name: str) -> None:

@@ -26,6 +26,7 @@ class TextureLoader(QObject):
         super().__init__(parent)
         self.shell: LegacyShell = shell
         self._game: GameData | None = None
+        self._names: tuple[str, ...] = ()
         self._cards: dict[str, AssetCard] = {}
         self._jobs: dict[AssetCard, _TextureJob] = {}
         self.images: dict[str, QImage] = {}
@@ -33,9 +34,15 @@ class TextureLoader(QObject):
         self._job_links: dict[AssetCard, Links] = {}
         self._scheduled = False
         self._released = False
+        self._needs_flush = False
 
     def request(self, names: tuple[str, ...]) -> None:
         game: GameData | None = self.shell.window.game_data
+        if game is self._game and names == self._names:
+            if self._needs_flush:
+                self.schedule()
+            return
+        self._names = names
         if game is not self._game:
             self._game = game
             self._cards.clear()
@@ -46,6 +53,7 @@ class TextureLoader(QObject):
 
     def schedule(self) -> None:
         if not self._scheduled and not self._released:
+            self._needs_flush = True
             self._scheduled = True
             call_later(0, self, self._flush)
 
@@ -53,8 +61,10 @@ class TextureLoader(QObject):
         self._scheduled = False
         if self._released:
             return
+        # Keep blocked work dirty so the next page refresh can reschedule it without polling a swap.
         if self.shell._parked or self.shell.window.interface_switcher.pending is not None:
             return
+        self._needs_flush = False
         if self._game is not None:
             sources: _TextureSources = _TextureSources(self._game)
             for name, card in self._cards.items():

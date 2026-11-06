@@ -6,12 +6,13 @@ from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
 
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QSignalBlocker
+from PySide6.QtGui import QShowEvent
+from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QVBoxLayout, QWidget
 
 from ... import fields
-from ..bindings import Links, PendingEdit, document_edit, values_equal
-from ..settings_dock import FieldEditor, prepare_material_edit
-from .style import apply_classic
+from ..bindings import PendingEdit, _write_text, document_edit, values_equal
+from ..settings_dock import FieldEditor, field_tooltip, is_field_writable, prepare_material_edit
 from .float_spin import ClassicFloatSpin
 from .swatch_button import SwatchButton, RGB
 
@@ -21,65 +22,77 @@ if TYPE_CHECKING:
     from ...document import MapDocument
     from ..bindings import _BindingScope
     from ..shells.legacy import LegacyShell
+    from .page_editors import TextureResource
+    from .pane import ClassicPage
 
 FIELD_MARGIN_PX = 0
 # Terrain diffuse/specular store RGB colours as vec3_f32 rather than vec3_rgb255.
 COLOUR_FIELD_NAMES = {"terrain.layer_diffuse", "terrain.layer_specular"}
+CHECKBOX_FIELD_NAMES = {"terrain.layer_lock", "terrain.layer_hard_edge", "terrain.layer_hole", "env.fog_enabled"}
+RESOURCE_FIELD_NAMES = {"terrain.layer_color", "terrain.layer_normal", "env.cloud_texture"}
+COMBO_FIELD_NAMES = {"env.skydome_primary", "env.skydome_secondary", "env.weather_scenario"}
 
 
 class ClassicField(QWidget):
     _compact = True
     float_spin_class = ClassicFloatSpin
 
-    def __init__(self, shell: LegacyShell, name: str, key: str, parent: QWidget, links: Links) -> None:
+    def __init__(self, page: ClassicPage, name: str, key: str, parent: QWidget) -> None:
         super().__init__(parent)
-        self._links = links
+        shell: LegacyShell = page.pane.shell
+        self.page: ClassicPage = page
+        self._links = page._links
         self.shell = shell
         self.name = name
         self.key = key
         self.controller: EnvironmentController = shell.window.controllers.environment
         self.document: MapDocument | None = None
         self.editor: FieldEditor | None = None
+        self._field_spec: fields.Field | None = None
+        self._displayed_target: dict[str, int] | None = None
         self.swatch: SwatchButton | None = None
+        self.checkbox: QCheckBox | None = None
+        self.resource: TextureResource | None = None
+        self.choice: QComboBox | None = None
         self._loading = False
         self._refusal_reason = ""
         self._signature: tuple[object, ...] | None = None
+        self._choice_names: tuple[str, ...] | None = None
         self.layout_box = QVBoxLayout(self)
         self.layout_box.setContentsMargins(FIELD_MARGIN_PX, FIELD_MARGIN_PX, FIELD_MARGIN_PX, FIELD_MARGIN_PX)
         self.notice = QLabel("Open a map to edit this field", self)
         self.notice.setWordWrap(True)
         self.layout_box.addWidget(self.notice)
-        self.scope: _BindingScope = shell.binder.scope(self)
+        self._build_field_presentation()
+        self.scope: _BindingScope = page.scope.scope(self)
         self.scope.register_editor(key, self, prepare=self.prepare_pending)
         self._register_handlers()
-        self.refresh()
 
     def _register_handlers(self) -> None:
-        self._links.connect(self.controller.changed, self._on_environment_changed)
+        # The page owns controller/document invalidation, so hidden fields have
+        # no per-field signal work. Status still records transaction refusals.
         self._links.connect(self.controller.status, self._on_environment_status)
-        self._links.connect(self.shell.window.controllers.texture.changed, self._on_texture_changed)
-        self._links.connect(self.shell.window.session.document_replaced, self._on_session_document_replaced)
-        self._links.connect(self.shell.window.session.document_edited, self._on_session_document_edited)
-
-    def _on_environment_changed(self, _name: str) -> None:
-        self.refresh()
-
-    def _on_texture_changed(self, _name: str) -> None:
-        self.refresh()
-
-    def _on_session_document_replaced(self, kind: str, _document: object) -> None:
-        if kind == "map":
-            self.refresh()
-
-    def _on_session_document_edited(self, kind: str, _document: object) -> None:
-        if kind == "map":
-            self.refresh()
+        if self.checkbox is not None:
+            self._links.connect(self.checkbox.clicked, self._on_checkbox_clicked)
+        if self.resource is not None:
+            self._links.connect(self.resource.choose.clicked, self._on_resource_clicked)
+        if self.choice is not None:
+            self._links.connect(self.choice.activated, self._on_choice_activated)
+            self._links.connect(self.choice.lineEdit().editingFinished, self._on_choice_editing_finished)
 
     def _on_environment_status(self, level: str, text: str) -> None:
         if level in ("notice", "warning", "error", "ok"):
             self._refusal_reason = text if level != "ok" else ""
-            self.notice.setText(self._refusal_reason)
-            self.notice.setVisible(bool(self._refusal_reason))
+            # Invalidate the next refresh for status alone; hidden rows defer notice writes until shown.
+            self._signature = None
+            if self.isVisible():
+                _write_text(self.notice, self._refusal_reason)
+                self.notice.setVisible(bool(self._refusal_reason))
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        # Expanding an advanced group has no controller notification to replay its latest status.
+        self.refresh()
 
     def target(self, spec: fields.Field) -> dict[str, int] | None:
         hub: Controllers = self.shell.window.controllers
@@ -91,7 +104,7 @@ class ClassicField(QWidget):
         return None
 
     def refresh(self) -> None:
-        if self.shell._parked or self.shell.window.interface_switcher.pending is not None:
+        if not self.scope.is_active() or self.shell.window.interface_switcher.pending is not None:
             self._signature = None
             return
         document: MapDocument | None = self.controller.map_document
@@ -108,8 +121,7 @@ class ClassicField(QWidget):
             self.setToolTip("Open a map to edit this field")
             self.setEnabled(False)
             return
-        specs: dict[str, fields.Field] = {spec.name: spec for spec in fields.list_fields(document)}
-        spec: fields.Field | None = specs.get(self.name)
+        spec: fields.Field | None = self.page.get_field_spec(document, self.name)
         if spec is None:
             self.notice.setText("This field is unavailable on this map")
             self.notice.show()
@@ -119,43 +131,129 @@ class ClassicField(QWidget):
         self._loading = True
         try:
             read: Any = fields.read_field(document, self.name, self.target(spec))
-            if self.editor is None:
-                self.editor = FieldEditor(self, spec, read)
-                self.layout_box.addWidget(self.editor)
-                self._build_colour_swatch(spec)
-                apply_classic(self.editor)
-            self.editor.spec = spec
+            is_colour: bool = spec.codec_name == "vec3_rgb255" or spec.name in COLOUR_FIELD_NAMES
+            self._field_spec = spec
+            target: dict[str, int] | None = self.target(spec)
+            self._displayed_target = dict(target) if target is not None else None
+            has_presentation: bool = self.checkbox is not None or self.resource is not None or self.choice is not None
+            if is_colour:
+                if self.swatch is None:
+                    self._build_colour_swatch(spec)
+            elif self.editor is None and not has_presentation:
+                self._build_field_editor(spec, read)
+            writable: bool = is_field_writable(spec, read, document)
             self.setEnabled(True)
             if self.swatch is not None and self.swatch.dialog is not None:
                 self.swatch.dialog.reject()
-            self.editor.load(read)
+            if self.editor is not None:
+                self.editor.spec = spec
+                self.editor.load(read)
+            if self.checkbox is not None:
+                with QSignalBlocker(self.checkbox):
+                    self.checkbox.setChecked(bool(read.value))
+                self.checkbox.setEnabled(writable)
+            if self.resource is not None:
+                _write_text(self.resource.name, read.value or "")
+                self.resource.setEnabled(writable)
+            if self.choice is not None:
+                self._refresh_choice(spec, read.value)
+                self.choice.setEnabled(writable)
             if self.swatch is not None:
                 self.swatch.set_binding_value(read.value)
-                self.swatch.setEnabled(self.editor.isEnabled())
-            self.notice.setText(self._refusal_reason)
+                self.swatch.setEnabled(writable)
+            _write_text(self.notice, self._refusal_reason)
             self.notice.setVisible(bool(self._refusal_reason))
-            self.setToolTip(self.editor.toolTip())
+            tooltip: str = self.editor.toolTip() if self.editor is not None else field_tooltip(spec)
+            if self.toolTip() != tooltip:
+                self.setToolTip(tooltip)
         finally:
             self._loading = False
+
+    def _build_field_editor(self, spec: fields.Field, read: Any) -> None:
+        self.editor = FieldEditor(self, spec, read)
+        if self.editor.combo is not None:
+            # Classic templates show stored enum tokens rather than the shared editor's friendly labels.
+            for index in range(self.editor.combo.count()):
+                self.editor.combo.setItemText(index, str(self.editor.combo.itemData(index)))
+        self.layout_box.addWidget(self.editor)
+
+    def _build_field_presentation(self) -> None:
+        if self.name in CHECKBOX_FIELD_NAMES:
+            self.checkbox = QCheckBox(self)
+            self.checkbox.setAccessibleName(self.name)
+            self.layout_box.insertWidget(0, self.checkbox)
+        elif self.name in RESOURCE_FIELD_NAMES:
+            from .page_editors import TextureResource
+            self.resource = TextureResource(self.shell, self)
+            self.layout_box.insertWidget(0, self.resource)
+        elif self.name in COMBO_FIELD_NAMES:
+            self.choice = QComboBox(self)
+            self.choice.setEditable(True)
+            self.choice.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            self.layout_box.insertWidget(0, self.choice)
+
+    def _refresh_choice(self, spec: fields.Field, value: str | None) -> None:
+        assert self.choice is not None
+        # Existing records supply suggestions without loading game XML on the UI
+        # thread. Editable combos retain names absent from this map's suggestions.
+        names: set[str] = set()
+        for target in spec.targets:
+            name: object = fields.read_value(self.document, self.name, target)
+            if isinstance(name, str):
+                names.add(name)
+        choices: tuple[str, ...] = tuple(sorted(names))
+        with QSignalBlocker(self.choice):
+            if self._choice_names != choices:
+                self._choice_names = choices
+                self.choice.clear()
+                self.choice.addItem("", None)
+                for name in choices:
+                    self.choice.addItem(name, name)
+            self.choice.setCurrentIndex(self.choice.findData(value))
+            self.choice.lineEdit().setModified(False)
+
+    def _on_choice_activated(self, index: int) -> None:
+        assert self._field_spec is not None and self.choice is not None
+        self.commit(self._field_spec, self.choice.itemData(index))
+
+    def _on_choice_editing_finished(self) -> None:
+        assert self._field_spec is not None and self.choice is not None
+        if self.choice.lineEdit().isModified():
+            self.commit(self._field_spec, self.choice.currentText() or None)
+
+    def _on_checkbox_clicked(self, checked: bool) -> None:
+        assert self._field_spec is not None
+        self.commit(self._field_spec, int(checked))
+
+    def _on_resource_clicked(self, _checked: bool = False) -> None:
+        assert self._field_spec is not None and self.resource is not None
+        selected: str | None = self.resource.choose_name()
+        if selected is not None:
+            self.commit(self._field_spec, selected)
 
     def _build_colour_swatch(self, spec: fields.Field) -> None:
         if spec.codec_name != "vec3_rgb255" and spec.name not in COLOUR_FIELD_NAMES:
             return
-        assert self.editor is not None
         self.swatch = SwatchButton(self.controller, spec.name, self,
                                    commit=self._on_swatch_colour_selected, numeric=self._on_swatch_numeric_requested)
         self.swatch.setAccessibleName(spec.label)
         self.layout_box.insertWidget(0, self.swatch)
-        self.editor.hide()
-        if self.editor.colour is not None:
-            self.editor.colour.hide()
 
     def _on_swatch_colour_selected(self, rgb: RGB) -> None:
-        assert self.editor is not None
-        self.commit(self.editor.spec, rgb)
+        assert self._field_spec is not None
+        self.commit(self._field_spec, rgb)
 
     def _on_swatch_numeric_requested(self) -> None:
-        assert self.editor is not None
+        from .style import apply_classic
+
+        assert self._field_spec is not None
+        if self.editor is None:
+            read: Any = fields.read_field(self.document, self.name, self.target(self._field_spec))
+            self._build_field_editor(self._field_spec, read)
+            self.editor.load(read)
+            if self.editor.colour is not None:
+                self.editor.colour.hide()
+            apply_classic(self.editor)
         self.editor.show()
         self.editor.spins[0].setFocus()
 
@@ -175,14 +273,26 @@ class ClassicField(QWidget):
 
     def prepare_pending(self) -> list[PendingEdit]:
         editor: FieldEditor | None = self.editor
-        if editor is None or not editor.isEnabled():
+        choice_edited: bool = self.choice is not None and self.choice.lineEdit().isModified()
+        document: MapDocument
+        target: dict[str, int] | None
+        value: object
+        focus: QWidget
+        if choice_edited and self.choice.isEnabled():
+            document = self.document
+            target = self._displayed_target
+            value = self.choice.currentText() or None
+            focus = self.choice.lineEdit()
+        elif editor is not None and editor.isEnabled():
+            document = editor.displayed_document
+            target = editor.displayed_target
+            value = editor.value(pending=True)
+            focus = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
+        else:
+            # Specialised presentations commit immediately; they have no hidden numeric draft.
             return []
-        value: object = editor.value(pending=True)
-        document: MapDocument = editor.displayed_document
-        target: dict[str, int] | None = editor.displayed_target
         if values_equal(value, fields.read_value(document, self.name, target)):
             return []
-        focus: QWidget = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
         if self.key == "texture.layer_material":
             return [prepare_material_edit(focus, self.shell.window.controllers.texture, self.name, value,
                                           document=document, target=target)]

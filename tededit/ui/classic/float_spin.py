@@ -39,7 +39,7 @@ class ClassicFloatSpin(FloatSpin):
 
     def _on_spin_value_changed(self, _value: float) -> None:
         self._typed = False
-        self.setToolTip(self._base_tooltip)
+        self._refresh_tooltip()
 
     def _on_spin_editing_finished(self) -> None:
         self._typed = False
@@ -50,7 +50,7 @@ class ClassicFloatSpin(FloatSpin):
         self._loaded_value = float(value)
         super().setValue(value)
         self.lineEdit().setModified(False)
-        self.setToolTip(self._base_tooltip)
+        self._refresh_tooltip()
 
     def textFromValue(self, value: float) -> str:
         return f"{value:.{self.display_decimals}f}"
@@ -92,12 +92,17 @@ class ClassicFloatSpin(FloatSpin):
     def setSuffix(self, suffix: str) -> None:
         self._unit = suffix.strip()
         super().setSuffix("")
-        self.setToolTip(self._base_tooltip)
+        self._refresh_tooltip()
 
     def setToolTip(self, text: str) -> None:
         text = text.split(f"\n{STORED_VALUE_LABEL}", 1)[0]
         self._base_tooltip = text
+        self._refresh_tooltip()
+
+    def _refresh_tooltip(self) -> None:
         exact: str = f"{STORED_VALUE_LABEL} {self._loaded_value!r}"
         if self._unit:
             exact += f" {self._unit}"
-        super().setToolTip("\n".join(filter(None, (text, exact))))
+        tooltip: str = "\n".join(filter(None, (self._base_tooltip, exact)))
+        if self.toolTip() != tooltip:
+            super().setToolTip(tooltip)

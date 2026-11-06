@@ -9,6 +9,7 @@ records them in the spike document ("Phase 4 baselines").
 """
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 
@@ -19,11 +20,16 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from tededit.tools.hotswap_spike import percentile
+from tededit.ui.main_window import MainWindow
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for  # noqa: F401
 
 pytestmark = pytest.mark.native_windows
 RESULTS = {}
 RUNS = 5
+CLASSIC_FIRST_VISIT_LIMIT_MS = 150.0
+CLASSIC_LATER_VISIT_LIMIT_MS = 30.0
+MILLISECONDS_PER_SECOND = 1000.0
+CLASSIC_SETTLE_TIMEOUT_MS = 60000
 L, N = Qt.LeftButton, Qt.NoButton
 
 
@@ -65,6 +71,57 @@ def legacy_window(make_window, tmp_path):
     window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
     QApplication.processEvents()
     return window
+
+
+@pytest.mark.native_timing
+def test_classic_page_build_and_switch_cost_on_the_real_map(
+    make_window: Callable[[str], MainWindow], tmp_path: Path,
+) -> None:
+    from tededit.ui.classic.pages import PAGES
+    from tededit.ui.classic.pane import ToolPane
+
+    window: MainWindow = legacy_window(make_window, tmp_path)
+    pane: ToolPane = window.shell.tool_pane
+    # The startup page was built without a map. Discard only its presentation
+    # so every cold measurement includes building against the real document.
+    for page_id, page in tuple(pane.pages.items()):
+        index: int = pane.stack.indexOf(page)
+        page.release()
+        pane.stack.removeWidget(page)
+        pane.stack.insertWidget(index, pane.placeholders[page_id])
+        page.deleteLater()
+    pane.pages.clear()
+    pane.current_page_id = ""
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+    # Settle background tasks before timing, as in the Tool Details gate.
+    assert wait_for(lambda: not [key for key in window._tasks
+                                if key[0] not in ("thumbnails", "thumbnail_sources")], CLASSIC_SETTLE_TIMEOUT_MS)
+    QApplication.processEvents()
+    page_ids: tuple[str, ...] = tuple(page.id for page in PAGES if page.id != "cinematics")
+    first_ms: dict[str, float] = {}
+    later_ms: dict[str, list[float]] = {page_id: [] for page_id in page_ids}
+    # Viewport frame timers are unrelated to page selection; time layout and pane paint only.
+    for page_id in page_ids:
+        started_seconds: float = perf_counter()
+        assert pane.select_page(page_id)
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        pane.repaint()
+        first_ms[page_id] = (perf_counter() - started_seconds) * MILLISECONDS_PER_SECOND
+        QApplication.processEvents()
+    # Cold visits above warm every page; unrelated timers run between samples.
+    for _run in range(RUNS):
+        for page_id in page_ids:
+            started_seconds: float = perf_counter()
+            assert pane.select_page(page_id)
+            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+            pane.repaint()
+            later_ms[page_id].append((perf_counter() - started_seconds) * MILLISECONDS_PER_SECOND)
+            QApplication.processEvents()
+    RESULTS["classic_page_first_visit_ms"] = first_ms
+    RESULTS["classic_page_later_visits_ms"] = later_ms
+    assert all(elapsed_ms < CLASSIC_FIRST_VISIT_LIMIT_MS for elapsed_ms in first_ms.values()), first_ms
+    assert all(max(samples_ms) < CLASSIC_LATER_VISIT_LIMIT_MS for samples_ms in later_ms.values()), later_ms
 
 
 def test_phase4_baselines(make_window, tmp_path):

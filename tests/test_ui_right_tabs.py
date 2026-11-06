@@ -533,7 +533,11 @@ def test_hidden_chrome_does_no_work_on_edits(modern_objects, app, monkeypatch):
     count_calls(monkeypatch, panel.selection.count, "setText", calls)
     count_calls(monkeypatch, window.session, "history_entries", calls)
     count_calls(monkeypatch, panel.history.entries, "clear", calls)
-    editors = shell.root.window().findChildren(ObjectPropertiesEditor)
+    # M4 embeds a visible Legacy editor; probe every editor currently hidden.
+    editors: list[ObjectPropertiesEditor] = [
+        editor for editor in shell.root.window().findChildren(ObjectPropertiesEditor)
+        if not editor.isVisible()
+    ]
     pickers = shell.root.window().findChildren(TypePicker)
     assert len(editors) >= 2 and pickers
     for editor in editors:

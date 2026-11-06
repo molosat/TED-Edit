@@ -832,15 +832,18 @@ def test_settings_and_commands_reachable_in_both_shells(
         shell.right_panel.focus_details("objects")
         app.processEvents()
         built = set(shell.right_panel.controls) | set(shell.context_bar.controls)
+    else:
+        page: ClassicPage = shell.tool_pane.pages["objects"]
+        assert not page.groups["Advanced"].isChecked()
+        # These assertions require concrete spline editors, which are deferred until expansion.
+        page.groups["Advanced"].setChecked(True)
+        app.processEvents()
     binder = shell.binder
     assert not {k for k in settings if not (binder.widgets.get(k) or binder.editors.get(k) or k in built)}
     assert not {c for c in commands if not (binder.triggers.get(c) or c in window.command_actions
                                             or window.findChild(QWidget, c))}
     assert "Spline" in [c.value for c in window.controllers.objects.choices("mode")]
     if window.shell.name == "legacy":
-        page: ClassicPage = shell.tool_pane.pages["objects"]
-        assert not page.groups["Advanced"].isChecked()
-        page.groups["Advanced"].setChecked(True)
         spline_rows: list[PageRow] = [row for row in page.rows if row.key.startswith("objects.spline_")]
         assert {row.key for row in spline_rows} == {key for key in PHASE7_OBJECT_KEYS
                                                    if key.startswith("objects.spline_")}

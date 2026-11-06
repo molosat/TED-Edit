@@ -442,6 +442,8 @@ def test_legacy_buttons_and_modern_operations_list_ramp_and_plateau(
     page: ClassicPage = pane.pages["height"]
     assert window.controllers.tool() == "Ramp" and page.groups["Ramp"].isVisibleTo(window)
     assert pane.current_page_id == "height" and page.controls["shape.ramp_width"][0].isVisibleTo(window)
+    # This assertion compares controls from both operation groups, including the unvisited one.
+    page.ensure_group_built("Plateau")
     assert not page.controls["shape.plateau_mode"][0].isVisibleTo(window)
     assert {"shape.apply", "shape.cancel", "shape.ramp_width", "shape.update_passability"} <= window.shell.reachable()
     window.tools_dock.buttons["Raise"].click()
