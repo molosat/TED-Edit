@@ -470,8 +470,11 @@ def test_parked_callbacks_are_detached_and_resync_current_values(
     assert switch(window, app, "legacy", workspace="2d") == (True, "")
     assert window.shell is legacy_shell
     assert window.tools_dock.radius.value() == 67
+    # M5 leaves hidden editor homes stale; their first reveal performs the resync.
+    window.shell.show_tool_page("events")
     assert window.events_dock.table.rowCount() == 1
     assert window.events_dock.current_frame.value() == 17
+    window.shell.tool_pane.pages["cinematics"].controls["cinematics.slot"][0].tabs.setCurrentIndex(0)
     assert window.cinematics_dock.current_frame.value() == 19
     for name in ("cinematics", "events"):
         dock = docks[name]

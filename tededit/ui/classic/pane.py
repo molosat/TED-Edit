@@ -6,30 +6,35 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from math import dist
 from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtCore import Qt, Signal, QSignalBlocker
 from PySide6.QtGui import QAction, QActionGroup, QShowEvent
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFormLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
-                               QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
+                               QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from ...controllers.schema import Applicability, Command, CommitPolicy, Registry, Setting
 from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
 from ... import fields
 from ...features import TOOLS as FEATURE_TOOLS
 from ..bindings import DockScroll, Links, _write_text
+from ..key_strip import EVENT_COLOUR, TRACK_COLOURS
 from ..timers import call_later
 from .float_spin import DISPLAY_DECIMAL_PLACES, ClassicFloatSpin
-from .pages import PAGES, PAGE_BY_ID, Group, Page, Row
+from .pages import CINEMATIC_PAGE_ID, PAGES, PAGE_BY_ID, Group, Page, Row
 from .style import apply_classic, mark_legacy_owned
 
 if TYPE_CHECKING:
     from ...document import MapDocument
+    from ...cinematic import CinematicDocument
+    from ...cinematic_eval import CinematicSample
     from ...controllers import Controllers
     from ...controllers.base import ToolController
     from ...controllers.objects import ObjectsController
     from ...features import TrackInfo, ZoneInfo
+    from ...model import ObjectInfo
     from ..bindings import _BindingScope
     from ..interface_switch import InterfaceSwitcher
     from ..main_window import MainWindow
@@ -38,6 +43,7 @@ if TYPE_CHECKING:
 PANE_WIDTH_PX = 278
 PAGE_MARGIN_PX = 6
 CHOICE_MIN_CHARACTERS = 6
+DEFAULT_TIMELINE_END_FRAME = 600
 SIGNED_INT_MIN = -(2 ** 31)
 SIGNED_INT_MAX = 2 ** 31 - 1
 # Matches the original editor's tooltip.
@@ -52,6 +58,19 @@ EDITOR_PANELS = {"texture": "settings", "environment": "settings", "water": "set
                  "cinematics": "cinematics", "events": "events", "prefabs": "prefabs",
                  "protect": "layers", "paths": "tools", "measure": "tools",
                  "decals": "features", "tracks": "features", "zones": "features"}
+
+
+def cinematic_timeline_range(document: CinematicDocument | None, frame: int, total_frames: int) -> tuple[int, int]:
+    # At least 0 to DEFAULT_TIMELINE_END_FRAME, widened for frame, total frames, and every key frame plus duration.
+    first_frame: int = min(0, frame, total_frames)
+    last_frame: int = max(DEFAULT_TIMELINE_END_FRAME, frame, total_frames)
+    if document is not None:
+        for track in document.tec.slots:
+            for key in track.records:
+                if hasattr(key, "frame"):
+                    first_frame = min(first_frame, key.frame)
+                    last_frame = max(last_frame, key.frame + max(0, getattr(key, "duration", 0)))
+    return max(SIGNED_INT_MIN, first_frame), min(SIGNED_INT_MAX, last_frame)
 
 
 @dataclass
@@ -78,6 +97,9 @@ class ClassicPage(DockScroll):
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._dirty = True
+        self._timeline_cache_key: tuple[CinematicDocument | None, int] | None = None
+        self._timeline_extents: tuple[int, int] = (0, DEFAULT_TIMELINE_END_FRAME)
+        self._strip_cache_key: tuple[CinematicDocument | None, int, int | None] | None = None
         self._built = False
         self._refresh_scheduled = False
         self._content_dirty = True
@@ -155,7 +177,7 @@ class ClassicPage(DockScroll):
             for _tool, key in bindings:
                 control: QWidget = self._build_control(row, key, content)
                 caption: str = row.label or self._label_for(key)
-                is_fidelity_group: bool = self.spec.id != "cinematics" and not spec.advanced
+                is_fidelity_group: bool = not spec.advanced
                 self_labelled: bool = is_fidelity_group and isinstance(control, (QPushButton, QCheckBox))
                 show_caption: bool = bool(caption) and row.show_label and not self_labelled
                 label: QLabel | None = QLabel(caption, content) if show_caption else None
@@ -295,7 +317,19 @@ class ClassicPage(DockScroll):
     def _build_control(self, row: Row, key: str, parent: QWidget) -> QWidget:
         registry: Registry = self.pane.shell.window.controllers.registry
         control: QWidget
-        if row.widget_id == "texture_slot_search":
+        if row.widget_id == "cinematic_tracks":
+            # Defer page widget imports until their owning page is constructed.
+            from .cinematic import CinematicTracks
+            control = CinematicTracks(self, parent)
+        elif row.widget_id == "cinematic_timeline":
+            control = QSlider(Qt.Orientation.Horizontal, parent)
+            control.setRange(0, DEFAULT_TIMELINE_END_FRAME)
+            self.scope.bind(control, key)
+        elif row.widget_id == "cinematic_key_strip":
+            # Defer page widget imports until their owning page is constructed.
+            from ..key_strip import KeyStrip
+            control = KeyStrip(parent)
+        elif row.widget_id == "texture_slot_search":
             from .slot_grid import ClassicSlotSearch
             control = ClassicSlotSearch(self.controls["texture.slot"][0], parent)
         elif row.widget_id == "slot_grid":
@@ -316,7 +350,8 @@ class ClassicPage(DockScroll):
         elif row.widget_id in ("zone_list", "zone_connections", "zone_hints"):
             from .page_editors import ZoneList
             control = ZoneList(self.pane.shell.window.controllers.zones, key, self.scope, parent)
-        elif row.widget_id in ("zone_centre", "track_counts", "environment_available"):
+        elif row.widget_id in ("zone_centre", "track_counts", "environment_available",
+                               "cinematic_selected_object", "cinematic_distance"):
             control = QLineEdit(parent)
             control.setReadOnly(True)
             if key:
@@ -434,6 +469,9 @@ class ClassicPage(DockScroll):
             links.connect(controller.availability_changed, self._on_controller_availability_changed)
             if family in ("zones", "tracks", "decals"):
                 links.connect(controller.record_loaded, self._on_controller_record_loaded)
+        if self.spec.id == CINEMATIC_PAGE_ID:
+            links.connect(self.pane.shell.window.session.selection_changed, self._on_session_selection_changed)
+            links.connect(self.pane.shell.window.session.playback_changed, self._on_session_playback_changed)
         links.connect(self.pane.shell.window.session.document_edited, self._on_session_document_edited)
         links.connect(self.pane.shell.window.session.document_replaced, self._on_session_document_replaced)
         for group in self._advanced_contents:
@@ -448,6 +486,8 @@ class ClassicPage(DockScroll):
             if row.spec.widget_id in ZONE_TOGGLE_MODES:
                 mode: str = ZONE_TOGGLE_MODES[row.spec.widget_id]
                 links.connect(row.control.clicked, partial(self._on_zone_mode_clicked, mode))
+            elif row.spec.widget_id == "cinematic_key_strip":
+                links.connect(row.control.frame_clicked, self._on_key_strip_frame_clicked)
             elif row.spec.widget_id == "height_operation":
                 links.connect(row.control.activated, partial(self._on_operation_activated, row.control))
             elif row.spec.widget_id == "texture_brush_style":
@@ -460,6 +500,9 @@ class ClassicPage(DockScroll):
                 links.connect(row.control.clicked, partial(self._on_command_clicked, row.key))
             elif isinstance(row.control, QPushButton) and row.control.property("editorKey"):
                 links.connect(row.control.clicked, partial(self._on_editor_clicked, row.key))
+
+    def _on_key_strip_frame_clicked(self, frame: int) -> None:
+        self.pane.shell.window.controllers.cinematics.set("frame", frame)
 
     def _on_controller_changed(self, _name: str) -> None:
         if self.can_refresh():
@@ -474,12 +517,19 @@ class ClassicPage(DockScroll):
         # Selecting records with equal editable values still changes summaries.
         self.request_refresh()
 
+    def _on_session_selection_changed(self, _selection: tuple[int, ...]) -> None:
+        self.request_refresh()
+
+    def _on_session_playback_changed(self, kind: str, _frame: int) -> None:
+        if kind == "cinematic":
+            self.request_refresh()
+
     def _on_session_document_edited(self, kind: str, _document: object) -> None:
-        if kind == "map":
+        if kind == "map" or self.spec.id == CINEMATIC_PAGE_ID:
             self.request_refresh()
 
     def _on_session_document_replaced(self, kind: str, _document: object) -> None:
-        if kind == "map":
+        if kind == "map" or self.spec.id == CINEMATIC_PAGE_ID:
             self.request_refresh()
 
     def _on_zone_mode_clicked(self, mode: str, checked: bool) -> None:
@@ -635,6 +685,52 @@ class ClassicPage(DockScroll):
         for bank, heading in self.water_headings.items():
             _write_text(heading, hub.water.heading_for(bank))
         for row, state in zip(self.rows, self._shown_states):
+            if row.spec.widget_id == "cinematic_timeline":
+                document: CinematicDocument | None = hub.cinematics.document
+                frame: int = hub.cinematics.get("frame")
+                revision: int = document.revision if document is not None else 0
+                timeline_cache_key: tuple[CinematicDocument | None, int] = (document, revision)
+                if timeline_cache_key != self._timeline_cache_key:
+                    self._timeline_extents = cinematic_timeline_range(document, 0, 0)
+                    self._timeline_cache_key = timeline_cache_key
+                first_frame: int
+                last_frame: int
+                first_frame, last_frame = self._timeline_extents
+                total_frames: int = hub.cinematics.get("total_frames")
+                with QSignalBlocker(row.control):
+                    row.control.setRange(max(SIGNED_INT_MIN, min(first_frame, frame, total_frames)),
+                        min(SIGNED_INT_MAX, max(last_frame, frame, total_frames)))
+                    row.control.setValue(frame)
+            elif row.spec.widget_id == "cinematic_key_strip":
+                document: CinematicDocument | None = hub.cinematics.document
+                slot: int | None = hub.cinematics.get("slot")
+                revision: int = document.revision if document is not None else 0
+                strip_cache_key: tuple[CinematicDocument | None, int, int | None] = (document, revision, slot)
+                timeline: QSlider = self.controls["cinematics.frame"][0]
+                row.control.set_range(timeline.minimum(), timeline.maximum())
+                if strip_cache_key != self._strip_cache_key:
+                    frames: list[int] = ([key.frame for key in document.slot(slot).records if hasattr(key, "frame")]
+                                         if document is not None and slot is not None else [])
+                    row.control.set_keys(frames, TRACK_COLOURS.get(slot, EVENT_COLOUR))
+                    self._strip_cache_key = strip_cache_key
+                row.control.set_frame(hub.cinematics.get("frame"))
+            elif row.spec.widget_id == "cinematic_distance":
+                sample: CinematicSample | None = hub.cinematics.sample()
+                has_camera_target: bool = (sample is not None and sample.camera is not None
+                                           and sample.target is not None)
+                distance: float = dist(sample.camera, sample.target) if has_camera_target else 0.
+                _write_text(row.control, f"{distance:.{DISPLAY_DECIMAL_PLACES}f}")
+            elif row.spec.widget_id == "cinematic_selected_object":
+                selection: tuple[int, ...] = hub.session.selection
+                object_id: int | None = selection[0] if selection else None
+                selected_name: str = "None"
+                if object_id is not None and hub.session.map_document is not None:
+                    matches: list[ObjectInfo] | tuple[()] = hub.session.map_document.object_occurrences().get(object_id, ())
+                    selected_name = "Unavailable"
+                    if len(matches) == 1:
+                        selected_type_crc: int = matches[0].type_crc
+                        selected_name = self.pane.shell.window.type_names.get(selected_type_crc, str(object_id))
+                _write_text(row.control, selected_name)
             if row.refresh is not None:
                 row.refresh()
             if self.spec.id == "water" and row.key.startswith("water."):
@@ -702,7 +798,12 @@ class ClassicPage(DockScroll):
 
 
     def release(self) -> None:
+        # Lazy imports avoid loading page editor implementations before a page is visited.
+        from .cinematic import CinematicTracks
         from .field_row import ClassicField
+        # A constructor can fail before its track control is registered as a row.
+        for tracks in self.findChildren(CinematicTracks):
+            tracks.release()
         links: Links | None = getattr(self, "_links", None)
         if links is not None:
             links.release()

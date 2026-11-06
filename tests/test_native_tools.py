@@ -98,7 +98,7 @@ def test_classic_page_build_and_switch_cost_on_the_real_map(
     assert wait_for(lambda: not [key for key in window._tasks
                                 if key[0] not in ("thumbnails", "thumbnail_sources")], CLASSIC_SETTLE_TIMEOUT_MS)
     QApplication.processEvents()
-    page_ids: tuple[str, ...] = tuple(page.id for page in PAGES if page.id != "cinematics")
+    page_ids: tuple[str, ...] = tuple(page.id for page in PAGES)
     first_ms: dict[str, float] = {}
     later_ms: dict[str, list[float]] = {page_id: [] for page_id in page_ids}
     # Viewport frame timers are unrelated to page selection; time layout and pane paint only.

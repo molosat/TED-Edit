@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
 
+CINEMATIC_PAGE_ID = "cinematics"
+
 
 @dataclass(frozen=True)
 class Row:
@@ -22,6 +24,8 @@ class Row:
     # A section frames this row inside a named subgroup.
     section: str = ""
     band_title: str = ""
+    # Aggregate editors declare the schema surfaces they render internally.
+    editor_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,12 @@ HEIGHT_RADIUS_BINDINGS: tuple[tuple[str, str], ...] = (
 OBJECT_PROPERTY_ROWS: dict[str, str] = {
     "Type": "Object Name", "x": "Position X", "y": "Position Y", "z": "Position Z",
 }
+
+# SS sections 6.12 to 6.19 order Events before the scalar tracks.
+CINEMATIC_TRACK_TABS: tuple[tuple[str, int | None], ...] = (
+    ("Camera", 0), ("Target", 1), ("Events", None), ("FOV", 2),
+    ("Roll", 3), ("Shake", 6), ("Fog", 8),
+)
 
 # Field rows bind through their existing aggregate editor key, never a new setting.
 PAGES: tuple[Page, ...] = (
@@ -360,24 +370,24 @@ PAGES: tuple[Page, ...] = (
     ), land_only=True, controllers=("tracks",), source="SS §6.10; REF:40_mode_tracks.png, M_tracks_panel.png, T_01b_panel_with_track.png"),
     Page("cinematics", "Cinematic", ("Cinematics",), (
         Group("Cinematics", (
-            Row("cinematics.frame", "Timeline"), Row(widget_id="cinematic_key_strip"),
+            Row("cinematics.frame", "Timeline", "cinematic_timeline"), Row(widget_id="cinematic_key_strip"),
         )),
         Group("Cinematic Frames", (
             Row("cinematics.frame", "Current Frame"), Row("cinematics.total_frames", "Total Frames"),
             Row("cinematics.start_frame", "Start Frame"), Row("cinematics.end_frame", "End Frame"),
         )),
-        Group("Tracks", (
-            Row("cinematics.slot", "Camera / Target / FOV / Roll / Shake / Fog"), Row("cinematics.keys"),
-            Row("cinematic.add_key"), Row("cinematic.delete_key"), Row("cinematic.link_key"), Row("cinematic.unlink_key"),
+        Group("", (
+            Row("cinematics.slot", widget_id="cinematic_tracks", show_label=False, editor_keys=(
+                "cinematics.keys", "cinematic.add_key", "cinematic.delete_key", "cinematic.link_key", "cinematic.unlink_key",
+                "events.frame", "events.total_frames", "events.entries", "replay.new", "replay.open", "replay.save",
+                "replay.save_as", "replay.play", "replay.pause", "replay.stop", "replay.add_event", "replay.delete_event",
+                "replay.objects_from_selection", "replay.target_from_selection", "replay.position_from_selection", "replay.undo", "replay.redo",
+            )),
         )),
-        Group("Events", (
-            Row("events.frame", "Current Frame"), Row("events.total_frames", "Total Frames"), Row("events.entries"),
-            Row("replay.new"), Row("replay.open"), Row("replay.save"), Row("replay.save_as"),
-            Row("replay.play"), Row("replay.pause"), Row("replay.stop"), Row("replay.add_event"),
-            Row("replay.delete_event"), Row("replay.objects_from_selection"),
-            Row("replay.target_from_selection"), Row("replay.position_from_selection"),
+        Group("Information", (
+            Row(label="Current Selected Object", widget_id="cinematic_selected_object"),
+            Row(label="Camera To Target", widget_id="cinematic_distance"),
         )),
-        Group("Information", (Row(label="Current Selected Object / Camera To Target", widget_id="cinematic_information"),)),
         Group("Cinematic Options", (
             Row("cinematics.auto_key", "Auto Key Frame"), Row("cinematics.preserve_z", "Preserve Z"),
         )),
@@ -395,10 +405,9 @@ PAGES: tuple[Page, ...] = (
         )),
         Group("Advanced", (
             Row("cinematic.new"), Row("cinematic.save_as"), Row("cinematic.undo"), Row("cinematic.redo"),
-            Row("cinematics.preview_actor_animations"), Row("cinematic.toggle_look_through"),
-            Row("cinematic.camera_track"), Row("cinematic.target_track"), Row("replay.undo"), Row("replay.redo"),
+            Row("cinematics.preview_actor_animations"),
         ), advanced=True),
-    ), controllers=("cinematics", "events")),
+    ), controllers=("cinematics", "events"), source="SS §6.12 to §6.19; REF:M_cinematic_panel.png"),
 )
 
 PAGE_BY_ID: dict[str, Page] = {page.id: page for page in PAGES}

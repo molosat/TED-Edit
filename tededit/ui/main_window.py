@@ -3065,7 +3065,7 @@ class MainWindow(QMainWindow):
 
     def show_tool_page(self, page):
         """Host hook: show a tool page with no rail entry of its own (the replay
-        events): Modern's Tool Details page, or Legacy's dock."""
+        events): Modern's Tool Details page, or Legacy's Cinematic Events tab."""
         show = getattr(self.shell, "show_tool_page", None)
         if callable(show):
             return show(page)

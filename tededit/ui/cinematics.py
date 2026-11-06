@@ -49,6 +49,8 @@ class CinematicsEditor(QWidget):
         self.session = self.controllers.session
         self._links = Links()
         self._attached = None
+        self._classic_initialized = False
+        self._classic_stale: bool = False
         self._refreshing = self._editing_field = False
         self._syncing_playback = False
         self._compact: bool = compact
@@ -215,6 +217,7 @@ class CinematicsEditor(QWidget):
         self._links.connect(self.session.playback_changed, self._playback_changed)
         self.tracks.currentIndexChanged.connect(self._slot_selected)
         self._attach(self.session.cinematic_document, keep_position=True)
+        self._classic_initialized = True
 
     @property
     def slot_id(self):
@@ -244,6 +247,9 @@ class CinematicsEditor(QWidget):
                 and not display_matches(self.current_frame, self.session.playback["cinematic"]))
 
     def _display_playback(self, frame):
+        if self._classic_initialized and not self.binder.is_active():
+            self._classic_stale = True
+            return
         self._syncing_playback = True
         blocked = self.current_frame.blockSignals(True)
         timeline_blocked = self.timeline.blockSignals(True)
@@ -353,17 +359,24 @@ class CinematicsEditor(QWidget):
         self._display_playback(frame)
         self.frame_changed.emit(frame)
 
-    def refresh(self, *_):
+    def refresh(self, *_arguments: object) -> None:
+        if not self.binder.is_active():
+            self._classic_stale = True
+            return
+        was_stale: bool = self._classic_stale
+        if was_stale:
+            self._display_playback(self.session.playback["cinematic"])
+        self._classic_stale = False
         if self._refreshing:
             return
         self._refreshing = True
         try:
-            self._refresh_table()
+            self._refresh_table(use_session_selection=was_stale)
         finally:
             self._refreshing = False
         self.session.set_record("cinematic.row", self.table.currentRow())
 
-    def _refresh_table(self):
+    def _refresh_table(self, *, use_session_selection: bool = False) -> None:
         """Show the current slot's records. The cell widgets are kept across a
         change that leaves the columns and each row's kind (typed or opaque)
         as they were: values are written in place and only the rows beyond
@@ -374,7 +387,8 @@ class CinematicsEditor(QWidget):
         if self._compact:
             self.empty_state.setVisible(self.document is None)
             self.document_controls.setVisible(self.document is not None)
-        selected = self.table.currentRow() if self.table.rowCount() else self.session.record("cinematic.row", -1)
+        selected: int = (self.session.record("cinematic.row", -1) if use_session_selection or not self.table.rowCount()
+                         else self.table.currentRow())
         self.table.blockSignals(True)
         if self.document is not None:
             path = self.document.path

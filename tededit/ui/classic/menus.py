@@ -29,9 +29,15 @@ INLINE_RECENT = 4                # the original's MRU list in File; the rest go 
 STATUS_BAR_SHORTCUT = "Ctrl+B"   # View > Status Bar; Legacy only, no registry binding uses it
 TOOLBAR_SHORTCUT = "Ctrl+T"      # View > Toolbar; Legacy only
 RAIL_TOOL_COUNT = 10
+# These menu entries retain the former Advanced buttons' schema gates rather
+# than the main window's additional live-viewport gate on letter shortcuts.
+LOCAL_CINEMATIC_COMMANDS: frozenset[str] = frozenset((
+    "cinematic.toggle_look_through", "cinematic.camera_track", "cinematic.target_track",
+))
 # These formerly had only shortcuts, but Classic's exposure contract includes them.
 ADDITIONAL_COMMANDS = ("brush.smaller", "brush.larger", "camera.centre_on", "objects.rotate_left",
                        "objects.rotate_right", "palette.open", "measure.tool", "measure.clear",
+                       "cinematic.toggle_look_through", "cinematic.camera_track", "cinematic.target_track",
                        *(f"rail.{index}" for index in range(RAIL_TOOL_COUNT)))
 
 # The original's labels for shared actions (applied at mount, restored at unmount).
@@ -118,7 +124,8 @@ class ClassicMenus(QObject):
         self.additional_menu = QMenu("Additional commands", window)
         self.additional_menu.setObjectName("classicAdditionalCommands")
         for command_id in ADDITIONAL_COMMANDS:
-            action: QAction | None = window.command_actions.get(command_id)
+            action: QAction | None = (None if command_id in LOCAL_CINEMATIC_COMMANDS
+                                      else window.command_actions.get(command_id))
             if action is None:
                 command: Command = window.controllers.registry.command(command_id)[1]
                 action = QAction(command.label, self.additional_menu)

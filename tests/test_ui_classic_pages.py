@@ -120,6 +120,18 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
         ("Current Control Point", ("Width", "Remove")),
         ("", ("Ctrl + Shift + Left Click to start a new track. Shift + Left Click to add a point to the track.",)),
     )),
+    ("cinematics", "SS §6.12", (
+        ("Cinematics", ("Timeline", "")),
+        ("Cinematic Frames", ("Current Frame", "Total Frames", "Start Frame", "End Frame")),
+        ("", ("Track",)),
+        ("Information", ("Current Selected Object", "Camera To Target")),
+        ("Cinematic Options", ("Auto Key Frame", "Preserve Z")),
+        ("Save/Load Cinematic Camera", ("Save", "Load")),
+        ("Save/Load Game Replay", ("Save", "Load")),
+        ("Capture Options", ("Capture Width", "Capture Height", "Directory", "Choose Capture Folder", "Shot Name", "Capture", "Cinematic View")),
+        ("Game Recording", ("Stop", "Pause", "Play", "Previous", "Next")),
+    )),
+
 )
 
 
@@ -148,6 +160,9 @@ def synthetic_textures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Synth
 
 # These commands already have a reachable menu/panel home, so the page need not repeat them.
 ELSEWHERE: dict[str, str] = {
+    "cinematic.toggle_look_through": "menu: View > Panels > Additional commands",
+    "cinematic.camera_track": "menu: View > Panels > Additional commands",
+    "cinematic.target_track": "menu: View > Panels > Additional commands",
     "brush.smaller": "menu: View > Panels > Additional commands",
     "brush.larger": "menu: View > Panels > Additional commands",
     "passability.reset": "menu: Edit > Reset Passability",
@@ -178,6 +193,7 @@ def test_classic_pages_cover_every_setting() -> None:
     rows: tuple[Row, ...] = tuple(row for page in PAGES for group in page.groups for row in group.rows)
     covered: set[str] = {row.key for row in rows if row.key}
     covered.update(key for row in rows for _tool, key in row.bind_by_tool)
+    covered.update(key for row in rows for key in row.editor_keys)
     owned_controller_ids: set[str] = {controller_id for page in PAGES for controller_id in page.controllers}
     owned_keys: set[str] = {
         f"{controller_id}.{setting.name}"

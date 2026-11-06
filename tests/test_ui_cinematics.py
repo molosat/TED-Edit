@@ -16,6 +16,7 @@ from tededit.cinematic import CinematicDocument, codec
 from tededit.document import MapDocument
 from tededit.cinematic_eval import evaluate
 from tededit.ui.cinematics import CinematicsDock
+from tededit.ui.classic.cinematic import CinematicTracks
 from tededit.ui.main_window import MainWindow
 from test_ui_editor import app, window
 from test_objects import object_map
@@ -331,4 +332,9 @@ def test_legacy_replay_events_command_selects_the_cinematic_page(
     assert window.command_dispatcher.dispatch("tool.events")
     assert window.controllers.tool() == "Cinematics"
     assert window.shell.tool_pane.current_page_id == "cinematics"
-    assert window.shell.tool_pane.isVisibleTo(window) and window.events_dock.isVisibleTo(window)
+    assert window.shell.tool_pane.isVisibleTo(window)
+    # LC-D19 keeps the default replay body on the Events tab, with its panel hidden.
+    assert window.events_dock.isHidden()
+    host: CinematicTracks = window.shell.tool_pane.pages["cinematics"].controls["cinematics.slot"][0]
+    assert host.tabs.tabText(host.tabs.currentIndex()) == "Events"
+    assert window.events_dock.editor.parentWidget() is host.homes["events"]

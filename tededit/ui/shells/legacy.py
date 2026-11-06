@@ -10,12 +10,12 @@ from PySide6.QtWidgets import QComboBox, QDockWidget, QMainWindow, QStyle, QTabB
 import shiboken6
 
 from ...features import TOOLS as FEATURE_TOOLS
-from ..bindings import Links
+from ..bindings import Binder, Links, _BindingScope
 from ..check_panel import CheckDock
 from ..classic.menus import ClassicMenus
 from ..classic.lazy_dock import LazyDock
-from ..classic.pane import PANE_WIDTH_PX, ToolPane
-from ..classic.pages import PAGES
+from ..classic.pane import PANE_WIDTH_PX, ClassicPage, ToolPane
+from ..classic.pages import CINEMATIC_PAGE_ID, PAGES
 from ..classic.status import ClassicStatusBar
 from ..classic.toolbars import ClassicToolbars
 from ..classic.style import (TopLevels, apply_classic, apply_classic_palette, mark_legacy_owned,
@@ -95,6 +95,18 @@ class LegacyShell(Shell):
         self._default_pane_width_pending = False
         self._toolbar_layout: QByteArray | bytes | None = None
 
+    def show_tool_page(self, page: str) -> bool:
+        if page != "events":
+            return False
+        if not self.tool_pane.select_page(CINEMATIC_PAGE_ID):
+            return False
+        cinematic_page: ClassicPage | None = self.tool_pane.pages.get(CINEMATIC_PAGE_ID)
+        assert cinematic_page is not None, "Selected Cinematic page must be built"
+        self.tool_pane.show()
+        self.tool_pane.raise_()
+        cinematic_page.controls["cinematics.slot"][0].select_events()
+        return True
+
     def reachable(self) -> set[str]:
         # The Tools dock's lazy groups (the brush image, X7) expose their keys
         # before they are built, as Modern's lazy pages do.
@@ -103,6 +115,7 @@ class LegacyShell(Shell):
         page_keys: set[str] = {row.key for page in PAGES for group in page.groups for row in group.rows if row.key}
         page_keys.update(key for page in PAGES for group in page.groups for row in group.rows
                          for _tool, key in row.bind_by_tool)
+        page_keys.update(key for page in PAGES for group in page.groups for row in group.rows for key in row.editor_keys)
         return (super().reachable() | {key for key, (controller, _setting) in self.window.controllers.registry.settings()
                 if controller.id in DOCK_SCHEMA_CONTROLLERS}
                 | {key for key, (controller, _command) in self.window.controllers.registry.commands()
@@ -168,9 +181,15 @@ class LegacyShell(Shell):
         window = self.window
         first_allocation: int = len(self._allocations)
         try:
-            if name in ("cinematics", "events"):
+            binder: Binder | _BindingScope = (self.binder.scope(self.docks[name], active=self.docks[name].can_refresh_editor)
+                      if name in ("events", "cinematics") else self.binder)
+            if name == "events":
                 body: QDockWidget = self.create_widget(factory, window, controllers=window.controllers,
-                                                      binder=self.binder, settings=window.settings,
+                    binder=binder,
+                    settings=window.settings, session=window.session, compact=True)
+            elif name == "cinematics":
+                body = self.create_widget(factory, window, controllers=window.controllers,
+                                                      binder=binder, settings=window.settings,
                                                       session=window.session)
             else:
                 body = self.create_widget(factory, window, controllers=window.controllers, binder=self.binder)
@@ -433,8 +452,13 @@ class LegacyShell(Shell):
                 self._toolbar_layout = None
             self.toolbars.sync()
             for dock in self.docks.values():
-                if isinstance(dock, LazyDock) and not dock.isHidden():
+                if not isinstance(dock, LazyDock):
+                    continue
+                if not dock.isHidden():
                     dock.ensure_built()
+                if dock.is_built:
+                    dock.move_editor_home()
+                    dock.catch_up_editor()
             self._prefabs_shown(not self.docks["prefabs"].isHidden())
             self._watch_new_widgets()
 

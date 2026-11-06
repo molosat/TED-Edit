@@ -20,3 +20,5 @@
 Classic tool flow: shared session tool notification -> pane routing -> lazy page -> schema binder. A page action reverses that flow through the session controller.
 
 Classic layout flow: named envelopes -> Qt state version 2 inside the existing layout envelope -> per-shell save/restore. Reset layout re-docks and hides auxiliary panels without touching documents.
+
+- **Classic cinematic homes** (`tededit/ui/classic/cinematic.py`, `lazy_dock.py`) project the inventory track tabs and move each existing editor between its page home and panel scroll. Panel visibility returns the same widget, preserving table selection and pending input; documents, undo and playback remain in the session. `tool.events` uses the Legacy shell hook to select the Events tab. Page release returns retained editors to their panel scrolls before deleting homes. Built stale editors catch up after a switch even without a page home, using session record selection. `pane.py` caches timeline extents by document identity/revision and strip keys by document identity/revision/slot; playback only updates their frame.

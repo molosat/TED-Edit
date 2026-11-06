@@ -2,6 +2,7 @@
 
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
@@ -14,6 +15,11 @@ from ..controllers import Controllers
 from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending, widget_row,
                        pending_value, display_matches, values_equal, PendingEdit, PendingInputError)
 from .prompts import QtPrompts
+
+if TYPE_CHECKING:
+    from PySide6.QtCore import QSettings
+    from ..session import Session
+    from .bindings import Binder, _BindingScope
 
 
 class UIntSpinBox(QDoubleSpinBox):
@@ -99,13 +105,15 @@ class PendingReplayDelegate(QStyledItemDelegate):
 
 
 class EventsDock(ForwardingDock):
-    def __init__(self, parent=None, settings=None, session=None, controllers=None, binder=None):
+    def __init__(self, parent: QWidget | None = None, settings: "QSettings | None" = None,
+                 session: "Session | None" = None, controllers: Controllers | None = None,
+                 binder: "Binder | _BindingScope | None" = None, *, compact: bool = False) -> None:
         super().__init__("Events", parent)
         self.setObjectName("eventsDock")
         if controllers is None and session is not None and getattr(parent, "controllers", None) is None:
             controllers = Controllers(session, prompts=QtPrompts(parent))
         controllers, binder = dock_context(parent, controllers, binder)
-        self._mount(EventsEditor, None, settings=settings, controllers=controllers, binder=binder)
+        self._mount(EventsEditor, None, settings=settings, controllers=controllers, binder=binder, compact=compact)
 
     # The position spins shadow QWidget.x/y on the dock, as they did before the
     # editor was shared; __getattr__ never sees names the class already has.
@@ -131,6 +139,8 @@ class EventsEditor(QWidget):
         self.session = self.controllers.session
         self._links = Links()
         self._attached = None
+        self._classic_initialized = False
+        self._classic_stale: bool = False
         self._syncing_playback = False
         self._frame_edit_target = None
         self._refreshing = False
@@ -251,6 +261,7 @@ class EventsEditor(QWidget):
         self._links.connect(self.session.document_replaced, self._on_replaced)
         self._links.connect(self.session.playback_changed, self._playback_changed)
         self._attach(self.session.replay_document, keep_position=True)
+        self._classic_initialized = True
 
     @property
     def frame(self):
@@ -278,6 +289,9 @@ class EventsEditor(QWidget):
                 and not display_matches(self.current_frame, current))
 
     def _display_playback(self, frame):
+        if self._classic_initialized and not self.binder.is_active():
+            self._classic_stale = True
+            return
         self._syncing_playback = True
         blocked = self.current_frame.blockSignals(True)
         try:
@@ -356,12 +370,20 @@ class EventsEditor(QWidget):
                 *(f"{v:.1f}" for v in entry.position), entry.target, entry.hard_point]
 
 
-    def refresh(self, *_, restore=True):
+    def refresh(self, *_arguments: object, restore: bool = True) -> None:
+        if not self.binder.is_active():
+            self._classic_stale = True
+            return
+        was_stale: bool = self._classic_stale
+        if was_stale:
+            self._display_playback(self.session.playback["replay"])
+        self._classic_stale = False
         if self._refreshing:
             return
         self._refreshing = True
         try:
-            selected = self.table.currentRow() if self.table.rowCount() else self.session.record("replay.row", -1)
+            selected: int = (self.session.record("replay.row", -1) if was_stale or not self.table.rowCount()
+                             else self.table.currentRow())
             self.table.setRowCount(0)
             doc = self.document
             self.filename.setText((doc.path.name if doc.path else "Untitled.rec") + (" *" if doc.dirty else "")

@@ -13,6 +13,7 @@ from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import QDockWidget, QWidget
 
 from ..bindings import Links
+from .pages import CINEMATIC_PAGE_ID
 from .style import apply_classic, mark_legacy_owned
 
 if TYPE_CHECKING:
@@ -37,6 +38,9 @@ class LazyDock(QDockWidget):
         self.name = name
         self.factory = factory
         self.body_dock: QDockWidget | None = None
+        self.page_home: QWidget | None = None
+        self._page_hidden_widgets: list[QWidget] = []
+        self.visibilityChanged.connect(self._on_panel_visibility_changed)
         self.initialization_links: Links = Links()
         mark_legacy_owned(self)
         apply_classic(self)
@@ -82,6 +86,72 @@ class LazyDock(QDockWidget):
             raise
         self.shell.window._prepare_first_switch()
         return body
+
+    def can_refresh_editor(self) -> bool:
+        if self.shell._parked or self.shell.window.interface_switcher.pending is not None:
+            return False
+        # Before a page claims it, retain the dock editor's existing refresh policy.
+        if self.page_home is None or not self.isHidden():
+            return True
+        is_current_home: bool = (not self.page_home.isHidden()
+                                 and self.shell.tool_pane.current_page_id == CINEMATIC_PAGE_ID)
+        return is_current_home
+
+    def catch_up_editor(self) -> None:
+        if self.name not in ("cinematics", "events") or not self.is_built:
+            return
+        editor: QWidget = self.body_dock.editor
+        if editor._classic_stale and self.can_refresh_editor():
+            editor.refresh()
+
+    def clear_page_home(self) -> None:
+        if self.page_home is None:
+            return
+        if self.is_built:
+            editor: QWidget = self.body_dock.editor
+            scroll: QWidget = self.body_dock.widget()
+            if scroll.widget() is not editor:
+                self.page_home.layout().removeWidget(editor)
+                scroll.setWidget(editor)
+            for widget in self._page_hidden_widgets:
+                widget.show()
+            self._page_hidden_widgets.clear()
+        self.page_home = None
+
+    def set_page_home(self, home: QWidget) -> None:
+        self.page_home = home
+
+    def _on_panel_visibility_changed(self, _visible: bool) -> None:
+        if self.page_home is not None and not self.shell._parked:
+            if self.shell.window.interface_switcher.pending is None:
+                self.move_editor_home()
+
+    def move_editor_home(self) -> None:
+        if self.page_home is None:
+            return
+        body: QDockWidget = self.ensure_built()
+        editor: QWidget = body.editor
+        scroll: QWidget = body.widget()
+        in_panel: bool = not self.isHidden()
+        destination: QWidget = scroll if in_panel else self.page_home
+        if editor.parentWidget() is destination or (in_panel and scroll.widget() is editor):
+            self.catch_up_editor()
+            return
+        if in_panel:
+            self.page_home.layout().removeWidget(editor)
+            scroll.setWidget(editor)
+            for widget in self._page_hidden_widgets:
+                widget.show()
+            self._page_hidden_widgets.clear()
+        else:
+            scroll.takeWidget()
+            self.page_home.layout().addWidget(editor)
+            if self.name == "cinematics":
+                # Lazy import keeps cinematic presentation out of other dock construction.
+                from .cinematic import hide_non_key_widgets
+                self._page_hidden_widgets = hide_non_key_widgets(editor)
+        editor.show()
+        self.catch_up_editor()
 
     def _restore_failed_editor_session(self, saved: EditorSessionState) -> None:
         session: Session = self.shell.window.session
