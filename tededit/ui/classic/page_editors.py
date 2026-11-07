@@ -5,14 +5,18 @@ Only explicit selections mutate drafts; refreshing these controls never edits a 
 from __future__ import annotations
 
 from ast import literal_eval
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from PySide6.QtCore import QRect, QSignalBlocker, Qt
-from PySide6.QtGui import QColor, QFocusEvent, QPainter, QPaintEvent
+from PySide6.QtGui import QColor, QFocusEvent, QImage, QPainter, QPaintEvent
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QPushButton, QVBoxLayout, QWidget)
 
+from ...brushes import Brush, CELL_WORLD_UNITS, weights
 from ...controllers.schema import Applicability, ValueState
 from ...features import connection_types
 from ... import space_props
@@ -22,7 +26,6 @@ from ..scatter_editors import OptionalNumber
 from .float_spin import DISPLAY_DECIMAL_PLACES, ClassicFloatSpin
 
 if TYPE_CHECKING:
-    from ...brushes import Brush
     from ...controllers import Controllers
     from ...controllers.features import ZonesController
     from ...controllers.objects import ObjectsController
@@ -34,6 +37,8 @@ if TYPE_CHECKING:
 
 BRUSH_GLYPH_SIZE_PX = 32
 BRUSH_GLYPH_INSET_PX = 4
+BRUSH_SHADE_MAX = 255
+BRUSH_DIAMETER_RATIO = 2
 LIST_HEIGHT_PX = 96
 OBJECT_COORDINATE_LIMIT_WORLD_UNITS = 1e8
 
@@ -110,16 +115,26 @@ class BrushGlyph(QWidget):
     def paintEvent(self, _event: QPaintEvent) -> None:
         hub: Controllers = self.shell.window.controllers
         brush: Brush | None = hub.brush_for(hub.tool())
-        shape: str = brush.shape if brush is not None else hub.height.get("shape")
+        if brush is None:
+            brush = Brush(shape=hub.height.get("shape"), falloff=hub.height.get("falloff"))
+        rect: QRect = self.rect().adjusted(BRUSH_GLYPH_INSET_PX, BRUSH_GLYPH_INSET_PX,
+                                         -BRUSH_GLYPH_INSET_PX, -BRUSH_GLYPH_INSET_PX)
+        radius_world_units: float = (rect.width() - 1) * CELL_WORLD_UNITS / BRUSH_DIAMETER_RATIO
+        preview: Brush = replace(brush, radius=radius_world_units)
+        # Reuse the brush sampler so falloff, image tips and rotation match the stamp.
+        rows: slice
+        columns: slice
+        samples: np.ndarray
+        rows, columns, samples = weights(preview, (radius_world_units, radius_world_units), rect.width(), rect.height())
+        image: QImage = QImage(rect.size(), QImage.Format.Format_RGB32)
+        image.fill(QColor("white"))
+        for row in range(samples.shape[0]):
+            for column in range(samples.shape[1]):
+                shade: int = round(BRUSH_SHADE_MAX * (1 - float(samples[row, column])))
+                image.setPixelColor(columns.start + column, rows.start + row, QColor(shade, shade, shade))
         painter: QPainter = QPainter(self)
         painter.fillRect(self.rect(), self.palette().base())
-        painter.setBrush(QColor(self.palette().text().color()))
-        rect: QRect = self.rect().adjusted(BRUSH_GLYPH_INSET_PX, BRUSH_GLYPH_INSET_PX,
-                                    -BRUSH_GLYPH_INSET_PX, -BRUSH_GLYPH_INSET_PX)
-        if shape == "square":
-            painter.drawRect(rect)
-        else:
-            painter.drawEllipse(rect)
+        painter.drawImage(rect, image)
         painter.end()
 
 
@@ -250,21 +265,29 @@ class ClassicObjectProperties(ObjectPropertiesEditor):
         return spin
 
     def _set_properties_body(self, body: QWidget) -> None:
-        from .pages import OBJECT_PROPERTY_ROWS
+        from .pages import OBJECT_PROPERTY_IDS, PAGE_BY_ID
+        from .template_layout import template_rectangle
 
         form: QFormLayout = body.layout()
-        for row in range(form.rowCount()):
-            caption: QLabel | None = form.itemAt(row, QFormLayout.ItemRole.LabelRole).widget() if (
-                form.itemAt(row, QFormLayout.ItemRole.LabelRole) is not None) else None
-            if caption is not None:
-                caption.setText(OBJECT_PROPERTY_ROWS.get(caption.text(), caption.text()))
-        # The relative mode already has its own Advanced row; ids/team remain
-        # available in Properties and would duplicate the original page's fields.
-        for control in (self.relative, self.identity, self.team):
-            form.setRowVisible(control, False)
+        form.setEnabled(False)
         self.layer_adjust: QLabel = QLabel(body)
-        form.insertRow(form.getWidgetPosition(self.z)[0] + 1, "Object Type Z Layer Adjust", self.layer_adjust)
-        super()._set_properties_body(body)
+        controls: dict[str, QWidget] = {"type_name": self.type_name, "x": self.x, "y": self.y,
+            "z": self.z, "layer_adjust": self.layer_adjust, **self.editors}
+        for label in body.findChildren(QLabel):
+            label.hide()
+        body.setParent(self)
+        body.hide()
+        # Reparent intact editors: their frozen drafts and signal connections survive.
+        for name, identity in OBJECT_PROPERTY_IDS.items():
+            control: QWidget = controls[name]
+            control.setParent(self)
+            control.setProperty("originalControlId", identity)
+            control.setGeometry(template_rectangle(PAGE_BY_ID["objects"].dialog_id, identity))
+            control.show()
+            if isinstance(control, QCheckBox):
+                from ...object_fields import field_for
+                control.setText(field_for(name).label)
+        self.template_controls: dict[str, QWidget] = controls
 
     def refresh(self, *_events: object) -> None:
         is_shell_inactive: bool = self.shell._parked or self.shell.window.interface_switcher.pending is not None

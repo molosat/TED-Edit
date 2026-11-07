@@ -10,10 +10,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QEvent
-from PySide6.QtGui import QFocusEvent
-from PySide6.QtWidgets import QApplication, QFileDialog, QToolBar
+from PySide6.QtGui import QAction, QFocusEvent
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QToolBar
 
 from tededit import raster_import
+from tededit.ui.main_window import MainWindow
 from tededit.raster_import import HeightImportOptions
 from editing_helpers import app, fake_3d, flat_map, make_window  # noqa: F401
 from test_ui_shaping import click, shape_window, shell, use  # noqa: F401
@@ -51,14 +52,18 @@ def menu_ids(menu):
     return [action.data() for action in menu.actions() if action.data()]
 
 
-def test_height_commands_in_both_shells(shape_window):
-    window = shape_window
-    file_menu = window.menuBar().actions()[0].menu()
-    titles = [action.text() for action in file_menu.actions()]
-    # Legacy's File keeps the original's items first; Export lobby preview is in Tools there.
-    before = "More recent files" if window.shell.name == "legacy" else "Export lobby preview…"
-    assert titles.index("Import") == titles.index(before) + 1
-    assert titles.index("Export") == titles.index("Import") + 1
+def test_height_commands_in_both_shells(shape_window: MainWindow) -> None:
+    window: MainWindow = shape_window
+    file_menu: QMenu = window.file_menu
+    actions: list[QAction] = file_menu.actions()
+    if window.shell.name == "legacy":
+        # LF-D1 places imports after Open and exports after Save As.
+        assert actions.index(window.import_menu.menuAction()) == actions.index(window.command_actions["file.open"]) + 1
+        assert actions.index(window.export_menu.menuAction()) == actions.index(window.command_actions["file.save_as"]) + 1
+    else:
+        titles: list[str] = [action.text() for action in actions]
+        assert titles.index("Import") == titles.index("Export lobby preview\u2026") + 1
+        assert titles.index("Export") == titles.index("Import") + 1
     assert menu_ids(window.import_menu) == IMPORT_ORDER
     assert menu_ids(window.export_menu) == EXPORT_ORDER
     reachable = window.shell.reachable()

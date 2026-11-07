@@ -2,16 +2,22 @@
 window's tabs, with both views) never changes parent. Shells only place chrome
 in the frame's top, left, right and bottom regions."""
 
+from __future__ import annotations
+
 from copy import deepcopy
+from typing import TYPE_CHECKING
 import shiboken6
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt, Signal
-from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QSplitter, QVBoxLayout, QWidget, QTabBar
+
+if TYPE_CHECKING:
+    from .shells import Shell
 
 REGIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
 # Logical workspace ids (the recorded test results LC-D13): callers name a workspace,
 # never a tab index. The tab order is 3D View first, 2D Map second; Modern
-# hides the tab bar, so only Legacy shows the order.
+# hides the tab bar; Legacy LF-D3 also hides it and offers View choices.
 WORKSPACE_3D = "3d"
 WORKSPACE_2D = "2d"
 WORKSPACE_ORDER = (WORKSPACE_3D, WORKSPACE_2D)
@@ -172,7 +178,6 @@ class ViewHost(QObject):
         self.window, self.tabs = window, tabs
         self.frame = ShellFrame(tabs)
         self._legacy_workspace = workspace_at(tabs.currentIndex())
-        self._tab_bar_focus = tabs.tabBar().focusPolicy()
         self._viewport_stack = tabs.widget(0).parentWidget()
         _native_overlay(self._viewport_stack)
         # Never restyled by Legacy Classic: the 2D view, the native viewport
@@ -315,8 +320,10 @@ class ViewHost(QObject):
     def view_widgets(self):
         return (self.tabs,)
 
-    def mount(self, shell, workspace=None):
+    def mount(self, shell: Shell, workspace: str | None = None) -> None:
         if shell.name != "modern":
+            self.tabs.tabBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.tabs.tabBar().hide()
             if workspace is not None:
                 self.show_workspace(workspace)
             return
@@ -326,8 +333,7 @@ class ViewHost(QObject):
         self.frame.place(shell.chrome())
         # The hidden bar stays the tab widget's focus proxy; as a TabFocus
         # candidate it would swallow Tab (focus cannot enter a hidden widget).
-        bar = self.tabs.tabBar()
-        self._tab_bar_focus = bar.focusPolicy()
+        bar: QTabBar = self.tabs.tabBar()
         bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         bar.hide()
         if not self.three_d_active():
@@ -335,7 +341,7 @@ class ViewHost(QObject):
         elif self.window.terrain_view is None:
             self.window._activate_3d()
 
-    def unmount(self, shell):
+    def unmount(self, shell: Shell) -> None:
         if shell.name != "modern":
             return
         for name, widget in shell.chrome().items():
@@ -343,9 +349,10 @@ class ViewHost(QObject):
         # Settle the stripped frame's constraints before docks return. A stale
         # Modern minimum would squeeze the dock areas at the final activation.
         self.frame.layout().activate()
-        bar = self.tabs.tabBar()
-        bar.setFocusPolicy(self._tab_bar_focus)
-        bar.show()
+        bar: QTabBar = self.tabs.tabBar()
+        # Both shells hide this focus proxy, so neither may restore TabFocus.
+        bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bar.hide()
         blocked = self.tabs.blockSignals(True)
         self.show_workspace(self._legacy_workspace or WORKSPACE_2D)
         self.tabs.blockSignals(blocked)

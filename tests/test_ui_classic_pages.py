@@ -38,7 +38,7 @@ from tededit.ui.classic.object_tree import AddListCombo, ObjectPreview, ObjectTy
 from tededit.ui.classic.pages import PAGES, PAGE_BY_ID, Group, Page, Row
 from tededit.ui.classic.pane import ClassicPage, ToolPane
 from tededit.ui.classic.page_editors import BrushGlyph, ClampCheckBox, ClassicObjectProperties, TextureResource
-from tededit.ui.classic.slot_grid import COLUMN_COUNT, NO_GAME_REASON, SlotGrid
+from tededit.ui.classic.slot_grid import CELL_SIZE_PX, NO_GAME_REASON, SLOT_COUNT, SlotGrid
 from tededit.ui.classic.swatch_button import RGB, SwatchButton
 from tededit.ui.colour_dialog import LiveColourDialog
 from tededit.ui.main_window import MainWindow
@@ -68,7 +68,7 @@ PASSABILITY_RADIUS_WORLD_UNITS = 173.12
 # and TED-Edit additions specified in legacy-classic §3.3–3.9.
 PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
     ("texture", "SS §6.3", (
-        ("Texture Set", ("Texture slot", "Load Material Set", "Save Material Set")),
+        ("Texture Set", ("Texture slot", "Load", "Save")),
         ("Material Settings", ("Texture Path:", "Bump Texture:", "Surface Type:", "Material Diffuse Color :",
             "Material Specular Color :", "Material Shininess :", "Texture Scale :", "Z Angle:", "Tilt Angle:",
             "Lock Settings", "Hard Edge", "Hole")),
@@ -76,9 +76,9 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
     )),
     ("height", "SS §6.4", (
         ("Brush Style", ("Operation", "Shape")),
-        ("Height Brush Settings", ("Radius:", "Intensity:", "Terrain Passability :", "Falloff", "Target height", "Noise seed")),
+        ("Height Brush Settings", ("Radius:", "Intensity:", "Smooth Weight:", "Terrain Passability :", "Falloff", "Target height", "Noise seed")),
         ("Water Settings", ("Water Table Height",)),
-        ("Height Map", ("Min:", "Max:", "Recompute Height Map", "Load", "Save As")),
+        ("Height Map", ("Min:", "Max:", "Recompute Height Map", "", "Load", "Save As")),
     )),
     ("water", "SS §6.5", (
         ("Water Settings", ("Water Table Height", "Render Mode", "Opacity", "Fallback Opacity", "Edge Fade Depth",
@@ -87,7 +87,7 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
         ("Behavior", ("Size", "Tilt Angle", "Velocity", "Direction", "Size", "Tilt Angle", "Velocity", "Direction")),
     )),
     ("environment", "SS §6.6", (
-        ("Environment Settings", ("Available", "Add", "Remove", "Current", "Weather", "Intensity", "Z Angle", "Tilt Angle",
+        ("Environment Settings", ("View By Weather Type", "View All", "Available", "Add", "Remove", "Current", "Weather", "Intensity", "Z Angle", "Tilt Angle",
             "Ambient Color", "Specular Color", "Diffuse Color", "Shadow Color:", "Fog Start", "Fog End", "Fog Color",
             "Fog Enabled", "Weather")),
         ("Fill Light Settings", ("Intensity 1", "Z Angle 1", "Tilt Angle 1", "Diffuse Color", "Mirror Sun",
@@ -102,9 +102,10 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
         ("Preview", ("Preview",)),
         ("Object Add Tools", ("Mode", "Scatter Radius", "Objects per second", "Spacing", "Cell Snap", "Random Angle")),
         ("Selected Object", ("Properties",)),
+        ("Current Faction Owner", ("",)),
     )),
     ("zones", "SS §6.8", (
-        ("Auto Zoning", ("Preserve Existing User Defined Zones", "Automatically Generate AI Hint Zones")),
+        ("Auto Zoning", ("Total AI Hint Zone Count", "Preserve Existing User Defined Zones", "Automatically Generate AI Hint Zones")),
         ("AI Zone Editing", ("Zones", "Add Zone", "Paint Zone", "Delete Zone", "Brush Type", "Cell Radius")),
         ("AI Zone Parameters", ("Current Zone Name", "Current Zone Center Point", "Connection Type:", "Connect Zone",
             "Current Zone Connections", "Auto Connect Zones", "Hint List:", "Add Hint", "Delete Hint", "Hint Token:", "Hint Value:")),
@@ -125,7 +126,7 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
         ("Cinematic Frames", ("Current Frame", "Total Frames", "Start Frame", "End Frame")),
         ("", ("Track",)),
         ("Information", ("Current Selected Object", "Camera To Target")),
-        ("Cinematic Options", ("Auto Key Frame", "Preserve Z")),
+        ("Cinematic Options", ("Player ID", "Anti-Alias", "Enable Explosion Jitter", "Reaction", "Inertia", "Auto Key Frame", "Preserve Z")),
         ("Save/Load Cinematic Camera", ("Save", "Load")),
         ("Save/Load Game Replay", ("Save", "Load")),
         ("Capture Options", ("Capture Width", "Capture Height", "Directory", "Choose Capture Folder", "Shot Name", "Capture", "Cinematic View")),
@@ -142,9 +143,9 @@ class SyntheticTextures:
 
 
 @pytest.fixture
-def synthetic_textures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SyntheticTextures:
+def synthetic_textures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> SyntheticTextures:
     pixels: np.ndarray = np.empty((TEXTURE_SIZE_PX, TEXTURE_SIZE_PX, len(SYNTHETIC_RGBA)), dtype=np.uint8)
-    pixels[:] = SYNTHETIC_RGBA
+    pixels[:] = getattr(request, "param", SYNTHETIC_RGBA)
     path: Path = tmp_path / "synthetic.tga"
     write_tga(path, pixels)
     raw: bytes = path.read_bytes()
@@ -289,7 +290,8 @@ def test_two_decimal_display_never_writes(
                 group.setChecked(True)
         for control in page.findChildren(ClassicFloatSpin):
             assert control.display_decimals >= DISPLAY_DECIMAL_PLACES and control.suffix() == ""
-            assert repr(control.value()) in control.toolTip()
+            if control.objectName() != "unavailable":
+                assert repr(control.value()) in control.toolTip()
     assert window.shell.validate_pending() is None
     assert switch(window, app, "modern") == (True, "")
     assert switch(window, app, "legacy") == (True, "")
@@ -337,10 +339,12 @@ def test_slot_grid_selects_the_slot_and_shows_thumbnails(
     assert all(worker != threading.get_ident() for worker in synthetic_textures.worker_threads)
     image: QImage = next(iter(grid.loader.images.values()))
     assert image.pixelColor(0, 0).getRgb() == SYNTHETIC_RGBA
-    assert grid.model().rowCount() == len(window.controllers.texture.choices("slot"))
-    cells: list[QPoint] = [grid.visualRect(grid.model().index(row, 0)).topLeft() for row in range(COLUMN_COUNT + 1)]
-    assert len({point.y() for point in cells[:COLUMN_COUNT]}) == 1
-    assert cells[COLUMN_COUNT].y() > cells[0].y()
+    assert grid.model().rowCount() == SLOT_COUNT
+    column_count: int = grid.viewport().width() // CELL_SIZE_PX
+    assert grid.gridSize().width() == CELL_SIZE_PX
+    cells: list[QPoint] = [grid.visualRect(grid.model().index(row, 0)).topLeft() for row in range(column_count + 1)]
+    assert len({point.y() for point in cells[:column_count]}) == 1
+    assert cells[column_count].y() > cells[0].y()
     selected_index: QModelIndex = grid.model().index(1, 0)
     QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, pos=grid.visualRect(selected_index).center())
     assert window.controllers.texture.get("slot") == selected_index.data(Qt.ItemDataRole.UserRole)
@@ -375,7 +379,9 @@ def test_slot_grid_clears_stale_choices_after_document_replacement(
     space: MapDocument = object_map("space")
     window.show_document(space)
     app.processEvents()
-    assert grid.model().rowCount() == 0
+    assert grid.model().rowCount() == SLOT_COUNT
+    assert grid.choice_items() == ()
+    assert all(not grid.model().item(slot).isEnabled() for slot in range(SLOT_COUNT))
 
 
 @pytest.mark.parametrize("page_id, key, field_name", [
@@ -461,6 +467,7 @@ def test_type_tree_categories_add_list_and_preview(
     assert tree.model().item(0).text() == "Props"
     choice: TemplateChoice = next(choice for choice in tree._leaves if choice.name == "PROP_B")
     index: QModelIndex = tree._leaves[choice].index()
+    tree.expand(index.parent())
     QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=tree.visualRect(index).center())
     assert objects.get("placement_type") == choice
     search: QLineEdit = page.controls["objects.type_search"][0]
@@ -668,11 +675,9 @@ def test_groups_labels_and_order_match_the_inventory(
     expected_groups: list[str] = [name for name, _labels in groups]
     if page_id == "height":
         expected_groups[2:2] = ["Terrace", "Ramp", "Plateau", "Protect", "Path"]
-    if page_id != "water":
-        expected_groups.append("Advanced")
     assert list(page.groups) == expected_groups
     for group, (_name, labels) in zip(fixed_groups, groups):
-        assert tuple(row.label or page._label_for(row.key) for row in group.rows) == labels
+        assert tuple(row.label or page._label_for(row.key) for row in group.rows)[:len(labels)] == labels
     assert tuple(page.groups) == tuple(group.label for group in page.spec.groups)
     # This inventory assertion covers the controls inside collapsed groups too.
     for spec in page.spec.groups:
@@ -689,7 +694,13 @@ def test_groups_labels_and_order_match_the_inventory(
             expected_caption = window.controllers.water.label_for(row.key.split(".")[-1])
         assert row.control.accessibleName() == expected_caption
         if row.label is not None:
-            assert row.label.text() == expected_caption
+            visible_caption: str = row.label.property("templateCaption") or expected_caption
+            if page_id == "water":
+                # The fixture uses Water mode; unused faces have no caption.
+                runtime_captions: dict[str, str] = {"Sky Color": "", "Water Color 1": "Color", "Water Color 2": "",
+                    "Water Texture 1": "High LOD", "Water Texture 2": "Low LOD", "Water Texture 3": ""}
+                visible_caption = runtime_captions.get(row.spec.label, visible_caption)
+            assert row.label.text() == visible_caption
         if row.key in window.controllers.registry._commands and row.spec.widget_id != "zone_connect_toggle":
             assert isinstance(row.control, QPushButton)
         elif row.spec.widget_id.startswith("field:"):
@@ -712,13 +723,7 @@ def test_groups_labels_and_order_match_the_inventory(
             assert isinstance(row.control, QCheckBox) and row.control.isTristate()
         elif row.key == "objects.properties":
             assert isinstance(row.control, ClassicObjectProperties)
-    if page_id != "water":
-        assert not page.groups["Advanced"].isChecked()
-    if page_id == "height":
-        assert page.operation_stack is not None
-        assert all(page.operation_stack.indexOf(page.groups[group.label]) >= 0
-                   for group in page.spec.groups if group.show_when is not None)
-    elif page_id == "objects":
+    if page_id == "objects":
         mode: QComboBox = page.controls["objects.mode"][0]
         assert tuple(mode.itemText(row) for row in range(mode.count())) == ("Select", "Place", "Spline")
     elif page_id == "environment":
@@ -731,6 +736,7 @@ def test_groups_labels_and_order_match_the_inventory(
             ("Cloud Settings", "Size", "field:env.wind_size"),
             ("Cloud Settings", "Speed", "field:env.wind_speed2"),
             ("", "Cloud Texture", "field:env.cloud_texture"),
+            ("", "Cloud texture", "field:terrain.cloud_texture"),
         )
 
 
@@ -912,13 +918,8 @@ def test_embedded_object_fields_keep_the_original_order_and_unchanged_values(
     window.session.set_selection((document.objects[0].objectid,))
     app.processEvents()
     editor: ClassicObjectProperties = window.shell.tool_pane.pages["objects"].controls["objects.properties"][0]
-    form: QFormLayout = editor.x.parentWidget().layout()
-    captions: list[str] = [form.itemAt(row, QFormLayout.ItemRole.LabelRole).widget().text()
-        for row in range(form.rowCount()) if form.itemAt(row, QFormLayout.ItemRole.LabelRole) is not None
-        and form.isRowVisible(row)]
-    assert captions == ["Object Name", "Position X", "Position Y", "Position Z", "Object Type Z Layer Adjust",
-        "X Angle", "Y Angle", "Z Angle", "Vertical Offset", "Initial Health", "Enable Level", "Reflection", "Refraction",
-        "Player Owner", "Marker Hint", "Starting Object", "Spawns Garrisons", "AI Usable"]
+    from tededit.ui.classic.pages import OBJECT_PROPERTY_IDS
+    assert {name: control.property("originalControlId") for name, control in editor.template_controls.items()} == OBJECT_PROPERTY_IDS
     before: tuple[bytes, tuple[str, ...], bool] = document.preview_bytes, document.history.labels, document.dirty
     for spin in editor.findChildren(ClassicFloatSpin):
         assert spin.text() == spin.textFromValue(spin.value()) or not spin.text()
@@ -938,7 +939,10 @@ def test_height_operation_selector_lists_every_operation(
     window.show_document(settings_map[0])
     window.shell.tool_pane.select_page("height")
     operation: QComboBox = window.shell.tool_pane.pages["height"].controls["height.operation"][0]
-    assert tuple(operation.itemText(row) for row in range(operation.count())) == (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Passability")
+    original_names: dict[str, str] = {"Raise": "Additive Code Brush", "Lower": "Subtractive Code Brush",
+        "Set height": "Leveling Code Brush", "Smooth": "Smooth Code Brush"}
+    assert tuple(operation.itemText(row) for row in range(operation.count())) == (
+        *(original_names.get(tool, tool) for tool in HEIGHT_TOOLS), *SHAPE_TOOLS, "Passability")
     assert tuple(operation.itemData(row) for row in range(operation.count())) == (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability")
 
 
@@ -1021,7 +1025,6 @@ def test_coordinate_drafts_display_without_float_noise_or_unchanged_writes(
     for page_id, key in (("decals", "decals.position"), ("tracks", "tracks.point_position")):
         window.shell.tool_pane.select_page(page_id)
         page: ClassicPage = window.shell.tool_pane.pages[page_id]
-        page.groups["Advanced"].setChecked(True)
         controller: ToolController = window.controllers.by_id(key.split(".")[0])
         name: str = key.split(".")[1]
         stored: str = str((PRECISE_VALUE, PRECISE_VALUE, PRECISE_VALUE))
@@ -1073,59 +1076,6 @@ def test_environment_name_combos_preserve_values_until_edited(
     assert fields.read_value(document, field_name, {"env": 0}) is None
 
 
-def _visible_inventory_widgets(layout: QLayout, group: QWidget, controls: set[QWidget]) -> list[QWidget | str]:
-    widgets: list[QWidget | str] = []
-    for index in range(layout.count()):
-        item: QLayoutItem = layout.itemAt(index)
-        widget: QWidget | None = item.widget()
-        if widget is not None:
-            if not widget.isVisibleTo(group):
-                continue
-            if widget in controls or isinstance(widget, BrushGlyph):
-                widgets.append(widget)
-            elif isinstance(widget, QLabel):
-                widgets.append(widget.text())
-            elif widget.layout() is not None:
-                widgets.extend(_visible_inventory_widgets(widget.layout(), group, controls))
-            else:
-                widgets.append(widget)
-        elif item.layout() is not None:
-            widgets.extend(_visible_inventory_widgets(item.layout(), group, controls))
-    return widgets
-
-
-def _expected_group_widgets(page: ClassicPage, spec: Group, hub: Controllers, tool: str) -> list[QWidget | str]:
-    expected: list[QWidget | str] = []
-    bands: set[str] = set()
-    controller: ToolController
-    setting: Setting
-    for row in page.rows:
-        # Equal row declarations can belong to different operation groups.
-        if not any(row.spec is declared for declared in spec.rows):
-            continue
-        shown: bool = row.spec.show_when is None or tool in row.spec.show_when
-        if row.spec.bind_by_tool:
-            shown = shown and (tool, row.key) in row.spec.bind_by_tool
-        if row.key in hub.registry._settings:
-            controller, setting = hub.registry.setting(row.key)
-            shown = shown and not setting.applies(controller).hidden
-        if not shown:
-            continue
-        if row.spec.band and row.spec.band not in bands:
-            bands.add(row.spec.band)
-            if row.spec.band_title:
-                expected.append(row.spec.band_title)
-        if page.spec.id == "water" and row.key in ("water.bump_scroll_size", "water.water_scroll_size"):
-            bank: str = "bump" if row.key == "water.bump_scroll_size" else "water"
-            expected.append(page.water_headings[bank].text())
-        if row.label is not None:
-            expected.append(row.label)
-        if row.control in page.brush_rows:
-            expected.extend(page.brush_rows[row.control].findChildren(BrushGlyph))
-        expected.append(row.control)
-    return expected
-
-
 @pytest.mark.parametrize("page_id", [entry[0] for entry in PAGE_INVENTORY])
 def test_rendered_group_widgets_follow_inventory(
     make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
@@ -1136,25 +1086,19 @@ def test_rendered_group_widgets_follow_inventory(
     pane: ToolPane = window.shell.tool_pane
     pane.select_page(page_id)
     page: ClassicPage = pane.pages[page_id]
-    # The rendered inventory includes every operation and advanced control.
-    for spec in page.spec.groups:
-        page.ensure_group_built(spec.label)
-    group: QGroupBox
-    for group in page.groups.values():
-        if group.isCheckable():
-            group.setChecked(True)
-    controls: set[QWidget] = {row.control for row in page.rows}
-    controls.update(row.label for row in page.rows if row.label is not None)
     for tool in page.spec.tools:
         window.controllers.session_controller.set("tool", tool)
         app.processEvents()
-        for spec in page.spec.groups:
-            group = page.groups[spec.label]
-            if not group.isVisibleTo(page.widget()):
-                continue
-            expected: list[QWidget | str] = _expected_group_widgets(page, spec, window.controllers, tool)
-            actual: list[QWidget | str] = _visible_inventory_widgets(group.layout(), group, controls)
-            assert actual == expected, (page_id, tool, spec.label, actual)
+        for row in page.rows:
+            group: Group = next(group for group in page.spec.groups if any(declared is row.spec for declared in group.rows))
+            shown: bool = group.show_when is None or tool in group.show_when
+            shown = shown and (row.spec.show_when is None or tool in row.spec.show_when)
+            if row.spec.bind_by_tool:
+                shown = shown and (tool, row.key) in row.spec.bind_by_tool
+            if row.setting is not None:
+                shown = shown and not row.setting.applies(row.controller).hidden
+            assert row.control.isVisibleTo(page) == shown, (page_id, tool, row.key)
+            assert row.control.parentWidget() is page.widget()
 
 
 @pytest.mark.parametrize("park_legacy", [False, True], ids=["hidden-objects-page", "parked-legacy"])

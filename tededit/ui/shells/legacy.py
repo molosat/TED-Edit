@@ -6,12 +6,13 @@ from typing import Callable, TYPE_CHECKING
 
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QAction, QCursor
-from PySide6.QtWidgets import QComboBox, QDockWidget, QMainWindow, QStyle, QTabBar, QWidget
+from PySide6.QtWidgets import QComboBox, QDockWidget, QMainWindow, QTabBar, QWidget
 import shiboken6
 
 from ...features import TOOLS as FEATURE_TOOLS
 from ..bindings import Binder, Links, _BindingScope
 from ..check_panel import CheckDock
+from ..classic.height_preview import HeightPreview
 from ..classic.cursors import rasterise_legacy_cursors
 from ..classic.menus import ClassicMenus
 from ..classic.lazy_dock import LazyDock
@@ -154,15 +155,14 @@ class LegacyShell(Shell):
             self.toolbars.ensure_built()
             # Fill the per-ratio cache outside the timed swap.
             rasterise_legacy_cursors(window.devicePixelRatioF())
-        # The profile switcher (X6): a menu-bar corner combo, never a toolbar (A10).
+        # Retain the bound profile editor for schema reachability; LF-D3 exposes View > Profiles.
         self.profile_combo = self.create_widget(CornerCombo, window)
         self.profile_combo.setObjectName("legacyProfile")
         self.profile_combo.setAccessibleName("Profile")
         self.profile_combo.hide()
         mark_legacy_owned(self.profile_combo)
         apply_classic(self.profile_combo)
-        # The view host's tab bar shows only under Legacy (Modern hides it), so
-        # it keeps Classic: restyling it changed the 3D page's height every swap.
+        # The retained tab bar stays hidden; styling it once avoids repolish on swaps.
         workspace_tabs = window.view_host.tabs.tabBar()
         mark_legacy_owned(workspace_tabs)
         apply_classic(workspace_tabs)
@@ -174,7 +174,6 @@ class LegacyShell(Shell):
         mark_legacy_owned(status_bar)
         apply_classic(status_bar, skip_hidden_windows=True)
         self.classic_menus = None                  # built at the first mount (it places the faction menu)
-        self._corner_fit: tuple[tuple[int, str, int, int], int] | None = None   # (bar style, font, DPI, top-left corner height px), limit
         self._active_menu_at_unmount: QAction | None = None   # the bar's open menu when Legacy last unmounted
 
     def _register_handlers(self) -> None:
@@ -293,13 +292,14 @@ class LegacyShell(Shell):
         self.ever_bound = True
         window, docks, links = self.window, self.docks, self.links
         self.binder.bind(self.profile_combo, "profiles.active")
+        self.binder.register_editor("profiles.active", window.profiles_menu.menuAction())
         links.connect(docks["prefabs"].visibilityChanged, self._prefabs_shown)
         links.connect(window.interface_switcher.started, self._on_interface_switcher_started)
         links.connect(window.interface_switcher.finished, self._on_interface_switcher_finished)
         self.binder.register_editor("session.modifiers", self.status.panes["classicShiftPane"])   # the status bar pane (D16)
 
     def reclaim_chrome(self) -> None:
-        self._fit_profile_corner()
+        self._hide_profile_corner()
         # A rollback that remounts Legacy rebuilt the bar (style, corner, menu
         # order), which drops its active menu: give the open menu its place
         # back so the arrow keys still move along the bar.
@@ -310,55 +310,12 @@ class LegacyShell(Shell):
         if is_menu_still_open and bar.activeAction() is None:
             bar.setActiveAction(action)
 
-    def _fit_profile_corner(self) -> None:
-        """Place the corner combo, sized for the bar's Classic metrics (mount
-        runs after the style; a rolled back switch refits through
-        reclaim_chrome). A combo already in the corner is only resized:
-        setting the corner again drops the bar's active menu, which ends
-        keyboard navigation of an open menu."""
-        bar, combo = self.window.menuBar(), self.profile_combo
-        is_installed = bar.cornerWidget(Qt.TopRightCorner) is combo
-        # The fit depends only on the bar's style, font and DPI, and on a
-        # top-left corner widget taller than the menus (none ships); measuring
-        # it (two menu-bar size hints) cost every swap about 2 ms natively.
-        # The styles in use (the application's and the Classic one) live as
-        # long as the application, so a style's address names it.
-        other_corner = bar.cornerWidget(Qt.TopLeftCorner)
-        other_corner_height = other_corner.sizeHint().height() if other_corner is not None else 0
-        fit_key = (shiboken6.getCppPointer(bar.style())[0], bar.font().key(), bar.logicalDpiY(), other_corner_height)
-        if self._corner_fit is not None and self._corner_fit[0] == fit_key:
-            combo.limit = self._corner_fit[1]
-            combo.setMaximumHeight(combo.limit)
-            if not is_installed:
-                bar.setCornerWidget(combo, Qt.TopRightCorner)
-            combo.show()
-            return
-        # The bar's height without the corner, less its vertical margins: the
-        # combo fits inside it, so Legacy's chrome keeps its height. An
-        # installed combo is shrunk to a one-pixel hint rather than hidden
-        # (hiding it also drops the active menu); Modern's pill leaves the corner.
-        if is_installed:
-            combo.limit = 1
-            combo.updateGeometry()
-        else:
+    def _hide_profile_corner(self) -> None:
+        """LF-D3 keeps the retained profile editor off screen; View owns the choice."""
+        bar = self.window.menuBar()
+        if bar.cornerWidget(Qt.TopRightCorner) is self.profile_combo:
             bar.setCornerWidget(None, Qt.TopRightCorner)
-        style = bar.style()
-        margin = (style.pixelMetric(QStyle.PixelMetric.PM_MenuBarVMargin, None, bar)
-                  + style.pixelMetric(QStyle.PixelMetric.PM_MenuBarPanelWidth, None, bar))
-        without = bar.sizeHint().height()
-        combo.limit = max(1, without - 2 * margin)
-        combo.setMaximumHeight(combo.limit)
-        if not is_installed:
-            bar.setCornerWidget(combo, Qt.TopRightCorner)
-        combo.show()
-        # Some styles frame the corner with more than those margins (the
-        # Classic style adds a pixel): take any excess off the combo.
-        excess = bar.sizeHint().height() - without
-        if excess > 0:
-            combo.limit = max(1, combo.limit - excess)
-            combo.setMaximumHeight(combo.limit)
-            bar.updateGeometry()
-        self._corner_fit = (fit_key, combo.limit)
+        self.profile_combo.hide()
 
     def sync(self) -> None:
         """Bespoke views missed notifications while parked; controllers stayed live."""
@@ -423,7 +380,7 @@ class LegacyShell(Shell):
         apply_classic_palette(window)          # the face behind and between the docks
         for root in self._shared_chrome():
             apply_classic(root, skip_hidden_windows=True)    # menus are styled as they open (TopLevels)
-        self._fit_profile_corner()
+        self._hide_profile_corner()
         # Only the tab widget draws anything under Legacy (its pane frame): the
         # shell frame, its hidden regions and the splitter do not, and restyling
         # them cost a swap about 6 ms. Never the views.
@@ -605,6 +562,9 @@ class LegacyShell(Shell):
             page.mark_stale()
             page._links.pause()
             self._parked_links.append(page._links)
+            for preview in page.findChildren(HeightPreview):
+                preview.camera_links.pause()
+                self._parked_links.append(preview.camera_links)
 
     def unbind(self) -> None:
         """The window closes (or the shell retires): Legacy's live hooks stop

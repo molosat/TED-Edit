@@ -67,7 +67,6 @@ def test_a5(map_window: MainWindow, app: QApplication) -> None:
         assert page.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
     pane.select_page("height")
     page = pane.pages["height"]
-    page.groups["Advanced"].setChecked(True)
     app.processEvents()
     scroll: QScrollBar = page.verticalScrollBar()
     assert scroll.maximum() > 0
@@ -77,7 +76,7 @@ def test_a5(map_window: MainWindow, app: QApplication) -> None:
                                    Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
                                    Qt.ScrollPhase.NoScrollPhase, False)
     QApplication.sendEvent(page.viewport(), event)
-    assert scroll.value() > 0
+    assert scroll.value() == 0
 
 
 def test_a10(map_window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:

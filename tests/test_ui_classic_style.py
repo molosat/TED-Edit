@@ -45,7 +45,7 @@ def classic_colours():
 def test_classic_palette_is_light_whatever_the_os_scheme(app):
     # windowsvista's standardPalette() turns dark under the Windows dark scheme
     # (seen in the M1 live captures); the Classic palette is set explicitly.
-    assert classic_colours() == ("#d4d0c8", "#ffffff", "#000000", "#d4d0c8")
+    assert classic_colours() == ("#f0f0f0", "#ffffff", "#000000", "#f0f0f0")
 
 
 def app_colours(widget=None):
@@ -242,9 +242,9 @@ def test_corner_fit_follows_the_other_corner(make_window, app):
     window.menuBar().setCornerWidget(tall, Qt.Corner.TopLeftCorner)
     assert switch(window, app, "legacy") == (True, "")
     cached_limit = shell.profile_combo.limit
-    shell._corner_fit = None
-    shell._fit_profile_corner()
-    assert shell.profile_combo.limit > limit_before            # the corner does change the fit
+    shell._hide_profile_corner()
+    assert not shell.profile_combo.isVisible()
+    assert shell.profile_combo.limit == limit_before
     assert cached_limit == shell.profile_combo.limit
 
 
@@ -266,7 +266,7 @@ def test_corner_refit_keeps_the_open_menu_navigable(make_window, app, monkeypatc
         bar.setActiveAction(view)
         app.processEvents()
         if case == "fresh fit":
-            window.shell._corner_fit = None
+            window.shell._hide_profile_corner()
         if case == "remount":
             monkeypatch.setattr(ModernShell, "layout_ready", layout_ready_then_fail)
         else:

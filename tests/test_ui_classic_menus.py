@@ -14,7 +14,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtGui import QKeySequence
+from PySide6.QtGui import QAction, QKeySequence
 
 from tededit.ui.classic.menus import LABELS, STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT
 from test_ui_interface_switch import switch
@@ -84,28 +84,28 @@ def test_classic_menu_order_and_contents(make_window, app):
     window = make_window()
     assert [action.text() for action in window.menuBar().actions()] == CLASSIC_BAR
     file_titles = titles(window.file_menu)
-    assert file_titles[:9] == ["New &Land...", "New &Space...", command(window, "file.open").text(), "&Save",
-                               command(window, "file.save_as").text(), "&Revert", "---",
-                               command(window, "map.properties").text(), "---"]
-    assert file_titles[-6:] == ["More recent files", "Import", "Export", "Recompute lighting on save", "---", "E&xit"]
+    assert file_titles[:12] == ["&New Land", "New S&pace", command(window, "file.open").text(), "Import", "&Save",
+                                "Recompute lighting on save", command(window, "file.save_as").text(), "Export", "&Revert",
+                                "---", command(window, "map.properties").text(), "---"]
+    assert file_titles[-3:] == ["More recent files", "---", "E&xit"]
     edit = window.edit_menu.actions()
-    assert edit[:10] == [command(window, "edit.undo"), command(window, "edit.redo"), edit[2],
-                         command(window, "objects.cut"), command(window, "objects.copy"),
-                         command(window, "objects.paste"), edit[6], command(window, "passability.reset"),
-                         command(window, "water.convert"), edit[9]]
-    assert edit[2].isSeparator() and edit[6].isSeparator() and edit[9].isSeparator()
-    assert edit[10] is command(window, "passability.reset_slopes")
-    tools = titles(window.tools_menu)
-    assert tools[:15] == ["&Texture View", "&Height View", "&Scene View", "&Object View", "---",
-                          "Compute Terrain Shadows", "---", command(window, "file.export_preview").text(),
-                          "Rotate Map...", "---", command(window, "file.test_in_game").text(), "Test again", "---",
-                          "Object &Overview", "---"]
-    assert tools[15:] == ["Shift Map...", "Resize Map...", "Mirror Map Half...", "Check map",
-                          command(window, "bounds.toggle").text(), command(window, "space.backdrop").text(),
-                          command(window, "generators.erosion").text(), command(window, "generators.autopaint").text(),
-                          "Replay Events", "Brush presets", command(window, "scripting.console").text(), "Macros"]
+    originals = ("edit.undo", "edit.redo", "objects.cut", "objects.copy", "objects.paste",
+                 "passability.reset", "water.convert")
+    assert [action for action in edit if action in [command(window, key) for key in originals]] == [
+        command(window, key) for key in originals]
+    assert edit[edit.index(command(window, "edit.redo")) + 1] is command(window, "checkpoints.create")
+    assert edit[edit.index(command(window, "passability.reset")) + 1] is command(window, "passability.reset_slopes")
+    tools: list[QAction] = window.tools_menu.actions()
+    original_tools: list[QAction] = [command(window, key) for key in ("tool.texture", "tool.height", "tool.environment", "tool.objects",
+                       "map.compute_shadows")] + [window.shell.classic_menus.remove_teams_action,
+                       command(window, "file.export_preview"), command(window, "map.rotate"),
+                       command(window, "file.test_in_game"), window.shell.classic_menus.object_overview_action]
+    assert [action for action in tools if action in original_tools] == original_tools
+    assert tools[tools.index(command(window, "tool.height")) + 1] is command(window, "generators.erosion")
+    assert tools[tools.index(command(window, "map.rotate")) + 1] is command(window, "map.shift")
+    assert window.shell.classic_menus.additional_menu.menuAction() not in window.shell.classic_menus.panels_menu.actions()
     assert window.settings_menu.actions() and "Thumbnails..." in titles(window.settings_menu)
-    assert titles(window.help_menu) == ["&About TED-Edit"]
+    assert titles(window.help_menu) == ["&About TerrainEditor..."]
 
 
 def test_inline_recent_files_four_then_more(make_window, app, tmp_path):
@@ -115,7 +115,7 @@ def test_inline_recent_files_four_then_more(make_window, app, tmp_path):
     window._refresh_recent()
     file_titles = titles(window.file_menu)
     start = file_titles.index(command(window, "map.properties").text()) + 2
-    assert file_titles[start:start + 5] == ["&1 map1.ted", "&2 map2.ted", "&3 map3.ted", "&4 map4.ted", "---"]
+    assert file_titles[start:start + 5] == ["&1 map1.ted", "&2 map2.ted", "&3 map3.ted", "&4 map4.ted", "More recent files"]
     more = window.shell.classic_menus.more_recent_menu
     assert [action.data() for action in more.actions()] == paths[4:] and more.isEnabled()
     inline = [action for action in window.file_menu.actions() if action.text().startswith("&1 ")][0]
@@ -131,10 +131,10 @@ def test_inline_recent_files_four_then_more(make_window, app, tmp_path):
 def test_view_flat_list_and_panels_submenu(make_window, make_map, app):
     window = make_window()
     view = titles(window.view_menu)
-    assert view[:20] == ["&Toolbar", "&Status Bar", "---", "&Wireframe", "&Hide Objects", "View Passability", "View Water",
-                         "View Fog", "View &Map Overhead", "View By Faction", "Show Object &Ranges", "---",
-                         "&Lock Camera", "&Reset Camera", "---", "&Soft Shadows", "&Bloom", "Heat Distortions",
-                         "---", "Camera"]
+    assert view[:24] == ["&Toolbar", "Status &Bar", "---", "&Wireframe", "&Hide Objects", "View &Passability", "V&iew Water",
+                         "View &Fog", "View Map Overhea&d", command(window, "camera.centre_on").text(), "View By Faction", "Show Object Ranges", "---",
+                         "Lock Camera", "Reset Camera", "---", "Shader LOD", "Water LOD", "Detail Settings",
+                         "Soft Shadows", "Bloom", "Heat Distortions", "Anti-Aliasing", "---"]
     assert view[-1] == "Panels"
     panels = window.shell.classic_menus.panels_menu
     assert [action for action in panels.actions()] == [
@@ -142,7 +142,6 @@ def test_view_flat_list_and_panels_submenu(make_window, make_map, app):
         for name in ("tool_pane", "tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
                      "features", "gameplay", "check", "game_log", "prefabs", "console")] + [
                          window.shell.classic_menus.pages_menu.menuAction(),
-                         window.shell.classic_menus.additional_menu.menuAction(),
                          window.shell.classic_menus.panel_separator, window.shell.reset_layout_action]
     hide = command(window, "view.toggle_objects")
     assert hide.isCheckable() and not hide.isChecked()
@@ -167,9 +166,9 @@ def test_view_flat_list_and_panels_submenu(make_window, make_map, app):
 
 def test_tools_view_items_on_ctrl_f1_to_f4(make_window, app):
     window = make_window()
-    for command_id, label, key in (("tool.texture", "&Texture View", "Ctrl+F1"), ("tool.height", "&Height View", "Ctrl+F2"),
-                                   ("tool.environment", "&Scene View", "Ctrl+F3"),
-                                   ("tool.objects", "&Object View", "Ctrl+F4")):
+    for command_id, label, key in (("tool.texture", "Texture View", "Ctrl+F1"), ("tool.height", "Height View", "Ctrl+F2"),
+                                   ("tool.environment", "Scene View", "Ctrl+F3"),
+                                   ("tool.objects", "Object View", "Ctrl+F4")):
         action = command(window, command_id)
         assert action in window.tools_menu.actions() and action.text() == label
         assert QKeySequence(key) in action.shortcuts() and not action.isCheckable()

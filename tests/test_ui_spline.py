@@ -834,9 +834,8 @@ def test_settings_and_commands_reachable_in_both_shells(
         built = set(shell.right_panel.controls) | set(shell.context_bar.controls)
     else:
         page: ClassicPage = shell.tool_pane.pages["objects"]
-        assert not page.groups["Advanced"].isChecked()
-        # These assertions require concrete spline editors, which are deferred until expansion.
-        page.groups["Advanced"].setChecked(True)
+        assert "Advanced" not in page.groups
+        assert page.groups["Object Add Tools"].isVisibleTo(window)
         app.processEvents()
     binder = shell.binder
     assert not {k for k in settings if not (binder.widgets.get(k) or binder.editors.get(k) or k in built)}
@@ -848,6 +847,7 @@ def test_settings_and_commands_reachable_in_both_shells(
         assert {row.key for row in spline_rows} == {key for key in PHASE7_OBJECT_KEYS
                                                    if key.startswith("objects.spline_")}
         for row in spline_rows:
+            assert page.template_layout.row_groups[row.control] == "Object Add Tools", row.key
             assert row.control.isVisibleTo(window), row.key
             assert row.label is not None and row.label.isVisibleTo(window), row.key
         assert window.controllers.objects.set("mode", "Place")

@@ -8,7 +8,7 @@ from collections.abc import Callable
 import pytest
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtWidgets import QApplication, QDockWidget, QDoubleSpinBox, QGroupBox, QStackedWidget
+from PySide6.QtWidgets import QApplication, QDockWidget, QDoubleSpinBox, QGroupBox, QStackedWidget, QStyle
 
 from tededit.document import MapDocument
 from tededit.ui.classic.lazy_dock import LazyDock
@@ -45,7 +45,7 @@ def test_default_width_278_and_resizable_width_persists(
 ) -> None:
     window: MainWindow = make_window()
     pane: ToolPane = window.shell.tool_pane
-    assert abs(pane.width() - PANE_WIDTH_PX) <= WIDTH_TOLERANCE_PX
+    assert abs(pane.width() - PANE_WIDTH_PX - pane.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)) <= WIDTH_TOLERANCE_PX
     window.resizeDocks([pane], [RESIZED_PANE_WIDTH_PX], Qt.Orientation.Horizontal)
     app.processEvents()
     dragged_width_px: int = pane.width()
@@ -123,8 +123,6 @@ def test_show_when_hides_rows_read_only_rows_stay_visible(map_window: MainWindow
     assert target.control.isHidden() and target.label.isHidden()
     assert code.control.isVisibleTo(window) and not code.control.isEnabled()
     assert code.control.toolTip()
-    advanced: QGroupBox = page.groups["Advanced"]
-    advanced.setChecked(True)
     app.processEvents()
     image: PageRow = next(row for row in page.rows if row.key == "height.tip_enabled")
     assert image.control.isHidden() and image.label.isHidden()
@@ -226,10 +224,10 @@ def test_failed_page_build_releases_bindings_and_can_retry(
     binder = map_window.shell.binder
     bindings_before: int = len(binder._bindings)
     scopes_before: int = len(binder._scopes)
-    build_group: Callable[[ClassicPage, Group, object], None] = ClassicPage._build_group
+    build_group: Callable[[ClassicPage, Group], None] = ClassicPage._build_group
 
-    def fail_after_materials(page: ClassicPage, group: Group, layout: object) -> None:
-        build_group(page, group, layout)
+    def fail_after_materials(page: ClassicPage, group: Group) -> None:
+        build_group(page, group)
         if group.label == "Material Settings":
             raise RuntimeError("page construction failed")
 

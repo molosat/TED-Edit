@@ -14,6 +14,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import dataclasses
 import gc
+from types import SimpleNamespace
 
 import pytest
 
@@ -146,14 +147,24 @@ def drawn(rig, kind):
 
 # -- the menu ------------------------------------------------------------------------------
 
-def test_reachable_from_the_tools_menu(rig):
+def test_reachable_from_the_tools_menu(rig: SimpleNamespace) -> None:
     window, hub = rig.window, rig.hub
     actions = window.tools_menu.actions()
     backdrop = actions.index(window.command_actions["space.backdrop"])
     for offset, kind in enumerate(KINDS, 1):
         action = window.command_actions[COMMANDS[kind]]
         assert COMMANDS[kind] in window.shell.reachable()
-        assert actions.index(action) == backdrop + offset and action.text() == LABELS[kind]
+        assert action.text() == LABELS[kind]
+        if window.shell.name == "legacy":
+            action_index: int = actions.index(action)
+            if kind == "erosion":
+                assert actions[action_index - 1].data() == "tool.height"
+                assert actions[action_index + 1].data() == "tool.environment"
+            else:
+                assert actions[action_index - 1].data() == "brush.larger"
+                assert actions[action_index + 1] is window.brush_presets_menu.menuAction()
+        else:
+            assert actions.index(action) == backdrop + offset
     assert tool_commands(hub.registry, "generators") == ()      # no Tool Details button
     assert not [b for b in window.findChildren(QPushButton) if b.text() in LABELS.values()]
     opened = {kind: open_window(rig, kind) for kind in KINDS}

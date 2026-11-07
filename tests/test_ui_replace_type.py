@@ -1,17 +1,19 @@
 """Phase 8 M3 verification criteria: Replace type in the controller, the dialog and the
 menus (X3, G30)."""
 import os
+from collections.abc import Callable
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QApplication, QDialog
 
 from tededit import kernel, object_fields, object_ops
 from tededit.cinematic import CinematicDocument, codec
 from tededit.templates import TemplateChoice
+from tededit.ui.main_window import MainWindow
 from editing_helpers import app, make_window, object_map, retype_provider, fake_3d  # noqa: F401
 from test_mirror_strokes import hub_for
 from test_ui_shaping import shell  # noqa: F401
@@ -147,7 +149,9 @@ def replace_window(make_window, app):
     return window, document
 
 
-def test_replace_reachable_in_both_shells(make_window, app, shell):
+def test_replace_reachable_in_both_shells(
+    make_window: Callable[[], MainWindow], app: QApplication, shell: str,
+) -> None:
     from test_ui_interface_switch import switch
     window, _doc = replace_window(make_window, app)
     if shell == "modern":
@@ -156,11 +160,16 @@ def test_replace_reachable_in_both_shells(make_window, app, shell):
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
     actions = edit.actions()
     rotate = next(i for i, a in enumerate(actions) if a.data() == "objects.rotate")
-    # Modern keeps a separator before it; Legacy's TED-Edit part of Edit runs on (§4.2).
-    step = 2 if shell == "modern" else 1
-    assert shell != "modern" or actions[rotate + 1].isSeparator()
-    assert actions[rotate + step].data() == "objects.replace_type"
-    assert actions[rotate + step].text() == "Replace type..."
+    if shell == "legacy":
+        replace_index: int = actions.index(window.command_actions["objects.replace_type"])
+        assert [action.data() for action in actions[rotate:replace_index + 1]] == [
+            "objects.rotate", "objects.rotate_left", "objects.rotate_right", "objects.replace_type"]
+        assert actions[replace_index + 1].data() == "favourites.pin"
+    else:
+        assert actions[rotate + 1].isSeparator()
+        replace_index = rotate + 2
+        assert actions[replace_index].data() == "objects.replace_type"
+    assert actions[replace_index].text() == "Replace type..."
     assert window.controllers.registry.state("objects.replace_type").enabled
 
 

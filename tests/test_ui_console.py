@@ -14,6 +14,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import gc
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -126,15 +127,19 @@ def cell(dialog, row, column):
 
 # -- reach and laziness -------------------------------------------------------------------------
 
-def test_reachable_from_the_tools_menu(rig):
+def test_reachable_from_the_tools_menu(rig: SimpleNamespace) -> None:
     window = rig.window
     entries = [entry(a) for a in window.tools_menu.actions()]
     if rig.shell == "modern":
         presets = BASE_TOOLS.index("Brush presets") + 1
         assert entries == [*BASE_TOOLS[:presets], "scripting.console", "Macros", *BASE_TOOLS[presets:]]
     else:
-        # Legacy's Tools menu ends with Brush presets, Python console, Macros (the recorded test results).
-        assert entries[-3:] == ["Brush presets", "scripting.console", "Macros"]
+        # LF-D1 keeps presets beside texture tools and the console beside the palette.
+        assert entries[-3:] == ["palette.open", "scripting.console", "Macros"]
+        presets_index: int = entries.index("Brush presets")
+        assert entries[presets_index - 1] == "generators.autopaint"
+        assert entries[presets_index + 1] == "tool.height"
+    assert "scripting.console" in window.shell.reachable()
     assert window.command_actions["scripting.console"].text() == "Python console"
     console(rig)
     if rig.shell == "legacy":

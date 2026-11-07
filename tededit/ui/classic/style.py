@@ -21,9 +21,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QMenu, QStyle, QStyleFactory, QTabBar, QWidget
+from PySide6.QtCore import QEvent, QObject, QSize, Qt
+from PySide6.QtGui import QColor, QPainter, QPalette
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QMenu, QProxyStyle, QStyle, QStyleFactory, QStyleOption, QStyleOptionToolButton, QTabBar, QToolBar, QWidget
 
 from ..theme import THEME_PENDING_PROPERTY
 
@@ -44,11 +44,14 @@ LEGACY_OWNER = "legacy"
 # The original editor's light face (the reference captures), set explicitly:
 # windowsvista's standardPalette() follows the OS colour scheme, so under the
 # Windows dark scheme it is dark (seen in the M1 captures; offscreen it is light).
-FACE_COLOUR = "#d4d0c8"
+FACE_COLOUR = "#f0f0f0"
+HIGHLIGHT_COLOUR = "#0078d7"
 BASE_COLOUR = "#ffffff"
 TEXT_COLOUR = "#000000"
 DISABLED_TEXT_COLOUR = "#808080"
 TOOLTIP_COLOUR = "#ffffe1"
+TOOL_BUTTON_PADDING_PX = 2
+TOOLBAR_SEPARATOR_INSET_PX = 3
 MENU_WATCHED_PROPERTY = "tedClassicMenuWatched"   # the menu's aboutToShow reaches TopLevels
 DIALOG_WINDOW_TYPES = frozenset({Qt.WindowType.Window, Qt.WindowType.Dialog, Qt.WindowType.Tool,
                                  Qt.WindowType.Sheet})
@@ -66,6 +69,48 @@ class _Prior:
     had_palette: bool
     palette: QPalette
     palette_set: bool          # apply_classic set the Classic palette on it
+    viewport_role: QPalette.ColorRole | None = None
+
+
+class ClassicStyle(QProxyStyle):
+    """Keep native controls with compact command buttons and fixed selection colours."""
+
+    def drawPrimitive(self, element: QStyle.PrimitiveElement, option: QStyleOption,
+                      painter: QPainter, widget: QWidget | None = None) -> None:
+        if element == QStyle.PrimitiveElement.PE_PanelItemViewItem and option.state & QStyle.StateFlag.State_Selected:
+            # windowsvista uses a grey native selection for unfocused views.
+            painter.fillRect(option.rect, QColor(HIGHLIGHT_COLOUR))
+            return
+        if element == QStyle.PrimitiveElement.PE_IndicatorToolBarSeparator:
+            # windowsvista can omit separators when the toolbar has no themed
+            # background. Legacy's reference rebar always draws a vertical line.
+            painter.save()
+            painter.setPen(option.palette.color(QPalette.ColorRole.Mid))
+            painter.drawLine(option.rect.center().x(), option.rect.top() + TOOLBAR_SEPARATOR_INSET_PX,
+                             option.rect.center().x(), option.rect.bottom() - TOOLBAR_SEPARATOR_INSET_PX)
+            painter.restore()
+            return
+        if element == QStyle.PrimitiveElement.PE_FrameStatusBarItem:
+            painter.save()
+            painter.setPen(option.palette.color(QPalette.ColorRole.Mid))
+            painter.drawLine(option.rect.topRight(), option.rect.bottomRight())
+            painter.restore()
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+    def sizeFromContents(self, kind: QStyle.ContentsType, option: QStyleOption,
+                         size: QSize, widget: QWidget | None = None) -> QSize:
+        is_command_button: bool = (kind == QStyle.ContentsType.CT_ToolButton
+            and isinstance(option, QStyleOptionToolButton) and widget is not None
+            and isinstance(widget.parentWidget(), QToolBar))
+        if not is_command_button or option.toolButtonStyle != Qt.ToolButtonStyle.ToolButtonTextBesideIcon:
+            return super().sizeFromContents(kind, option, size, widget)
+        # Native drawing reserves an icon/text margin beyond our compact padding.
+        # Keep that native content width or Qt elides captions in the paint path.
+        native_size: QSize = super().sizeFromContents(kind, option, size, widget)
+        height_px: int = max(option.fontMetrics.height(), option.iconSize.height())
+        return QSize(native_size.width(),
+                     height_px + TOOL_BUTTON_PADDING_PX)
 
 
 def classic_style() -> QStyle:
@@ -88,7 +133,7 @@ def classic_style() -> QStyle:
     if QApplication.platformName() in THEMELESS_PLATFORMS:
         names = tuple(name for name in names if name != "windowsvista")
     name = next(available[key.lower()] for key in names if key.lower() in available)
-    _style = QStyleFactory.create(name)
+    _style = ClassicStyle(QStyleFactory.create(name))
     _style.setParent(QApplication.instance())
     _style_pointer = shiboken6.getCppPointer(_style)[0]
     return _style
@@ -103,7 +148,7 @@ def has_classic_style(widget: QWidget) -> bool:
 
 def classic_palette() -> QPalette:
     """The Classic palette: a light grey face, white bases, black text and the
-    system highlight, whatever the OS colour scheme. Built at first use after
+    blue highlight, whatever the OS colour scheme. Built at first use after
     refresh_classic_palette."""
     global _palette
     if _palette is None:
@@ -112,8 +157,7 @@ def classic_palette() -> QPalette:
 
 
 def refresh_classic_palette() -> bool:
-    """Rebuild the palette: the highlight follows the system's, which can
-    change while Legacy is away. Returns whether it changed, so the caller
+    """Rebuild the fixed Legacy palette. Returns whether it changed, so the caller
     sets it again only on the widgets that keep Classic while parked."""
     global _palette
     previous: QPalette | None = _palette
@@ -127,7 +171,17 @@ def reapply_classic_palette(root: QWidget) -> None:
     for widget in (root, *root.findChildren(QWidget)):
         prior = widget.property(PRIOR_PROPERTY)
         if is_classic(widget) and isinstance(prior, _Prior) and prior.palette_set:
-            widget.setPalette(classic_palette())
+            widget.setPalette(_widget_palette(widget))
+
+
+def _widget_palette(widget: QWidget) -> QPalette:
+    is_viewport: bool = isinstance(widget.parentWidget(), QAbstractItemView) and widget.parentWidget().viewport() is widget
+    if not isinstance(widget, QAbstractItemView) and not is_viewport:
+        return classic_palette()
+    palette: QPalette = QPalette(classic_palette())
+    # Unavailable lists still represent white list fields, not grey dialog faces.
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, QColor(BASE_COLOUR))
+    return palette
 
 
 def _build_classic_palette() -> QPalette:
@@ -149,6 +203,9 @@ def _build_classic_palette() -> QPalette:
     for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, disabled):
         for role in (roles.Highlight, roles.HighlightedText, roles.Link, roles.LinkVisited):
             palette.setColor(group, role, system.color(group, role))
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        palette.setColor(group, roles.Highlight, QColor(HIGHLIGHT_COLOUR))
+        palette.setColor(group, roles.HighlightedText, base)
     return palette
 
 
@@ -203,15 +260,21 @@ def _style_widget(widget: QWidget, palette: bool) -> None:
     """The per-widget step: record the prior state once, then set the Classic
     style and, on a root or a separate window, the Classic palette (a palette
     does not propagate into a separate window)."""
-    set_palette = palette or widget.isWindow()
+    is_viewport: bool = isinstance(widget.parentWidget(), QAbstractItemView) and widget.parentWidget().viewport() is widget
+    set_palette = palette or widget.isWindow() or isinstance(widget, QAbstractItemView) or is_viewport
+    viewport_role: QPalette.ColorRole | None = (widget.viewport().backgroundRole()
+        if isinstance(widget, QAbstractItemView) else None)
     had_style = widget.testAttribute(Qt.WidgetAttribute.WA_SetStyle)
     widget.setProperty(PRIOR_PROPERTY, _Prior(
         had_style, widget.style() if had_style else None,
-        widget.testAttribute(Qt.WidgetAttribute.WA_SetPalette), QPalette(widget.palette()), set_palette))
+        widget.testAttribute(Qt.WidgetAttribute.WA_SetPalette), QPalette(widget.palette()), set_palette, viewport_role))
     widget.setProperty(THEME_PROPERTY, CLASSIC_MARK)
     widget.setStyle(classic_style())
     if set_palette:
-        widget.setPalette(classic_palette())
+        widget.setPalette(_widget_palette(widget))
+    if isinstance(widget, QAbstractItemView):
+        # Scroll-area viewports can inherit the pane's face background role.
+        widget.viewport().setBackgroundRole(QPalette.ColorRole.Base)
 
 
 def restyle_unstyled_descendants(root: QWidget) -> list[QWidget]:
@@ -273,6 +336,8 @@ def _unstyle_widget(widget: QWidget) -> None:
         return
     # setStyle(None) gives the application's style back and clears WA_SetStyle,
     # so the widget follows a later application style again.
+    if isinstance(widget, QAbstractItemView) and prior.viewport_role is not None:
+        widget.viewport().setBackgroundRole(prior.viewport_role)
     widget.setStyle(prior.style if prior.had_style else None)
     if prior.had_palette:
         widget.setPalette(prior.palette)

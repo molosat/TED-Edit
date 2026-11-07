@@ -12,7 +12,7 @@ from editing_helpers import fake_provider, object_map
 from PySide6.QtCore import QByteArray, QSize, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow, QToolBar
+from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow, QToolBar, QWidgetAction
 from test_features import fx
 from toolbar_assertions import assert_modern_has_no_toolbars
 from test_ui_interface_switch import switch
@@ -77,7 +77,8 @@ def test_standard_buttons_are_the_shared_commands(
     window: MainWindow = map_window
     dispatched: list[str] = []
     monkeypatch.setattr(window.command_dispatcher, "dispatch", dispatched.append)
-    actions: list[QAction] = window.shell.toolbars.bars[0].actions()
+    actions: list[QAction] = [action for action in window.shell.toolbars.bars[0].actions()
+                              if action.text() not in ("Print", "Help") and not isinstance(action, QWidgetAction)]
     assert (
         tuple(None if action.isSeparator() else action.data() for action in actions)
         == EXPECTED_COMMANDS
@@ -138,7 +139,7 @@ def test_no_print_help_or_animation(make_window: Callable[[], MainWindow]) -> No
         for bar in window.shell.toolbars.bars
         for action in bar.actions()
     ]
-    assert not any(label in ("print", "help", "animation") for label in labels)
+    assert "print" in labels and "help" in labels and "animation" not in labels
     assert not window.shell.profile_combo.parentWidget() in window.shell.toolbars.bars
 
 
@@ -269,7 +270,8 @@ def test_objects_scatter_and_parked_draw_choice(
 
 def test_panel_buttons_check_the_current_page(map_window: MainWindow) -> None:
     window: MainWindow = map_window
-    actions: list[QAction] = window.shell.toolbars.bars[2].actions()
+    actions: list[QAction] = [action for action in window.shell.toolbars.bars[2].actions()
+                              if not action.isSeparator()]
     assert [action.text() for action in actions] == [spec.label for spec in PAGES]
     for action in actions:
         assert isinstance(action, ToolbarAction)

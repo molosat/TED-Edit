@@ -22,9 +22,10 @@ class TextureLoader(QObject):
     # Worker completions are coalesced before the slot grid or decal picker repaints.
     textures_loaded = Signal()
 
-    def __init__(self, shell: LegacyShell, parent: QObject) -> None:
+    def __init__(self, shell: LegacyShell, parent: QObject, *, opaque: bool = False) -> None:
         super().__init__(parent)
         self.shell: LegacyShell = shell
+        self._opaque: bool = opaque
         self._game: GameData | None = None
         self._names: tuple[str, ...] = ()
         self._cards: dict[str, AssetCard] = {}
@@ -71,7 +72,7 @@ class TextureLoader(QObject):
                 was_requested: bool = name in self.images or name in self.reasons or card in self._jobs
                 if was_requested:
                     continue
-                job: _TextureJob = _TextureJob(card, sources)
+                job: _TextureJob = _TextureJob(card, sources, opaque=self._opaque)
                 self._jobs[card] = job
                 self._register_handlers(job)
                 QThreadPool.globalInstance().start(job)

@@ -9,11 +9,11 @@ from functools import partial
 from math import dist
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker
-from PySide6.QtGui import QAction, QActionGroup, QShowEvent
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFormLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
-                               QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSize, Qt, Signal, QSignalBlocker
+from PySide6.QtGui import QAction, QActionGroup, QFont, QShowEvent, QWheelEvent
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QGroupBox,
+                               QLabel, QLineEdit, QPushButton, QSizePolicy,
+                               QRadioButton, QSlider, QSpinBox, QStackedWidget, QWidget)
 
 from ...controllers.schema import Applicability, Command, CommitPolicy, Registry, Setting
 from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
@@ -22,15 +22,17 @@ from ...features import TOOLS as FEATURE_TOOLS
 from ..bindings import DockScroll, Links, _write_text
 from ..key_strip import EVENT_COLOUR, TRACK_COLOURS
 from ..timers import call_later
-from .float_spin import DISPLAY_DECIMAL_PLACES, ClassicFloatSpin
+from .float_spin import DISPLAY_DECIMAL_PLACES, SPIN_FONT_SIZE_PT, ClassicFloatSpin
 from .pages import CINEMATIC_PAGE_ID, PAGES, PAGE_BY_ID, Group, Page, Row
 from .style import apply_classic, mark_legacy_owned
+from .template_layout import TemplateLayout, UNAVAILABLE_REASON
 
 if TYPE_CHECKING:
     from ...document import MapDocument
     from ...cinematic import CinematicDocument
     from ...cinematic_eval import CinematicSample
     from ...controllers import Controllers
+    from ...controllers.environment import EnvironmentController
     from ...controllers.base import ToolController
     from ...controllers.objects import ObjectsController
     from ...features import TrackInfo, ZoneInfo
@@ -41,6 +43,8 @@ if TYPE_CHECKING:
     from ..shells.legacy import LegacyShell
 
 PANE_WIDTH_PX = 278
+MAX_WIDGET_SIZE_PX = (1 << 24) - 1
+ENVIRONMENT_VIEW_ALL_CONTROL_ID = 1119
 PAGE_MARGIN_PX = 6
 CHOICE_MIN_CHARACTERS = 6
 DEFAULT_TIMELINE_END_FRAME = 600
@@ -51,6 +55,7 @@ ENVIRONMENT_TOOLTIP = "Environment (Nature)"
 LAND_PAGE_REASON = "This page requires a land map"
 ZONE_TOGGLE_MODES = {"zone_paint_toggle": "paint_cells", "zone_connect_toggle": "connect"}
 # legacy-classic section 3.5 delegates these render-mode captions to WaterController.
+WATER_SKY_COLOUR_CONTROL_ID = 1160
 WATER_MODE_LABEL_KEYS = frozenset(("color_1", "color_2", "bump_high", "bump_low", "texture_2"))
 PASSABILITY_REASON = "Select Paint passability to edit the terrain passability code"
 # Advanced aggregate editors keep their existing optional panel homes.
@@ -95,6 +100,7 @@ class ClassicPage(DockScroll):
         self.spec: Page = spec
         self.setObjectName("classicPage_" + spec.id)
         self.setWidgetResizable(True)
+        self.setFrameShape(self.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._dirty = True
         self._timeline_cache_key: tuple[CinematicDocument | None, int] | None = None
@@ -108,85 +114,59 @@ class ClassicPage(DockScroll):
         self._field_specs: dict[str, fields.Field] = {}
         self.rows: list[PageRow] = []
         self.groups: dict[str, QGroupBox] = {}
-        self._advanced_contents: dict[QGroupBox, QWidget] = {}
         self._group_contents: dict[str, QWidget] = {}
         self._deferred_groups: dict[str, Group] = {}
         self.controls: dict[str, list[QWidget]] = {}
         self.water_headings: dict[str, QLabel] = {}
         body: QWidget = QWidget(self)
-        layout: QVBoxLayout = QVBoxLayout(body)
-        layout.setContentsMargins(PAGE_MARGIN_PX, PAGE_MARGIN_PX, PAGE_MARGIN_PX, PAGE_MARGIN_PX)
         self.setWidget(body)
         self.scope: _BindingScope = pane.shell.binder.scope(self, active=self._can_refresh_bindings)
-        self.operation_stack: QStackedWidget | None = None
-        self.brush_rows: dict[QWidget, QWidget] = {}
         self.brush_glyphs: list[QWidget] = []
+        body.setFixedWidth(PANE_WIDTH_PX)
+        self.template_layout: TemplateLayout = TemplateLayout(self, body)
         for group in spec.groups:
-            if group.show_when is not None and self.operation_stack is None:
-                self.operation_stack = QStackedWidget(body)
-                self.operation_stack.addWidget(QWidget(self.operation_stack))
-                layout.addWidget(self.operation_stack)
-            self._build_group(group, layout)
-        layout.addStretch()
+            self._build_group(group)
+        self.template_layout.apply()
         self._register_handlers()
         self._built = True
 
-    def _build_group(self, spec: Group, layout: QVBoxLayout) -> None:
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        # The original pane scrolls only through its scrollbar (static-surfaces section 1, OBSERVED).
+        event.ignore()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(PANE_WIDTH_PX + self.verticalScrollBar().sizeHint().width(), 0)
+
+    def _build_group(self, spec: Group) -> None:
         group: QGroupBox = QGroupBox(spec.label, self.widget())
         group.setObjectName("classicGroup_" + self.spec.id + "_" + spec.label)
         self.groups[spec.label] = group
         group.setProperty("showWhen", spec.show_when)
         group.setProperty("advanced", spec.advanced)
-        group_layout: QVBoxLayout = QVBoxLayout(group)
-        content: QWidget = QWidget(group)
-        group_layout.addWidget(content)
-        self._group_contents[spec.label] = content
-        if spec.advanced:
-            group.setCheckable(True)
-            group.setChecked(False)
-            content.hide()
-            self._advanced_contents[group] = content
-        if spec.advanced or spec.show_when is not None:
+        self._group_contents[spec.label] = self.widget()
+        if spec.show_when is not None:
             self._deferred_groups[spec.label] = spec
         else:
-            self._build_group_rows(spec, content)
-        if spec.show_when is not None:
-            assert self.operation_stack is not None
-            self.operation_stack.addWidget(group)
-        elif spec.label:
-            layout.addWidget(group)
-        else:
-            # Instruction text sits below the groups without a decorative frame.
-            group.setFlat(True)
-            layout.addWidget(group)
+            self._build_group_rows(spec, self.widget())
 
     def _build_group_rows(self, spec: Group, content: QWidget) -> None:
-        form: QFormLayout = QFormLayout(content)
-        form.setContentsMargins(0, 0, 0, 0)
-        # Labels above fields keep the widest page within the classic 278 px.
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        bands: dict[str, QHBoxLayout] = {}
         for row in spec.rows:
-            # legacy-classic section 3.5 starts each Behavior bank at its Size row.
-            if self.spec.id == "water" and row.key in ("water.bump_scroll_size", "water.water_scroll_size"):
-                bank: str = "bump" if row.key == "water.bump_scroll_size" else "water"
-                self.water_headings[bank] = QLabel(content)
-                form.addRow(self.water_headings[bank])
             bindings: tuple[tuple[str, str], ...] = tuple(dict.fromkeys(("", key) for _tool, key in row.bind_by_tool)) or (("", row.key),)
             for _tool, key in bindings:
                 control: QWidget = self._build_control(row, key, content)
+                if row.control_id is not None:
+                    control.setMinimumSize(0, 0)
+                    control.setMaximumSize(MAX_WIDGET_SIZE_PX, MAX_WIDGET_SIZE_PX)
                 caption: str = row.label or self._label_for(key)
-                is_fidelity_group: bool = not spec.advanced
+                is_fidelity_group: bool = row.control_id is not None
                 self_labelled: bool = is_fidelity_group and isinstance(control, (QPushButton, QCheckBox))
-                show_caption: bool = bool(caption) and row.show_label and not self_labelled
+                show_caption: bool = bool(caption) and row.show_label and not is_fidelity_group
                 label: QLabel | None = QLabel(caption, content) if show_caption else None
                 if isinstance(control, QCheckBox) and self_labelled:
                     control.setText(caption)
                 if label is not None:
                     label.setWordWrap(True)
                     label.setBuddy(control)
-                self._add_form_row(form, row, control, label, bands)
                 registry: Registry = self.pane.shell.window.controllers.registry
                 controller: ToolController | None = None
                 setting: Setting | None = None
@@ -195,6 +175,8 @@ class ClassicPage(DockScroll):
                     controller, setting = registry.setting(key)
                 elif key in registry._commands:
                     controller, command = registry.command(key)
+                    if row.control_id is None and label is not None:
+                        control.setText("Run")
                 if isinstance(control, QCheckBox) and setting is not None:
                     # The binder snapshots captions for mixed/unset states.
                     # Capture the Classic caption, after fidelity layout chose it.
@@ -203,6 +185,7 @@ class ClassicPage(DockScroll):
                 self.rows.append(PageRow(row, key, control, label, controller, setting, command,
                                          getattr(control, "refresh", None), resource_name))
                 self.controls.setdefault(key or row.widget_id, []).append(control)
+                self.template_layout.place_row(self.rows[-1], spec.label)
 
     def ensure_group_built(self, label: str, *, refresh: bool = True) -> None:
         spec: Group | None = self._deferred_groups.get(label)
@@ -218,6 +201,7 @@ class ClassicPage(DockScroll):
         first_row: int = len(self.rows)
         try:
             self._build_group_rows(spec, content)
+            self.template_layout.apply()
             self._register_row_handlers(self.rows[first_row:])
             del self._deferred_groups[label]
             # Operation groups can be visited in any order; row lookups retain inventory order.
@@ -252,58 +236,12 @@ class ClassicPage(DockScroll):
                     hub.session_controller.set("tool", next(tool for tool in self.spec.tools if tool in spec.show_when))
             self.ensure_group_built(spec.label)
             group: QGroupBox = self.groups[spec.label]
-            if spec.advanced:
-                group.setChecked(True)
             control: QWidget = next(row.control for row in self.rows if row.spec is declared
                                     and (row.key == key or declared.widget_id == key))
             self.ensureWidgetVisible(control)
             control.setFocus()
             return control
         return None
-
-    def _on_advanced_group_toggled(self, group: QGroupBox, checked: bool) -> None:
-        if checked:
-            self.ensure_group_built(group.title())
-        self._advanced_contents[group].setVisible(checked)
-
-    def _add_form_row(self, form: QFormLayout, row: Row, control: QWidget,
-                      label: QLabel | None, bands: dict[str, QHBoxLayout]) -> None:
-        content: QWidget = form.parentWidget()
-        if row.section:
-            section: QGroupBox = QGroupBox(row.section, content)
-            form.addRow(section)
-            form = QFormLayout(section)
-            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-            content = section
-        if row.band:
-            if row.band not in bands:
-                band: QWidget = QWidget(content)
-                bands[row.band] = QHBoxLayout(band)
-                bands[row.band].setContentsMargins(0, 0, 0, 0)
-                band_title: str = row.band_title
-                if band_title:
-                    form.addRow(QLabel(band_title, content))
-                form.addRow(band)
-            column: QVBoxLayout = QVBoxLayout()
-            if label is not None:
-                column.addWidget(label)
-            column.addWidget(control)
-            bands[row.band].addLayout(column)
-        elif row.widget_id in ("height_operation", "texture_brush_style"):
-            from .page_editors import BrushGlyph
-            brush_row: QWidget = QWidget(content)
-            brush_layout: QHBoxLayout = QHBoxLayout(brush_row)
-            brush_layout.setContentsMargins(0, 0, 0, 0)
-            glyph: BrushGlyph = BrushGlyph(self.pane.shell, brush_row)
-            self.brush_glyphs.append(glyph)
-            self.brush_rows[control] = brush_row
-            brush_layout.addWidget(glyph)
-            brush_layout.addWidget(control)
-            form.addRow(label, brush_row)
-        elif label is not None:
-            form.addRow(label, control)
-        else:
-            form.addRow(control)
 
     def _label_for(self, key: str) -> str:
         registry: Registry = self.pane.shell.window.controllers.registry
@@ -317,18 +255,47 @@ class ClassicPage(DockScroll):
     def _build_control(self, row: Row, key: str, parent: QWidget) -> QWidget:
         registry: Registry = self.pane.shell.window.controllers.registry
         control: QWidget
-        if row.widget_id == "cinematic_tracks":
+        if row.widget_id == "brush_glyph":
+            from .page_editors import BrushGlyph
+            control = BrushGlyph(self.pane.shell, parent)
+            self.brush_glyphs.append(control)
+        elif row.widget_id == "height_preview":
+            from .height_preview import HeightPreview
+            control = HeightPreview(self, parent)
+        elif row.widget_id == "environment_filter":
+            control = QRadioButton(row.label, parent)
+            control.setChecked(row.control_id == ENVIRONMENT_VIEW_ALL_CONTROL_ID)
+        elif row.widget_id == "unavailable":
+            from .template_rectangles import ControlTemplate, DIALOGS
+            template: ControlTemplate = next(item for item in DIALOGS[self.spec.dialog_id] if item.id == row.control_id)
+            if template.kind == "ComboBox":
+                control = QComboBox(parent)
+            elif template.kind == "PGSpeedSpin":
+                control = ClassicFloatSpin(parent)
+            elif template.kind in ("ListBox", "SysListView32"):
+                from PySide6.QtWidgets import QListWidget
+                control = QListWidget(parent)
+            elif template.button_style == "BS_AUTORADIOBUTTON":
+                control = QRadioButton(row.label, parent)
+                control.setChecked(row.control_id == ENVIRONMENT_VIEW_ALL_CONTROL_ID)
+            elif template.kind == "Button":
+                control = QCheckBox(row.label, parent) if template.button_style in ("BS_AUTOCHECKBOX", "BS_CHECKBOX") else QPushButton(row.label, parent)
+            else:
+                control = QLineEdit(parent)
+            control.setEnabled(False)
+            control.setToolTip(UNAVAILABLE_REASON)
+        elif row.widget_id == "cinematic_tracks":
             # Defer page widget imports until their owning page is constructed.
             from .cinematic import CinematicTracks
             control = CinematicTracks(self, parent)
         elif row.widget_id == "cinematic_timeline":
-            control = QSlider(Qt.Orientation.Horizontal, parent)
+            control = QSlider(Qt.Orientation.Vertical, parent)
             control.setRange(0, DEFAULT_TIMELINE_END_FRAME)
             self.scope.bind(control, key)
         elif row.widget_id == "cinematic_key_strip":
             # Defer page widget imports until their owning page is constructed.
-            from ..key_strip import KeyStrip
-            control = KeyStrip(parent)
+            from .cinematic import VerticalKeyStrip
+            control = VerticalKeyStrip(parent)
         elif row.widget_id == "texture_slot_search":
             from .slot_grid import ClassicSlotSearch
             control = ClassicSlotSearch(self.controls["texture.slot"][0], parent)
@@ -350,7 +317,7 @@ class ClassicPage(DockScroll):
         elif row.widget_id in ("zone_list", "zone_connections", "zone_hints"):
             from .page_editors import ZoneList
             control = ZoneList(self.pane.shell.window.controllers.zones, key, self.scope, parent)
-        elif row.widget_id in ("zone_centre", "track_counts", "environment_available",
+        elif row.widget_id in ("zone_count", "zone_centre", "track_counts", "environment_available",
                                "cinematic_selected_object", "cinematic_distance"):
             control = QLineEdit(parent)
             control.setReadOnly(True)
@@ -370,8 +337,10 @@ class ClassicPage(DockScroll):
             self.scope.register_editor(key, control)
         elif row.widget_id == "height_operation":
             control = QComboBox(parent)
+            original_names: dict[str, str] = {"Raise": "Additive Code Brush", "Lower": "Subtractive Code Brush",
+                "Set height": "Leveling Code Brush", "Smooth": "Smooth Code Brush", "Paint passability": "Passability"}
             for tool in (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability"):
-                control.addItem("Passability" if tool == "Paint passability" else tool, tool)
+                control.addItem(original_names.get(tool, tool), tool)
             self.scope.register_editor(key, control)
         elif row.widget_id == "object_mode":
             control = QComboBox(parent)
@@ -381,7 +350,7 @@ class ClassicPage(DockScroll):
         elif row.widget_id == "texture_brush_style":
             control = QComboBox(parent)
             for shape in ("circle", "square"):
-                control.addItem(shape.title(), shape)
+                control.addItem("Additive Code Brush" if shape == "circle" else "Square Code Brush", shape)
             control.addItem("Passability", "Paint passability")
             self.scope.register_editor(key, control)
         elif key in registry._commands:
@@ -399,6 +368,8 @@ class ClassicPage(DockScroll):
         control.setAccessibleName(row.label or self._label_for(key))
         if not control.toolTip() and not isinstance(control, QCheckBox):
             control.setToolTip(row.label or self._label_for(key))
+        if row.widget_id == "unavailable":
+            QWidget.setToolTip(control, UNAVAILABLE_REASON)
         control.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         if isinstance(control, QComboBox):
             control.setMinimumContentsLength(CHOICE_MIN_CHARACTERS)
@@ -424,6 +395,7 @@ class ClassicPage(DockScroll):
         if setting.editor_id == "resource":
             from .page_editors import TextureResource
             control = TextureResource(self.pane.shell, parent)
+            control.name.hide()
             self.scope.register_editor(key, control)
             return control
         if setting.editor_id == "colour":
@@ -439,6 +411,7 @@ class ClassicPage(DockScroll):
         elif setting.type is int:
             control = QSpinBox(parent)
             control.setRange(SIGNED_INT_MIN, SIGNED_INT_MAX)
+            control.setFont(QFont("MS Shell Dlg", SPIN_FONT_SIZE_PT))
         elif setting.type is float:
             control = ClassicFloatSpin(parent, decimals=setting.decimals)
         elif setting.type is str:
@@ -449,6 +422,7 @@ class ClassicPage(DockScroll):
             self.scope.register_editor(key, control)
             return control
         if isinstance(control, (QSpinBox, ClassicFloatSpin)):
+            control.setAlignment(Qt.AlignmentFlag.AlignCenter)
             control.setKeyboardTracking(setting.commit_policy is not CommitPolicy.EDITING_FINISHED)
         self.scope.bind(control, key)
         return control
@@ -474,8 +448,6 @@ class ClassicPage(DockScroll):
             links.connect(self.pane.shell.window.session.playback_changed, self._on_session_playback_changed)
         links.connect(self.pane.shell.window.session.document_edited, self._on_session_document_edited)
         links.connect(self.pane.shell.window.session.document_replaced, self._on_session_document_replaced)
-        for group in self._advanced_contents:
-            links.connect(group.toggled, partial(self._on_advanced_group_toggled, group))
         # Deferred groups wire their own rows in ensure_group_built.
         self._register_row_handlers(self.rows)
 
@@ -483,7 +455,9 @@ class ClassicPage(DockScroll):
         links: Links = self._links
         registry: Registry = self.pane.shell.window.controllers.registry
         for row in rows:
-            if row.spec.widget_id in ZONE_TOGGLE_MODES:
+            if row.spec.widget_id == "environment_filter":
+                links.connect(row.control.toggled, self._on_environment_filter_toggled)
+            elif row.spec.widget_id in ZONE_TOGGLE_MODES:
                 mode: str = ZONE_TOGGLE_MODES[row.spec.widget_id]
                 links.connect(row.control.clicked, partial(self._on_zone_mode_clicked, mode))
             elif row.spec.widget_id == "cinematic_key_strip":
@@ -500,6 +474,24 @@ class ClassicPage(DockScroll):
                 links.connect(row.control.clicked, partial(self._on_command_clicked, row.key))
             elif isinstance(row.control, QPushButton) and row.control.property("editorKey"):
                 links.connect(row.control.clicked, partial(self._on_editor_clicked, row.key))
+
+    def _on_environment_filter_toggled(self, _checked: bool) -> None:
+        self._refresh_environment_filter()
+
+    def _refresh_environment_filter(self) -> None:
+        controller: EnvironmentController = self.pane.shell.window.controllers.environment
+        document: MapDocument | None = controller.map_document
+        combo: QComboBox = self.controls["environment.environment"][0]
+        show_all: bool = next(row.control.isChecked() for row in self.rows
+            if row.spec.control_id == ENVIRONMENT_VIEW_ALL_CONTROL_ID)
+        selected: int | None = controller.get("environment")
+        weather: object = (fields.read_value(document, "env.weather", {"env": selected})
+            if not show_all and document is not None and selected is not None else None)
+        # Hide popup rows without changing the binder's indices or current draft.
+        for index in range(combo.count()):
+            target: int = combo.itemData(index)
+            matches_weather: bool = show_all or document is None or fields.read_value(document, "env.weather", {"env": target}) == weather
+            combo.view().setRowHidden(index, not show_all and not matches_weather)
 
     def _on_key_strip_frame_clicked(self, frame: int) -> None:
         self.pane.shell.window.controllers.cinematics.set("frame", frame)
@@ -656,26 +648,45 @@ class ClassicPage(DockScroll):
                 self.ensure_group_built(spec.label, refresh=False)
         self._shown_states = self._read_row_states()
         self.scope.refresh()
-        if self.operation_stack is not None:
-            current_group: QGroupBox | None = next((group for group in self.groups.values()
-                if group.property("showWhen") is not None and tool in group.property("showWhen")), None)
-            self.operation_stack.setCurrentWidget(current_group or self.operation_stack.widget(0))
-            self.operation_stack.setVisible(current_group is not None)
         for group in self.groups.values():
             group_tools: frozenset[str] | None = group.property("showWhen")
             group.setVisible(group_tools is None or tool in group_tools)
+        caption_controls: dict[QLabel, QWidget] = {}
         for row, state in zip(self.rows, self._shown_states):
-            shown: bool = row.spec.show_when is None or tool in row.spec.show_when
+            group_tools: frozenset[str] | None = self.groups[self.template_layout.row_groups[row.control]].property("showWhen")
+            shown: bool = group_tools is None or tool in group_tools
+            shown = shown and (row.spec.show_when is None or tool in row.spec.show_when)
             if row.spec.bind_by_tool:
                 shown = shown and (tool, row.key) in row.spec.bind_by_tool
             if row.setting is not None:
                 shown = shown and not state.hidden
-            if row.control in self.brush_rows:
-                self.brush_rows[row.control].setVisible(shown)
             row.control.setVisible(shown)
             if row.label is not None:
-                row.label.setVisible(shown)
+                if shown and row.label.property("templateCaption") is not False:
+                    caption_controls[row.label] = row.control
+        for row in self.rows:
+            if row.label is not None:
+                row.label.setVisible(row.label in caption_controls)
+                if row.label in caption_controls:
+                    row.label.setBuddy(caption_controls[row.label])
         self._refresh_display(hub, tool)
+        self.template_layout.apply()
+
+    def _refresh_row_caption(self, row: PageRow, hub: Controllers) -> None:
+        if row.label is None:
+            return
+        caption: object = row.label.property("templateCaption")
+        if self.spec.id == "water":
+            name: str = row.key.removeprefix("water.")
+            if row.spec.control_id == WATER_SKY_COLOUR_CONTROL_ID:
+                caption = ""
+            elif name in WATER_MODE_LABEL_KEYS:
+                # The original leaves unused colour faces and the third
+                # unused texture unlabelled, but names the first two Unused.
+                is_blank: bool = hub.water.is_unused(name) and name in ("color_1", "color_2", "texture_2")
+                caption = "" if is_blank else hub.water.label_for(name)
+        if isinstance(caption, str):
+            _write_text(row.label, caption)
 
     def _refresh_display(self, hub: Controllers, tool: str) -> None:
         controller: ToolController
@@ -733,17 +744,18 @@ class ClassicPage(DockScroll):
                 _write_text(row.control, selected_name)
             if row.refresh is not None:
                 row.refresh()
+            self._refresh_row_caption(row, hub)
             if self.spec.id == "water" and row.key.startswith("water."):
                 name: str = row.key.split(".", 1)[1]
                 caption: str = row.spec.label
                 if name in WATER_MODE_LABEL_KEYS:
                     caption = hub.water.label_for(name)
-                if row.label is not None:
-                    _write_text(row.label, caption)
                 if row.control.accessibleName() != caption:
                     row.control.setAccessibleName(caption)
                 row.control.setEnabled(row.control.isEnabled() and not hub.water.is_unused(name))
-            if row.spec.widget_id == "zone_centre":
+            if row.spec.widget_id == "zone_count":
+                _write_text(row.control, len(hub.zones.records()))
+            elif row.spec.widget_id == "zone_centre":
                 zone: ZoneInfo | None = hub.zones.current()
                 has_centre: bool = zone is not None and zone.centre is not None
                 _write_text(row.control, f"{zone.centre[0]:.{DISPLAY_DECIMAL_PLACES}f}, "
@@ -764,10 +776,12 @@ class ClassicPage(DockScroll):
                     row.control.setToolTip(tooltip)
             elif row.spec.widget_id == "environment_available":
                 _write_text(row.control, len(hub.environment.environment_choices()))
+                self._refresh_environment_filter()
             if row.setting is not None:
                 controller, setting = row.controller, row.setting
                 if row.resource_name is not None:
                     _write_text(row.resource_name, controller.get(setting.name) or "")
+                    _write_text(row.control.choose, controller.get(setting.name) or "None")
                     row.control.setEnabled(state.enabled)
                     if row.control.statusTip() != state.reason:
                         row.control.setStatusTip(state.reason)

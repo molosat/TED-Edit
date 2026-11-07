@@ -14,7 +14,6 @@ from PySide6.QtGui import QImage, QPixmap, QShowEvent, QStandardItem, QStandardI
 from PySide6.QtWidgets import QAbstractItemView, QComboBox, QLabel, QTreeView, QVBoxLayout, QWidget
 
 from ...controllers.schema import Choice
-from ...object_categories import CHIPS
 from ...templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
 from ...thumbnails.cache import YAWS
 from ..background import Task
@@ -24,7 +23,7 @@ from ..timers import call_later
 if TYPE_CHECKING:
     from ...controllers.objects import ObjectsController
     from ...document import MapDocument
-    from ...templates import TemplateProvider
+    from ...templates import TemplateProvider, XmlCatalogue
     from ...thumbnails.manager import ThumbnailManager
     from ..bindings import _BindingScope
     from ..shells.legacy import LegacyShell
@@ -48,6 +47,7 @@ class ObjectTypeTree(QTreeView):
         self._released = False
         self._rebuilding = False
         self._catalogue_dirty = True
+        self._catalogue_xml: XmlCatalogue | None = None
         self._value: TemplateChoice | None = None
         self._leaves: dict[TemplateChoice, QStandardItem] = {}
         self.setModel(QStandardItemModel(self))
@@ -62,6 +62,7 @@ class ObjectTypeTree(QTreeView):
     def _register_handlers(self) -> None:
         self._links.connect(self.controller.changed, self._on_objects_changed)
         self._links.connect(self.controller.types_changed, self._on_objects_types_changed)
+        self._links.connect(self.controller.availability_changed, self._on_objects_availability_changed)
         self._links.connect(self.selectionModel().currentChanged, self._on_selection_current_changed)
 
     def _on_objects_changed(self, name: str) -> None:
@@ -70,6 +71,14 @@ class ObjectTypeTree(QTreeView):
             self.refresh()
 
     def _on_objects_types_changed(self) -> None:
+        self._catalogue_dirty = True
+        self.refresh()
+
+    def _on_objects_availability_changed(self) -> None:
+        # Availability also changes on selection; rebuild only when XML arrives.
+        provider: TemplateProvider | None = self.controller.provider
+        if provider is None or provider.xml is self._catalogue_xml:
+            return
         self._catalogue_dirty = True
         self.refresh()
 
@@ -105,20 +114,24 @@ class ObjectTypeTree(QTreeView):
             provider: TemplateProvider | None = self.controller.provider
             if provider is None:
                 return
-            groups: dict[str, QStandardItem] = {chip: QStandardItem(chip) for chip in CHIPS}
+            self._catalogue_xml = provider.xml
+            groups: dict[str, QStandardItem] = {}
             metadata: list[tuple[str, str]] = provider.categories_and_chips([choice.value for choice in choices.values()])
             for choice, (category, chip) in zip(choices.values(), metadata):
-                leaf: QStandardItem = QStandardItem(choice.label)
+                group_name: str = category.upper() if category != "Unknown" else chip
+                if group_name not in groups:
+                    groups[group_name] = QStandardItem(group_name)
+                leaf: QStandardItem = QStandardItem(choice.value.name)
                 leaf.setData(choice.value, Qt.ItemDataRole.UserRole)
                 leaf.setEnabled(choice.enabled)
-                leaf.setToolTip(choice.reason or category)
-                groups[chip].appendRow(leaf)
+                leaf.setToolTip("\n".join(filter(None, (choice.label, category, choice.reason))))
+                groups[group_name].appendRow(leaf)
                 self._leaves[choice.value] = leaf
-            for group in groups.values():
+            for _name, group in sorted(groups.items()):
                 if group.rowCount():
                     group.setSelectable(False)
                     self.model().appendRow(group)
-            self.expandAll()
+            self.collapseAll()
             self.set_binding_value(self._value)
         finally:
             self._rebuilding = False
@@ -132,6 +145,8 @@ class ObjectTypeTree(QTreeView):
     def set_binding_value(self, value: TemplateChoice | None) -> None:
         self._value = value
         leaf: QStandardItem | None = self._leaves.get(value)
+        if leaf is not None:
+            self.expand(leaf.parent().index())
         self.setCurrentIndex(leaf.index() if leaf is not None else QModelIndex())
         if value is not None and leaf is None:
             if any(choice.name == value.name for choice in self._leaves):

@@ -12,17 +12,20 @@ labels and check states it found. It never edits a document.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import shiboken6
 from PySide6.QtCore import QObject
-from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import QMenu, QWidget
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+from PySide6.QtWidgets import QDockWidget, QMenu, QWidget
 
+from .template_layout import UNAVAILABLE_REASON
 from ..bindings import Links
+from ..view_host import WORKSPACE_3D, WORKSPACE_2D
 
 if TYPE_CHECKING:
-    from ...controllers.schema import Command
+    from ...controllers.schema import Applicability, Command
+    from ...controllers.view import ViewController
     from ..shells.legacy import LegacyShell
 
 INLINE_RECENT = 4                # the original's MRU list in File; the rest go to More recent files
@@ -42,20 +45,33 @@ ADDITIONAL_COMMANDS = ("brush.smaller", "brush.larger", "camera.centre_on", "obj
 
 # The original's labels for shared actions (applied at mount, restored at unmount).
 LABELS = {
+    "file.new_land": "&New Land",
+    "file.new_space": "New S&pace\tCtrl+P",
+    "file.save_as": "Save &As...",
+    "map.properties": "&Map Properties",
+    "passability.reset": "Reset Passability",
+    "water.convert": "Convert Water",
+    "view.toggle_passability": "View &Passability",
+    "view.toggle_water": "V&iew Water",
+    "view.toggle_fog": "View &Fog",
+    "map.compute_shadows": "Compute T&errain Shadows",
+    "file.export_preview": "Generate Map Preview Image",
+    "file.test_in_game": "Test Map In &Game",
     "app.quit": "E&xit",
-    "tool.texture": "&Texture View",
-    "tool.height": "&Height View",
-    "tool.environment": "&Scene View",
-    "tool.objects": "&Object View",
+    "objects.cut": "Cu&t",
+    "tool.texture": "Texture View",
+    "tool.height": "Height View",
+    "tool.environment": "Scene View",
+    "tool.objects": "Object View",
     "view.toggle_wireframe": "&Wireframe",
     "view.toggle_objects": "&Hide Objects",
     "settings.thumbnails": "Thumbnails...",
-    "help.about": "&About TED-Edit",
+    "help.about": "&About TerrainEditor...",
 }
 # Shared camera commands the View list shows under the original's names. They
 # also sit in View > Camera under TED-Edit's names, so the list holds a proxy
 # action (the shared action keeps its label and its one shortcut).
-PROXIES = {"camera.overhead": "View &Map Overhead", "camera.game": "&Lock Camera", "camera.home": "&Reset Camera"}
+PROXIES = {"camera.overhead": "View Map Overhea&d", "camera.game": "Lock Camera", "camera.home": "Reset Camera"}
 # Shared layer commands shown checked in the Classic View list: the view
 # setting each reads, and whether the check means the layer is off.
 CHECKED_COMMANDS = {
@@ -66,15 +82,26 @@ CHECKED_COMMANDS = {
     "view.toggle_fog": ("fog_visible", False),
 }
 # View toggles for layers with no command: (view setting, label).
-LAYER_TOGGLES = (("ranges_visible", "Show Object &Ranges"), ("soft_shadows_visible", "&Soft Shadows"),
-                 ("bloom_visible", "&Bloom"))
-HEAT_TOGGLES = (("heat_visible", "Heat &Distortions"), ("heat_debug_visible", "Heat De&bug"))
+LAYER_TOGGLES = (("ranges_visible", "Show Object Ranges"), ("soft_shadows_visible", "Soft Shadows"),
+                 ("bloom_visible", "Bloom"))
+HEAT_TOGGLES = (("heat_visible", "Heat Distortions"), ("heat_debug_visible", "Heat Debug"))
 # The Panels submenu's order (§4.2); docks M2 adds join it then.
+SHORTCUTS: dict[str, tuple[str, ...]] = {
+    "edit.undo": ("Ctrl+Z", "Alt+Backspace"), "edit.redo": ("Ctrl+Y",),
+    "objects.cut": ("Ctrl+X", "Shift+Delete"), "objects.copy": ("Ctrl+C", "Ctrl+Insert"),
+    "objects.paste": ("Ctrl+V", "Shift+Insert"),
+    "file.new_land": ("Ctrl+L", "Ctrl+N"), "file.new_space": (),
+    "file.save_as": ("Ctrl+A",), "file.revert": ("Ctrl+R",),
+    "map.properties": ("Ctrl+M",), "file.test_in_game": ("Ctrl+G",),
+    "map.compute_shadows": ("Ctrl+E",), "camera.overhead": ("Ctrl+D",),
+    "camera.home": ("Home",),
+}
+UNAVAILABLE_TOOLTIP = UNAVAILABLE_REASON
+RENDER_CHOICES = (("Shader LOD", ("DX9", "DX8 - ATI", "DX8", "Fixed Function")),
+                  ("Water LOD", ("High", "Medium", "Low")),
+                  ("Detail Settings", ("0", "1", "2", "3")))
 PANEL_ORDER = ("tool_pane", "tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
                "features", "gameplay", "check", "game_log", "prefabs", "console")
-EDIT_EXTRAS = ("passability.reset_slopes", "checkpoints.create", "checkpoints.list", "objects.delete")
-TOOLS_EXTRAS = ("map.shift", "map.resize", "map.mirror_half", "map.check", "bounds.toggle", "space.backdrop",
-                "generators.erosion", "generators.autopaint", "tool.events")
 
 
 def _arrange_actions(widget: QWidget, target_actions: list[QAction]) -> None:
@@ -108,6 +135,7 @@ class ClassicMenus(QObject):
         self._snapshot: dict[QMenu, tuple[QAction, ...]] = {}
         self._bar_order: tuple[QAction, ...] = ()
         self._labels: dict[QAction, str] = {}
+        self._shortcuts: dict[QAction, list[QKeySequence]] = {}
         self._checkable: dict[QAction, tuple[bool, bool]] = {}
         self._separators: list[QAction] = []
         self._recent_actions: list[QAction] = []
@@ -123,6 +151,7 @@ class ClassicMenus(QObject):
         self.panel_separator.setSeparator(True)
         self.additional_menu = QMenu("Additional commands", window)
         self.additional_menu.setObjectName("classicAdditionalCommands")
+        self.additional_actions: dict[str, QAction] = {}
         for command_id in ADDITIONAL_COMMANDS:
             action: QAction | None = (None if command_id in LOCAL_CINEMATIC_COMMANDS
                                       else window.command_actions.get(command_id))
@@ -130,6 +159,7 @@ class ClassicMenus(QObject):
                 command: Command = window.controllers.registry.command(command_id)[1]
                 action = QAction(command.label, self.additional_menu)
                 shell.binder.bind_command(action, command_id)
+            self.additional_actions[command_id] = action
             self.additional_menu.addAction(action)
         self.pages_menu = QMenu("Tool pages", window)
         self.pages_menu.setObjectName("classicPageChooser")
@@ -137,35 +167,75 @@ class ClassicMenus(QObject):
             self.pages_menu.addAction(action)
         self.heat_menu = QMenu("Heat Distortions", window)
         self.heat_menu.setObjectName("classicHeat")
-        self.status_bar_action = QAction("&Status Bar", self)
+        self.status_bar_action = QAction("Status &Bar", self)
         self.status_bar_action.setObjectName("classicStatusBarAction")
         self.status_bar_action.setShortcut(QKeySequence(STATUS_BAR_SHORTCUT))
         self.status_bar_action.setStatusTip("Show or hide the status bar")
         self.status_bar_action.setCheckable(True)
-        self.status_bar_action.toggled.connect(self._status_bar_toggled)
-        self.object_overview_action = QAction("Object &Overview", self)
+        self.object_overview_action = QAction("Object Overview Dialog", self)
         self.object_overview_action.setObjectName("classicObjectOverview")
         self.object_overview_action.setStatusTip("Show or hide the Objects panel")
         self.object_overview_action.setCheckable(True)
-        self.object_overview_action.triggered.connect(self._object_overview_triggered)
         self.layer_actions: dict[str, QAction] = {}
-        view = self.window.controllers.view
+        view: ViewController = self.window.controllers.view
         for key, label in (*LAYER_TOGGLES, *HEAT_TOGGLES):
             action = QAction(label, self)
             action.setCheckable(True)
             action.setData(key)
             action.setStatusTip(view.setting(key).tooltip or f"Show or hide {view.setting(key).label}")
-            action.triggered.connect(self._layer_triggered)
             self.layer_actions[key] = action
         for key, _label in HEAT_TOGGLES:
             self.heat_menu.addAction(self.layer_actions[key])
+        self.render_menus: list[QMenu] = []
+        for title, choices in RENDER_CHOICES:
+            menu: QMenu = QMenu(title, window)
+            menu.setToolTipsVisible(True)
+            for label in choices:
+                action: QAction = menu.addAction(label)
+                action.setEnabled(False)
+                action.setToolTip(UNAVAILABLE_TOOLTIP)
+                action.setStatusTip(UNAVAILABLE_TOOLTIP)
+            menu.menuAction().setEnabled(False)
+            menu.menuAction().setToolTip(UNAVAILABLE_TOOLTIP)
+            self.render_menus.append(menu)
+        self.anti_aliasing_action = QAction("Anti-Aliasing", self)
+        self.anti_aliasing_action.setEnabled(False)
+        self.anti_aliasing_action.setToolTip(UNAVAILABLE_TOOLTIP)
+        self.anti_aliasing_action.setStatusTip(UNAVAILABLE_TOOLTIP)
+        self.remove_teams_action = QAction("Remove All Teams", self)
+        self.remove_teams_action.setEnabled(False)
+        self.remove_teams_action.setToolTip(UNAVAILABLE_TOOLTIP)
+        self.remove_teams_action.setStatusTip(UNAVAILABLE_TOOLTIP)
+        self.workspace_actions: dict[str, QAction] = {}
+        group: QActionGroup = QActionGroup(self)
+        for workspace, label in ((WORKSPACE_3D, "3D View"), (WORKSPACE_2D, "2D Map")):
+            action = QAction(label, self)
+            action.setData(workspace)
+            action.setStatusTip(f"Show {label}")
+            action.setCheckable(True)
+            group.addAction(action)
+            self.workspace_actions[workspace] = action
         self.proxies: dict[str, QAction] = {}
         for command_id, label in PROXIES.items():
             proxy = QAction(self)
             proxy.setData(command_id)
             proxy.setProperty("classicLabel", label)
-            proxy.triggered.connect(self._proxy_triggered)
             self.proxies[command_id] = proxy
+
+        overrides: dict[QAction, list[QKeySequence]] = {
+            self._command(command_id): [QKeySequence(key) for key in keys]
+            for command_id, keys in SHORTCUTS.items()
+        }
+        reserved: set[str] = {key.toString() for keys in overrides.values() for key in keys}
+        reserved.update((STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT))
+        self._shortcut_targets: dict[QAction, list[QKeySequence]] = {}
+        for action in window.command_actions.values():
+            keys: list[QKeySequence] = action.shortcuts()
+            target: list[QKeySequence] = overrides.get(action, [key for key in keys if key.toString() not in reserved])
+            if keys != target:
+                self._shortcut_targets[action] = target
+
+        self._register_handlers("construction")
 
     # -- the layout ---------------------------------------------------------
 
@@ -185,40 +255,50 @@ class ClassicMenus(QObject):
         from ..object_menu import GROUP_COMMANDS
         window, command = self.window, self._command
         docks = self.shell.docks
+        additional: dict[str, QAction] = self.additional_actions
         file_menu = [command("file.new_land"), command("file.new_space"), command("file.open"),
-                     command("file.save"), command("file.save_as"), command("file.revert"), None,
-                     command("map.properties"), None, *self._recent_actions, None,
-                     self.more_recent_menu, window.import_menu, window.export_menu, window.lighting_action,
+                     window.import_menu, command("file.save"), window.lighting_action,
+                     command("file.save_as"), window.export_menu, command("file.revert"), None,
+                     command("map.properties"), None, *self._recent_actions, self.more_recent_menu,
                      None, command("app.quit")]
-        edit_menu = [command("edit.undo"), command("edit.redo"), None,
-                     command("objects.cut"), command("objects.copy"), command("objects.paste"), None,
-                     command("passability.reset"), command("water.convert"), None,
-                     *(command(c) for c in EDIT_EXTRAS), window.delete_decal_action,
-                     command("objects.duplicate"), command("objects.rotate"), command("objects.replace_type"),
+        edit_menu = [command("edit.undo"), command("edit.redo"),
+                     command("checkpoints.create"), command("checkpoints.list"), None,
+                     command("objects.cut"), command("objects.copy"), command("objects.paste"),
+                     command("objects.delete"), window.delete_decal_action,
+                     command("objects.duplicate"), command("objects.rotate"),
+                     additional["objects.rotate_left"], additional["objects.rotate_right"], command("objects.replace_type"),
                      command("favourites.pin"), command("favourites.unpin"), window.arrange_menu,
                      command("objects.drop_to_terrain"), command("objects.raise_by"), window.select_by_menu,
                      *(command(c) for c in GROUP_COMMANDS), command("prefabs.save"),
-                     window.object_layers_menu, window.scatter_field_menu]
+                     window.object_layers_menu, window.scatter_field_menu, None,
+                     command("passability.reset"), command("passability.reset_slopes"), command("water.convert")]
         view_menu = [self.shell.toolbars.toolbar_action, self.status_bar_action, None,
                      command("view.toggle_wireframe"), command("view.toggle_objects"),
                      command("view.toggle_passability"), command("view.toggle_water"), command("view.toggle_fog"),
-                     self.proxies["camera.overhead"], self.shell.faction_menu, self.layer_actions["ranges_visible"],
+                     self.proxies["camera.overhead"], additional["camera.centre_on"], self.shell.faction_menu, self.layer_actions["ranges_visible"],
                      None, self.proxies["camera.game"], self.proxies["camera.home"], None,
+                     *self.render_menus,
                      self.layer_actions["soft_shadows_visible"], self.layer_actions["bloom_visible"],
-                     self.heat_menu, None,
+                     self.heat_menu, self.anti_aliasing_action, None,
+                     *self.workspace_actions.values(), window.profiles_menu, None,
                      window.camera_menu, command("view.fit"), command("view.map_camera"), window.key_hints_action,
                      window.grid_menu, window.compass_action, window.reference_menu, window.interface_menu,
                      window.theme_menu, self.panels_menu]
-        tools_menu = [command("tool.texture"), command("tool.height"), command("tool.environment"),
-                      command("tool.objects"), None, command("map.compute_shadows"), None,
-                      command("file.export_preview"), command("map.rotate"), None,
-                      command("file.test_in_game"), command("file.test_again"), None,
-                      self.object_overview_action, None,
-                      *(command(c) for c in TOOLS_EXTRAS), window.brush_presets_menu,
-                      command("scripting.console"), window.macros_menu]
+        tools_menu = [command("tool.texture"), additional["brush.smaller"], additional["brush.larger"],
+                      command("generators.autopaint"), window.brush_presets_menu,
+                      command("tool.height"), command("generators.erosion"), command("tool.environment"),
+                      command("tool.objects"), additional["measure.tool"], additional["measure.clear"],
+                      *(additional[f"rail.{index}"] for index in range(RAIL_TOOL_COUNT)), None, command("map.compute_shadows"), self.remove_teams_action, None,
+                      command("file.export_preview"), command("map.rotate"),
+                      command("map.shift"), command("map.resize"), command("map.mirror_half"),
+                      command("bounds.toggle"), command("space.backdrop"), None,
+                      command("file.test_in_game"), command("file.test_again"), command("map.check"), None,
+                      self.object_overview_action, command("tool.events"),
+                      *(additional[key] for key in ADDITIONAL_COMMANDS if key in LOCAL_CINEMATIC_COMMANDS), None,
+                      additional["palette.open"], command("scripting.console"), window.macros_menu]
         panel_toggles = [docks[name].toggleViewAction() for name in PANEL_ORDER if name in docks]
         _arrange_actions(self.panels_menu, [*panel_toggles, self.pages_menu.menuAction(),
-                                                   self.additional_menu.menuAction(), self.panel_separator,
+                                                   self.panel_separator,
                                                    self.shell.reset_layout_action])
         return {window.file_menu: file_menu, window.edit_menu: edit_menu,
                 window.view_menu: view_menu, window.tools_menu: tools_menu}
@@ -256,28 +336,28 @@ class ClassicMenus(QObject):
         others = [action for action in self._bar_order if action not in placed]
         _arrange_actions(bar, placed + others)
         for command_id, label in LABELS.items():
-            action = self._command(command_id)
+            action: QAction = self._command(command_id)
             self._labels[action] = action.text()
             action.setText(label)
         for command_id in CHECKED_COMMANDS:
-            action = self._command(command_id)
+            action: QAction = self._command(command_id)
             self._checkable[action] = (action.isCheckable(), action.isChecked())
             action.setCheckable(True)
+        for action, target in self._shortcut_targets.items():
+            self._shortcuts[action] = action.shortcuts()
+            action.setShortcuts(target)
+        self._view_tooltips_visible: bool = window.view_menu.toolTipsVisible()
+        window.view_menu.setToolTipsVisible(True)
+        self._register_handlers("mount")
+        self._on_view_host_viewport_changed()
         window.addAction(self.shell.toolbars.toolbar_action)
         window.addAction(self.status_bar_action)
         self.status_bar_action.setChecked(not window.statusBar().isHidden())
-        objects = self.shell.docks.get("objects")
+        objects: QDockWidget | None = self.shell.docks.get("objects")
         if objects is not None:
-            self._links.connect(objects.toggleViewAction().toggled, self.object_overview_action.setChecked)
             self.object_overview_action.setChecked(objects.toggleViewAction().isChecked())
-        view = window.controllers.view
-        self._links.connect(view.changed, self._view_changed)
-        self._links.connect(view.availability_changed, self._sync_layers)
-        self._links.connect(window.file_menu.aboutToShow, self.refresh_recent)
-        for command_id in PROXIES:
-            self._links.connect(self._command(command_id).changed, self._sync_proxies)
-        self._sync_layers()
-        self._sync_proxies()
+        self._on_view_availability_changed()
+        self._on_shared_command_changed()
         self.applied = True
 
     def remove(self) -> None:
@@ -285,6 +365,7 @@ class ClassicMenus(QObject):
             return
         window = self.window
         self._links.release()
+        window.view_menu.setToolTipsVisible(self._view_tooltips_visible)
         window.removeAction(self.shell.toolbars.toolbar_action)
         window.removeAction(self.status_bar_action)
         # Legacy's own menus leave with their entries: one open across the swap
@@ -304,6 +385,9 @@ class ClassicMenus(QObject):
             if shiboken6.isValid(action):
                 action.setChecked(checked)
                 action.setCheckable(checkable)
+        for action, keys in self._shortcuts.items():
+            action.setShortcuts(keys)
+        self._shortcuts.clear()
         self._snapshot, self._labels, self._checkable = {}, {}, {}
         self.applied = False
 
@@ -314,7 +398,7 @@ class ClassicMenus(QObject):
             menu.deleteLater()
 
     def _own_menus(self) -> list[QMenu]:
-        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.pages_menu, self.additional_menu, self.heat_menu)
+        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.pages_menu, self.additional_menu, self.heat_menu, *self.render_menus)
                 if shiboken6.isValid(menu)]
 
     # -- dynamic parts ------------------------------------------------------
@@ -330,28 +414,58 @@ class ClassicMenus(QObject):
             action = QAction(f"&{number} {Path(path).name}", self)
             action.setStatusTip(f"Open {path}")
             action.setData(path)
-            action.triggered.connect(window._open_recent)
             self._recent_actions.append(action)
         self.more_recent_menu.clear()
         for path in paths[INLINE_RECENT:]:
             action = self.more_recent_menu.addAction(path)
             action.setStatusTip(f"Open {path}")
             action.setData(path)
-            action.triggered.connect(window._open_recent)
+        self._register_handlers("recent")
         self.more_recent_menu.setEnabled(len(paths) > INLINE_RECENT)
         if rebuild_menu and self.applied:
             self._place(self._layout())
 
-    def _proxy_triggered(self, _checked: bool = False) -> None:
-        self._command(self.sender().data()).trigger()
-        self._sync_proxies()
+    def _register_handlers(self, lifetime: Literal["construction", "mount", "recent"]) -> None:
+        # Owned actions live with the shell; shared producers connect only while mounted.
+        if lifetime == "construction":
+            self.status_bar_action.toggled.connect(self._on_status_bar_action_toggled)
+            self.object_overview_action.triggered.connect(self._on_object_overview_action_triggered)
+            for action in self.layer_actions.values():
+                action.triggered.connect(self._on_layer_action_triggered)
+            for action in self.workspace_actions.values():
+                action.triggered.connect(self._on_workspace_action_triggered)
+            for proxy in self.proxies.values():
+                proxy.triggered.connect(self._on_proxy_action_triggered)
+            return
+        if lifetime == "recent":
+            for action in (*self._recent_actions, *self.more_recent_menu.actions()):
+                action.triggered.connect(self.window._open_recent)
+            return
+        self._links.connect(self.window.view_host.viewport_changed, self._on_view_host_viewport_changed)
+        objects: QDockWidget | None = self.shell.docks.get("objects")
+        if objects is not None:
+            self._links.connect(objects.toggleViewAction().toggled, self.object_overview_action.setChecked)
+        view: ViewController = self.window.controllers.view
+        self._links.connect(view.changed, self._on_view_changed)
+        self._links.connect(view.availability_changed, self._on_view_availability_changed)
+        self._links.connect(self.window.file_menu.aboutToShow, self._on_file_menu_about_to_show)
+        for command_id in PROXIES:
+            self._links.connect(self._command(command_id).changed, self._on_shared_command_changed)
 
-    def _sync_proxies(self) -> None:
+    def _on_proxy_action_triggered(self, _checked: bool = False) -> None:
+        self._command(self.sender().data()).trigger()
+        self._on_shared_command_changed()
+
+    def _on_file_menu_about_to_show(self) -> None:
+        self.refresh_recent()
+
+    def _on_shared_command_changed(self) -> None:
         """Mirror each shared action's state; the shortcut is shown, not bound
         (after a tab, as QMenu draws shortcut text), so it fires only once."""
         for command_id, proxy in self.proxies.items():
-            shared = self._command(command_id)
-            keys = shared.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+            shared: QAction = self._command(command_id)
+            # The original menu shows SpaceBar without an accelerator (static-surfaces section 2).
+            keys: str = "SpaceBar" if command_id == "camera.game" else shared.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
             proxy.setText(proxy.property("classicLabel") + (f"\t{keys}" if keys else ""))
             proxy.setEnabled(shared.isEnabled())
             proxy.setCheckable(shared.isCheckable())
@@ -359,30 +473,38 @@ class ClassicMenus(QObject):
             proxy.setStatusTip(shared.statusTip())
             proxy.setToolTip(shared.toolTip())
 
-    def _status_bar_toggled(self, checked: bool) -> None:
+    def _on_workspace_action_triggered(self, _checked: bool = False) -> None:
+        self.window.view_host.show_workspace(self.sender().data())
+
+    def _on_view_host_viewport_changed(self) -> None:
+        workspace: str | None = self.window.view_host.current_workspace()
+        for key, action in self.workspace_actions.items():
+            action.setChecked(key == workspace)
+
+    def _on_status_bar_action_toggled(self, checked: bool) -> None:
         self.window.statusBar().setVisible(checked)
 
-    def _object_overview_triggered(self, _checked: bool = False) -> None:
-        objects = self.shell.docks.get("objects")
+    def _on_object_overview_action_triggered(self, _checked: bool = False) -> None:
+        objects: QDockWidget | None = self.shell.docks.get("objects")
         if objects is not None:
             objects.toggleViewAction().trigger()
 
-    def _layer_triggered(self, checked: bool) -> None:
-        action = self.sender()
+    def _on_layer_action_triggered(self, checked: bool) -> None:
+        action: QAction = self.sender()
         if not self.window.controllers.view.set(action.data(), checked):
-            self._sync_layers()            # a refusal puts the check back
+            self._on_view_availability_changed()            # a refusal puts the check back
 
-    def _view_changed(self, _name: str) -> None:
-        self._sync_layers()
+    def _on_view_changed(self, _name: str) -> None:
+        self._on_view_availability_changed()
 
-    def _sync_layers(self, *_args) -> None:
-        view = self.window.controllers.view
+    def _on_view_availability_changed(self, *_args: object) -> None:
+        view: ViewController = self.window.controllers.view
         for command_id, (key, inverted) in CHECKED_COMMANDS.items():
-            action = self._command(command_id)
+            action: QAction = self._command(command_id)
             action.setChecked(bool(view.get(key)) != inverted)
         for key, action in self.layer_actions.items():
             action.setChecked(bool(view.get(key)))
-            applicability = view.applicability(key)
+            applicability: Applicability = view.applicability(key)
             action.setEnabled(applicability.enabled)
             if applicability.reason:
                 action.setToolTip(applicability.reason)

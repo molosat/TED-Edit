@@ -6,14 +6,14 @@ from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
 
-from PySide6.QtCore import QSignalBlocker
-from PySide6.QtGui import QShowEvent
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtGui import QFont, QShowEvent
 from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QVBoxLayout, QWidget
 
 from ... import fields
 from ..bindings import PendingEdit, _write_text, document_edit, values_equal
 from ..settings_dock import FieldEditor, field_tooltip, is_field_writable, prepare_material_edit
-from .float_spin import ClassicFloatSpin
+from .float_spin import ClassicFloatSpin, SPIN_FONT_SIZE_PT
 from .swatch_button import SwatchButton, RGB
 
 if TYPE_CHECKING:
@@ -60,6 +60,7 @@ class ClassicField(QWidget):
         self._choice_names: tuple[str, ...] | None = None
         self.layout_box = QVBoxLayout(self)
         self.layout_box.setContentsMargins(FIELD_MARGIN_PX, FIELD_MARGIN_PX, FIELD_MARGIN_PX, FIELD_MARGIN_PX)
+        self.layout_box.setSpacing(FIELD_MARGIN_PX)
         self.notice = QLabel("Open a map to edit this field", self)
         self.notice.setWordWrap(True)
         self.layout_box.addWidget(self.notice)
@@ -154,6 +155,7 @@ class ClassicField(QWidget):
                 self.checkbox.setEnabled(writable)
             if self.resource is not None:
                 _write_text(self.resource.name, read.value or "")
+                _write_text(self.resource.choose, read.value or "None")
                 self.resource.setEnabled(writable)
             if self.choice is not None:
                 self._refresh_choice(spec, read.value)
@@ -171,20 +173,30 @@ class ClassicField(QWidget):
 
     def _build_field_editor(self, spec: fields.Field, read: Any) -> None:
         self.editor = FieldEditor(self, spec, read)
+        for spin in self.editor.spins:
+            # Shared compact fields impose a minimum wider than some templates.
+            spin.setMinimumWidth(0)
+            spin.setFont(QFont("MS Shell Dlg", SPIN_FONT_SIZE_PT))
+            spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if self.editor.combo is not None:
             # Classic templates show stored enum tokens rather than the shared editor's friendly labels.
             for index in range(self.editor.combo.count()):
                 self.editor.combo.setItemText(index, str(self.editor.combo.itemData(index)))
+        self.editor.layout().setContentsMargins(FIELD_MARGIN_PX, FIELD_MARGIN_PX, FIELD_MARGIN_PX, FIELD_MARGIN_PX)
         self.layout_box.addWidget(self.editor)
 
     def _build_field_presentation(self) -> None:
         if self.name in CHECKBOX_FIELD_NAMES:
             self.checkbox = QCheckBox(self)
             self.checkbox.setAccessibleName(self.name)
+            caption: str = next(row.label for group in self.page.spec.groups for row in group.rows
+                if row.widget_id == "field:" + self.name)
+            self.checkbox.setText(caption)
             self.layout_box.insertWidget(0, self.checkbox)
         elif self.name in RESOURCE_FIELD_NAMES:
             from .page_editors import TextureResource
             self.resource = TextureResource(self.shell, self)
+            self.resource.name.hide()
             self.layout_box.insertWidget(0, self.resource)
         elif self.name in COMBO_FIELD_NAMES:
             self.choice = QComboBox(self)

@@ -204,9 +204,6 @@ def test_unchanged_page_refresh_does_no_text_tip_or_choice_writes(
     # The unchanged-refresh probe covers deferred operation and advanced controls too.
     for spec in page.spec.groups:
         page.ensure_group_built(spec.label)
-    for group in page.groups.values():
-        if group.isCheckable():
-            group.setChecked(True)
     for row in page.rows:
         if isinstance(row.control, QCheckBox) and row.label is None:
             assert row.control.text() == (row.spec.label or page._label_for(row.key))
@@ -271,7 +268,6 @@ def test_view_move_cache_reapplies_place_at_centre_after_extent_expands(
     monkeypatch.setattr(window, "view_centre_hit", centre_hits_map)
     pane: ToolPane = window.shell.tool_pane
     assert pane.select_page("objects")
-    pane.pages["objects"].groups["Advanced"].setChecked(True)
     button: QPushButton = pane.pages["objects"].controls["objects.place_at_centre"][0]
     window.shell.binder.refresh()
     app.processEvents()
@@ -332,7 +328,7 @@ def test_expanding_advanced_field_replays_status_received_while_collapsed(
     pane: ToolPane = window.shell.tool_pane
     assert pane.select_page("environment")
     page: ClassicPage = pane.pages["environment"]
-    group: QGroupBox = page.groups["Advanced"]
+    group: QGroupBox = page.groups["Environment Settings"]
     # Status replay concerns the field after its first expansion has built it.
     group.setChecked(True)
     field: ClassicField = next(row for row in page.findChildren(ClassicField) if row.name == "env.name")
@@ -340,9 +336,9 @@ def test_expanding_advanced_field_replays_status_received_while_collapsed(
     assert field.isVisible()
     window.controllers.environment.status.emit("error", REFUSAL_REASON)
     assert field.notice.isVisible() and field.notice.text() == REFUSAL_REASON
-    group.setChecked(False)
+    field.hide()
     window.controllers.environment.status.emit("ok", "")
-    group.setChecked(True)
+    field.show()
     app.processEvents()
     assert field.isVisible()
     assert field.notice.isHidden() and field.notice.text() == ""
@@ -363,8 +359,8 @@ def test_classic_sub_modes_do_not_enumerate_unrelated_tools(
     assert calls == []
 
 
-@pytest.mark.parametrize("page_id", [page.id for page in PAGES if any(group.advanced for group in page.groups)])
-def test_advanced_controls_are_built_once_on_first_expansion(
+@pytest.mark.parametrize("page_id", [page.id for page in PAGES])
+def test_inline_controls_are_built_once_on_first_visit(
     make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
     app: QApplication, monkeypatch: pytest.MonkeyPatch, page_id: str,
 ) -> None:
@@ -373,39 +369,15 @@ def test_advanced_controls_are_built_once_on_first_expansion(
     pane: ToolPane = window.shell.tool_pane
     pane.select_page(page_id)
     page: ClassicPage = pane.pages[page_id]
-    group: QGroupBox = page.groups["Advanced"]
-    content: QWidget = page._advanced_contents[group]
-    assert not group.isChecked() and content.isHidden()
-    assert content.layout() is None and content.findChildren(QWidget) == []
-    advanced_rows: tuple[Row, ...] = next(spec.rows for spec in page.spec.groups if spec.advanced)
-    assert not any(any(row.spec is declared for declared in advanced_rows) for row in page.rows)
+    controls: tuple[QWidget, ...] = tuple(row.control for row in page.rows)
+    assert all(not group.advanced for group in page.spec.groups)
     calls: list[object] = []
     count_calls(monkeypatch, page, "_build_group_rows", calls)
-    group.setChecked(True)
+    pane.select_page("height" if page_id != "height" else "texture")
+    pane.select_page(page_id)
     app.processEvents()
-    assert len(calls) == 1 and content.isVisibleTo(page)
-    built_rows: tuple[PageRow, ...] = tuple(row for row in page.rows
-        if any(row.spec is declared for declared in advanced_rows))
-    assert built_rows
-    assert all(row.control.objectName() == (row.spec.widget_id or row.key) for row in built_rows)
-    assert all(is_classic(widget) for widget in content.findChildren(QWidget))
-    for row in built_rows:
-        if row.spec.widget_id == "texture_slot_search":
-            # Search drives the existing registered grid rather than binding the slot a second time.
-            assert row.control.grid is page.controls["texture.slot"][0]
-            continue
-        # Some summaries have no schema key; only schema controls register with the binder.
-        if row.setting is not None or row.command is not None:
-            registered: tuple[object, ...] = (*pane.shell.binder.widgets.get(row.key, []),
-                *pane.shell.binder.editors.get(row.key, []), *pane.shell.binder.triggers.get(row.key, []))
-            assert any(isinstance(widget, QWidget) and (widget is row.control or row.control.isAncestorOf(widget))
-                       for widget in registered), row.key
-    controls: tuple[QWidget, ...] = tuple(row.control for row in built_rows)
-    group.setChecked(False)
-    group.setChecked(True)
-    app.processEvents()
-    assert len(calls) == 1
-    assert tuple(row.control for row in page.rows if row in built_rows) == controls
+    assert calls == []
+    assert tuple(row.control for row in page.rows) == controls
 
 
 def test_reveal_builds_advanced_setting_and_keeps_controller_binding_live(
@@ -416,13 +388,11 @@ def test_reveal_builds_advanced_setting_and_keeps_controller_binding_live(
     pane: ToolPane = window.shell.tool_pane
     pane.select_page("height")
     page: ClassicPage = pane.pages["height"]
-    assert "height.build_up" not in page.controls
-    assert not any(binding.key == "height.build_up" and binding.scope is page.scope
-                   for binding in pane.shell.binder._bindings)
+    assert "height.build_up" in page.controls
     control: QWidget | None = page.reveal_setting("height.build_up")
     assert isinstance(control, QCheckBox)
     app.processEvents()
-    assert page.groups["Advanced"].isChecked() and control.isVisibleTo(page)
+    assert control.isVisibleTo(page)
     assert control.objectName() == "height.build_up"
     assert control.isChecked() == window.controllers.height.get("build_up")
     control.click()
@@ -430,12 +400,11 @@ def test_reveal_builds_advanced_setting_and_keeps_controller_binding_live(
     assert window.controllers.height.set("build_up", not control.isChecked())
     app.processEvents()
     assert control.isChecked() == window.controllers.height.get("build_up")
-    page.groups["Advanced"].setChecked(False)
     pane.select_page("texture")
     pane.shell.focus_pending(control)
     app.processEvents()
     assert pane.current_page_id == "height"
-    assert page.groups["Advanced"].isChecked() and control.isVisibleTo(page)
+    assert control.isVisibleTo(page)
     bindings: list[_Binding] = [binding for binding in pane.shell.binder._bindings if binding.widget is control]
     assert len(bindings) == 1 and bindings[0].scope is page.scope
     assert page.reveal_setting("missing.setting") is None
@@ -455,7 +424,7 @@ def test_parking_and_releasing_never_builds_collapsed_groups(
     assert switch(window, app, "modern") == (True, "")
     assert window.controllers.height.set("build_up", True)
     assert switch(window, app, "legacy") == (True, "")
-    assert "Advanced" in page._deferred_groups and calls == []
+    assert "Ramp" in page._deferred_groups and calls == []
     assert switch(window, app, "modern") == (True, "")
     pane.release()
     assert calls == []
@@ -492,7 +461,7 @@ def test_height_operation_groups_build_only_when_selected_or_revealed(
     pane.select_page("height")
     page: ClassicPage = pane.pages["height"]
     assert "shape.ramp_width" not in page.controls
-    assert page._group_contents["Ramp"].findChildren(QWidget) == []
+    assert "Ramp" in page._deferred_groups
     calls: list[object] = []
     count_calls(monkeypatch, page, "_build_group_rows", calls)
     window.controllers.session_controller.set("tool", "Ramp")
@@ -508,7 +477,7 @@ def test_height_operation_groups_build_only_when_selected_or_revealed(
     window.controllers.session_controller.set("tool", "Plateau")
     app.processEvents()
     plateau: QWidget = next(control for control in page.controls["shape.update_passability"]
-                            if page.groups["Plateau"].isAncestorOf(control))
+                            if any(row.control is control and any(row.spec is declared for declared in next(group for group in page.spec.groups if group.label == "Plateau").rows) for row in page.rows))
     assert page.reveal_setting("shape.update_passability") is plateau
     assert window.controllers.tool() == "Plateau"
     window.controllers.session_controller.set("tool", "Ramp")

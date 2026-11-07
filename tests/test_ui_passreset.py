@@ -14,7 +14,7 @@ from test_map_transform import transform_map, make_map, fx, snapshot
 from test_passreset import passreset_map
 
 
-def test_enablement(window, transform_map):
+def test_enablement(window: main_window.MainWindow, transform_map: tuple[MapDocument, bytes]) -> None:
     actions = (window.reset_passability_action, window.convert_water_action)
     assert all(not action.isEnabled() for action in actions)
     doc, _ = transform_map
@@ -22,7 +22,8 @@ def test_enablement(window, transform_map):
     # Legacy lists them in Edit, where the original has them (the recorded test results, C8, C9).
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
     texts = [a.text() for a in edit.actions()]
-    assert texts[texts.index("Reset Passability"):][:2] == ["Reset Passability", "Convert Water"]
+    assert texts[texts.index("Reset Passability"):][:3] == [
+        "Reset Passability", "Reset Passability (slope codes only)", "Convert Water"]
     assert all(action.isEnabled() for action in actions)
     doc.begin_stroke("Paint")
     window._update_actions()

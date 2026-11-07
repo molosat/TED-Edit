@@ -12,6 +12,7 @@ key state on a timer (an application event filter cost every event a call).
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import TYPE_CHECKING
 
@@ -21,7 +22,6 @@ from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 
 from ..bindings import Links
 from .style import apply_classic, mark_legacy_owned
-from ...budget import Budget
 
 if TYPE_CHECKING:
     from ..shells.legacy import LegacyShell
@@ -29,12 +29,15 @@ if TYPE_CHECKING:
 ReadoutHit = tuple[float, float, float]    # x, y, height of the cursor's terrain pick
 
 MESSAGE_HOLD_MS = 10_000          # MFC's fly-by text: a message holds the stats pane this long
-# (object name, minimum width in characters of "0"); pane 0 stretches.
-PANES = (("classicStatsPane", 0), ("classicMousePane", 18), ("classicHitPane", 34),
-         ("classicContextPane", 0), ("classicIndexPane", 9), ("classicObjectsPane", 11),
-         ("classicShiftPane", 5), ("classicCtrlPane", 6), ("classicCapsPane", 4),
-         ("classicNumPane", 4), ("classicScrollPane", 4))
-STRETCH = {"classicStatsPane": 2, "classicContextPane": 3}
+# MFC sizes the fixed panes from these string templates (static-surfaces section 4).
+CONTEXT_WIDTH_CHARACTERS = 44
+PANES = (("classicStatsPane", ""), ("classicMousePane", "Mouse X: xxxx Y: xxxx"),
+         ("classicHitPane", "3D Hit X: xxxx.xx Y: xxxx.xx Z: xxxx.xx"),
+         ("classicContextPane", "X" * CONTEXT_WIDTH_CHARACTERS), ("classicIndexPane", "XXXXXXXX"),
+         ("classicObjectsPane", "XXXXXXXXXX"), ("classicShiftPane", "SHIFT"),
+         ("classicCtrlPane", "CNTRL"), ("classicCapsPane", "CAP"),
+         ("classicNumPane", "NUM"), ("classicScrollPane", "SCRL"))
+STRETCH = {"classicStatsPane": 1}
 # Win32 virtual keys for the lock panes (GetKeyState's low bit is the toggle state).
 LOCK_KEYS = (("classicCapsPane", 0x14, "CAP"), ("classicNumPane", 0x90, "NUM"), ("classicScrollPane", 0x91, "SCRL"))
 WIDGET_SIZE_MAX_PX = 16777215      # Qt's QWIDGETSIZE_MAX (no maximum), which PySide does not export
@@ -60,15 +63,13 @@ class ClassicStatusBar(QObject):
         self.window = shell.window
         self.panes: dict[str, QLabel] = {}
         bar = self.window.statusBar()
-        digit = bar.fontMetrics().horizontalAdvance("0")
-        for name, chars in PANES:
+        for name, width_template in PANES:
             pane = QLabel(bar)
             pane.setObjectName(name)
-            pane.setFrameShape(QLabel.Shape.Panel)
-            pane.setFrameShadow(QLabel.Shadow.Sunken)
+            pane.setFrameShape(QLabel.Shape.NoFrame)
             pane.setTextFormat(Qt.TextFormat.PlainText)
-            if chars:
-                pane.setMinimumWidth(chars * digit)
+            if width_template:
+                pane.setMinimumWidth(bar.fontMetrics().horizontalAdvance(width_template))
             if name in STRETCH:
                 pane.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             pane.hide()
@@ -85,7 +86,6 @@ class ClassicStatusBar(QObject):
         self._panes_placed = False         # the panes join the bar once and stay, hidden while unmounted
         self.mounted = False
         self._render = ""
-        self._stats = ""
         self._message = ""
         self._readout = ""
         self._hit: ReadoutHit | None = None
@@ -117,7 +117,7 @@ class ClassicStatusBar(QObject):
         # The window's own readout labels keep their data but leave the bar to
         # the panes (the object count appears once, LC-D6).
         self._hidden_labels = [label for label in (window.object_status, window.budget_status,
-                                                   window.render_status, window.modifier_status)
+                                                   window.render_status, window.modifier_status, window.progress)
                                if not label.isHidden()]
         for label in self._hidden_labels:
             label.hide()
@@ -194,6 +194,10 @@ class ClassicStatusBar(QObject):
             self._render = text
             self._show_stats()
 
+    def show_progress(self, text: str) -> None:
+        if self.mounted and text:
+            self.window.statusBar().showMessage(text, MESSAGE_HOLD_MS)
+
     def show_readout(self, text: str, hit: ReadoutHit | None) -> None:
         self._readout = text
         if not self._pointer_present:
@@ -209,6 +213,8 @@ class ClassicStatusBar(QObject):
     def _show_context(self) -> None:
         objects = self.window.controllers.objects
         name = objects.hover_name(objects.hovered_id)
+        if name:
+            name = "Object Name: " + name
         text = " | ".join(filter(None, (self._readout, name, objects.ruler_text())))
         self.panes["classicContextPane"].setToolTip(text)
         self._elide_context()
@@ -229,17 +235,17 @@ class ClassicStatusBar(QObject):
 
     def _budget_changed(self, *_args) -> None:
         budget = self.window.budget()
-        if budget is None:
-            self._stats, tooltip = "", ""
-        else:
-            # The object count is pane 5's; the other counts fold in here (D30).
-            self._stats = Budget(tuple(c for c in budget.counts if c.kind != "objects"), budget.land).text
-            tooltip = budget.tooltip
+        tooltip: str = "" if budget is None else budget.tooltip
         self.panes["classicStatsPane"].setProperty("budgetTooltip", tooltip)
         self._show_stats()
 
     def stats_text(self) -> str:
-        return " | ".join(filter(None, (self._render, self._stats)))
+        # The current render hook exposes draw calls and frame time, but no vertex
+        # or pre-combining count. Leave those counters unknown rather than inventing them.
+        match: re.Match[str] | None = re.match(r"(\d+) draws", self._render)
+        if match is not None:
+            return f"Verts —, DrawCalls: {match[1]} (— after combining)"
+        return self._render
 
     def _show_stats(self) -> None:
         pane = self.panes["classicStatsPane"]

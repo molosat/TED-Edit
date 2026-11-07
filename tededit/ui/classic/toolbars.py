@@ -9,12 +9,14 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, QSize, Qt
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
-from PySide6.QtWidgets import QToolBar
+from PySide6.QtCore import QEvent, QObject, QSize, Qt
+from PySide6.QtGui import QAction, QActionGroup, QFont, QIcon, QKeySequence
+from PySide6.QtWidgets import QSizePolicy, QToolBar, QToolButton, QWidget
 
 from ...controllers.session_controller import _tool_available
+from .template_layout import UNAVAILABLE_REASON
 from ..bindings import Links
+from ..timers import call_later
 from .menus import TOOLBAR_SHORTCUT
 from .pages import PAGES
 from .style import apply_classic, mark_legacy_owned
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
     from ..shells.legacy import LegacyShell
 
 ICON_SIZE_PX = 16
+TOOLBAR_FONT_SIZE_PT = 8
 ICON_DIRECTORY: Path = Path(__file__).with_name("icons")
 STANDARD_COMMANDS: tuple[str | None, ...] = (
     "file.new_land",
@@ -36,7 +39,7 @@ STANDARD_COMMANDS: tuple[str | None, ...] = (
     None,
     "help.about",
 )
-STANDARD_ICONS = ("new", "open", "save", "cut", "copy", "paste", "about")
+STANDARD_ICONS = ("new", "open", "save", "cut", "copy", "paste", "about", "print", "help")
 MODES = ("Draw", "Sample", "Fill", "Scatter", "Ruler")
 PAGE_MODES: dict[str, tuple[str, ...]] = {
     "texture": ("Draw", "Sample", "Fill", "Ruler"),
@@ -100,6 +103,7 @@ class ClassicToolbars(QObject):
         self.mode_actions: dict[str, QAction] = {}
         self._objects_draw_mode = "Select"
         self._visibility: tuple[bool, ...] = (True, True, True)
+        self._breaks: tuple[bool, ...] = (False, False, False)
         self._mounted = False
         self.toolbar_action: QAction = QAction("&Toolbar", self)
         self.toolbar_action.setObjectName("classicToolbarAction")
@@ -118,6 +122,7 @@ class ClassicToolbars(QObject):
         self.sync()
 
     def _register_handlers(self) -> None:
+        self.shell.window.installEventFilter(self)
         self.links.connect(self.toolbar_action.toggled, self._on_toolbar_action_toggled)
         for name, action in self.mode_actions.items():
             self.links.connect(
@@ -177,6 +182,21 @@ class ClassicToolbars(QObject):
                     self.shell.window.command_actions[command_id],
                     next(icon_names),
                 )
+        for label, position in (("Print", standard.actions()[-1]), ("Help", None)):
+            action: QAction = QAction(label, standard)
+            action.setIcon(load_classic_icon(label.lower()))
+            action.setEnabled(False)
+            action.setToolTip(UNAVAILABLE_REASON)
+            if position is not None:
+                standard.insertAction(position, action)
+            else:
+                standard.addAction(action)
+        # The spacer consumes the width explicitly allocated to Standard below;
+        # an expanding action alone cannot stretch a QMainWindow toolbar row.
+        spacer: QWidget = QWidget(standard)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        standard.addWidget(spacer)
+        standard.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         mode_group: QActionGroup = QActionGroup(modes)
         for name in MODES:
             mode_group.addAction(
@@ -184,7 +204,13 @@ class ClassicToolbars(QObject):
             )
         panels.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         panel_group: QActionGroup = QActionGroup(panels)
+        modes.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        for bar in (modes, panels):
+            bar.setFont(QFont("MS Shell Dlg", TOOLBAR_FONT_SIZE_PT))
+            bar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         for spec in PAGES:
+            if panels.actions():
+                panels.addSeparator()
             panel_group.addAction(
                 self._add_action(
                     panels, self.shell.tool_pane.page_actions[spec.id], spec.id
@@ -193,6 +219,41 @@ class ClassicToolbars(QObject):
         self._register_bar_handlers()
         for bar in self.bars:
             apply_classic(bar)
+            for button in bar.findChildren(QToolButton):
+                button.setFont(QFont("MS Shell Dlg", TOOLBAR_FONT_SIZE_PT))
+                if button.defaultAction() is not None:
+                    button.setMinimumWidth(button.sizeHint().width())
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() != QEvent.Type.Resize or not self._mounted:
+            return False
+        if not self.shell.window.interface_switcher.is_cursor_rasterisation_blocked:
+            self._on_window_resized()
+        return False
+
+    def _on_window_resized(self) -> None:
+        if not self._mounted or self.shell.window.interface_switcher.pending is not None:
+            return
+        standard: QToolBar
+        modes: QToolBar
+        panels: QToolBar
+        standard, modes, panels = self.bars
+        standard.setMinimumWidth(0)
+        required_width_px: int = sum(bar.sizeHint().width() for bar in self.bars)
+        should_wrap: bool = required_width_px > self.shell.window.width()
+        has_break: bool = self.shell.window.toolBarBreak(modes)
+        if should_wrap != has_break:
+            if should_wrap:
+                self.shell.window.insertToolBarBreak(modes)
+            else:
+                self.shell.window.removeToolBarBreak(modes)
+        is_default_row: bool = all(self.shell.window.toolBarArea(bar) == Qt.ToolBarArea.TopToolBarArea
+            and not self.shell.window.toolBarBreak(bar) for bar in self.bars)
+        if not should_wrap and is_default_row and not standard.isHidden():
+            right_width_px: int = sum(bar.sizeHint().width() for bar in (modes, panels) if not bar.isHidden())
+            # QMainWindow distributes toolbar hints, not QSizePolicy expansion.
+            # Reserve the spare row width explicitly while retaining movable bars.
+            standard.setMinimumWidth(self.shell.window.contentsRect().width() - right_width_px)
 
     def _add_action(
         self, bar: QToolBar, source: QAction, icon_name: str
@@ -204,14 +265,20 @@ class ClassicToolbars(QObject):
 
     def mount(self) -> None:
         self._mounted = True
-        for bar, visible in zip(self.bars, self._visibility):
+        for bar, visible, new_row in zip(self.bars, self._visibility, self._breaks):
+            if new_row:
+                self.shell.window.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
             self.shell.window.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
             bar.setVisible(visible)
+        call_later(0, self, self._on_window_resized)
 
     def unmount(self) -> None:
         self._mounted = False
         if self.bars:
             self._visibility = tuple(not bar.isHidden() for bar in self.bars)
+            # Removing a toolbar drops its rebar break; retain it so remount does
+            # not need a whole-window restore just to recover the wrapped row.
+            self._breaks = tuple(self.shell.window.toolBarBreak(bar) for bar in self.bars)
         for bar in self.bars:
             bar.hide()
             self.shell.window.removeToolBar(bar)
@@ -221,12 +288,14 @@ class ClassicToolbars(QObject):
             self.shell.window.removeToolBarBreak(bar)
             self.shell.window.removeToolBar(bar)
         self._visibility = (True, True, True)
+        self._breaks = (False, False, False)
         self.mount()
 
     def sync(self) -> None:
         self._sync_modes()
         for action in self.local_actions:
             action.copy_source_state()
+        self._on_window_resized()
 
     def _sync_modes(self) -> None:
         controllers: Controllers = self.shell.window.controllers

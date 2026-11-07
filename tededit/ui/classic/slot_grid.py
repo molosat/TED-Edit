@@ -1,51 +1,54 @@
-"""The Classic five-column texture-slot picker changes only the brush selection.
-TextureLoader supplies asynchronous images; the palette remains the fallback.
+"""The Classic fixed-cell texture-slot picker changes only the brush selection.
+TextureLoader supplies asynchronous images; empty slots remain black.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QModelIndex, QRect, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QResizeEvent, QStandardItem, QStandardItemModel
+from PySide6.QtCore import QModelIndex, QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import QCompleter, QLineEdit, QListView, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 
 from ...controllers.schema import Choice
-from ...raster import slot_palette
 from ..bindings import Links
 from ..timers import call_later
 from .texture_loader import TextureLoader
+from .template_layout import template_rectangle
 
 if TYPE_CHECKING:
     from ...document import MapDocument
     from ..bindings import _BindingScope
     from ..shells.legacy import LegacyShell
 
-COLUMN_COUNT = 5
-CELL_SIZE_PX = 40
-GRID_HEIGHT_PX = 180
-CELL_INSET_PX = 3
+SLOT_COLUMN_COUNT = 8
+SLOT_COUNT = SLOT_COLUMN_COUNT * SLOT_COLUMN_COUNT
+SLOT_TEMPLATE_DIALOG_ID = 143
+SLOT_TEMPLATE_CONTROL_ID = 1008
+CELL_SIZE_PX = template_rectangle(SLOT_TEMPLATE_DIALOG_ID, SLOT_TEMPLATE_CONTROL_ID).width() // SLOT_COLUMN_COUNT
+CELL_INSET_PX = 1
 SELECTION_WIDTH_PX = 2
-NO_GAME_REASON = "No game data; showing slot colours and numbers"
+SELECTION_COLOUR = "#00ff00"
+NO_GAME_REASON = "No game data; texture slots remain black"
 
 
 class SlotDelegate(QStyledItemDelegate):
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        return self.parent().gridSize()
+
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         grid: SlotGrid = self.parent()
         slot: int = index.data(Qt.ItemDataRole.UserRole)
         name: str = grid.texture_name(slot)
-        rect: QRect = option.rect.adjusted(CELL_INSET_PX, CELL_INSET_PX, -CELL_INSET_PX, -CELL_INSET_PX)
+        rect: QRect = option.rect.adjusted(0, 0, -CELL_INSET_PX, -CELL_INSET_PX)
         painter.save()
-        painter.fillRect(rect, grid.colours[slot])
+        painter.fillRect(option.rect, QColor("black"))
         image: QImage | None = grid.loader.images.get(name)
         if image is not None:
-            painter.drawImage(rect, image)
-        painter.fillRect(rect.left(), rect.bottom() - option.fontMetrics.height(),
-                         rect.width(), option.fontMetrics.height(), QColor("white"))
-        painter.setPen(QColor("black"))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter, str(slot))
+            # TGA alpha stores gloss/specular data, not thumbnail transparency.
+            painter.drawImage(rect, image.convertToFormat(QImage.Format.Format_RGB32))
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.setPen(QPen(option.palette.highlight().color(), SELECTION_WIDTH_PX))
+            painter.setPen(QPen(QColor(SELECTION_COLOUR), SELECTION_WIDTH_PX))
             painter.drawRect(rect)
         painter.restore()
 
@@ -58,42 +61,58 @@ class SlotGrid(QListView):
         super().__init__(parent)
         self.shell: LegacyShell = shell
         self._choices: tuple[Choice, ...] = ()
-        # Slot colours are format constants; each painted cell reuses the same palette.
-        self.colours: tuple[QColor, ...] = tuple(QColor(*map(int, colour)) for colour in slot_palette())
         self._links: Links = Links()
-        self.loader: TextureLoader = TextureLoader(shell, self)
+        self.loader: TextureLoader = TextureLoader(shell, self, opaque=True)
         self.setModel(QStandardItemModel(self))
         self.setItemDelegate(SlotDelegate(self))
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setResizeMode(QListView.ResizeMode.Adjust)
-        self.setMovement(QListView.Movement.Static)
-        self.setWrapping(True)
+        self.setMovement(QListView.Movement.Snap)
+        self.setDragEnabled(False)
+        self.setAcceptDrops(False)
+        self.setWrapping(False)
         self.setUniformItemSizes(True)
         self.setGridSize(QSize(CELL_SIZE_PX, CELL_SIZE_PX))
-        self.setFixedHeight(GRID_HEIGHT_PX)
+        self.setFrameShape(QListView.Shape.NoFrame)
+        self.setMinimumHeight(0)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._register_handlers()
         scope.bind(self, "texture.slot", signal=self.slot_selected)
 
     def _register_handlers(self) -> None:
         self._links.connect(self.selectionModel().currentChanged, self._on_selection_current_changed)
         self._links.connect(self.loader.textures_loaded, self._on_loader_textures_loaded)
+        self._links.connect(self.shell.window.controllers.objects.types_changed, self.refresh)
+
+    def doItemsLayout(self) -> None:
+        super().doItemsLayout()
+        # QListView's automatic IconMode wrapping reserves native-style margins.
+        # Original slots have fixed coordinates regardless of those margins.
+        for slot in range(self.model().rowCount()):
+            position: QPoint = QPoint(slot % SLOT_COLUMN_COUNT * CELL_SIZE_PX,
+                slot // SLOT_COLUMN_COUNT * CELL_SIZE_PX)
+            self.setPositionForIndex(position, self.model().index(slot, 0))
 
     def texture_name(self, slot: int) -> str:
         document: MapDocument | None = self.shell.window.session.map_document
-        return document.layer_names[slot] if document is not None else ""
+        return document.layer_names[slot] if document is not None and slot < len(document.layer_names) else ""
 
     def replace_choices(self, choices: tuple[Choice, ...], current: object) -> None:
         blocker: QSignalBlocker = QSignalBlocker(self)
         self._choices = choices
         self.model().clear()
-        for choice in choices:
+        choices_by_slot: dict[int, Choice] = {choice.value: choice for choice in choices}
+        # Controller choices omit unused layers; retain their physical slot positions.
+        for slot in range(SLOT_COUNT):
+            choice: Choice = choices_by_slot.get(slot, Choice(slot, "", False))
             item: QStandardItem = QStandardItem(choice.label)
             item.setData(choice.value, Qt.ItemDataRole.UserRole)
             item.setEditable(False)
             item.setEnabled(choice.enabled)
             item.setToolTip(choice.reason or choice.label)
             self.model().appendRow(item)
+        self.doItemsLayout()
         self.set_binding_value(current)
         blocker.unblock()
         self.refresh()
@@ -108,8 +127,7 @@ class SlotGrid(QListView):
     value = binding_value
 
     def set_binding_value(self, value: object) -> None:
-        index: QModelIndex = next((self.model().index(row, 0) for row, choice in enumerate(self._choices)
-                                  if choice.value == value), QModelIndex())
+        index: QModelIndex = self.model().index(value, 0) if isinstance(value, int) else QModelIndex()
         self.setCurrentIndex(index)
 
     def _on_selection_current_changed(self, _current: QModelIndex, _previous: QModelIndex) -> None:
@@ -120,18 +138,13 @@ class SlotGrid(QListView):
         self.loader.request(tuple(self.texture_name(choice.value) for choice in self._choices))
 
     def _on_loader_textures_loaded(self) -> None:
-        for row, choice in enumerate(self._choices):
+        for choice in self._choices:
             reason: str = self.loader.reasons.get(self.texture_name(choice.value), "")
             tooltip: str = reason or (NO_GAME_REASON if self.loader._game is None else choice.label)
-            item: QStandardItem = self.model().item(row)
+            item: QStandardItem = self.model().item(choice.value)
             if item.toolTip() != tooltip:
                 item.setToolTip(tooltip)
         self.viewport().update()
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        width_px: int = max(1, self.viewport().width() // COLUMN_COUNT)
-        self.setGridSize(QSize(width_px, CELL_SIZE_PX))
-        super().resizeEvent(event)
 
     def release(self) -> None:
         self._links.release()

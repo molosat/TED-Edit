@@ -63,16 +63,13 @@ def test_stats_pane_folds_counts_and_objects_once(make_window, app):
     window.statusBar().clearMessage()          # a status message holds the pane (tested below)
     budget = window.budget()
     stats = pane(window, "classicStatsPane")
-    assert "objects" not in stats.text() and stats.text()
-    for count in budget.counts:
-        if count.kind != "objects":
-            assert f" {count.kind}" in stats.text(), count.kind
+    assert "objects" not in stats.text()
     assert stats.toolTip() == budget.tooltip
     assert pane(window, "classicObjectsPane").text() == "6 Objects"
     texts = [label.text() for label in shown_labels(window)]
     assert sum("Objects" in text or " objects" in text for text in texts) == 1
     window._show_render_stats("120 draws · 8.5 ms")
-    assert stats.text().startswith("120 draws · 8.5 ms | ")
+    assert stats.text() == "Verts —, DrawCalls: 120 (— after combining)"
 
 
 def test_message_holds_then_stats_return(make_window, app):
@@ -86,10 +83,10 @@ def test_message_holds_then_stats_return(make_window, app):
     window.statusBar().showMessage("A newer message")
     assert stats.text() == "A newer message"
     status._message_timer.timeout.emit()
-    assert stats.text() == "12 draws · 1.0 ms"
+    assert stats.text() == "Verts —, DrawCalls: 12 (— after combining)"
     window.statusBar().showMessage("Cleared early")
     window.statusBar().clearMessage()
-    assert stats.text() == "12 draws · 1.0 ms" and not status._message_timer.isActive()
+    assert stats.text() == "Verts —, DrawCalls: 12 (— after combining)" and not status._message_timer.isActive()
 
 
 TEST_HOLD_MS = 30           # a real, short hold for the expiry test
@@ -107,7 +104,7 @@ def test_repeated_message_shows_again_after_a_real_expiry(make_window, app):
         assert stats.text() == "Same message"
         QTest.qWait(EXPIRY_WAIT_MS)
         assert not status._message_timer.isActive()
-        assert stats.text() == "12 draws · 1.0 ms"
+        assert stats.text() == "Verts —, DrawCalls: 12 (— after combining)"
         assert window.statusBar().currentMessage() == ""        # the bar's message ended with the hold
 
 

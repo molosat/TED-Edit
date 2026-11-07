@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication,
                               QStyle, QStyleOptionGroupBox, QWidget)
 
 from tededit.tools.ui_font import FontUnavailable, real_ui_font
+from tededit.ui.main_window import MainWindow
 from tededit.ui.theme.widgets import SegmentedControl, ToggleSwitch, ValueSlider
 
 from editing_helpers import app, fake_3d, make_window, settings_map, land_map  # noqa: F401
@@ -463,7 +464,9 @@ def test_context_bar_key_hints_are_readable(modern_objects, app):
     assert not [text for text in texts.values() if "?" in text or "\ufffd" in text], texts
 
 
-def test_tab_never_sticks_on_the_hidden_view_tab_bar(modern_objects, app):
+def test_tab_never_sticks_on_the_hidden_view_tab_bar(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
     """Regression: Modern hides the Legacy 2D/3D tab bar, but the tab widget kept
     it as a TabFocus proxy, so Tab from More with Selection showing went nowhere."""
     window = modern_objects
@@ -477,7 +480,8 @@ def test_tab_never_sticks_on_the_hidden_view_tab_bar(modern_objects, app):
     bar = window.tabs.tabBar()
     assert not bar.focusPolicy() & Qt.TabFocus
     assert switch(window, app, "legacy")[0]
-    assert window.tabs.tabBar().focusPolicy() & Qt.TabFocus
+    assert window.tabs.tabBar().isHidden()
+    assert window.tabs.tabBar().focusPolicy() == Qt.NoFocus
 
 
 def test_enter_on_focused_card_selects_it(modern_objects, app):

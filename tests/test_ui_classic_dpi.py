@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from PySide6.QtCore import QPoint
-from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QGroupBox, QWidget)
+from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QGroupBox, QWidget, QStyle)
 
 from tededit.document import MapDocument
 from tededit.controllers.base import ToolController
@@ -93,7 +93,7 @@ def test_pages_fit_at_100_125_150(
         pane.select_page(spec.id)
         app.processEvents()
         page: ClassicPage = pane.pages[spec.id]
-        assert abs(pane.width() - PANE_WIDTH_PX) <= WIDTH_TOLERANCE_PX, spec.id
+        assert abs(pane.width() - PANE_WIDTH_PX - window.shell.tool_pane.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)) <= WIDTH_TOLERANCE_PX, spec.id
         assert_controls_fit(page)
         for group in page.findChildren(QGroupBox):
             if group.isCheckable():

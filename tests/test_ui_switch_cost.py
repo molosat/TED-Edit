@@ -1231,7 +1231,7 @@ def test_idle_prebuild_stages_hidden_chrome_without_disturbing_legacy(make_windo
         assert region.layout().indexOf(widget) >= 0
         assert region.isHidden() and not widget.isVisible()
     assert frame.panel_splitter.handle(1).property("tedTheme") == "modern"
-    assert window.shell.name == "legacy" and window.tabs.tabBar().isVisible()
+    assert window.shell.name == "legacy" and not window.tabs.tabBar().isVisible()
     assert switch(window, app, "modern") == (True, "")
     assert all(widget.isVisible() for widget in prebuilt.chrome().values())
 

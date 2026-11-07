@@ -723,14 +723,22 @@ def test_a_replacing_run_kills_a_stuck_old_worker(rig, monkeypatch):
 
 # -- commands ------------------------------------------------------------------------------------------
 
-def test_commands_in_both_shells(rig):
+def test_commands_in_both_shells(rig: SimpleNamespace) -> None:
     window, hub = rig.window, rig.hub
     actions = window.tools_menu.actions()
     console = window.command_actions["scripting.console"]
     batch_action = window.command_actions["scripting.batch"]
-    presets = actions.index(window.brush_presets_menu.menuAction())
-    assert actions.index(console) == presets + 1 and console.text() == "Python console"
-    assert actions[presets + 2] is window.macros_menu.menuAction() and window.macros_menu.title() == "Macros"
+    console_index: int = actions.index(console)
+    if window.shell.name == "legacy":
+        assert actions[console_index - 1].data() == "palette.open"
+        presets_index: int = actions.index(window.brush_presets_menu.menuAction())
+        assert actions[presets_index - 1].data() == "generators.autopaint"
+        assert actions[presets_index + 1].data() == "tool.height"
+    else:
+        assert actions[console_index - 1] is window.brush_presets_menu.menuAction()
+    assert console.text() == "Python console"
+    assert actions[console_index + 1] is window.macros_menu.menuAction()
+    assert window.macros_menu.title() == "Macros"
     assert window.macros_menu.actions()[-1] is batch_action and batch_action.text() == "Batch run..."
     if window.shell.name == "modern":
         assert actions[-3:] == [window.reset_slopes_action, window.reset_passability_action,

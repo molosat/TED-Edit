@@ -733,8 +733,10 @@ class MainWindow(QMainWindow):
     def object_clipboard(self, entries):
         self.controllers.objects.clipboard = entries
 
-    def _thumbnail_progress_changed(self, done, total):
+    def _thumbnail_progress_changed(self, done: int, total: int) -> None:
         self.thumbnail_progress = done, total
+        if self.shell.name == "legacy" and done < total:
+            self.shell.status.show_progress(f"Thumbnails: {done} / {total}")
 
     def _colour_override(self, field, rgb):
         """Route a live colour preview to the 3D view that is live now (I11)."""
@@ -4142,7 +4144,7 @@ class MainWindow(QMainWindow):
         since = self._tasks_held_since
         return since is not None and monotonic() - since >= LOAD_RESUME_FALLBACK_MS / 1000
 
-    def _update_progress(self):
+    def _update_progress(self) -> None:
         # Thumbnail keys carry the manager's batch ids and generations, not a map generation.
         active = [key[0] for key in self._tasks if key[1] == self._game_generation
                   and (key[0] in ("names", "templates", "xml")
@@ -4154,6 +4156,9 @@ class MainWindow(QMainWindow):
                               "Loading feature textures…" if "feature_textures" in active else
                               "Building object templates…" if "templates" in active else
                               "Loading XML object catalogue…" if "xml" in active else "")
+
+        if self.shell.name == "legacy":
+            self.shell.status.show_progress(self.progress.text())
 
     @property
     def game_generation(self):

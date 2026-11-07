@@ -155,7 +155,6 @@ def test_scatter_applicability_updates_conditional_row_labels(
     assert pane.select_page("objects")
     page: ClassicPage = pane.pages["objects"]
     # Scatter labels live in Advanced and only exist after expansion.
-    page.groups["Advanced"].setChecked(True)
     shape: PageRow = next(row for row in page.rows if row.key == "objects.scatter_shape")
     ring: PageRow = next(row for row in page.rows if row.key == "objects.scatter_ring_inner")
     assert shape.label is not None and ring.label is not None

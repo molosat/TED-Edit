@@ -71,20 +71,29 @@ class _TextureSources:
         raise ValueError("Texture is unavailable; reindex the game folder")
 
 
+TEXTURE_PREVIEW_SIZE_PX = 192
+
+
 class _TextureJob(QRunnable):
-    def __init__(self, card, sources):
+    def __init__(self, card: AssetCard, sources: _TextureSources, *, opaque: bool = False) -> None:
         super().__init__()
         self.card, self.sources = card, sources
+        self.opaque: bool = opaque
         self.signals = _ImageSignals()
 
-    def run(self):
+    def run(self) -> None:
         try:
             from ..dds import decode_dds, decode_tga
             path, raw = self.sources.read(self.card.name)
             pixels = (decode_dds if path.lower().endswith(".dds") else decode_tga)(raw)
             pixels = pixels.copy(order="C")
             image = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0],
-                           QImage.Format_RGBA8888).copy().scaled(192, 192, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                           QImage.Format_RGBA8888).copy()
+            if self.opaque:
+                # Smooth scaling premultiplies alpha and would discard material RGB at alpha zero.
+                image = image.convertToFormat(QImage.Format.Format_RGB32)
+            image = image.scaled(TEXTURE_PREVIEW_SIZE_PX, TEXTURE_PREVIEW_SIZE_PX,
+                                 Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.signals.ready.emit(self.card, image, "")
         except Exception as exc:
             self.signals.ready.emit(self.card, QImage(), str(exc))

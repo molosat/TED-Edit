@@ -22,6 +22,7 @@ from tededit.controllers import Controllers
 from tededit.d3d import overlays as d3d_overlays
 from tededit.object_layers import UserLayer
 from tededit.session import Session
+from tededit.ui.main_window import MainWindow
 from tededit.ui.viewport_input import ViewportInput
 from editing_helpers import app, fake_3d, layered, make_window, mirror_map, object_map  # noqa: F401
 from toolbar_assertions import assert_modern_has_no_toolbars
@@ -365,7 +366,9 @@ def test_outside_objects_include_hidden(rig):
     assert (540.0, 200.0) in hub.bounds.overlay().outside
 
 
-def test_bounds_reachable_in_both_shells(shape_window, shell, app):
+def test_bounds_reachable_in_both_shells(
+    shape_window: MainWindow, shell: str, app: QApplication,
+) -> None:
     window = shape_window
     hub = window.controllers
     assert {"bounds.handles", "bounds.toggle"} <= window.shell.reachable()
@@ -373,7 +376,12 @@ def test_bounds_reachable_in_both_shells(shape_window, shell, app):
     assert panel.bounds_handles is not None
     tools = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Tools")
     actions = tools.actions()
-    assert actions.index(window.bounds_handles_action) == actions.index(window.check_map_action) + 1
+    if shell == "legacy":
+        bounds_index: int = actions.index(window.bounds_handles_action)
+        assert actions[bounds_index - 1].data() == "map.mirror_half"
+        assert actions[bounds_index + 1].data() == "space.backdrop"
+    else:
+        assert actions.index(window.bounds_handles_action) == actions.index(window.check_map_action) + 1
     assert window.bounds_handles_action.text().replace("&", "") == "Drag playable bounds"
     assert hub.registry.gesture_conflicts() == []
     if window.shell.name == "modern":

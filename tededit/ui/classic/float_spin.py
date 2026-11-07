@@ -6,13 +6,15 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QFont
 
 from ..settings_dock import FloatSpin
 from ..bindings import values_equal
 
 DISPLAY_DECIMAL_PLACES = 2
 DISPLAY_WIDTH_PX = 96
-MINIMUM_WIDTH_PX = 48
+MINIMUM_WIDTH_PX = 0
+SPIN_FONT_SIZE_PT = 5
 STORED_VALUE_LABEL = "Stored value:"
 
 
@@ -25,7 +27,8 @@ class ClassicFloatSpin(FloatSpin):
         self._loaded_value = 0.0
         self.display_decimals: int = max(DISPLAY_DECIMAL_PLACES, decimals or 0)
         super().__init__(parent)
-        self.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFont(QFont("MS Shell Dlg", SPIN_FONT_SIZE_PT))
         self._register_handlers()
 
     def _register_handlers(self) -> None:

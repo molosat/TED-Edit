@@ -85,13 +85,12 @@ def test_legacy_mask_group_follows_the_family(
 ) -> None:
     window: MainWindow = shape_window
     pane: ToolPane = window.shell.tool_pane
-    # Masks moved into each page's Advanced group in Classic M2.
+    # LF-D1 keeps masks inline with the brush family they constrain.
     for page_id, tool, family in (("height", "Raise", "height"), ("texture", "Paint texture", "texture"),
                                   ("height", "Ramp", "height"),
                                   ("texture", "Paint passability", "passability"), ("objects", "Select", "")):
         pane.page_actions[page_id].trigger()
         assert window.controllers.session_controller.set("tool", tool)
-        pane.pages[page_id].groups["Advanced"].setChecked(True)
         app.processEvents()
         shown: set[str] = {
             row.key for page in pane.pages.values() for row in page.rows
@@ -103,7 +102,11 @@ def test_legacy_mask_group_follows_the_family(
         for row in pane.pages[page_id].rows:
             if row.key in expected:
                 assert row.label is not None and row.label.isVisibleTo(window), row.key
-    assert pane.pages["height"].groups["Advanced"].objectName() == "classicGroup_height_Advanced"
+    for page_id, group_name in (("height", "Height Brush Settings"), ("texture", "Brush Style")):
+        assert "Advanced" not in pane.pages[page_id].groups
+        for row in pane.pages[page_id].rows:
+            if ".mask_" in row.key:
+                assert pane.pages[page_id].template_layout.row_groups[row.control] == group_name, row.key
 
 
 @pytest.mark.parametrize("shell", ["legacy"])
