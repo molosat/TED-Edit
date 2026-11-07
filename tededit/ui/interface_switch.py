@@ -152,6 +152,7 @@ class InterfaceSwitcher(QObject):
         super().__init__(window)
         self.window = window
         self.pending = None
+        self.is_cursor_rasterisation_blocked = False
         self.last_failure_stage = None
         self.timeout_ms = DEFAULT_TIMEOUT_MS
         self.faults = {}
@@ -230,6 +231,7 @@ class InterfaceSwitcher(QObject):
         modal = QApplication.activeModalWidget()
         if modal is not None:
             raise _Refused(f"close the {modal.windowTitle() or 'open'} dialog first")
+        self.is_cursor_rasterisation_blocked = True
         start = perf_counter()
         self.started.emit(destination)
         refresh.begin()
@@ -427,6 +429,7 @@ class InterfaceSwitcher(QObject):
         else:
             window.controllers.session_controller.report("error" if cleanup_errors else "info", message)
         self.last_failure_stage = None
+        self.is_cursor_rasterisation_blocked = False
         self.finished.emit(p.destination, True, message if cleanup_errors else "")
         return True
 
@@ -489,6 +492,7 @@ class InterfaceSwitcher(QObject):
                 message += "; cleanup: " + "; ".join(cleanup_errors)
             window.controllers.session_controller.report("error", message)
             self.last_failure_stage = stage
+            self.is_cursor_rasterisation_blocked = False
             self.finished.emit(p.destination, False, message)
 
     # Helpers.
@@ -510,6 +514,8 @@ class InterfaceSwitcher(QObject):
 
     def _refuse(self, destination, reason):
         self.window.controllers.session_controller.report("warning", f"Interface switch refused: {reason}")
+        if self.pending is None:
+            self.is_cursor_rasterisation_blocked = False
         self.finished.emit(destination, False, reason)
         return False
 
@@ -519,6 +525,7 @@ class InterfaceSwitcher(QObject):
             message += "; cleanup: " + "; ".join(cleanup_errors)
         self.window.controllers.session_controller.report("error", message)
         self.last_failure_stage = stage
+        self.is_cursor_rasterisation_blocked = False
         self.finished.emit(destination, False, message)
         return False
 

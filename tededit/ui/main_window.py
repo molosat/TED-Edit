@@ -576,6 +576,7 @@ class MainWindow(QMainWindow):
         self.session.history_changed.connect(self._sequence_history_changed)
         self.session.document_edited.connect(self._sequence_history_changed)
         self.interface_switcher.finished.connect(self._refresh_viewport_commands)
+        self.interface_switcher.finished.connect(self._on_interface_switcher_finished)
         self.renderer_recovery = RendererRecovery(self)
         self._load_template_setting()
         self._restore_layout()
@@ -1193,6 +1194,16 @@ class MainWindow(QMainWindow):
         if current != (wanted or action.iconText()):
             action.setToolTip(wanted)
         action.setProperty(GATE_TOOLTIP_PROPERTY, reason)
+
+    def _on_interface_switcher_finished(self, _destination: str, _ok: bool, _message: str) -> None:
+        from .viewport_input import ViewportInput
+
+        # During the transaction Legacy returns the existing cursor to avoid
+        # rasterisation in the timed path. Reapply once the active shell is final.
+        for view in self.views():
+            interaction: ViewportInput | None = getattr(view, "object_input", None) or getattr(view, "input", None)
+            if isinstance(interaction, ViewportInput):
+                interaction.refresh_cursor()
 
     def _refresh_viewport_commands(self, *_):
         # Shell binding can run while the renderer is suspended. Restore the

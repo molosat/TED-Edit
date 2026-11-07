@@ -5,9 +5,10 @@ from time import monotonic
 from typing import Protocol, TYPE_CHECKING, Sequence, Mapping
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 
+from .timers import call_later
 from .. import camera_math, kernel
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
@@ -18,6 +19,8 @@ from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
 
 if TYPE_CHECKING:
+    from .interface_switch import InterfaceSwitcher
+    from .shells import Shell
     from ..brushes import Brush
     from ..document import MapDocument
     from ..model import MapModel
@@ -424,6 +427,7 @@ class ViewportInput(QObject):
         self.surface = surface
         self._effective_tool = None
         self._button = None
+        self._camera_operation: str = ""
         self._start = self._last = None
         self._stroke = False
         self._keys = set()
@@ -466,6 +470,15 @@ class ViewportInput(QObject):
         self.arrow_timer.timeout.connect(self._arrows)
         self.controllers = None
         self.bind_controllers(controllers)
+        surface.installEventFilter(self)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        is_display_change: bool = event.type() in (QEvent.Type.DevicePixelRatioChange, QEvent.Type.ScreenChangeInternal)
+        # A held button owns its drag or pan cursor; its release refreshes at the new ratio.
+        if is_display_change and self._button is None:
+            # Qt must finish updating the surface ratio before choosing a raster.
+            call_later(0, self, self.refresh_cursor)
+        return False
 
     def bind_controllers(self, controllers):
         if self.controllers is controllers:
@@ -550,7 +563,7 @@ class ViewportInput(QObject):
             self._effective_tool = tool
             self.surface.set_hover(None)
             self._push_decal_rings()
-        self._cursor()
+        self.refresh_cursor()
 
     def _session_changed(self, name):
         if name == "tool":
@@ -985,7 +998,7 @@ class ViewportInput(QObject):
         world = self._ground_xy(event.position())      # the readout stays on the map
         if action is None:
             self._shape_hover(event.position())
-            self._cursor()
+            self.refresh_cursor()
             return world
         point = self._gesture_xy(event.position())
         if point is None:
@@ -1070,7 +1083,7 @@ class ViewportInput(QObject):
         world = self._ground_xy(event.position())
         if self._path_action is None:
             self._path_hover(event.position())
-            self._cursor()
+            self.refresh_cursor()
             return world
         point = self._gesture_xy(event.position())
         if point is not None:
@@ -1143,7 +1156,7 @@ class ViewportInput(QObject):
             self._bounds_action = self.controllers.bounds.edge
             self._bounds_from, self._bounds_moved = event.position(), False
             self._capture()
-            self._cursor()
+            self.refresh_cursor()
 
     def _bounds_travelled(self, position):
         if not self._bounds_moved and (position - self._bounds_from).manhattanLength() > 4:
@@ -1175,7 +1188,7 @@ class ViewportInput(QObject):
             self._release_capture()
         if self.controllers is not None:
             self.controllers.bounds.cancel()
-        self._cursor()
+        self.refresh_cursor()
 
     def gesture_key(self, event):
         """Enter/Return apply, Backspace removes the last point and Esc cancels
@@ -1787,6 +1800,7 @@ class ViewportInput(QObject):
             self._bounds_hover(event.position())    # bounds.edge over an edge (X6)
         entry = self._lookup(event, button=button)
         operation = entry.operation_id if entry else ""
+        self._camera_operation = operation
         if operation == "terrain.pick":
             self._terrain_pick(event.position())      # Alt+click (P8-D10 a): never a stroke or a corner
             event.accept()
@@ -1837,7 +1851,7 @@ class ViewportInput(QObject):
                 if operation.startswith("height."):
                     self._hold_time = monotonic()
                     self.hold_timer.start()
-        self._cursor(operation == "camera.pan")
+        self.refresh_cursor(operation == "camera.pan")
         event.accept()
 
     def _preview_object_drag(self, keep_z):
@@ -1912,7 +1926,7 @@ class ViewportInput(QObject):
         if self._object_tools() and (self._button in (None, Qt.LeftButton)) and not self._keys:
             if self._button is None and self._bounds_mode():
                 self._bounds_hover(event.position())
-                self._cursor()
+                self.refresh_cursor()
             if self._object_action == "pending" and (event.position()-self._start).manhattanLength() > 4:
                 c = self.controllers.objects
                 if self._object_hit in c.selected_ids() and not self._additive and self._ground_start is not None:
@@ -1978,6 +1992,7 @@ class ViewportInput(QObject):
             return
         entry = self._lookup(event, button=self._button) if self._button is not None else None
         operation = entry.operation_id if entry else ""
+        self._camera_operation = operation
         navigating = not self._stroke and (operation.startswith("camera.") or bool(self._keys))
         point = (self.surface.pick_terrain(event.position())
                  if self.effective_tool is not None and not navigating else None)
@@ -2001,7 +2016,7 @@ class ViewportInput(QObject):
                     self._camera(camera_math.pan(self.surface.camera, delta.x(), delta.y(), width))
                 else:
                     self._camera(camera_math.orbit(self.surface.camera, delta.x(), delta.y()))
-            self._cursor(operation == "camera.pan")
+            self.refresh_cursor(operation == "camera.pan")
         self._last = event.position()
         event.accept()
 
@@ -2104,7 +2119,7 @@ class ViewportInput(QObject):
         self._button = self._start = self._last = None
         if stroke:
             self.surface.stroke_finished.emit()
-        self._cursor()
+        self.refresh_cursor()
 
     def _hold(self):
         now = monotonic()
@@ -2282,7 +2297,15 @@ class ViewportInput(QObject):
                 pose = camera_math.arrow(pose, name, self._ctrl, elapsed)
         self._camera(pose)
 
-    def _cursor(self, pan=False):
+    def refresh_cursor(self, pan: bool = False) -> None:
+        window: object | None = self.surface.window() if hasattr(self.surface, "window") else None
+        switcher: InterfaceSwitcher | None = getattr(window, "interface_switcher", None)
+        # Cancellation runs inside the timed swap; finished reapplies tool feedback.
+        if switcher is not None and switcher.is_cursor_rasterisation_blocked:
+            return
+        pan = pan or (self._button is not None and self._camera_operation == "camera.pan")
+        if getattr(self.surface, "_pan_position", None) is not None:
+            return
         edge = (self._bounds_action or (self.controllers.bounds.hover_edge if self.controllers is not None
                                         and self._bounds_mode() else None))
         if edge is not None and self._object_tools() and not pan:
@@ -2308,8 +2331,17 @@ class ViewportInput(QObject):
                                                 or self.controllers.shape.hover_handle is not None))
                       or (self._path_tools() and (self._path_action == "handle"
                                                   or self.controllers.paths.hover_handle is not None)))
-            self.surface.setCursor(Qt.SizeAllCursor if pan or handle else Qt.CrossCursor
-                                   if family_of(self.effective_tool) or shape else Qt.ArrowCursor)
+            cursor: Qt.CursorShape | QCursor = (Qt.SizeAllCursor if pan or handle else Qt.CrossCursor
+                                                if family_of(self.effective_tool) or shape else Qt.ArrowCursor)
+            # Standalone views and views awaiting a mounted shell use the default tool cursor.
+            shell: Shell | None = getattr(self.surface.window(), "shell", None)
+            if shell is not None and not (pan or handle):
+                mode: str = self.controllers.texture.get("mode") if self.controllers is not None else ""
+                cursor = shell.tool_cursor(self.effective_tool, mode, self.surface.devicePixelRatioF(), cursor)
+            # Object feedback can leave a viewport override; terrain and 2D pan share the view cursor.
+            if getattr(self.surface, "is_2d", False):
+                self.surface.viewport().unsetCursor()
+            self.surface.setCursor(cursor)
 
     def leave(self):
         if self.controllers is not None:

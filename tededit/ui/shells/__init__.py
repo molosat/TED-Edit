@@ -2,7 +2,7 @@
 controllers; they own nothing that must survive a swap (§2.3)."""
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt
-from PySide6.QtGui import QAction, QShortcut
+from PySide6.QtGui import QAction, QCursor, QShortcut
 from PySide6.QtWidgets import QTabBar, QWidget
 import shiboken6
 
@@ -295,6 +295,11 @@ class Shell(QObject):
     # Legacy draws it in its context pane instead.
     def show_readout(self, text: str, hit: tuple[float, float, float] | None = None) -> None:
         self.window.statusBar().showMessage(text)
+
+    def tool_cursor(self, tool: str | None, mode: str, device_ratio: float,
+                    default: Qt.CursorShape | QCursor) -> Qt.CursorShape | QCursor:
+        # ViewportInput asks the active shell when refreshing tool feedback.
+        return default
 
     def validate_pending(self):
         found = self.binder.pending_invalid()

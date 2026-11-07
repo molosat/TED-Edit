@@ -133,6 +133,33 @@ changed by it.
   `CNTRL` while held; and `CAP`, `NUM` and `SCRL` while those locks are on. A
   status message replaces the first pane for 10 seconds, or until the next
   message; its tooltip keeps the message.
+- **Tool pane.** One pane on the left whose page changes with the tool. It is
+  278 logical pixels wide by default; drag its divider to widen it. Pages
+  scroll with the mouse wheel, and less used controls sit in collapsed
+  **Advanced** groups. The nine pages are **Texture** (slot thumbnails,
+  material and brush settings), **Height** (the operation selector, which also
+  holds passability, Ramp, Plateau, Protect and Path, plus brush, shaping,
+  water table and height map commands), **Water**, **Environment**,
+  **Objects** (a category tree with a filter, Add List, Preview and
+  properties), **AI Data** (zones), **Decal**, **Tracks** and **Cinematic**.
+- **Toolbars.** **Standard** (New, Open, Save, Cut, Copy, Paste, About), the
+  sub-mode bar (Draw, Sample, Fill, Scatter, Ruler, for the current page) and
+  the panels bar (the nine pages). Checked buttons show the current page and
+  mode. **View > Toolbar** (`Ctrl+T`) shows or hides the Standard bar.
+- **Panels.** TED-Edit's other docks (the Tool list, Layers, Objects,
+  Properties, Settings, Cinematics, Events and more) start hidden; open them
+  from **View > Panels**. **View > Panels > Reset layout** puts the Tool pane
+  and toolbars back and hides the extra panels.
+- **Cinematic page.** The tabs **Camera, Target, Events, FOV, Roll, Shake** and
+  **Fog** sit in one row; use the arrows when they do not all fit. A track tab
+  picks the track; **Events** shows the recording editor. The camera editor and
+  the recording editor each have two homes: the page, and the **Cinematics**
+  or **Events** panel. Opening the panel moves the editor into it and closing
+  the panel moves it back, keeping rows, selection and typed input.
+  **Tools > Replay Events** opens the Events tab.
+- **Cursors.** Raise and Lower show up and down arrows, Paint texture shows a
+  brush and its Fill mode a bucket, drawn for TED-Edit and sharp at any display
+  scale. Modern keeps its cursors.
 
 TED-Edit looks for your game installation automatically, including Steam
 installations. If it hasn't found the right folder, choose

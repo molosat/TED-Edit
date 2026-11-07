@@ -17,6 +17,9 @@ from editing_helpers import (flat_map, bumpy_map, seated_map, two_layer_map, lan
 from test_ui_shells import fake_3d, make_window
 from test_ui_interface_switch import switch
 from tededit.ui.terrain3d import Terrain3DView
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
+from PySide6.QtWidgets import QApplication
 
 
 class CpuGL(Terrain3DView):
@@ -407,16 +410,20 @@ def test_latched_game_restores_before_document_replacement(editing_window, land_
     assert same_pose(window.terrain_view.camera, saved)
 
 
-def test_actual_mmb_smoothing_and_cursors(editing_window, bumpy_map, app):
+def test_actual_mmb_smoothing_and_cursors(
+    editing_window: MainWindow, bumpy_map: MapDocument, app: QApplication,
+) -> None:
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from tededit.d3d.camera import EditorCamera
+    from tededit.ui.classic.cursors import rasterise_legacy_cursors
+
     window = editing_window
     window.show_document(bumpy_map); app.processEvents()
     hub = window.controllers; view = window.terrain_view
     view.camera = EditorCamera((320, 320, 200), 80, 0, 900)
     hub.session_controller.set("tool", "Raise")
-    assert view.cursor().shape() == Qt.CrossCursor
+    assert view.cursor().pixmap().cacheKey() == rasterise_legacy_cursors(view.devicePixelRatioF())["raise"].pixmap().cacheKey()
     point = event_pixel(view, (320, 320, 200))
     before = roughness(bumpy_map)
     QTest.mouseClick(view, Qt.MiddleButton, pos=point)
@@ -427,6 +434,10 @@ def test_actual_mmb_smoothing_and_cursors(editing_window, bumpy_map, app):
     assert view.cursor().shape() == Qt.SizeAllCursor
     QTest.mouseRelease(view, Qt.RightButton, pos=point)
     assert view.cursor().shape() == Qt.ArrowCursor
+
+    assert switch(window, app, "modern") == (True, "")
+    hub.session_controller.set("tool", "Raise")
+    assert view.cursor().shape() == Qt.CrossCursor
 
 
 def test_real_pixel_texture_sample_returns_to_draw(editing_window, two_layer_map, app):

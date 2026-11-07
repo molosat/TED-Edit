@@ -1075,6 +1075,8 @@ class MapView(QGraphicsView):
         if self._pan_position is not None:
             self._pan_position = None
             self.unsetCursor()
+            if self.object_input is not None:
+                self.object_input.refresh_cursor()
         grabber = QWidget.mouseGrabber()
         if grabber is not None and grabber in (self, self.viewport()):
             grabber.releaseMouse()
@@ -2091,6 +2093,8 @@ class MapView(QGraphicsView):
         if self._pan_position is not None:
             self._pan_position = None
             self.unsetCursor()
+            if self.object_input is not None:
+                self.object_input.refresh_cursor()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         """At most one held gesture: a press while one is
@@ -2158,6 +2162,7 @@ class MapView(QGraphicsView):
             self.clear_placement_preview()
             self._zone_drag = None
             self._pan_position = event.position()
+            self.viewport().unsetCursor()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
         elif event.button() == Qt.MouseButton.LeftButton and self._brush is not None and not alt_hit:
@@ -2328,6 +2333,8 @@ class MapView(QGraphicsView):
         elif event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._pan_position = None
             self.unsetCursor()
+            if self.object_input is not None:
+                self.object_input.refresh_cursor()
             event.accept()
         else:
             super().mouseReleaseEvent(event)

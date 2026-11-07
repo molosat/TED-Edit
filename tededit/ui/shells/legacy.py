@@ -5,13 +5,14 @@ from functools import partial
 from typing import Callable, TYPE_CHECKING
 
 from PySide6.QtCore import QByteArray, Qt
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QCursor
 from PySide6.QtWidgets import QComboBox, QDockWidget, QMainWindow, QStyle, QTabBar, QWidget
 import shiboken6
 
 from ...features import TOOLS as FEATURE_TOOLS
 from ..bindings import Binder, Links, _BindingScope
 from ..check_panel import CheckDock
+from ..classic.cursors import rasterise_legacy_cursors
 from ..classic.menus import ClassicMenus
 from ..classic.lazy_dock import LazyDock
 from ..classic.pane import PANE_WIDTH_PX, ClassicPage, ToolPane
@@ -151,6 +152,8 @@ class LegacyShell(Shell):
         # its bars wait for finished, just like the lazy page bodies.
         if not self.binder.deferred:
             self.toolbars.ensure_built()
+            # Fill the per-ratio cache outside the timed swap.
+            rasterise_legacy_cursors(window.devicePixelRatioF())
         # The profile switcher (X6): a menu-bar corner combo, never a toolbar (A10).
         self.profile_combo = self.create_widget(CornerCombo, window)
         self.profile_combo.setObjectName("legacyProfile")
@@ -440,6 +443,9 @@ class LegacyShell(Shell):
         """A swap ended, done or rolled back. If Legacy is the mounted shell,
         watch new widgets from now on (never during the swap itself)."""
         if self.window.shell is self and top_levels(self.window).classic:
+            if not self.window.interface_switcher.is_cursor_rasterisation_blocked:
+                # Fill the per-ratio cache outside the timed swap.
+                rasterise_legacy_cursors(self.window.devicePixelRatioF())
             self.tool_pane.sync()
             if not self.toolbars.bars:
                 self.toolbars.ensure_built()
@@ -461,6 +467,16 @@ class LegacyShell(Shell):
                     dock.catch_up_editor()
             self._prefabs_shown(not self.docks["prefabs"].isHidden())
             self._watch_new_widgets()
+
+    def tool_cursor(self, tool: str | None, mode: str, device_ratio: float,
+                    default: Qt.CursorShape | QCursor) -> Qt.CursorShape | QCursor:
+        # Gesture cancellation can refresh cursors after timing starts but before pending exists.
+        if self.window.interface_switcher.is_cursor_rasterisation_blocked:
+            return default
+        name: str | None = {"Raise": "raise", "Lower": "lower"}.get(tool)
+        if tool == "Paint texture" and mode in ("Draw", "Fill"):
+            name = "bucket" if mode == "Fill" else "brush"
+        return rasterise_legacy_cursors(device_ratio)[name] if name is not None else default
 
     def _watch_new_widgets(self) -> None:
         """Style what was built or shown while nothing watched (Legacy away, or
