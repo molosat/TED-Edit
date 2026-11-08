@@ -253,6 +253,8 @@ def test_arrange_reachable_in_both_shells(
         assert dock.findChild(QGroupBox, "arrangeGroup") is not None
     assert keys <= window.shell.reachable(), keys - window.shell.reachable()
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    if window.shell.name == "legacy":
+        edit = window.shell.classic_menus.ted_edit_menus["edit"]
     arrange_menu = next(a.menu() for a in edit.actions() if a.menu() is not None and a.text() == "Arrange")
     assert [a.data() for a in arrange_menu.actions()] == list(COMMANDS[:6])
 

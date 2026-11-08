@@ -55,6 +55,8 @@ DOCK_TITLES = {"layers": ("Layers", "layersDock"), "tools": ("Tool list", "tools
                "console": ("Python Console", "consoleDock")}
 # Auxiliary docks and chrome expose these six schemas outside the nine page declarations.
 DOCK_SCHEMA_CONTROLLERS: frozenset[str] = frozenset({"view", "profiles", "gameplay", "scripting", "object_layers", "bounds"})
+# The footprint excludes the separator; windowsvista reserves the viewport frame itself.
+DEFAULT_PANE_DOCK_WIDTH_PX = PANE_WIDTH_PX
 LEGACY_TITLE_SEPARATOR = " - "     # LC-D9: a plain hyphen while Legacy is mounted
 
 
@@ -95,6 +97,7 @@ class LegacyShell(Shell):
         # MainWindow._restore_layout writes the saved state for first-show reconciliation.
         self._initial_layout: QByteArray | None = None
         self._default_pane_width_pending = False
+        self._active_menu_was_visible: bool = False
         self._toolbar_layout: QByteArray | bytes | None = None
 
     def show_tool_page(self, page: str) -> bool:
@@ -282,7 +285,8 @@ class LegacyShell(Shell):
     def apply_default_pane_width(self) -> None:
         if not self._default_pane_width_pending:
             return
-        self.window.resizeDocks([self.tool_pane], [PANE_WIDTH_PX], Qt.Orientation.Horizontal)
+        # The measured footprint includes the native dock separator and viewport's left edge.
+        self.window.resizeDocks([self.tool_pane], [DEFAULT_PANE_DOCK_WIDTH_PX], Qt.Orientation.Horizontal)
         if self.window.isVisible():
             self._default_pane_width_pending = False
 
@@ -306,8 +310,17 @@ class LegacyShell(Shell):
         bar, action = self.window.menuBar(), self._active_menu_at_unmount
         self._active_menu_at_unmount = None
         menu = action.menu() if action is not None and shiboken6.isValid(action) else None
-        is_menu_still_open = menu is not None and action in bar.actions() and menu.isVisible()
-        if is_menu_still_open and bar.activeAction() is None:
+        was_visible: bool = self._active_menu_was_visible
+        self._active_menu_was_visible = False
+        is_retained_menu: bool = menu is not None and action in bar.actions()
+        if not is_retained_menu or not was_visible:
+            return
+        if not menu.isVisible():
+            # Restoring popup flags can close a menu while a failed switch remounts Legacy.
+            menu.popup(bar.mapToGlobal(bar.actionGeometry(action).bottomLeft()))
+        if bar.activeAction() is None:
+            # A recreated native popup must release its old grab before the bar can reclaim it.
+            menu.hide()
             bar.setActiveAction(action)
 
     def _hide_profile_corner(self) -> None:
@@ -517,6 +530,9 @@ class LegacyShell(Shell):
     def unmount(self) -> None:
         window = self.window
         self._active_menu_at_unmount = window.menuBar().activeAction()   # for a rollback (reclaim_chrome)
+        active_action: QAction | None = self._active_menu_at_unmount
+        self._active_menu_was_visible = bool(active_action is not None and active_action.menu() is not None
+                                             and active_action.menu().isVisible())
         top_levels(window).stop_watching()     # before the docks are hidden, then parked
         if self.docks["properties"].is_built:
             self.docks["properties"].invalidate_drafts()

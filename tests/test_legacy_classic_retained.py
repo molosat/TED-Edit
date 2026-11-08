@@ -51,7 +51,7 @@ from test_ui_classic_status import test_lock_key_panes as test_d16
 from test_ui_classic_startup import test_legacy_opens_on_3d_first_tab as test_d18
 from test_ui_classic_pages import test_slot_grid_selects_the_slot_and_shows_thumbnails as test_f20
 from test_ui_classic_pages import test_type_tree_categories_add_list_and_preview as test_g1
-from test_ui_classic_cinematic import test_tabs_in_the_original_order_single_row as test_i1
+from test_ui_classic_cinematic import test_tabs_in_the_original_order_multiple_rows as test_i1
 from test_ui_classic_cinematic import test_events_tab_hosts_the_replay_editor as test_i5
 
 
@@ -127,7 +127,7 @@ def test_i12(make_window: Callable[[], MainWindow]) -> None:
     window.shell.tool_pane.select_page("environment")
     page: ClassicPage = window.shell.tool_pane.pages["environment"]
     inventory: tuple[tuple[str, tuple[str, ...]], ...] = next(groups for page_id, _citation, groups in PAGE_INVENTORY if page_id == "environment")
-    assert tuple(group.label for group in page.spec.groups if not group.advanced) == tuple(name for name, _rows in inventory)
+    assert tuple(group.label for group in page.spec.groups if not group.advanced and group.label != "TED-Edit") == tuple(name for name, _rows in inventory)
     assert all(page.groups[name].isVisibleTo(window) for name, _rows in inventory)
 
 
@@ -135,7 +135,9 @@ def test_b24(make_window: Callable[[], MainWindow], app: QApplication) -> None:
     window: MainWindow = make_window()
     assert window.command_actions["file.test_again"] not in window.file_menu.actions()
     actions: list[QAction] = window.tools_menu.actions()
-    assert actions[actions.index(window.command_actions["file.test_in_game"]) + 1] is window.command_actions["file.test_again"]
+    assert actions[actions.index(window.command_actions["file.test_in_game"]) + 1].isSeparator()
+    assert actions[-1].menu() is window.shell.classic_menus.ted_edit_menus["tools"]
+    assert window.command_actions["file.test_again"] in actions[-1].menu().actions()
     assert_modern_menu(make_window, app)
 
 

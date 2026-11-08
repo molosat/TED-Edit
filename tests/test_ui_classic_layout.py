@@ -7,11 +7,12 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QByteArray, QSize, Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QDockWidget, QStyle
+from PySide6.QtWidgets import QApplication, QDockWidget
 
 from tededit.document import MapDocument
-from tededit.ui.classic.pane import PANE_WIDTH_PX, ToolPane
+from tededit.ui.classic.pane import ToolPane
 from tededit.ui.main_window import MainWindow, WINDOW_STATE_VERSION
+from tededit.ui.shells.legacy import DEFAULT_PANE_DOCK_WIDTH_PX
 from tededit.ui.shells.legacy import DOCKS, LEFT, LegacyShell
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_map, make_window, map_window  # noqa: F401
@@ -32,7 +33,7 @@ def test_classic_default_hides_ted_edit_docks(make_window: Callable[[], MainWind
         assert dock.isVisibleTo(window) is (name == "tool_pane")
         assert dock.toggleViewAction() in window.shell.classic_menus.panels_menu.actions()
     assert window.dockWidgetArea(window.shell.tool_pane) == LEFT
-    assert abs(window.shell.tool_pane.width() - PANE_WIDTH_PX - window.shell.tool_pane.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)) <= WIDTH_TOLERANCE_PX
+    assert abs(window.shell.tool_pane.width() - DEFAULT_PANE_DOCK_WIDTH_PX) <= WIDTH_TOLERANCE_PX
 
 
 def test_version_1_layout_is_ignored(make_window: Callable[[], MainWindow], app: QApplication) -> None:
@@ -46,7 +47,7 @@ def test_version_1_layout_is_ignored(make_window: Callable[[], MainWindow], app:
     reopened: MainWindow = make_window()
     assert reopened.layout_restored[1] is False
     assert reopened.shell.docks["layers"].isHidden()
-    assert abs(reopened.shell.tool_pane.width() - PANE_WIDTH_PX - window.shell.tool_pane.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)) <= WIDTH_TOLERANCE_PX
+    assert abs(reopened.shell.tool_pane.width() - DEFAULT_PANE_DOCK_WIDTH_PX) <= WIDTH_TOLERANCE_PX
     reopened._save_layout()
     saved: QByteArray = reopened.settings.value("windowState")
     assert saved != old_layout
@@ -72,7 +73,7 @@ def test_reset_layout(map_window: MainWindow, app: QApplication) -> None:
         assert not dock.isFloating()
         assert window.dockWidgetArea(dock) == area
         assert dock.isHidden() is (name != "tool_pane")
-    assert abs(pane.width() - PANE_WIDTH_PX - window.shell.tool_pane.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)) <= WIDTH_TOLERANCE_PX
+    assert abs(pane.width() - DEFAULT_PANE_DOCK_WIDTH_PX) <= WIDTH_TOLERANCE_PX
     assert document.preview_bytes == before and not document.dirty
 
 

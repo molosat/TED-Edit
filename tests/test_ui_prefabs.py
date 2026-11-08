@@ -185,6 +185,8 @@ def test_panels_reachable_in_both_shells(make_window, app, shell):
     assert hub.registry.command("prefabs.rotate_quarter")[1].shortcut == ("Shift+R",)
     assert hub.registry.conflicts() == []
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    if window.shell.name == "legacy":
+        edit = window.shell.classic_menus.ted_edit_menus["edit"]
     texts = [a.text() for a in edit.actions()]
     assert texts.index("Ungroup") < texts.index("Save selection as prefab...") < texts.index("Layers")
     menu = object_context_menu(window, window)

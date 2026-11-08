@@ -13,15 +13,16 @@ from pytest import MonkeyPatch
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_map, make_window  # noqa: F401
 
+from tededit.ui.classic.toolbars import PANEL_TRAILING_SPACE_PX
 from tededit.ui.classic.menus import ClassicMenus, LABELS, SHORTCUTS, UNAVAILABLE_TOOLTIP
 from tededit.ui.classic.status import ClassicStatusBar, PANES
-from tededit.ui.classic.style import classic_palette
+from tededit.ui.classic.style import SEPARATOR_COLOUR, STATUS_PANE_WIDTHS_PX, classic_palette
 from tededit.ui.main_window import MainWindow
 
 WIDE_WIDTH_PX = 2560
 TOOLBAR_EDGE_TOLERANCE_PX = 8
 MAXIMISED_HEIGHT_PX = 1400
-NARROW_WIDTH_PX = 800
+NARROW_WIDTH_PX = 550  # LF9 compact buttons fit on one row at 800 logical pixels.
 WINDOW_HEIGHT_PX = 900
 MESSAGE_TIMEOUT_MS = 30
 MESSAGE_WAIT_MS = 100
@@ -57,7 +58,7 @@ def test_command_bar_order_separators_and_wrapping(
     assert abs(right_edge_px - window.width()) <= TOOLBAR_EDGE_TOLERANCE_PX
     last_button: QToolButton = panels.widgetForAction(panels.actions()[-1])
     last_button_right_px: int = last_button.mapTo(window, QPoint(last_button.width(), 0)).x()
-    assert abs(last_button_right_px - window.width()) <= TOOLBAR_EDGE_TOLERANCE_PX
+    assert abs(last_button_right_px + PANEL_TRAILING_SPACE_PX - window.width()) <= TOOLBAR_EDGE_TOLERANCE_PX
     assert modes.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
     for bar in (modes, panels):
         for action in bar.actions():
@@ -76,7 +77,9 @@ def test_command_bar_order_separators_and_wrapping(
         separator: QWidget = panels.widgetForAction(action)
         assert separator.isVisibleTo(window)
         image: QImage = separator.grab().toImage().scaled(separator.size())
-        assert image.pixelColor(separator.rect().center()) == separator.palette().color(QPalette.ColorRole.Mid)
+        # Exact device-pixel pitch can move the stroke off the widget midpoint.
+        assert any(image.pixelColor(column, image.height() // 2).name() == SEPARATOR_COLOUR
+                   for column in range(image.width()))
     window.resize(NARROW_WIDTH_PX, WINDOW_HEIGHT_PX)
     app.processEvents()
     app.processEvents()
@@ -94,9 +97,9 @@ def test_workspace_and_profiles_move_into_view(
     assert not window.tabs.tabBar().isVisible()
     assert not window.shell.profile_combo.isVisible()
     menus: ClassicMenus = window.shell.classic_menus
-    assert window.profiles_menu.menuAction() in window.view_menu.actions()
+    assert window.profiles_menu.menuAction() in menus.ted_edit_menus["view"].actions()
     for workspace, action in menus.workspace_actions.items():
-        assert action in window.view_menu.actions()
+        assert action in menus.ted_edit_menus["view"].actions()
         action.trigger()
         assert window.view_host.current_workspace() == workspace and action.isChecked()
     assert switch(window, app, "modern") == (True, "")
@@ -151,9 +154,8 @@ def test_flat_status_order_progress_and_real_timeout(
     assert [pane.objectName() for pane in panes] == [name for name, _width in PANES]
     assert [pane.x() for pane in panes] == sorted(pane.x() for pane in panes)
     assert all(pane.frameShape() == QLabel.Shape.NoFrame for pane in panes)
-    for name, width_template in PANES:
-        if width_template:
-            assert status.panes[name].minimumWidth() == window.statusBar().fontMetrics().horizontalAdvance(width_template)
+    for pane, width_px in zip(panes[1:], STATUS_PANE_WIDTHS_PX):
+        assert pane.width() == width_px
     stats: QLabel = panes[0]
     statistics: str = stats.text()
     assert statistics.startswith("Verts ") and "DrawCalls: 12" in statistics

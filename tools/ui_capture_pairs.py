@@ -205,10 +205,24 @@ class Capture:
         if bring_front:            # never with a menu open: SetForegroundWindow closes the popup
             self.front()
         self.app.processEvents()
+        self.require_editor_on_screen(name, box)
         path = self.shots / f"{name}.png"
         ImageGrab.grab(bbox=box, all_screens=True).save(path)
         self.log("SHOT", name, box, "title=", self.window.windowTitle())
         return path
+
+    def require_editor_on_screen(self, name: str, box: tuple[int, int, int, int]) -> None:
+        # Another app (a game launch, Steam) can take the foreground mid-run; a grab
+        # then saves its pixels under our name, so the shot's centre must be ours.
+        import ctypes.wintypes as wintypes
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        centre = wintypes.POINT((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+        owner_pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(user32.WindowFromPoint(centre), ctypes.byref(owner_pid))
+        if owner_pid.value != os.getpid():
+            raise CaptureInvalid(f"{name}: another process (pid {owner_pid.value}) covers the editor")
 
     def widget_box(self, widget: QWidget) -> tuple[int, int, int, int]:
         from PySide6.QtCore import QPoint

@@ -23,7 +23,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QAction, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsPolygonItem
+from PySide6.QtWidgets import QMenu, QApplication, QGraphicsPolygonItem
 import shiboken6
 
 from tededit import camera_math, tactical
@@ -99,7 +99,9 @@ def space_rig(make_window, app, shell, renderer, monkeypatch):
 
 
 def camera_menu(window):
-    return next(action.menu() for action in window.view_menu.actions() if action.text() == "Camera")
+    menu: QMenu = (window.shell.classic_menus.ted_edit_menus["view"]
+            if window.shell.name == "legacy" else window.view_menu)
+    return next(action.menu() for action in menu.actions() if action.text() == "Camera")
 
 
 def texts(menu):

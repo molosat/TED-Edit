@@ -22,7 +22,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtGui import QMouseEvent
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QMenu, QPushButton
 
 from tededit import batch, scripting, snippets
 from tededit.controllers import scripting as sc
@@ -725,7 +725,9 @@ def test_a_replacing_run_kills_a_stuck_old_worker(rig, monkeypatch):
 
 def test_commands_in_both_shells(rig: SimpleNamespace) -> None:
     window, hub = rig.window, rig.hub
-    actions = window.tools_menu.actions()
+    menu: QMenu = (window.shell.classic_menus.ted_edit_menus["tools"]
+            if window.shell.name == "legacy" else window.tools_menu)
+    actions = menu.actions()
     console = window.command_actions["scripting.console"]
     batch_action = window.command_actions["scripting.batch"]
     console_index: int = actions.index(console)
@@ -733,7 +735,7 @@ def test_commands_in_both_shells(rig: SimpleNamespace) -> None:
         assert actions[console_index - 1].data() == "palette.open"
         presets_index: int = actions.index(window.brush_presets_menu.menuAction())
         assert actions[presets_index - 1].data() == "generators.autopaint"
-        assert actions[presets_index + 1].data() == "tool.height"
+        assert actions[presets_index + 1].data() == "generators.erosion"
     else:
         assert actions[console_index - 1] is window.brush_presets_menu.menuAction()
     assert console.text() == "Python console"
@@ -745,8 +747,8 @@ def test_commands_in_both_shells(rig: SimpleNamespace) -> None:
                                 window.convert_water_action]
     else:
         # Legacy lists the passability items in Edit, where the original has them (the recorded test results).
-        assert {window.reset_slopes_action, window.reset_passability_action,
-                window.convert_water_action} <= set(window.edit_menu.actions())
+        assert window.reset_slopes_action in window.shell.classic_menus.ted_edit_menus["edit"].actions()
+        assert {window.reset_passability_action, window.convert_water_action} <= set(window.edit_menu.actions())
     assert {"scripting.console", "scripting.batch"} <= window.shell.reachable()
     assert tool_commands(hub.registry, "scripting") == ()
     assert not [b for b in window.findChildren(QPushButton) if b.text() in ("Python console", "Batch run...")]

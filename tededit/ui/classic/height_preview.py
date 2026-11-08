@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     from ..shells.legacy import LegacyShell
     from ...document import MapDocument
 
-PREVIEW_SIZE_PX = 160
+PREVIEW_WIDTH_PX = round(241 / 1.5)
+PREVIEW_HEIGHT_PX = round(230 / 1.5)
 GREY_MAX = 255
 MARKER_SIZE_PX = 3
 CELL_SIZE_WORLD_UNITS = 20

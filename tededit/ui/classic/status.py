@@ -1,5 +1,5 @@
-"""The Classic status bar (the recorded test results): eleven panes as permanent
-widgets of the window's status bar while Legacy is mounted.
+"""The Classic status bar (the recorded test results): eleven directly positioned
+labels in the window's status bar while Legacy is mounted.
 
 It owns only presentation: every value comes from the window's existing
 readouts (render stats, budget, object hover and count, the cursor readout,
@@ -17,11 +17,14 @@ import sys
 from typing import TYPE_CHECKING
 
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPaintEvent
 from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 
 from ..bindings import Links
-from .style import apply_classic, mark_legacy_owned
+from .style import (BASE_COLOUR, CHROME_STROKE_WIDTH_PX, STATUS_BAR_HEIGHT_PX,
+                    STATUS_DIVIDER_COLOUR, STATUS_DIVIDER_HEIGHT_PX, STATUS_DIVIDER_TOP_PX, STATUS_PANE_WIDTHS_PX,
+                    STATUS_NUM_TEXT_INSET_PX, STATUS_TEXT_INSET_PX, STATUS_TEXT_TOP_INSET_PX, apply_classic, mark_legacy_owned)
 
 if TYPE_CHECKING:
     from ..shells.legacy import LegacyShell
@@ -54,6 +57,21 @@ def lock_key_on(virtual_key: int) -> bool:
     return bool(ctypes.windll.user32.GetKeyState(virtual_key) & 1)
 
 
+class StatusPane(QLabel):
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter: QPainter = QPainter(self)
+        painter.fillRect(QRectF(0, 0, self.width(), CHROME_STROKE_WIDTH_PX), QColor(BASE_COLOUR))
+        painter.fillRect(QRectF(0, CHROME_STROKE_WIDTH_PX, self.width(), CHROME_STROKE_WIDTH_PX),
+                         QColor(STATUS_DIVIDER_COLOUR))
+        if self.objectName() == "classicStatsPane":
+            return
+        painter.fillRect(QRectF(self.width() - CHROME_STROKE_WIDTH_PX,
+                                STATUS_DIVIDER_TOP_PX,
+                                CHROME_STROKE_WIDTH_PX, STATUS_DIVIDER_HEIGHT_PX),
+                         QColor(STATUS_DIVIDER_COLOUR))
+
+
 class ClassicStatusBar(QObject):
     """Created by the Legacy shell; mount() fills the bar, unmount() empties it."""
 
@@ -63,13 +81,19 @@ class ClassicStatusBar(QObject):
         self.window = shell.window
         self.panes: dict[str, QLabel] = {}
         bar = self.window.statusBar()
+        self._bar: QWidget = bar
+        self._prior_height_bounds_px: tuple[int, int] = (bar.minimumHeight(), bar.maximumHeight())
+        self._height_probe: QWidget = QWidget(bar)
+        self._height_probe.setMaximumHeight(0)
+        self._height_probe.hide()
         for name, width_template in PANES:
-            pane = QLabel(bar)
+            pane: StatusPane = StatusPane(bar)
             pane.setObjectName(name)
             pane.setFrameShape(QLabel.Shape.NoFrame)
+            pane.setAutoFillBackground(True)
             pane.setTextFormat(Qt.TextFormat.PlainText)
-            if width_template:
-                pane.setMinimumWidth(bar.fontMetrics().horizontalAdvance(width_template))
+            text_inset_px: int = STATUS_NUM_TEXT_INSET_PX if name == "classicNumPane" else STATUS_TEXT_INSET_PX
+            pane.setContentsMargins(text_inset_px, STATUS_TEXT_TOP_INSET_PX, 0, 0)
             if name in STRETCH:
                 pane.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             pane.hide()
@@ -79,11 +103,6 @@ class ClassicStatusBar(QObject):
             self.panes[name] = pane
         # The context pane re-elides its full text (the tooltip) when it resizes.
         self.panes["classicContextPane"].installEventFilter(self)
-        # Joins and leaves the bar to make it recompute its height (see _recompute_height).
-        self._height_probe = QWidget(bar)
-        self._height_probe.setMaximumHeight(0)
-        self._height_probe.hide()
-        self._panes_placed = False         # the panes join the bar once and stay, hidden while unmounted
         self.mounted = False
         self._render = ""
         self._message = ""
@@ -103,6 +122,8 @@ class ClassicStatusBar(QObject):
         self._lock_timer = QTimer(self)
         self._lock_timer.setInterval(LOCK_POLL_MS)
         self._lock_timer.timeout.connect(self._sync_lock_keys)
+        bar.installEventFilter(self)
+        self.window.autosave_warning.installEventFilter(self)
 
     def widgets(self) -> list[QLabel]:
         return list(self.panes.values())
@@ -124,12 +145,10 @@ class ClassicStatusBar(QObject):
         for pane in self.panes.values():
             pane.setMaximumHeight(WIDGET_SIZE_MAX_PX)
             pane.show()
-        if self._panes_placed:
-            self._recompute_height()       # the panes' heights are back (unmount set them to 0)
-        else:
-            for index, (name, _chars) in enumerate(PANES):
-                bar.insertPermanentWidget(index, self.panes[name], STRETCH.get(name, 0))
-            self._panes_placed = True
+        # Native QStatusBar inserts margins and extra item frames. Direct children
+        # retain its messaging API while matching MFC's contiguous pane boundaries.
+        bar.setFixedHeight(STATUS_BAR_HEIGHT_PX)
+        self._layout_panes()
         links = self._links
         links.connect(bar.messageChanged, self._message_changed)
         links.connect(window.budget_changed, self._budget_changed)
@@ -165,9 +184,6 @@ class ClassicStatusBar(QObject):
         # The views are not watched while parked: no pick or pointer position
         # shown now is current when Legacy mounts again.
         self._clear_pointer()
-        # The panes stay in the bar: eleven removals and insertions cost each
-        # swap about 2 ms natively. A hidden pane takes no width, but QStatusBar
-        # counts every widget's height, so a hidden pane's maximum is 0.
         for pane in self.panes.values():
             if shiboken6.isValid(pane):
                 pane.hide()
@@ -176,15 +192,25 @@ class ClassicStatusBar(QObject):
             if shiboken6.isValid(label):
                 label.show()
         self._hidden_labels = []
-
-    def _recompute_height(self) -> None:
-        """QStatusBar fixes its minimum height only when a widget joins or
-        leaves it (never on a style change), so a zero-height probe joins and
-        leaves."""
-        bar = self.window.statusBar()
+        bar: QWidget = window.statusBar()
+        bar.setMinimumHeight(self._prior_height_bounds_px[0])
+        bar.setMaximumHeight(self._prior_height_bounds_px[1])
+        # QStatusBar computes its own minimum height only when a widget joins or
+        # leaves it, and the bounds restored above predate that; a zero-height
+        # probe joins and leaves so Modern gets its natural height back.
         bar.addWidget(self._height_probe)
         bar.removeWidget(self._height_probe)
         self._height_probe.hide()
+
+    def _layout_panes(self) -> None:
+        bar: QWidget = self.window.statusBar()
+        warning: QLabel = self.window.autosave_warning
+        available_width_px: int = warning.x() if warning.isVisibleTo(bar) else bar.width()
+        stats_width_px: int = max(0, available_width_px - sum(STATUS_PANE_WIDTHS_PX))
+        left_px = 0
+        for pane, width_px in zip(self.panes.values(), (stats_width_px, *STATUS_PANE_WIDTHS_PX)):
+            pane.setGeometry(left_px, 0, width_px, STATUS_BAR_HEIGHT_PX)
+            left_px += width_px
 
     # -- values ---------------------------------------------------------------
 
@@ -323,6 +349,10 @@ class ClassicStatusBar(QObject):
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         kind = event.type()
+        if watched is self._bar or watched is self.window.autosave_warning:
+            if kind in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show, QEvent.Type.Hide) and self.mounted:
+                self._layout_panes()
+            return False
         if watched is self.panes["classicContextPane"]:
             if kind == QEvent.Type.Resize:
                 self._elide_context()

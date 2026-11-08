@@ -8,13 +8,14 @@ from collections.abc import Callable
 import pytest
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtWidgets import QApplication, QDockWidget, QDoubleSpinBox, QGroupBox, QStackedWidget, QStyle
+from PySide6.QtWidgets import QApplication, QDockWidget, QDoubleSpinBox, QGroupBox, QStackedWidget
 
 from tededit.document import MapDocument
 from tededit.ui.classic.lazy_dock import LazyDock
 from tededit.ui.classic.pages import PAGES, PAGE_BY_ID, Group, Page
-from tededit.ui.classic.pane import PANE_WIDTH_PX, ClassicPage, PageRow, ToolPane
+from tededit.ui.classic.pane import ClassicPage, PageRow, ToolPane
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.legacy import DEFAULT_PANE_DOCK_WIDTH_PX
 from test_features import fx
 from test_ui_shells import app, fake_3d, make_map, make_window, map_window  # noqa: F401
 
@@ -40,12 +41,12 @@ def test_pane_is_a_titleless_fixed_left_dock(make_window: Callable[[], MainWindo
     assert not pane.isFloating()
 
 
-def test_default_width_278_and_resizable_width_persists(
+def test_original_pane_width_and_resizable_width_persists(
     make_window: Callable[[], MainWindow], app: QApplication,
 ) -> None:
     window: MainWindow = make_window()
     pane: ToolPane = window.shell.tool_pane
-    assert abs(pane.width() - PANE_WIDTH_PX - pane.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)) <= WIDTH_TOLERANCE_PX
+    assert abs(pane.width() - DEFAULT_PANE_DOCK_WIDTH_PX) <= WIDTH_TOLERANCE_PX
     window.resizeDocks([pane], [RESIZED_PANE_WIDTH_PX], Qt.Orientation.Horizontal)
     app.processEvents()
     dragged_width_px: int = pane.width()

@@ -125,6 +125,8 @@ def test_select_by_reachable_and_in_context_menus(make_window, app, shell, monke
         assert switch(window, app, "modern") == (True, "")
     assert {*COMMANDS, "objects.select_shape"} <= window.shell.reachable()
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    if window.shell.name == "legacy":
+        edit = window.shell.classic_menus.ted_edit_menus["edit"]
     select_by = next(a.menu() for a in edit.actions() if a.menu() is not None and a.text() == "Select by")
     assert [a.data() for a in select_by.actions()] == list(COMMANDS)
     menu = object_context_menu(window, window)

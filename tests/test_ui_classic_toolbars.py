@@ -29,7 +29,7 @@ from tededit.ui.main_window import WINDOW_STATE_VERSION, MainWindow
 
 WIDE_WINDOW_WIDTH_PX = 1920
 WINDOW_HEIGHT_PX = 900
-TOOLBAR_ICON_SIZE_PX = 16
+TOOLBAR_ICON_SIZE_PX = 11  # LF9: nearest integer to 16 physical pixels / 1.5.
 CLASSIC_STATE_VERSION = 2
 PRE_CLASSIC_STATE_VERSION = 1
 EXPECTED_BARS = ("classicStandardBar", "classicModeBar", "classicPanelBar")

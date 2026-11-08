@@ -336,11 +336,12 @@ def test_high_iy_is_drawn_above_and_brush_click_edits_that_cell(window, app, mak
 def test_revert_reloads_saved_bytes(window, app, make_map, monkeypatch, answer):
     assert not window.revert_action.isEnabled()
     doc, raw = open_land(window, make_map)
-    assert window.revert_action.isEnabled()
+    assert not window.revert_action.isEnabled()
     assert window.revert_action.shortcut().toString() == "Ctrl+R"
     tool = window.tools_dock.tool
     drag(window, app)
     assert doc.dirty
+    assert window.revert_action.isEnabled()
     questions = []
     monkeypatch.setattr(QMessageBox, "question", lambda *args: questions.append(args) or answer)
     reverted = window.revert_map()

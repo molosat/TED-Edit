@@ -5,7 +5,7 @@ builds (_make_menus). While Legacy is mounted, ClassicMenus rearranges the
 File, Edit, View and Tools menus and the menu-bar order into the original
 editor's arrangement, overrides a few labels, and adds its own entries (the
 inline recent files, the layer toggles that have no command, Status Bar,
-Object Overview, the Panels submenu). remove() puts back the exact tree,
+Object Overview, Panels and the trailing TED-Edit submenus). remove() puts back the exact tree,
 labels and check states it found. It never edits a document.
 """
 
@@ -59,6 +59,8 @@ LABELS = {
     "file.test_in_game": "Test Map In &Game",
     "app.quit": "E&xit",
     "objects.cut": "Cu&t",
+    "objects.copy": "&Copy",
+    "objects.paste": "&Paste",
     "tool.texture": "Texture View",
     "tool.height": "Height View",
     "tool.environment": "Scene View",
@@ -139,6 +141,7 @@ class ClassicMenus(QObject):
         self._checkable: dict[QAction, tuple[bool, bool]] = {}
         self._separators: list[QAction] = []
         self._recent_actions: list[QAction] = []
+        self.ted_edit_menus: dict[str, QMenu] = {}
         self._links = Links()
         # The window owns these menus, as it owns the shared ones (MainWindow._add_window_menu):
         # a style sheet set on the bar repolishes every child of it.
@@ -203,9 +206,9 @@ class ClassicMenus(QObject):
         self.anti_aliasing_action.setToolTip(UNAVAILABLE_TOOLTIP)
         self.anti_aliasing_action.setStatusTip(UNAVAILABLE_TOOLTIP)
         self.remove_teams_action = QAction("Remove All Teams", self)
-        self.remove_teams_action.setEnabled(False)
-        self.remove_teams_action.setToolTip(UNAVAILABLE_TOOLTIP)
-        self.remove_teams_action.setStatusTip(UNAVAILABLE_TOOLTIP)
+        # static-surfaces section 5: always enabled; button_parity 32883 establishes
+        # that loaded TED maps have no memberless runtime teams to remove.
+        self.remove_teams_action.setStatusTip("No memberless runtime teams in a loaded map")
         self.workspace_actions: dict[str, QAction] = {}
         group: QActionGroup = QActionGroup(self)
         for workspace, label in ((WORKSPACE_3D, "3D View"), (WORKSPACE_2D, "2D Map")):
@@ -250,7 +253,7 @@ class ClassicMenus(QObject):
             self._separators.append(separator)
         return self._separators[index]
 
-    def _layout(self) -> dict[QMenu, list]:
+    def _layout(self) -> dict[QMenu, list[QAction | QMenu | None]]:
         """Each rearranged menu's entries in order: a QAction, a QMenu, or None for a separator."""
         from ..object_menu import GROUP_COMMANDS
         window, command = self.window, self._command
@@ -296,14 +299,50 @@ class ClassicMenus(QObject):
                       self.object_overview_action, command("tool.events"),
                       *(additional[key] for key in ADDITIONAL_COMMANDS if key in LOCAL_CINEMATIC_COMMANDS), None,
                       additional["palette.open"], command("scripting.console"), window.macros_menu]
+        original_file: list[QAction | QMenu | None] = [command("file.new_land"), command("file.new_space"),
+            command("file.open"), command("file.save"), command("file.save_as"), command("file.revert"), None,
+            command("map.properties"), None, *self._recent_actions,
+            *([None] if self._recent_actions else []), command("app.quit")]
+        original_edit: list[QAction | QMenu | None] = [command("edit.undo"), command("edit.redo"), None,
+            command("objects.cut"), command("objects.copy"), command("objects.paste"), None,
+            command("passability.reset"), command("water.convert")]
+        original_view: list[QAction | QMenu | None] = [self.shell.toolbars.toolbar_action, self.status_bar_action, None,
+            command("view.toggle_wireframe"), command("view.toggle_objects"), command("view.toggle_passability"),
+            command("view.toggle_water"), command("view.toggle_fog"), self.proxies["camera.overhead"],
+            self.shell.faction_menu, self.layer_actions["ranges_visible"], None, self.proxies["camera.game"],
+            self.proxies["camera.home"], None, *self.render_menus, self.layer_actions["soft_shadows_visible"],
+            self.layer_actions["bloom_visible"], self.heat_menu, self.anti_aliasing_action]
+        original_tools: list[QAction | QMenu | None] = [command("tool.texture"), command("tool.height"),
+            command("tool.environment"), command("tool.objects"), None, command("map.compute_shadows"),
+            self.remove_teams_action, None, command("file.export_preview"), command("map.rotate"), None,
+            command("file.test_in_game"), None, self.object_overview_action]
+        # LF-D4 keeps the original popup intact and all additions in one trailing submenu.
+        layout: dict[QMenu, list[QAction | QMenu | None]] = {}
+        for name, original, current in (("file", original_file, file_menu),
+                                         ("edit", original_edit, edit_menu),
+                                         ("view", original_view, view_menu),
+                                         ("tools", original_tools, tools_menu)):
+            additions: list[QAction | QMenu | None] = [
+                entry for entry in current if entry is not None and entry not in original]
+            menu: QMenu = getattr(window, f"{name}_menu")
+            layout[menu] = original
+            if not additions:
+                continue
+            if name not in self.ted_edit_menus:
+                submenu: QMenu = QMenu("TED-Edit", window)
+                submenu.setObjectName(f"classicTedEdit{name.title()}")
+                submenu.setToolTipsVisible(True)
+                self.ted_edit_menus[name] = submenu
+            submenu = self.ted_edit_menus[name]
+            layout[submenu] = additions
+            layout[menu] = [*original, None, submenu]
         panel_toggles = [docks[name].toggleViewAction() for name in PANEL_ORDER if name in docks]
         _arrange_actions(self.panels_menu, [*panel_toggles, self.pages_menu.menuAction(),
                                                    self.panel_separator,
                                                    self.shell.reset_layout_action])
-        return {window.file_menu: file_menu, window.edit_menu: edit_menu,
-                window.view_menu: view_menu, window.tools_menu: tools_menu}
+        return layout
 
-    def _place(self, layout: dict[QMenu, list]) -> None:
+    def _place(self, layout: dict[QMenu, list[QAction | QMenu | None]]) -> None:
         """Give each menu its entries: None becomes the next Classic separator,
         a QMenu its menuAction()."""
         separators = 0
@@ -329,9 +368,9 @@ class ClassicMenus(QObject):
         layout = self._layout()
         self._snapshot = {menu: tuple(menu.actions()) for menu in layout}
         self._place(layout)
-        # Menu-bar order: File Edit View Tools Settings Help.
+        # Keep Help at the original anchor; Settings follows the original menus.
         order = [window.file_menu, window.edit_menu, window.view_menu, window.tools_menu,
-                 window.settings_menu, window.help_menu]
+                 window.help_menu, window.settings_menu]
         placed = [menu.menuAction() for menu in order]
         others = [action for action in self._bar_order if action not in placed]
         _arrange_actions(bar, placed + others)
@@ -398,7 +437,7 @@ class ClassicMenus(QObject):
             menu.deleteLater()
 
     def _own_menus(self) -> list[QMenu]:
-        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.pages_menu, self.additional_menu, self.heat_menu, *self.render_menus)
+        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.pages_menu, self.additional_menu, self.heat_menu, *self.render_menus, *self.ted_edit_menus.values())
                 if shiboken6.isValid(menu)]
 
     # -- dynamic parts ------------------------------------------------------

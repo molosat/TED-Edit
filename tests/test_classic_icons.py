@@ -62,9 +62,9 @@ def test_icons_render_at_100_125_150_200(app: QApplication, scale_ratio: float) 
                 QSize(ICON_SIZE_PX, ICON_SIZE_PX), scale_ratio, mode
             ).toImage()
             assert not picture.isNull(), (name, scale_ratio, mode)
-            assert (
-                picture.width() == picture.height() == round(ICON_SIZE_PX * scale_ratio)
-            )
+            # Qt rounds a half pixel up (11 px at 1.5 is 17), Python's round() goes to even.
+            expected_side_px: int = int(ICON_SIZE_PX * scale_ratio + 0.5)
+            assert picture.width() == picture.height() == expected_side_px
             assert picture.devicePixelRatio() == scale_ratio
             alphas: set[int] = {
                 picture.pixelColor(x, y).alpha()

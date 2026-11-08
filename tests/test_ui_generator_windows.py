@@ -22,7 +22,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QEvent, QPointF, SIGNAL, Qt
 from PySide6.QtGui import QFocusEvent, QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QMenu, QApplication, QPushButton
 
 from tededit import erosion, paint_rules
 from tededit.controllers import generators as gc_module
@@ -149,7 +149,9 @@ def drawn(rig, kind):
 
 def test_reachable_from_the_tools_menu(rig: SimpleNamespace) -> None:
     window, hub = rig.window, rig.hub
-    actions = window.tools_menu.actions()
+    menu: QMenu = (window.shell.classic_menus.ted_edit_menus["tools"]
+            if window.shell.name == "legacy" else window.tools_menu)
+    actions = menu.actions()
     backdrop = actions.index(window.command_actions["space.backdrop"])
     for offset, kind in enumerate(KINDS, 1):
         action = window.command_actions[COMMANDS[kind]]
@@ -158,8 +160,8 @@ def test_reachable_from_the_tools_menu(rig: SimpleNamespace) -> None:
         if window.shell.name == "legacy":
             action_index: int = actions.index(action)
             if kind == "erosion":
-                assert actions[action_index - 1].data() == "tool.height"
-                assert actions[action_index + 1].data() == "tool.environment"
+                assert actions[action_index - 1] is window.brush_presets_menu.menuAction()
+                assert actions[action_index + 1].data() == "measure.tool"
             else:
                 assert actions[action_index - 1].data() == "brush.larger"
                 assert actions[action_index + 1] is window.brush_presets_menu.menuAction()

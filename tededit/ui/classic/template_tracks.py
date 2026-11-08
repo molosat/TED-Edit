@@ -70,6 +70,7 @@ def find_widget_layout(layout: QLayout | None, widget: QWidget) -> QLayout | Non
 class CinematicTemplatePage(QWidget):
     def __init__(self, page: ClassicPage, parent: QWidget) -> None:
         super().__init__(parent)
+        self.setAutoFillBackground(True)
         self.page: ClassicPage = page
         self.dialog_id = TAB_DIALOG_IDS[0]
         self.controls: dict[int, QWidget] = {}

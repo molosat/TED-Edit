@@ -22,7 +22,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QEvent, QPoint, SIGNAL, Qt
 from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QMenu, QApplication
 
 from tededit import batch, snippets
 from tededit.controllers import scripting as sc
@@ -129,16 +129,18 @@ def cell(dialog, row, column):
 
 def test_reachable_from_the_tools_menu(rig: SimpleNamespace) -> None:
     window = rig.window
-    entries = [entry(a) for a in window.tools_menu.actions()]
+    menu: QMenu = (window.shell.classic_menus.ted_edit_menus["tools"]
+            if rig.shell == "legacy" else window.tools_menu)
+    entries = [entry(a) for a in menu.actions()]
     if rig.shell == "modern":
         presets = BASE_TOOLS.index("Brush presets") + 1
         assert entries == [*BASE_TOOLS[:presets], "scripting.console", "Macros", *BASE_TOOLS[presets:]]
     else:
-        # LF-D1 keeps presets beside texture tools and the console beside the palette.
+        # LF-D4 keeps the additions together in the trailing TED-Edit submenu.
         assert entries[-3:] == ["palette.open", "scripting.console", "Macros"]
         presets_index: int = entries.index("Brush presets")
         assert entries[presets_index - 1] == "generators.autopaint"
-        assert entries[presets_index + 1] == "tool.height"
+        assert entries[presets_index + 1] == "generators.erosion"
     assert "scripting.console" in window.shell.reachable()
     assert window.command_actions["scripting.console"].text() == "Python console"
     console(rig)

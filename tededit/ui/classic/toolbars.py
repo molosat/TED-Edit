@@ -19,14 +19,18 @@ from ..bindings import Links
 from ..timers import call_later
 from .menus import TOOLBAR_SHORTCUT
 from .pages import PAGES
-from .style import apply_classic, mark_legacy_owned
+from .style import (COMMAND_BAR_HEIGHT_PX, COMMAND_FONT_SIZE_PX, COMMAND_ICON_SIZE_PX,
+                    apply_classic, mark_legacy_owned, COMMAND_FINAL_CAPTION_EXTENSION_PX)
 
 if TYPE_CHECKING:
     from ...controllers import Controllers
     from ..shells.legacy import LegacyShell
 
-ICON_SIZE_PX = 16
-TOOLBAR_FONT_SIZE_PT = 8
+COMMAND_FONT_STRETCH_PERCENT = 88
+ICON_SIZE_PX = COMMAND_ICON_SIZE_PX
+# Retain the original right-cluster anchor despite the omitted Animation command.
+PANEL_TRAILING_SPACE_LOGICAL_PX = 43
+PANEL_TRAILING_SPACE_PX = PANEL_TRAILING_SPACE_LOGICAL_PX - COMMAND_FINAL_CAPTION_EXTENSION_PX
 ICON_DIRECTORY: Path = Path(__file__).with_name("icons")
 STANDARD_COMMANDS: tuple[str | None, ...] = (
     "file.new_land",
@@ -55,6 +59,18 @@ PAINT_TEXTURE_TOOL = "Paint texture"
 
 def load_classic_icon(name: str) -> QIcon:
     return QIcon(str(ICON_DIRECTORY / (name + ".svg")))
+
+
+class CommandBar(QToolBar):
+    row_width_px: int | None = None
+    trailing_space_px = 0
+
+    def sizeHint(self) -> QSize:
+        hint: QSize = super().sizeHint()
+        if self.row_width_px is not None:
+            hint.setWidth(self.row_width_px)
+        hint.setWidth(hint.width() + self.trailing_space_px)
+        return hint
 
 
 class ToolbarAction(QAction):
@@ -98,7 +114,7 @@ class ClassicToolbars(QObject):
         self.shell: LegacyShell = shell
         self.links: Links = Links()
         self._state_links: Links = Links()
-        self.bars: tuple[QToolBar, ...] = ()
+        self.bars: tuple[CommandBar, ...] = ()
         self.local_actions: list[ToolbarAction] = []
         self.mode_actions: dict[str, QAction] = {}
         self._objects_draw_mode = "Select"
@@ -154,23 +170,24 @@ class ClassicToolbars(QObject):
     def ensure_built(self) -> None:
         if self.bars:
             return
-        bars: list[QToolBar] = []
+        bars: list[CommandBar] = []
         for title, object_name in (
             ("Standard", "classicStandardBar"),
             ("Sub-mode", "classicModeBar"),
             ("Panels", "classicPanelBar"),
         ):
-            bar: QToolBar = self.shell.create_widget(QToolBar, title, self.shell.window)
+            bar: CommandBar = self.shell.create_widget(CommandBar, title, self.shell.window)
             bar.setObjectName(object_name)
             bar.setIconSize(QSize(ICON_SIZE_PX, ICON_SIZE_PX))
+            bar.setFixedHeight(COMMAND_BAR_HEIGHT_PX)
             bar.setMovable(True)
             bar.hide()
             mark_legacy_owned(bar)
             bars.append(bar)
         self.bars = tuple(bars)
-        standard: QToolBar
-        modes: QToolBar
-        panels: QToolBar
+        standard: CommandBar
+        modes: CommandBar
+        panels: CommandBar
         standard, modes, panels = self.bars
         icon_names: Iterator[str] = iter(STANDARD_ICONS)
         for command_id in STANDARD_COMMANDS:
@@ -205,8 +222,12 @@ class ClassicToolbars(QObject):
         panels.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         panel_group: QActionGroup = QActionGroup(panels)
         modes.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        caption_font: QFont = QFont("MS Shell Dlg")
+        caption_font.setPixelSize(COMMAND_FONT_SIZE_PX)
+        caption_font.setStretch(COMMAND_FONT_STRETCH_PERCENT)
+        caption_font.setStyleStrategy(QFont.StyleStrategy.NoSubpixelAntialias)
         for bar in (modes, panels):
-            bar.setFont(QFont("MS Shell Dlg", TOOLBAR_FONT_SIZE_PT))
+            bar.setFont(caption_font)
             bar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         for spec in PAGES:
             if panels.actions():
@@ -216,11 +237,12 @@ class ClassicToolbars(QObject):
                     panels, self.shell.tool_pane.page_actions[spec.id], spec.id
                 )
             )
+        panels.trailing_space_px = PANEL_TRAILING_SPACE_PX
         self._register_bar_handlers()
         for bar in self.bars:
             apply_classic(bar)
             for button in bar.findChildren(QToolButton):
-                button.setFont(QFont("MS Shell Dlg", TOOLBAR_FONT_SIZE_PT))
+                button.setFont(caption_font)
                 if button.defaultAction() is not None:
                     button.setMinimumWidth(button.sizeHint().width())
 
@@ -234,11 +256,11 @@ class ClassicToolbars(QObject):
     def _on_window_resized(self) -> None:
         if not self._mounted or self.shell.window.interface_switcher.pending is not None:
             return
-        standard: QToolBar
-        modes: QToolBar
-        panels: QToolBar
+        standard: CommandBar
+        modes: CommandBar
+        panels: CommandBar
         standard, modes, panels = self.bars
-        standard.setMinimumWidth(0)
+        standard.row_width_px = None
         required_width_px: int = sum(bar.sizeHint().width() for bar in self.bars)
         should_wrap: bool = required_width_px > self.shell.window.width()
         has_break: bool = self.shell.window.toolBarBreak(modes)
@@ -251,9 +273,10 @@ class ClassicToolbars(QObject):
             and not self.shell.window.toolBarBreak(bar) for bar in self.bars)
         if not should_wrap and is_default_row and not standard.isHidden():
             right_width_px: int = sum(bar.sizeHint().width() for bar in (modes, panels) if not bar.isHidden())
-            # QMainWindow distributes toolbar hints, not QSizePolicy expansion.
-            # Reserve the spare row width explicitly while retaining movable bars.
-            standard.setMinimumWidth(self.shell.window.contentsRect().width() - right_width_px)
+            # A minimum width traps the window at its previous size. QMainWindow
+            # distributes hints, so reserve spare row space without a minimum.
+            standard.row_width_px = self.shell.window.contentsRect().width() - right_width_px
+        standard.updateGeometry()
 
     def _add_action(
         self, bar: QToolBar, source: QAction, icon_name: str

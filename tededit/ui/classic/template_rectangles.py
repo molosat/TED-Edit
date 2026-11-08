@@ -159,7 +159,7 @@ DIALOGS: dict[int, tuple[ControlTemplate, ...]] = {
         ControlTemplate(1013, 'PGSpeedSpin', 'Custom1', 131, 508, 48, 15, False, 'BS_PUSHBUTTON'),
         ControlTemplate(1084, 'ComboBox', '', 63, 547, 116, 44, False, 'BS_PUSHBUTTON'),
         ControlTemplate(4294967295, 'Static', 'Z Angle', 141, 474, 25, 8, False, 'BS_PUSHBUTTON'),
-        ControlTemplate(1091, 'Static', 'Vertical Offset', 12, 499, 47, 8, False, 'BS_PUSHBUTTON'),
+        ControlTemplate(1091, 'Static', 'Vertical Offset:', 12, 499, 51, 8, False, 'BS_PUSHBUTTON'),
         ControlTemplate(4294967295, 'Button', 'Selected Object', 2, 410, 179, 194, True, 'BS_PUSHBUTTON'),
         ControlTemplate(4294967295, 'Static', 'Y Angle', 84, 474, 25, 8, False, 'BS_PUSHBUTTON'),
         ControlTemplate(4294967295, 'Static', 'X Angle', 23, 474, 25, 8, False, 'BS_PUSHBUTTON'),

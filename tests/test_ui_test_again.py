@@ -232,7 +232,7 @@ def test_f5_binding_menu_and_panels(loop_window, app):
     assert QKeySequence("F5") in window.command_actions["file.test_again"].shortcuts()
     file_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "&File")
     # Legacy lists Test again in Tools beside Test in game (the recorded test results, B24).
-    menu = window.tools_menu if window.shell.name == "legacy" else file_menu
+    menu = window.shell.classic_menus.ted_edit_menus["tools"] if window.shell.name == "legacy" else file_menu
     assert window.command_actions["file.test_again"] in menu.actions()
     assert "file.test_again" in window.shell.reachable()
     panel = game_log_panel(window)

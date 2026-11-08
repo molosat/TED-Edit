@@ -527,7 +527,8 @@ def test_completer_popup_gets_the_style(make_window, app):
     search.completer().complete()
     app.processEvents()
     popup = search.completer().popup()
-    assert popup.isVisible() and has_classic_style(popup) and colours(popup) == classic_colours()
+    assert popup.isVisible() and has_classic_style(popup)
+    assert colours(popup) == ("#ffffff", *classic_colours()[1:])
     popup.hide()
     search.deleteLater()
 

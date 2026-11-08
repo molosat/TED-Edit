@@ -102,7 +102,8 @@ def test_legacy_mask_group_follows_the_family(
         for row in pane.pages[page_id].rows:
             if row.key in expected:
                 assert row.label is not None and row.label.isVisibleTo(window), row.key
-    for page_id, group_name in (("height", "Height Brush Settings"), ("texture", "Brush Style")):
+    # LF-D1 as built in LF8: TED-Edit extras sit in one TED-Edit group after the original groups.
+    for page_id, group_name in (("height", "TED-Edit"), ("texture", "TED-Edit")):
         assert "Advanced" not in pane.pages[page_id].groups
         for row in pane.pages[page_id].rows:
             if ".mask_" in row.key:

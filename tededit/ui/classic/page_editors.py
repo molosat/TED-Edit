@@ -5,18 +5,14 @@ Only explicit selections mutate drafts; refreshing these controls never edits a 
 from __future__ import annotations
 
 from ast import literal_eval
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
-import numpy as np
-
-from PySide6.QtCore import QRect, QSignalBlocker, Qt
-from PySide6.QtGui import QColor, QFocusEvent, QImage, QPainter, QPaintEvent
+from PySide6.QtCore import QModelIndex, QRect, QRectF, QSize, QSignalBlocker, Qt
+from PySide6.QtGui import QColor, QFocusEvent, QPainter, QPaintEvent, QPen, QImage
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QPushButton, QVBoxLayout, QWidget)
+                               QPushButton, QVBoxLayout, QWidget, QTreeWidget, QTreeWidgetItem, QHeaderView, QStyledItemDelegate, QStyleOptionViewItem, QStyle)
 
-from ...brushes import Brush, CELL_WORLD_UNITS, weights
 from ...controllers.schema import Applicability, ValueState
 from ...features import connection_types
 from ... import space_props
@@ -24,9 +20,12 @@ from ..bindings import Links
 from ..object_editors import ObjectPropertiesEditor
 from ..scatter_editors import OptionalNumber
 from .float_spin import DISPLAY_DECIMAL_PLACES, ClassicFloatSpin
+from .template_layout import (CONNECTION_TYPE_WIDTH_PX,
+    HINT_HEADER_HEIGHT_PX, ZONE_ROW_HEIGHT_PX, ZONE_ROW_PITCH_PX, ZONE_SWATCH_BEVEL_PX, READOUT_FACE_COLOUR,
+    DECAL_CELL_SIZE_PX, DECAL_SELECTION_WIDTH_PX, CAPTURE_SCALE_RATIO)
+from .decal_picker import ClassicDecalPicker as AtlasDecalPicker
 
 if TYPE_CHECKING:
-    from ...controllers import Controllers
     from ...controllers.features import ZonesController
     from ...controllers.objects import ObjectsController
     from ...document import MapDocument
@@ -37,9 +36,49 @@ if TYPE_CHECKING:
 
 BRUSH_GLYPH_SIZE_PX = 32
 BRUSH_GLYPH_INSET_PX = 4
-BRUSH_SHADE_MAX = 255
-BRUSH_DIAMETER_RATIO = 2
+# The audited brush resource is irregular; a repeating stipple changes its silhouette.
+BRUSH_BITMAP_ROWS: tuple[str, ...] = (
+    "0000111111110000000011110000",
+    "0000111111110000000011110000",
+    "0000111111110000000011110000",
+    "0000111111110000000011110000",
+    "1111000000000000111100001111",
+    "1111000000000000111100001111",
+    "1111000000000000111100001111",
+    "1111000000000000111100001111",
+    "1111000000000000111100001111",
+    "1111000000000000111100001111",
+    "1111000000000000111100001111",
+    "1111000000000000111100001111",
+    "0000111111110000000011110000",
+    "0000111111110000000011110000",
+    "0000111111110000000011110000",
+    "0000111111110000000011110000",
+    "1111111100000000000011110000",
+    "1111111100000000000011110000",
+    "1111111100000000000011110000",
+    "1111111100000000000011110000",
+    "1111000011110000111100001111",
+    "1111000011110000111100001111",
+    "1111000011110000111100001111",
+    "1111000011110000111100001111",
+    "1111000011110000111111110000",
+    "1111000011110000111111110000",
+    "1111000011110000111111110000",
+    "1111000011110000111111110000",
+    "1111111100000000000011111111",
+    "1111111100000000000011111111",
+    "1111111100000000000011111111",
+    "1111111100000000000011111111",
+)
+HINT_NAME_WIDTH_PX = round(111 / 1.5)
+CONNECTION_TAB_PITCH_PX = round(72 / 1.5)
+LIST_TEXT_INSET_PX = 2
+READOUT_TEXT_INSET_PX = 4
 LIST_HEIGHT_PX = 96
+HINT_VALUE_WIDTH_PX = round(80 / 1.5)
+READOUT_EDGE_WIDTH_PX = 1 / 1.5
+READOUT_EDGE_COLOUR = "#ededed"
 OBJECT_COORDINATE_LIMIT_WORLD_UNITS = 1e8
 
 
@@ -87,23 +126,26 @@ class ClassicPositionEdit(QLineEdit):
 class ClampCheckBox(QCheckBox):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setTristate(True)
+        self._stored: int | None = None
+        self.setTristate(False)
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
     def binding_value(self) -> int | None:
-        return None if self.checkState() is Qt.CheckState.PartiallyChecked else int(self.isChecked())
+        return self._stored
 
     def set_binding_value(self, value: int | None) -> None:
-        self.setCheckState(Qt.CheckState.PartiallyChecked if value is None else
-                           Qt.CheckState.Checked if value else Qt.CheckState.Unchecked)
+        self._stored = value
+        self.setChecked(bool(value))
 
     def set_value_state(self, state: ValueState) -> None:
         if state is not ValueState.CONCRETE:
-            self.setCheckState(Qt.CheckState.PartiallyChecked)
+            self._stored = None
+            self.setChecked(False)
 
     def nextCheckState(self) -> None:
         # Partial is a display state, never a third value in the user's cycle.
-        self.setCheckState(Qt.CheckState.Unchecked if self.isChecked() and
-                           self.checkState() is not Qt.CheckState.PartiallyChecked else Qt.CheckState.Checked)
+        self._stored = int(not self.isChecked())
+        self.setChecked(bool(self._stored))
 
 
 class BrushGlyph(QWidget):
@@ -113,28 +155,22 @@ class BrushGlyph(QWidget):
         self.setFixedSize(BRUSH_GLYPH_SIZE_PX, BRUSH_GLYPH_SIZE_PX)
 
     def paintEvent(self, _event: QPaintEvent) -> None:
-        hub: Controllers = self.shell.window.controllers
-        brush: Brush | None = hub.brush_for(hub.tool())
-        if brush is None:
-            brush = Brush(shape=hub.height.get("shape"), falloff=hub.height.get("falloff"))
-        rect: QRect = self.rect().adjusted(BRUSH_GLYPH_INSET_PX, BRUSH_GLYPH_INSET_PX,
-                                         -BRUSH_GLYPH_INSET_PX, -BRUSH_GLYPH_INSET_PX)
-        radius_world_units: float = (rect.width() - 1) * CELL_WORLD_UNITS / BRUSH_DIAMETER_RATIO
-        preview: Brush = replace(brush, radius=radius_world_units)
-        # Reuse the brush sampler so falloff, image tips and rotation match the stamp.
-        rows: slice
-        columns: slice
-        samples: np.ndarray
-        rows, columns, samples = weights(preview, (radius_world_units, radius_world_units), rect.width(), rect.height())
-        image: QImage = QImage(rect.size(), QImage.Format.Format_RGB32)
-        image.fill(QColor("white"))
-        for row in range(samples.shape[0]):
-            for column in range(samples.shape[1]):
-                shade: int = round(BRUSH_SHADE_MAX * (1 - float(samples[row, column])))
-                image.setPixelColor(columns.start + column, rows.start + row, QColor(shade, shade, shade))
+        # Keep the original bitmap footprint while Qt scales it to the display.
         painter: QPainter = QPainter(self)
-        painter.fillRect(self.rect(), self.palette().base())
-        painter.drawImage(rect, image)
+        painter.fillRect(self.rect(), self.palette().window())
+        scale_ratio: float = self.devicePixelRatioF()
+        pattern: QRectF = QRectF(0, 0, round(len(BRUSH_BITMAP_ROWS[0]) * scale_ratio / CAPTURE_SCALE_RATIO) / scale_ratio,
+            round(len(BRUSH_BITMAP_ROWS) * scale_ratio / CAPTURE_SCALE_RATIO) / scale_ratio)
+        pattern.moveCenter(QRectF(self.rect()).center())
+        pattern.moveLeft(round(pattern.left() * scale_ratio) / scale_ratio)
+        pattern.moveTop(round(pattern.top() * scale_ratio) / scale_ratio)
+        bitmap: QImage = QImage(len(BRUSH_BITMAP_ROWS[0]), len(BRUSH_BITMAP_ROWS), QImage.Format.Format_ARGB32)
+        bitmap.fill(Qt.GlobalColor.transparent)
+        for row, bits in enumerate(BRUSH_BITMAP_ROWS):
+            for column, bit in enumerate(bits):
+                if bit == "1":
+                    bitmap.setPixelColor(column, row, QColor("black"))
+        painter.drawImage(pattern, bitmap)
         painter.end()
 
 
@@ -182,33 +218,73 @@ class TextureResource(QWidget):
         buttons.rejected.connect(dialog.reject)
 
 
-class ZoneList(QListWidget):
+class ZoneRowDelegate(QStyledItemDelegate):
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        height_px: int = round((index.row() + 1) * ZONE_ROW_PITCH_PX) - round(index.row() * ZONE_ROW_PITCH_PX)
+        return QSize(super().sizeHint(option, index).width(), height_px)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        view: ZoneList = self.parent()
+        if view.key != "zones.connections":
+            super().paint(painter, option, index)
+            return
+        row_option: QStyleOptionViewItem = QStyleOptionViewItem(option)
+        self.initStyleOption(row_option, index)
+        kind: str = row_option.text
+        row_option.text = ""
+        view.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, row_option, painter, view)
+        painter.save()
+        painter.setFont(row_option.font)
+        painter.setPen(QColor("black"))
+        text_rectangle: QRect = option.rect.adjusted(LIST_TEXT_INSET_PX, 0, 0, 0)
+        painter.drawText(text_rectangle, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, kind)
+        tab_count: int = 1 + row_option.fontMetrics.horizontalAdvance(kind) // CONNECTION_TAB_PITCH_PX
+        text_rectangle.setLeft(text_rectangle.left() + tab_count * CONNECTION_TAB_PITCH_PX)
+        target: str = index.siblingAtColumn(1).data() or ""
+        painter.drawText(text_rectangle, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, target)
+        painter.restore()
+
+
+class ZoneList(QTreeWidget):
     def __init__(self, controller: ZonesController, key: str, scope: _BindingScope, parent: QWidget) -> None:
         super().__init__(parent)
         self.controller: ZonesController = controller
         self.key: str = key
         self._links: Links = Links()
+        self.setRootIsDecorated(False)
+        self.setColumnCount(1 if key == "zones.record" else 2)
+        self.setHeaderHidden(key != "zones.hints")
+        if key == "zones.hints":
+            self.setHeaderLabels(("Name", "Value"))
+            self.header().setFixedHeight(HINT_HEADER_HEIGHT_PX)
+            self.header().setStretchLastSection(False)
+            self.setColumnWidth(1, HINT_VALUE_WIDTH_PX)
+        self.setColumnWidth(0, HINT_NAME_WIDTH_PX if key == "zones.hints" else CONNECTION_TYPE_WIDTH_PX)
+        self.header().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.setItemDelegate(ZoneRowDelegate(self))
+        self.setUniformRowHeights(False)
         self.setFixedHeight(LIST_HEIGHT_PX)
         scope.register_editor(key, self)
         self._register_handlers()
         self.refresh()
 
     def _register_handlers(self) -> None:
-        self._links.connect(self.currentRowChanged, self._on_list_current_row_changed)
+        self._links.connect(self.currentItemChanged, self._on_list_current_item_changed)
 
-    def _on_list_current_row_changed(self, row: int) -> None:
+    def _on_list_current_item_changed(self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None) -> None:
+        row: int = self.indexOfTopLevelItem(current)
         if row >= 0 and self.key != "zones.connections":
             self.controller.set(self.key.split(".", 1)[1], row)
 
     def refresh(self) -> None:
         record: ZoneInfo | None = self.controller.current()
-        labels: list[str] = []
+        rows: list[tuple[str, ...]] = []
         selected = -1
         if self.key == "zones.record":
-            labels = [zone.name or "(unnamed)" for zone in self.controller.records()]
+            rows = [(zone.name or "(unnamed)",) for zone in self.controller.records()]
             selected = self.controller.record
         elif self.key == "zones.hints" and record is not None:
-            labels = [f"{token}: {value:.{DISPLAY_DECIMAL_PLACES}f}" for token, value in record.hints]
+            rows = [(token, f"{value:.{DISPLAY_DECIMAL_PLACES}f}") for token, value in record.hints]
             selected = self.controller.hint
         elif self.key == "zones.connections" and record is not None:
             names: dict[int, str] = {zone.zone_id: zone.name for zone in self.controller.records()}
@@ -218,14 +294,19 @@ class ZoneList(QListWidget):
                 unknown_bits: int = code & ~sum(types)
                 if unknown_bits or not kind:
                     kind = ", ".join(filter(None, (kind, f"Unknown (0x{unknown_bits:X})")))
-                labels.append(f"{names.get(target) or f'Unknown zone {target}'} ({kind})")
+                rows.append((kind, names.get(target) or f"Unknown zone {target}"))
         with QSignalBlocker(self):
-            if labels != [self.item(row).text() for row in range(self.count())]:
+            existing: list[tuple[str, ...]] = [tuple(self.topLevelItem(row).text(column)
+                for column in range(self.columnCount())) for row in range(self.topLevelItemCount())]
+            if rows != existing:
                 self.clear()
-                self.addItems(labels)
+                for columns in rows:
+                    item: QTreeWidgetItem = QTreeWidgetItem(list(columns))
+                    item.setSizeHint(0, QSize(0, ZONE_ROW_HEIGHT_PX))
+                    self.addTopLevelItem(item)
+                    if self.key == "zones.connections":
+                        self.setFirstColumnSpanned(self.indexOfTopLevelItem(item), QModelIndex(), True)
             self.setCurrentRow(selected)
-        # Connections are a read-only view even when writes are unavailable.
-        # Record/hint selectors retain the shared selector gates and reasons.
         if self.key == "zones.connections":
             return
         state: Applicability = self.controller.selector_applicability(self.key.split(".", 1)[1])
@@ -233,8 +314,87 @@ class ZoneList(QListWidget):
         if self.statusTip() != state.reason:
             self.setStatusTip(state.reason)
 
+    # Existing callers use the list selection API; the view now supplies columns.
+    def setCurrentRow(self, row: int) -> None:
+        self.setCurrentItem(self.topLevelItem(row) if row >= 0 else None)
+
+    def currentRow(self) -> int:
+        return self.indexOfTopLevelItem(self.currentItem())
+
+    def count(self) -> int:
+        return self.topLevelItemCount()
+
+    def item(self, row: int) -> QTreeWidgetItem:
+        return self.topLevelItem(row)
+
     def release(self) -> None:
         self._links.release()
+
+
+class ZoneColourSwatch(QWidget):
+    def __init__(self, controller: ZonesController, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.controller: ZonesController = controller
+
+    def refresh(self) -> None:
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        zone: ZoneInfo | None = self.controller.current()
+        colour: QColor = QColor(READOUT_FACE_COLOUR)
+        if zone is not None and zone.colour is not None:
+            colour = QColor.fromRgbF(*zone.colour)
+        painter: QPainter = QPainter(self)
+        # Filling the bevel bands avoids an uncovered outer row at 150 percent.
+        bounds: QRectF = QRectF(self.rect())
+        painter.fillRect(bounds, QColor("white"))
+        painter.fillRect(QRectF(0, 0, bounds.width(), ZONE_SWATCH_BEVEL_PX), QColor("#696969"))
+        painter.fillRect(QRectF(0, 0, ZONE_SWATCH_BEVEL_PX, bounds.height()), QColor("#696969"))
+        painter.fillRect(QRectF(0, 0, bounds.width(), READOUT_EDGE_WIDTH_PX), QColor("#a0a0a0"))
+        painter.fillRect(QRectF(0, 0, READOUT_EDGE_WIDTH_PX, bounds.height()), QColor("#a0a0a0"))
+        painter.fillRect(bounds.adjusted(ZONE_SWATCH_BEVEL_PX, ZONE_SWATCH_BEVEL_PX,
+            -ZONE_SWATCH_BEVEL_PX, -ZONE_SWATCH_BEVEL_PX), colour)
+        painter.end()
+
+
+class ClassicDecalPicker(AtlasDecalPicker):
+    def cell_at(self, x: float, y: float) -> tuple[int, int] | None:
+        from ...controllers.features import ATLAS_CELLS
+
+        column: int = int(x // DECAL_CELL_SIZE_PX)
+        row: int = int(y // DECAL_CELL_SIZE_PX)
+        return (column, row) if 0 <= column < ATLAS_CELLS and 0 <= row < ATLAS_CELLS else None
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        # The original runtime picker has no atlas bitmap; its cells remain black.
+        painter: QPainter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("black"))
+        column: int = self.controller.get("column") or 0
+        row: int = self.controller.get("row") or 0
+        inset_px: float = DECAL_SELECTION_WIDTH_PX / 2
+        painter.setPen(QPen(QColor("#00ff00"), DECAL_SELECTION_WIDTH_PX))
+        painter.drawRect(QRectF(column * DECAL_CELL_SIZE_PX + inset_px, row * DECAL_CELL_SIZE_PX + inset_px,
+            DECAL_CELL_SIZE_PX - DECAL_SELECTION_WIDTH_PX, DECAL_CELL_SIZE_PX - DECAL_SELECTION_WIDTH_PX))
+        painter.end()
+
+
+class ObjectNameReadout(QLabel):
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        painter: QPainter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(READOUT_FACE_COLOUR))
+        # Fractional strokes cover exactly one physical pixel at capture scale.
+        inset_px: float = READOUT_EDGE_WIDTH_PX / 2
+        frame: QRectF = QRectF(self.rect()).adjusted(inset_px, inset_px, -inset_px, -inset_px)
+        painter.setPen(QPen(QColor("white"), READOUT_EDGE_WIDTH_PX))
+        painter.drawLine(frame.topLeft(), frame.topRight())
+        painter.drawLine(frame.topLeft(), frame.bottomLeft())
+        painter.setPen(QPen(QColor(READOUT_EDGE_COLOUR), READOUT_EDGE_WIDTH_PX))
+        painter.drawLine(frame.bottomLeft(), frame.bottomRight())
+        painter.drawLine(frame.topRight(), frame.bottomRight())
+        painter.setPen(QColor("black" if self.isEnabled() else "#808080"))
+        painter.drawText(self.rect().adjusted(READOUT_TEXT_INSET_PX, 0, -READOUT_TEXT_INSET_PX, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.text())
+        painter.end()
 
 
 class ClassicObjectProperties(ObjectPropertiesEditor):
@@ -271,6 +431,8 @@ class ClassicObjectProperties(ObjectPropertiesEditor):
         form: QFormLayout = body.layout()
         form.setEnabled(False)
         self.layer_adjust: QLabel = QLabel(body)
+        # The mixin refreshes this attribute; replacing the passive label keeps its data path.
+        self.type_name = ObjectNameReadout(self)
         controls: dict[str, QWidget] = {"type_name": self.type_name, "x": self.x, "y": self.y,
             "z": self.z, "layer_adjust": self.layer_adjust, **self.editors}
         for label in body.findChildren(QLabel):

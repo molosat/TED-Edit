@@ -21,7 +21,7 @@ from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_window, make_map  # noqa: F401
 
 GOLDEN = Path(__file__).parent / "golden" / "modern_menu_tree.json"
-CLASSIC_BAR = ["&File", "&Edit", "&View", "&Tools", "&Settings", "&Help"]
+CLASSIC_BAR = ["&File", "&Edit", "&View", "&Tools", "&Help", "&Settings"]
 
 
 def entries(menu):
@@ -84,25 +84,27 @@ def test_classic_menu_order_and_contents(make_window, app):
     window = make_window()
     assert [action.text() for action in window.menuBar().actions()] == CLASSIC_BAR
     file_titles = titles(window.file_menu)
-    assert file_titles[:12] == ["&New Land", "New S&pace", command(window, "file.open").text(), "Import", "&Save",
-                                "Recompute lighting on save", command(window, "file.save_as").text(), "Export", "&Revert",
-                                "---", command(window, "map.properties").text(), "---"]
-    assert file_titles[-3:] == ["More recent files", "---", "E&xit"]
+    assert file_titles[:10] == ["&New Land", "New S&pace", command(window, "file.open").text(), "&Save",
+                                command(window, "file.save_as").text(), "&Revert", "---",
+                                command(window, "map.properties").text(), "---", "E&xit"]
+    assert file_titles[10:] == ["---", "TED-Edit"]
+    assert titles(window.shell.classic_menus.ted_edit_menus["file"]) == [
+        "Import", "Recompute lighting on save", "Export", "More recent files"]
     edit = window.edit_menu.actions()
     originals = ("edit.undo", "edit.redo", "objects.cut", "objects.copy", "objects.paste",
                  "passability.reset", "water.convert")
     assert [action for action in edit if action in [command(window, key) for key in originals]] == [
         command(window, key) for key in originals]
-    assert edit[edit.index(command(window, "edit.redo")) + 1] is command(window, "checkpoints.create")
-    assert edit[edit.index(command(window, "passability.reset")) + 1] is command(window, "passability.reset_slopes")
+    assert edit[edit.index(command(window, "edit.redo")) + 1].isSeparator()
+    assert edit[edit.index(command(window, "passability.reset")) + 1] is command(window, "water.convert")
     tools: list[QAction] = window.tools_menu.actions()
     original_tools: list[QAction] = [command(window, key) for key in ("tool.texture", "tool.height", "tool.environment", "tool.objects",
                        "map.compute_shadows")] + [window.shell.classic_menus.remove_teams_action,
                        command(window, "file.export_preview"), command(window, "map.rotate"),
                        command(window, "file.test_in_game"), window.shell.classic_menus.object_overview_action]
     assert [action for action in tools if action in original_tools] == original_tools
-    assert tools[tools.index(command(window, "tool.height")) + 1] is command(window, "generators.erosion")
-    assert tools[tools.index(command(window, "map.rotate")) + 1] is command(window, "map.shift")
+    assert tools[tools.index(command(window, "tool.height")) + 1] is command(window, "tool.environment")
+    assert tools[tools.index(command(window, "map.rotate")) + 1].isSeparator()
     assert window.shell.classic_menus.additional_menu.menuAction() not in window.shell.classic_menus.panels_menu.actions()
     assert window.settings_menu.actions() and "Thumbnails..." in titles(window.settings_menu)
     assert titles(window.help_menu) == ["&About TerrainEditor..."]
@@ -115,7 +117,7 @@ def test_inline_recent_files_four_then_more(make_window, app, tmp_path):
     window._refresh_recent()
     file_titles = titles(window.file_menu)
     start = file_titles.index(command(window, "map.properties").text()) + 2
-    assert file_titles[start:start + 5] == ["&1 map1.ted", "&2 map2.ted", "&3 map3.ted", "&4 map4.ted", "More recent files"]
+    assert file_titles[start:start + 4] == ["&1 map1.ted", "&2 map2.ted", "&3 map3.ted", "&4 map4.ted"]
     more = window.shell.classic_menus.more_recent_menu
     assert [action.data() for action in more.actions()] == paths[4:] and more.isEnabled()
     inline = [action for action in window.file_menu.actions() if action.text().startswith("&1 ")][0]
@@ -131,11 +133,12 @@ def test_inline_recent_files_four_then_more(make_window, app, tmp_path):
 def test_view_flat_list_and_panels_submenu(make_window, make_map, app):
     window = make_window()
     view = titles(window.view_menu)
-    assert view[:24] == ["&Toolbar", "Status &Bar", "---", "&Wireframe", "&Hide Objects", "View &Passability", "V&iew Water",
-                         "View &Fog", "View Map Overhea&d", command(window, "camera.centre_on").text(), "View By Faction", "Show Object Ranges", "---",
+    assert view[:23] == ["&Toolbar", "Status &Bar", "---", "&Wireframe", "&Hide Objects", "View &Passability", "V&iew Water",
+                         "View &Fog", "View Map Overhea&d", "View By Faction", "Show Object Ranges", "---",
                          "Lock Camera", "Reset Camera", "---", "Shader LOD", "Water LOD", "Detail Settings",
                          "Soft Shadows", "Bloom", "Heat Distortions", "Anti-Aliasing", "---"]
-    assert view[-1] == "Panels"
+    assert view[-1] == "TED-Edit"
+    assert titles(window.shell.classic_menus.ted_edit_menus["view"])[-1] == "Panels"
     panels = window.shell.classic_menus.panels_menu
     assert [action for action in panels.actions()] == [
         window.shell.docks[name].toggleViewAction()

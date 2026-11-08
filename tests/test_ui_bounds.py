@@ -375,6 +375,8 @@ def test_bounds_reachable_in_both_shells(
     panel = window.shell.right_panel.gameplay if shell == "modern" else window.gameplay_dock.panel
     assert panel.bounds_handles is not None
     tools = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Tools")
+    if window.shell.name == "legacy":
+        tools = window.shell.classic_menus.ted_edit_menus["tools"]
     actions = tools.actions()
     if shell == "legacy":
         bounds_index: int = actions.index(window.bounds_handles_action)

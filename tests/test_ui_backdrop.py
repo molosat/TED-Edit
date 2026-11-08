@@ -20,7 +20,7 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel
+from PySide6.QtWidgets import QMenu, QDialog, QDialogButtonBox, QLabel
 
 from tededit import camera_math, kernel, space_backdrop, space_props
 from tededit.d3d import overlays
@@ -140,7 +140,9 @@ def test_command_gates(make_window, app, shell, monkeypatch):
     window, hub = rig.window, rig.hub
     assert COMMAND in window.shell.reachable()
     action = window.command_actions[COMMAND]
-    assert action in window.tools_menu.actions() and action.text() == "Place backdrop or planet..."
+    menu: QMenu = (window.shell.classic_menus.ted_edit_menus["tools"]
+            if window.shell.name == "legacy" else window.tools_menu)
+    assert action in menu.actions() and action.text() == "Place backdrop or planet..."
     assert hub.backdrop.command_state(COMMAND).enabled
 
     def gated(reason):

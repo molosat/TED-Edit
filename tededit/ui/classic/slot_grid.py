@@ -6,15 +6,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QModelIndex, QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QCompleter, QLineEdit, QListView, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
+from PySide6.QtCore import QModelIndex, QPoint, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPaintEvent, QStandardItem, QStandardItemModel
+from PySide6.QtWidgets import QCompleter, QLineEdit, QListView, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 
 from ...controllers.schema import Choice
 from ..bindings import Links
 from ..timers import call_later
 from .texture_loader import TextureLoader
-from .template_layout import template_rectangle
+from .template_layout import (TEXTURE_CELL_WIDTH_PX, TEXTURE_CELL_HEIGHT_PX, TEXTURE_IMAGE_WIDTH_PX,
+    TEXTURE_IMAGE_HEIGHT_PX, TEXTURE_SELECTION_WIDTH_PX)
 
 if TYPE_CHECKING:
     from ...document import MapDocument
@@ -23,12 +24,13 @@ if TYPE_CHECKING:
 
 SLOT_COLUMN_COUNT = 8
 SLOT_COUNT = SLOT_COLUMN_COUNT * SLOT_COLUMN_COUNT
-SLOT_TEMPLATE_DIALOG_ID = 143
-SLOT_TEMPLATE_CONTROL_ID = 1008
-CELL_SIZE_PX = template_rectangle(SLOT_TEMPLATE_DIALOG_ID, SLOT_TEMPLATE_CONTROL_ID).width() // SLOT_COLUMN_COUNT
+CELL_SIZE_PX = round(TEXTURE_CELL_WIDTH_PX)
 CELL_INSET_PX = 1
-SELECTION_WIDTH_PX = 2
-SELECTION_COLOUR = "#00ff00"
+THUMBNAIL_INSET_PX = 4 / 1.5
+CELL_HEIGHT_PX = round(TEXTURE_CELL_HEIGHT_PX)
+SELECTION_WIDTH_PX = TEXTURE_SELECTION_WIDTH_PX
+SELECTION_COLOUR = "#7fff7f"
+SELECTION_TRAILING_CAPTURE_PX = 1
 NO_GAME_REASON = "No game data; texture slots remain black"
 
 
@@ -40,16 +42,14 @@ class SlotDelegate(QStyledItemDelegate):
         grid: SlotGrid = self.parent()
         slot: int = index.data(Qt.ItemDataRole.UserRole)
         name: str = grid.texture_name(slot)
-        rect: QRect = option.rect.adjusted(0, 0, -CELL_INSET_PX, -CELL_INSET_PX)
+        rect: QRectF = QRectF(option.rect.left() + THUMBNAIL_INSET_PX, option.rect.top() + THUMBNAIL_INSET_PX,
+            TEXTURE_IMAGE_WIDTH_PX, TEXTURE_IMAGE_HEIGHT_PX)
         painter.save()
         painter.fillRect(option.rect, QColor("black"))
         image: QImage | None = grid.loader.images.get(name)
         if image is not None:
             # TGA alpha stores gloss/specular data, not thumbnail transparency.
             painter.drawImage(rect, image.convertToFormat(QImage.Format.Format_RGB32))
-        if option.state & QStyle.StateFlag.State_Selected:
-            painter.setPen(QPen(QColor(SELECTION_COLOUR), SELECTION_WIDTH_PX))
-            painter.drawRect(rect)
         painter.restore()
 
 
@@ -72,7 +72,7 @@ class SlotGrid(QListView):
         self.setAcceptDrops(False)
         self.setWrapping(False)
         self.setUniformItemSizes(True)
-        self.setGridSize(QSize(CELL_SIZE_PX, CELL_SIZE_PX))
+        self.setGridSize(QSize(CELL_SIZE_PX, CELL_HEIGHT_PX))
         self.setFrameShape(QListView.Shape.NoFrame)
         self.setMinimumHeight(0)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -91,8 +91,35 @@ class SlotGrid(QListView):
         # Original slots have fixed coordinates regardless of those margins.
         for slot in range(self.model().rowCount()):
             position: QPoint = QPoint(slot % SLOT_COLUMN_COUNT * CELL_SIZE_PX,
-                slot // SLOT_COLUMN_COUNT * CELL_SIZE_PX)
+                round(slot // SLOT_COLUMN_COUNT * TEXTURE_CELL_HEIGHT_PX))
             self.setPositionForIndex(position, self.model().index(slot, 0))
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        current_index: QModelIndex = self.currentIndex()
+        if not current_index.isValid() or not self.selectionModel().isSelected(current_index):
+            return
+        # Paint after adjacent cells so their black faces cannot erase the trailing edge.
+        painter: QPainter = QPainter(self.viewport())
+        rectangle: QRect = self.visualRect(current_index)
+        # The original square outline includes the trailing cell boundary:
+        # at capture scale its 49 by 45 footprint contains exactly 688 green pixels.
+        scale_ratio: float = painter.deviceTransform().m11()
+        outline: QRectF = QRectF(round(rectangle.x() * scale_ratio) / scale_ratio,
+                                 round(rectangle.y() * scale_ratio) / scale_ratio,
+                                 (round(rectangle.width() * scale_ratio) + SELECTION_TRAILING_CAPTURE_PX) / scale_ratio,
+                                 round(rectangle.height() * scale_ratio) / scale_ratio)
+        edge_px: float = SELECTION_WIDTH_PX
+        for band in (QRectF(outline.left(), outline.top(), outline.width(), edge_px),
+                     QRectF(outline.left(), outline.bottom() - edge_px, outline.width(), edge_px),
+                     QRectF(outline.left(), outline.top(), edge_px, outline.height()),
+                     QRectF(outline.right() - edge_px, outline.top(), edge_px, outline.height())):
+            painter.fillRect(band, QColor(SELECTION_COLOUR))
+
+    def scrollTo(self, index: QModelIndex, hint: QListView.ScrollHint = QListView.ScrollHint.EnsureVisible) -> None:
+        # Fractional row pitch can put one gutter pixel outside the picker. Qt must
+        # not scroll the entire fixed grid when the last slot becomes current.
+        return
 
     def texture_name(self, slot: int) -> str:
         document: MapDocument | None = self.shell.window.session.map_document

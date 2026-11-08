@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 
 import pytest
-from PySide6.QtCore import QModelIndex, QPoint, QPointF, QRect, Qt, QCoreApplication, QEvent, QRunnable, QThreadPool
+from PySide6.QtCore import QModelIndex, QPoint, QPointF, QRect, QSize, Qt, QCoreApplication, QEvent, QRunnable, QThreadPool
 from PySide6.QtGui import QColor, QFont, QImage, QPalette, QStandardItem, QWheelEvent
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QWidget, QSpinBox, QLabel
 
@@ -29,7 +29,7 @@ from test_ui_interface_switch import switch
 from test_environments import environment_map  # noqa: F401
 from test_features import feature_map  # noqa: F401
 from xml.etree.ElementTree import Element
-from tededit.ui.classic.slot_grid import CELL_SIZE_PX, CELL_INSET_PX, SLOT_COLUMN_COUNT, SLOT_COUNT, SlotGrid
+from tededit.ui.classic.slot_grid import CELL_HEIGHT_PX, CELL_SIZE_PX, CELL_INSET_PX, SLOT_COLUMN_COUNT, SLOT_COUNT, SlotGrid
 from tededit.ui.classic.template_layout import UNAVAILABLE_REASON, convert_rectangle
 from tededit.ui.classic.template_rectangles import ControlTemplate, DIALOGS
 from tededit.ui.classic.swatch_button import SwatchButton
@@ -40,8 +40,12 @@ from test_ui_classic_pages import synthetic_textures, SyntheticTextures, SYNTHET
 from test_ui_classic_cinematic import cinematic_window  # noqa: F401
 
 GEOMETRY_TOLERANCE_PX = 2
-MIN_BRUSH_SHADE_COUNT = 4
-COMBO_CLOSED_HEIGHT_DU = 14
+THUMBNAIL_WIDTH_PX = 27
+THUMBNAIL_HEIGHT_PX = 25
+CELL_ROW_PITCH_PX = 44.5 / 1.5
+COMBO_CLOSED_HEIGHT_PX = 18
+NUMERIC_FIELD_HEIGHT_PX = 23
+VERTICAL_PX_PER_DU = 19 / 12
 WHEEL_STEP = 120
 WATER_SKY_COLOUR_ID = 1160
 WATER_TEXTURE_COLOUR_IDS = frozenset((1160, 1158, 1078, 1159, 1033, 1034))
@@ -76,7 +80,7 @@ def test_extra_rows_follow_original_group_controls(
     extra: PageRow = next(row for row in page.rows if row.key == "height.build_up")
     assert extra.control.y() > max(row.control.geometry().bottom() for row in originals)
     assert extra.label.geometry().right() < extra.control.x()
-    assert page.groups["Water Settings"].y() > extra.control.geometry().bottom()
+    assert page.groups["TED-Edit"].y() > page.groups["Height Map"].geometry().bottom()
     assert "Advanced" not in page.groups
     command: PageRow = next(row for row in page.rows if row.key == "height.round")
     assert command.label.geometry().right() < command.control.x()
@@ -106,7 +110,7 @@ def test_slots_load_when_game_data_arrives_and_paint_only_images(
     image: QImage = grid.viewport().grab().toImage().scaled(grid.viewport().size())
     cell: QRect = cells[0].adjusted(CELL_INSET_PX, CELL_INSET_PX, -CELL_INSET_PX, -CELL_INSET_PX)
     assert image.pixelColor(cell.center()).getRgb() == SYNTHETIC_RGBA
-    assert image.pixelColor(cell.center().x(), cell.bottom() - CELL_INSET_PX).getRgb() == SYNTHETIC_RGBA
+    assert image.pixelColor(cell.center().x(), cell.bottom() - CELL_INSET_PX) == QColor("#7fff7f")
     grid.loader.images.clear()
     image = grid.viewport().grab().toImage().scaled(grid.viewport().size())
     assert image.pixelColor(cell.center()) == QColor("black")
@@ -201,7 +205,7 @@ def test_height_worker_can_finish_after_preview_destruction(
     jobs[0].run()
 
 
-def test_height_operation_extras_push_water_and_height_map_down(
+def test_height_operation_extras_follow_water_and_height_map(
     make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes], app: QApplication,
 ) -> None:
     window: MainWindow = make_window()
@@ -210,7 +214,7 @@ def test_height_operation_extras_push_water_and_height_map_down(
     window.controllers.session_controller.set("tool", "Ramp")
     app.processEvents()
     page: ClassicPage = window.shell.tool_pane.pages["height"]
-    assert page.groups["Ramp"].geometry().bottom() < page.groups["Water Settings"].y()
+    assert page.groups["TED-Edit"].y() > page.groups["Height Map"].geometry().bottom()
     assert page.groups["Water Settings"].geometry().bottom() < page.groups["Height Map"].y()
 
 
@@ -283,7 +287,7 @@ def test_environment_radios_filter_current_weather_without_editing(
 
 
 @pytest.mark.parametrize("page_id", ("height", "texture"))
-def test_brush_glyph_shows_selected_falloff(
+def test_brush_glyph_uses_patterned_bitmap(
     make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
     app: QApplication, page_id: str,
 ) -> None:
@@ -297,11 +301,11 @@ def test_brush_glyph_shows_selected_falloff(
     shades: set[int] = {image.pixelColor(column, row).red()
         for row in range(BRUSH_GLYPH_INSET_PX, image.height() - BRUSH_GLYPH_INSET_PX)
         for column in range(BRUSH_GLYPH_INSET_PX, image.width() - BRUSH_GLYPH_INSET_PX)}
-    assert len(shades) > MIN_BRUSH_SHADE_COUNT
+    assert shades == {0, 240}
     controller: HeightController | TextureController = window.controllers.height if page_id == "height" else window.controllers.texture
     controller.set("falloff", "constant")
     app.processEvents()
-    assert glyph.grab().toImage() != image
+    assert glyph.grab().toImage() == image
 
 
 def test_object_tree_uses_collapsed_xml_categories_and_source_tooltips(
@@ -369,8 +373,8 @@ def test_sparse_texture_layers_retain_all_slot_positions(
         rectangle: QRect = grid.visualRect(index)
         assert index.data(Qt.ItemDataRole.UserRole) == slot
         assert rectangle == QRect(slot % SLOT_COLUMN_COUNT * CELL_SIZE_PX,
-            slot // SLOT_COLUMN_COUNT * CELL_SIZE_PX, CELL_SIZE_PX, CELL_SIZE_PX)
-        assert grid.viewport().rect().contains(rectangle)
+            round(slot // SLOT_COLUMN_COUNT * CELL_ROW_PITCH_PX), CELL_SIZE_PX, CELL_HEIGHT_PX)
+        assert grid.viewport().rect().contains(QRect(rectangle.topLeft(), QSize(THUMBNAIL_WIDTH_PX, THUMBNAIL_HEIGHT_PX)))
         assert bool(index.flags() & Qt.ItemFlag.ItemIsEnabled) == (slot in used_slots)
     assert not grid.verticalScrollBar().isVisible()
     assert not grid.horizontalScrollBar().isVisible()
@@ -378,14 +382,14 @@ def test_sparse_texture_layers_retain_all_slot_positions(
     assert grid.binding_value() == used_slots[-1]
     app.processEvents()
     assert grid.visualRect(grid.model().index(0, 0)).topLeft() == QPoint(0, 0)
-    assert grid.viewport().rect().contains(grid.visualRect(grid.currentIndex()))
+    assert grid.viewport().rect().contains(QRect(grid.visualRect(grid.currentIndex()).topLeft(), QSize(THUMBNAIL_WIDTH_PX, THUMBNAIL_HEIGHT_PX)))
     grid.clearSelection()
     image: QImage = grid.viewport().grab().toImage().scaled(grid.viewport().size())
     assert image.pixelColor(grid.visualRect(grid.model().index(1, 0)).center()) == QColor("black")
 
 
 @pytest.mark.parametrize("page_id", [page.id for page in PAGES])
-def test_every_legacy_item_view_has_a_white_viewport(
+def test_every_legacy_item_view_has_its_reference_face(
     make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
     app: QApplication, page_id: str,
 ) -> None:
@@ -398,8 +402,9 @@ def test_every_legacy_item_view_has_a_white_viewport(
     app.processEvents()
     for view in page.findChildren(QAbstractItemView):
         viewport: QWidget = view.viewport()
+        expected_face: QColor = QColor("#f0f0f0" if getattr(view, "key", None) == "zones.connections" else "white")
         for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
-            assert viewport.palette().color(group, viewport.backgroundRole()) == QColor("white"), (page_id, view, group)
+            assert viewport.palette().color(group, viewport.backgroundRole()) == expected_face, (page_id, view, group)
 
 
 @pytest.mark.parametrize("mode", ("None", "Water", "Lava", "Ice"))

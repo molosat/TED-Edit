@@ -9,9 +9,11 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QModelIndex, Qt, QThreadPool, Signal
-from PySide6.QtGui import QImage, QPixmap, QShowEvent, QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QAbstractItemView, QComboBox, QLabel, QTreeView, QVBoxLayout, QWidget
+import numpy as np
+
+from PySide6.QtCore import QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QImage, QPixmap, QFont, QShowEvent, QStandardItem, QStandardItemModel, QColor, QPainter, QPen, QPalette, QPaintEvent, QPainterPath, QLinearGradient
+from PySide6.QtWidgets import QAbstractItemView, QComboBox, QLabel, QTreeView, QVBoxLayout, QWidget, QStyledItemDelegate, QStyleOptionViewItem, QHeaderView
 
 from ...controllers.schema import Choice
 from ...templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
@@ -28,10 +30,53 @@ if TYPE_CHECKING:
     from ..bindings import _BindingScope
     from ..shells.legacy import LegacyShell
 
+from .template_layout import TREE_BRANCH_SIZE_PX, TREE_ROW_HEIGHT_PX, TREE_ROW_PITCH_PX
+
 TREE_HEIGHT_PX = 220
+BRANCH_LINE_COLOUR = "#808080"
+TREE_INDENT_PX = round(23 / 1.5)
+TREE_BRANCH_RIGHT_SHIFT_PX = round(4 / 1.5)
+TREE_HEADER_HEIGHT_PX = round(26 / 1.5)
+BRANCH_STROKE_WIDTH_PX = 1 / 1.5
+BRANCH_PLUS_COLOUR = "#4b63a7"
+BRANCH_MINUS_COLOUR = "#294272"
+BRANCH_BOX_EDGE_COLOUR = "#919191"
+BRANCH_BOX_TOP_COLOUR = "#fcfcfc"
+BRANCH_BOX_BOTTOM_COLOUR = "#e3e3e3"
+ADD_LIST_EDGE_COLOUR = "#c8c8c8"
+ADD_LIST_INNER_EDGE_COLOUR = "#fefefe"
+THUMBNAIL_BACKING_COLOUR = "#1e2833"
+ADD_LIST_ARROW_WIDTH_PX = 10 / 1.5
+ADD_LIST_ARROW_HEIGHT_PX = 6 / 1.5
+ADD_LIST_ARROW_RIGHT_INSET_PX = 8
+ADD_LIST_TEXT_INSET_PX = 4
+TREE_HEADER_TEXT_INSET_PX = round(5 / 1.5)
+TREE_HEADER_TEXT_TOP_OFFSET_PX = round(-2 / 1.5)
+TREE_HEADER_FONT_SIZE_PT = 8
+ADD_LIST_ARROW_SPACE_PX = 16
+PREVIEW_BACKING_COLOUR = "#ff00ff"
 PREVIEW_SIZE_PX = 160
 STILL_INTERVAL_MS = 600
 CHOICE_MIN_CHARACTERS = 6
+
+
+class ObjectRowDelegate(QStyledItemDelegate):
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        # Round row boundaries, not each pitch, to avoid cumulative drift at 150 percent.
+        height_px: int = round((index.row() + 1) * TREE_ROW_PITCH_PX) - round(index.row() * TREE_ROW_PITCH_PX)
+        return QSize(super().sizeHint(option, index).width(), height_px)
+
+
+class ObjectTypeHeader(QHeaderView):
+    def paintSection(self, painter: QPainter, rectangle: QRect, index: int) -> None:
+        # windowsvista reserves native header padding that clips the descenders.
+        painter.save()
+        painter.fillRect(rectangle, QColor("white"))
+        painter.setPen(QColor("black"))
+        text: str = self.model().headerData(index, self.orientation()) or ""
+        painter.drawText(rectangle.adjusted(TREE_HEADER_TEXT_INSET_PX, TREE_HEADER_TEXT_TOP_OFFSET_PX, 0, TREE_HEADER_TEXT_TOP_OFFSET_PX),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        painter.restore()
 
 
 class ObjectTypeTree(QTreeView):
@@ -51,8 +96,19 @@ class ObjectTypeTree(QTreeView):
         self._value: TemplateChoice | None = None
         self._leaves: dict[TemplateChoice, QStandardItem] = {}
         self.setModel(QStandardItemModel(self))
-        self.setHeaderHidden(True)
-        self.setUniformRowHeights(True)
+        self.setHeader(ObjectTypeHeader(Qt.Orientation.Horizontal, self))
+        self.setHeaderHidden(False)
+        # The original clips long names at the pane edge, without an ellipsis.
+        self.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.header().setStretchLastSection(True)
+        self.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.model().setHorizontalHeaderLabels(("Object Types",))
+        self.header().setFixedHeight(TREE_HEADER_HEIGHT_PX)
+        self.header().setFont(QFont("MS Shell Dlg", TREE_HEADER_FONT_SIZE_PT))
+        self.setIndentation(TREE_INDENT_PX)
+        self.setItemDelegate(ObjectRowDelegate(self))
+        self.setUniformRowHeights(False)
         self.setMinimumHeight(TREE_HEIGHT_PX)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._register_handlers()
@@ -105,6 +161,7 @@ class ObjectTypeTree(QTreeView):
         self._rebuilding = True
         try:
             self.model().clear()
+            self.model().setHorizontalHeaderLabels(("Object Types",))
             self._leaves.clear()
             choices: dict[str, Choice] = {}
             # Preserve the shared selection before applying Modern's source preference.
@@ -122,6 +179,7 @@ class ObjectTypeTree(QTreeView):
                 if group_name not in groups:
                     groups[group_name] = QStandardItem(group_name)
                 leaf: QStandardItem = QStandardItem(choice.value.name)
+                leaf.setSizeHint(QSize(0, TREE_ROW_HEIGHT_PX))
                 leaf.setData(choice.value, Qt.ItemDataRole.UserRole)
                 leaf.setEnabled(choice.enabled)
                 leaf.setToolTip("\n".join(filter(None, (choice.label, category, choice.reason))))
@@ -130,11 +188,35 @@ class ObjectTypeTree(QTreeView):
             for _name, group in sorted(groups.items()):
                 if group.rowCount():
                     group.setSelectable(False)
+                    group.setSizeHint(QSize(0, TREE_ROW_HEIGHT_PX))
                     self.model().appendRow(group)
             self.collapseAll()
             self.set_binding_value(self._value)
         finally:
             self._rebuilding = False
+
+    def drawBranches(self, painter: QPainter, rectangle: QRect, index: QModelIndex) -> None:
+        centre_x_px: int = rectangle.right() - self.indentation() // 2 + TREE_BRANCH_RIGHT_SHIFT_PX
+        centre_y_px: int = rectangle.center().y()
+        painter.save()
+        painter.setPen(QPen(QColor(BRANCH_LINE_COLOUR), BRANCH_STROKE_WIDTH_PX, Qt.PenStyle.DotLine))
+        painter.drawLine(centre_x_px, rectangle.top(), centre_x_px, rectangle.bottom())
+        painter.drawLine(centre_x_px, centre_y_px, rectangle.right(), centre_y_px)
+        if self.model().hasChildren(index):
+            box: QRect = QRect(0, 0, TREE_BRANCH_SIZE_PX, TREE_BRANCH_SIZE_PX)
+            box.moveCenter(QPoint(centre_x_px, centre_y_px))
+            face: QLinearGradient = QLinearGradient(box.topLeft(), box.bottomLeft())
+            face.setColorAt(0, QColor(BRANCH_BOX_TOP_COLOUR))
+            face.setColorAt(1, QColor(BRANCH_BOX_BOTTOM_COLOUR))
+            painter.fillRect(box, face)
+            painter.setPen(QPen(QColor(BRANCH_BOX_EDGE_COLOUR), BRANCH_STROKE_WIDTH_PX))
+            painter.drawRect(box.adjusted(0, 0, -1, -1))
+            painter.setPen(QPen(QColor(BRANCH_MINUS_COLOUR), BRANCH_STROKE_WIDTH_PX))
+            painter.drawLine(box.left() + 1, centre_y_px, box.right() - 1, centre_y_px)
+            if not self.isExpanded(index):
+                painter.setPen(QPen(QColor(BRANCH_PLUS_COLOUR), BRANCH_STROKE_WIDTH_PX))
+                painter.drawLine(centre_x_px, box.top() + 1, centre_x_px, box.bottom() - 1)
+        painter.restore()
 
     def binding_value(self) -> TemplateChoice | None:
         return self._value
@@ -221,7 +303,31 @@ class AddListCombo(QComboBox):
                 item.setEnabled(choice.enabled)
                 item.setToolTip(choice.reason)
         self.setCurrentIndex(self.findData(self.controller.get("placement_type")))
-        self.setPlaceholderText("No recent types")
+        self.setPlaceholderText("")
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        # Native combo frames ignore palette faces; paint the inactive Legacy field explicitly.
+        painter: QPainter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#f0f0f0"))
+        painter.setPen(QPen(QColor(ADD_LIST_EDGE_COLOUR), BRANCH_STROKE_WIDTH_PX))
+        inset_px: float = BRANCH_STROKE_WIDTH_PX / 2
+        painter.drawRect(QRectF(self.rect()).adjusted(inset_px, inset_px, -inset_px, -inset_px))
+        # Two pale strokes distinguish the field from its matching gray interior.
+        painter.setPen(QPen(QColor(ADD_LIST_INNER_EDGE_COLOUR), BRANCH_STROKE_WIDTH_PX))
+        inner_inset_px: float = inset_px + BRANCH_STROKE_WIDTH_PX
+        painter.drawRect(QRectF(self.rect()).adjusted(inner_inset_px, inner_inset_px, -inner_inset_px, -inner_inset_px))
+        painter.setPen(QColor("#808080"))
+        painter.drawText(self.rect().adjusted(ADD_LIST_TEXT_INSET_PX, 0, -ADD_LIST_ARROW_SPACE_PX, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.currentText())
+        centre_x_px: float = self.width() - ADD_LIST_ARROW_RIGHT_INSET_PX
+        centre_y_px: float = self.rect().center().y()
+        arrow: QPainterPath = QPainterPath()
+        arrow.moveTo(centre_x_px - ADD_LIST_ARROW_WIDTH_PX / 2, centre_y_px - ADD_LIST_ARROW_HEIGHT_PX / 2)
+        arrow.lineTo(centre_x_px, centre_y_px + ADD_LIST_ARROW_HEIGHT_PX / 2)
+        arrow.lineTo(centre_x_px + ADD_LIST_ARROW_WIDTH_PX / 2, centre_y_px - ADD_LIST_ARROW_HEIGHT_PX / 2)
+        painter.setPen(QPen(QColor("#b6b6b6"), BRANCH_STROKE_WIDTH_PX))
+        painter.drawPath(arrow)
+        painter.end()
 
     def _on_add_list_activated(self, index: int) -> None:
         self.controller.set("placement_type", self.itemData(index))
@@ -264,11 +370,16 @@ class ObjectPreview(QWidget):
         layout: QVBoxLayout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.image = QLabel(self)
-        self.image.setFixedSize(PREVIEW_SIZE_PX, PREVIEW_SIZE_PX)
+        self.image.setMinimumSize(0, 0)
+        self.image.setAutoFillBackground(True)
+        palette: QPalette = self.image.palette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(PREVIEW_BACKING_COLOUR))
+        self.image.setPalette(palette)
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.notice = QLabel(self)
         self.notice.setWordWrap(True)
         layout.addWidget(self.image)
+        self.notice.hide()
         layout.addWidget(self.notice)
         self._register_handlers()
         self.refresh()
@@ -338,10 +449,11 @@ class ObjectPreview(QWidget):
         if choice is not None:
             manager.prioritize(((choice.name, kind),))
         if path is None:
-            self.image.setText("No preview")
+            self.image.clear()
             self.notice.setText(reason or ("Preview pending" if self.shell.window.game_data is not None else "No game data"))
+            self.image.setToolTip(self.notice.text())
             return
-        self.image.setText("Loading preview")
+        self.image.clear()
         self.notice.setText(choice.name)
         task: Task = Task(self._request, partial(read_stills, path))
         self._tasks[self._request] = task
@@ -374,7 +486,7 @@ class ObjectPreview(QWidget):
             result = PreviewStills((), str(result))
         self._images = result.images
         if not self._images:
-            self.image.setText("No preview")
+            self.image.clear()
             self.notice.setText(result.reason)
             return
         self._draw_still()
@@ -382,7 +494,12 @@ class ObjectPreview(QWidget):
 
     def _draw_still(self) -> None:
         if self._images:
-            self.image.setPixmap(QPixmap.fromImage(self._images[self._frame]).scaled(
+            still: QImage = self._images[self._frame].convertToFormat(QImage.Format.Format_ARGB32)
+            # Cached opaque thumbnails carry the renderer face; the Legacy preview is magenta.
+            pixels: np.ndarray = np.ndarray((still.height(), still.width()), dtype=np.uint32,
+                buffer=still.bits(), strides=(still.bytesPerLine(), np.dtype(np.uint32).itemsize))
+            pixels[pixels == QColor(THUMBNAIL_BACKING_COLOUR).rgba()] = 0
+            self.image.setPixmap(QPixmap.fromImage(still).scaled(
                 PREVIEW_SIZE_PX, PREVIEW_SIZE_PX, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     def _schedule_still(self) -> None:

@@ -1,5 +1,5 @@
 """Visit every Classic page in isolated Qt processes at supported display scales.
-Vertical scrolling is intentional; controls must fit the viewport horizontally.
+Original template controls intentionally clip behind the narrow, scrolling pane.
 """
 
 from collections.abc import Callable
@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from PySide6.QtCore import QPoint
-from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QGroupBox, QWidget, QStyle)
+from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QGroupBox, QWidget)
 
 from tededit.document import MapDocument
 from tededit.controllers.base import ToolController
@@ -19,8 +19,9 @@ from test_settings import settings_map  # noqa: F401
 
 from tededit.ui.classic.cinematic import CinematicTracks
 from tededit.ui.classic.pages import PAGES
-from tededit.ui.classic.pane import PANE_WIDTH_PX, ClassicPage, ToolPane
+from tededit.ui.classic.pane import ClassicPage, ToolPane
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.legacy import DEFAULT_PANE_DOCK_WIDTH_PX
 from test_ui_shells import app, fake_3d, make_window, make_map  # noqa: F401
 
 SCALES = ("1", "1.25", "1.5")
@@ -34,8 +35,8 @@ WINDOWS_FONT_DIR: Path = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 def assert_controls_fit(page: ClassicPage) -> None:
     viewport: QWidget = page.viewport()
-    assert not page.horizontalScrollBar().isVisible()
-    assert page.widget().width() <= viewport.width()
+    assert page.horizontalScrollBar().isVisible()
+    assert page.widget().width() > viewport.width()
     for control in page.widget().findChildren(QWidget):
         if not control.isVisibleTo(page):
             continue
@@ -49,11 +50,15 @@ def assert_controls_fit(page: ClassicPage) -> None:
             parent = parent.parentWidget()
         if inside_item_view:
             continue
+        from tededit.ui.classic.template_tracks import CinematicTemplatePage
+        if isinstance(control.parentWidget(), CinematicTemplatePage):
+            # The original cinematic editor clips its lower template controls.
+            continue
         assert control.parentWidget().rect().contains(control.geometry()), (
             page.spec.id, type(control).__name__, control.objectName(), control.geometry(), control.parentWidget().rect())
-        left_px: int = control.mapTo(viewport, QPoint()).x()
+        left_px: int = control.mapTo(page.widget(), QPoint()).x()
         right_px: int = left_px + control.width()
-        assert left_px >= 0 and right_px <= viewport.width(), (
+        assert left_px >= 0 and right_px <= page.widget().width(), (
             page.spec.id, type(control).__name__, control.objectName(), left_px, right_px, viewport.width())
 
 
@@ -93,7 +98,7 @@ def test_pages_fit_at_100_125_150(
         pane.select_page(spec.id)
         app.processEvents()
         page: ClassicPage = pane.pages[spec.id]
-        assert abs(pane.width() - PANE_WIDTH_PX - window.shell.tool_pane.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)) <= WIDTH_TOLERANCE_PX, spec.id
+        assert abs(pane.width() - DEFAULT_PANE_DOCK_WIDTH_PX) <= WIDTH_TOLERANCE_PX, spec.id
         assert_controls_fit(page)
         for group in page.findChildren(QGroupBox):
             if group.isCheckable():

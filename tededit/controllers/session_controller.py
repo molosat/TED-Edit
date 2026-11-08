@@ -4,12 +4,19 @@ Commands that need a dialog (Open, Save As, Shift Map...) ask the host to run
 the dialog; the map edits themselves run here and report through status.
 """
 
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import Signal
 
 from .. import kernel, symmetry
 from ..protection import protection_confirm
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
+
+if TYPE_CHECKING:
+    from ..document import MapDocument
+
+NO_UNSAVED_MAP_CHANGES_REASON = "No unsaved map changes"
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 RENDERERS = (("OpenGL", "OpenGL (approximate)"),
@@ -35,9 +42,14 @@ def _test_game(controller):
                               "Open a map saved on disk")
 
 
-def _revert(controller):
-    doc = _doc(controller)
-    return Applicability.when(doc is not None and doc.path is not None, "Open a map saved on disk")
+def _revert(controller: "SessionController") -> Applicability:
+    document: MapDocument | None = _doc(controller)
+    if document is None or document.path is None:
+        return Applicability.when(False, "Open a map saved on disk")
+    # LF8 follows the original dirty-document gate only in the Legacy shell.
+    if controller.interface() == "legacy" and not document.dirty:
+        return Applicability.when(False, NO_UNSAVED_MAP_CHANGES_REASON)
+    return Applicability.when(True, "")
 
 
 def _export(controller):

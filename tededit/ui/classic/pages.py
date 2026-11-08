@@ -29,6 +29,7 @@ class Row:
     # Aggregate editors declare the schema surfaces they render internally.
     editor_keys: tuple[str, ...] = ()
     control_id: int | None = None
+    template_extra: bool = False
 
 
 @dataclass(frozen=True)
@@ -361,7 +362,7 @@ PAGES: tuple[Page, ...] = (
             Row("tracks.track_type", "Type", control_id=1170), Row("tracks.texture", "Texture", band="track_texture", control_id=1191),
             Row("tracks.set_texture", "Set texture", band="track_texture"),
             Row("tracks.track_width", "Track Width", control_id=1192), Row("tracks.segment_width", "Segment Width", control_id=1193),
-            Row("tracks.u_scroll", "U Scroll", control_id=1195), Row("tracks.v_scroll", "V Scroll", control_id=1196), Row("tracks.opacity", "Opacity", control_id=1194),
+            Row("tracks.u_scroll", "U", control_id=1195), Row("tracks.v_scroll", "V Scroll", control_id=1196), Row("tracks.opacity", "Opacity", control_id=1194),
             Row("tracks.start_opacity", "Start Opacity", control_id=1197), Row("tracks.end_opacity", "End Opacity", control_id=1198),
             Row("tracks.edge1_opacity", "Edge1 Opacity", control_id=1199), Row("tracks.edge2_opacity", "Edge2 Opacity", control_id=1200),
             Row("tracks.u_stretch", "U Stretch (Texture Tiling)", control_id=1087), Row("tracks.clamp_u", "Clamp Texture U", "track_clamp", control_id=1013),
@@ -369,7 +370,7 @@ PAGES: tuple[Page, ...] = (
             Row("tracks.apply_river_passability", "Apply River Passability", control_id=1217), Row("tracks.delete", "Remove", control_id=1163),
         )),
         Group("Current Control Point", (Row("tracks.point_width", "Width", control_id=1190), Row("tracks.delete_point", "Remove", control_id=1162))),
-        Group("", (Row(label="Ctrl + Shift + Left Click to start a new track. "
+        Group("", (Row(label="Ctrl + Shift + Left Click to start a new track.\n"
                        "Shift + Left Click to add a point to the track.", widget_id="track_instructions", show_label=False),)),
         Group("Advanced", (
             Row("tracks.record"), Row("tracks.counts", widget_id="track_counts"), Row("tracks.point"), Row("tracks.point_position"),
@@ -424,32 +425,42 @@ PAGES: tuple[Page, ...] = (
     ), controllers=("cinematics", "events"), source="SS §6.12 to §6.19; REF:M_cinematic_panel.png", dialog_id=147),
 )
 
+# These template controls are absent from the original runtime UI in the captures.
+EXTRA_TEMPLATE_IDS: dict[str, frozenset[int]] = {
+    "water": frozenset((1024, 1025, 1026)),
+    "environment": frozenset((1085,)),
+    "zones": frozenset((1086, 1258, 1259, 1116, 1192, 1200, 1204, 1015, 1016)),
+}
+EXTRA_TEMPLATE_CAPTIONS: dict[str, frozenset[str]] = {
+    "water": frozenset(("Fallback Opacity", "Edge Fade Depth", "Edge Fade Opacity")),
+    "zones": frozenset(("Min Size", "Average", "Invalid Zones:", "Current Zone Color")),
+}
+
+
 def _inline_extra_rows(page: Page) -> Page:
-    groups: list[Group] = [group for group in page.groups if not group.advanced]
-    destinations: dict[str, str] = {
-        "texture": "Brush Style", "height": "Height Brush Settings", "environment": "Environment Settings",
-        "objects": "Selected Object", "zones": "AI Zone Parameters", "decals": "Decal Properties",
-        "tracks": "Track", "cinematics": "Cinematic Options",
-    }
-    for extra in (group for group in page.groups if group.advanced):
-        for row in extra.rows:
-            destination: str = destinations[page.id]
-            if page.id == "texture" and row.key.startswith("texture.slot") or row.key in (
-                "texture.replace_slot", "texture.swap_slots", "texture.clear_unused"):
-                destination = "Texture Set"
-            elif page.id == "environment" and row.widget_id == "field:terrain.cloud_texture":
-                destination = "Weather Settings"
-            elif page.id == "objects" and row.key.startswith(("objects.palette", "prefabs.")):
-                destination = "Add Object"
-            elif page.id == "objects" and row.key.startswith(("objects.scatter_", "objects.spline_")):
-                destination = "Object Add Tools"
-            elif page.id == "decals" and row.key in ("decals.record", "decals.column", "decals.row"):
-                destination = "Decals"
-            elif page.id == "tracks" and row.key in ("tracks.point", "tracks.point_position", "tracks.set_point", "tracks.add_point", "tracks.move_point"):
-                destination = "Current Control Point"
-            elif page.id == "cinematics" and row.key in ("cinematic.new", "cinematic.save_as"):
-                destination = "Save/Load Cinematic Camera"
-            groups = [replace(group, rows=group.rows + (row,)) if group.label == destination else group for group in groups]
+    groups: list[Group] = []
+    extras: list[Row] = []
+    deferred_groups: list[Group] = []
+    for group in page.groups:
+        if group.show_when is not None:
+            deferred_groups.append(replace(group, rows=tuple(replace(row, template_extra=True) for row in group.rows)))
+            continue
+        originals: list[Row] = []
+        for row in group.rows:
+            is_runtime_extra: bool = row.control_id in EXTRA_TEMPLATE_IDS.get(page.id, ())
+            is_mapped: bool = row.control_id is not None or row.widget_id in (
+                "object_properties", "cinematic_tracks", "track_instructions")
+            if not group.advanced and is_mapped and not is_runtime_extra:
+                originals.append(row)
+                continue
+            extras.append(replace(row, template_extra=True, show_when=row.show_when or group.show_when))
+        if originals:
+            groups.append(replace(group, rows=tuple(originals)))
+    if page.id == "cinematics":
+        extras.insert(0, Row(widget_id="cinematic_extras", show_label=False, template_extra=True))
+    if extras:
+        groups.append(Group("TED-Edit", tuple(extras)))
+    groups.extend(deferred_groups)
     return replace(page, groups=tuple(groups))
 
 
@@ -482,12 +493,16 @@ def _add_template_placeholders(page: Page) -> Page:
             continue
         group_name: str = min(matching_groups, key=lambda box: box.height_du).caption
         widget_id: str = "brush_glyph" if control.id == 1015 and page.id in ("height", "texture") else "unavailable"
+        if page.id == "zones" and control.id == 1199:
+            widget_id = "zone_colour"
         caption: str = control.caption if control.kind == "Button" else ""
+        if page.id == "zones" and control.id in (1258, 1259, 1204):
+            caption = {1258: "Min Size", 1259: "Average", 1204: "Invalid Zones"}[control.id]
         placeholder: Row = Row(label=caption, widget_id=widget_id, show_label=False, control_id=control.id)
         groups = [replace(group, rows=group.rows + (placeholder,)) if group.label == group_name else group for group in groups]
     return replace(page, groups=tuple(groups))
 
 
-PAGES = tuple(_add_template_placeholders(_inline_extra_rows(page)) for page in PAGES)
+PAGES = tuple(_inline_extra_rows(_add_template_placeholders(page)) for page in PAGES)
 
 PAGE_BY_ID: dict[str, Page] = {page.id: page for page in PAGES}

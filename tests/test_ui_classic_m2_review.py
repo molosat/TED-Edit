@@ -75,7 +75,7 @@ def test_host_catalogue_refresh_preserves_choice_outside_built_legacy_search(
 
 
 @pytest.mark.parametrize("page_id, field_name", [
-    ("environment", "env.sun_intensity"), ("texture", "terrain.layer_shininess"),
+    ("environment", "env.sun_intensity"), ("texture", "terrain.layer_texture_scale"),
 ])
 def test_built_field_decode_waits_until_swap_finished(
     make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
@@ -111,7 +111,7 @@ def test_built_field_decode_waits_until_swap_finished(
 
 
 @pytest.mark.parametrize("page_id, field_name", [
-    ("environment", "env.sun_intensity"), ("texture", "terrain.layer_shininess"),
+    ("environment", "env.sun_intensity"), ("texture", "terrain.layer_texture_scale"),
 ])
 def test_refused_field_write_shows_reason_and_reloads_stored_value(
     make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],

@@ -22,8 +22,10 @@ def test_enablement(window: main_window.MainWindow, transform_map: tuple[MapDocu
     # Legacy lists them in Edit, where the original has them (the recorded test results, C8, C9).
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
     texts = [a.text() for a in edit.actions()]
-    assert texts[texts.index("Reset Passability"):][:3] == [
-        "Reset Passability", "Reset Passability (slope codes only)", "Convert Water"]
+    # The original pair stays adjacent; the slope reset belongs to TED-Edit.
+    reset_index: int = texts.index("Reset Passability")
+    assert texts[reset_index + 1] == "Convert Water"
+    assert window.reset_slopes_action in window.shell.classic_menus.ted_edit_menus["edit"].actions()
     assert all(action.isEnabled() for action in actions)
     doc.begin_stroke("Paint")
     window._update_actions()
@@ -89,7 +91,8 @@ def test_reset_slopes_menu_place(window, transform_map):
     window.show_document(doc)
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
     texts = [a.text() for a in edit.actions()]
-    assert {"Reset Passability (slope codes only)", "Reset Passability", "Convert Water"} <= set(texts)
+    assert {"Reset Passability", "Convert Water"} <= set(texts)
+    assert action in window.shell.classic_menus.ted_edit_menus["edit"].actions()
     assert action.isEnabled()
     doc.begin_stroke("Paint")
     window._update_actions()

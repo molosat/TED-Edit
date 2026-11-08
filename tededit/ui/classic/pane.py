@@ -10,8 +10,8 @@ from math import dist
 from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtCore import QSize, Qt, Signal, QSignalBlocker
-from PySide6.QtGui import QAction, QActionGroup, QFont, QShowEvent, QWheelEvent
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QGroupBox,
+from PySide6.QtGui import QAction, QActionGroup, QFont, QColor, QPalette, QShowEvent, QWheelEvent
+from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDockWidget, QGroupBox,
                                QLabel, QLineEdit, QPushButton, QSizePolicy,
                                QRadioButton, QSlider, QSpinBox, QStackedWidget, QWidget)
 
@@ -24,8 +24,9 @@ from ..key_strip import EVENT_COLOUR, TRACK_COLOURS
 from ..timers import call_later
 from .float_spin import DISPLAY_DECIMAL_PLACES, SPIN_FONT_SIZE_PT, ClassicFloatSpin
 from .pages import CINEMATIC_PAGE_ID, PAGES, PAGE_BY_ID, Group, Page, Row
-from .style import apply_classic, mark_legacy_owned
-from .template_layout import TemplateLayout, UNAVAILABLE_REASON
+from .style import READOUT_PROPERTY, apply_classic, mark_legacy_owned
+from .template_layout import (TemplateLayout, UNAVAILABLE_REASON, PANE_FOOTPRINT_PX, READOUT_FACE_COLOUR,
+                              is_blank_template_group)
 
 if TYPE_CHECKING:
     from ...document import MapDocument
@@ -42,9 +43,11 @@ if TYPE_CHECKING:
     from ..main_window import MainWindow
     from ..shells.legacy import LegacyShell
 
-PANE_WIDTH_PX = 278
+PANE_WIDTH_PX = PANE_FOOTPRINT_PX
+TEMPLATE_BODY_WIDTH_PX = 278
 MAX_WIDGET_SIZE_PX = (1 << 24) - 1
 ENVIRONMENT_VIEW_ALL_CONTROL_ID = 1119
+OBJECT_CURRENT_CONTROL_ID = 1129
 PAGE_MARGIN_PX = 6
 CHOICE_MIN_CHARACTERS = 6
 DEFAULT_TIMELINE_END_FRAME = 600
@@ -57,6 +60,18 @@ ZONE_TOGGLE_MODES = {"zone_paint_toggle": "paint_cells", "zone_connect_toggle": 
 # legacy-classic section 3.5 delegates these render-mode captions to WaterController.
 WATER_SKY_COLOUR_CONTROL_ID = 1160
 WATER_MODE_LABEL_KEYS = frozenset(("color_1", "color_2", "bump_high", "bump_low", "texture_2"))
+SMOOTH_WEIGHT_CONTROL_ID = 1008
+EXPLOSION_JITTER_CONTROL_ID = 1088
+CINEMATIC_PLAYER_ID_CONTROL_ID = 1209
+CINEMATIC_ANTI_ALIAS_CONTROL_ID = 1210
+CINEMATIC_REACTION_CONTROL_ID = 1026
+CINEMATIC_INERTIA_CONTROL_ID = 1029
+# These unsupported options retain the original enabled presentation without bindings.
+ENABLED_PLACEHOLDER_IDS: dict[str, frozenset[int]] = {
+    "height": frozenset((SMOOTH_WEIGHT_CONTROL_ID,)),
+    "cinematics": frozenset((CINEMATIC_PLAYER_ID_CONTROL_ID, CINEMATIC_ANTI_ALIAS_CONTROL_ID,
+                             EXPLOSION_JITTER_CONTROL_ID, CINEMATIC_REACTION_CONTROL_ID, CINEMATIC_INERTIA_CONTROL_ID)),
+}
 PASSABILITY_REASON = "Select Paint passability to edit the terrain passability code"
 # Advanced aggregate editors keep their existing optional panel homes.
 EDITOR_PANELS = {"texture": "settings", "environment": "settings", "water": "settings", "objects": "properties",
@@ -101,7 +116,7 @@ class ClassicPage(DockScroll):
         self.setObjectName("classicPage_" + spec.id)
         self.setWidgetResizable(True)
         self.setFrameShape(self.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._dirty = True
         self._timeline_cache_key: tuple[CinematicDocument | None, int] | None = None
         self._timeline_extents: tuple[int, int] = (0, DEFAULT_TIMELINE_END_FRAME)
@@ -122,7 +137,7 @@ class ClassicPage(DockScroll):
         self.setWidget(body)
         self.scope: _BindingScope = pane.shell.binder.scope(self, active=self._can_refresh_bindings)
         self.brush_glyphs: list[QWidget] = []
-        body.setFixedWidth(PANE_WIDTH_PX)
+        body.setFixedWidth(TEMPLATE_BODY_WIDTH_PX)
         self.template_layout: TemplateLayout = TemplateLayout(self, body)
         for group in spec.groups:
             self._build_group(group)
@@ -135,12 +150,15 @@ class ClassicPage(DockScroll):
         event.ignore()
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(PANE_WIDTH_PX + self.verticalScrollBar().sizeHint().width(), 0)
+        return QSize(0, 0)
 
     def _build_group(self, spec: Group) -> None:
         group: QGroupBox = QGroupBox(spec.label, self.widget())
         group.setObjectName("classicGroup_" + self.spec.id + "_" + spec.label)
         self.groups[spec.label] = group
+        if spec.show_when is not None or is_blank_template_group(self.spec.id, spec.label):
+            group.setFlat(True)
+            group.setTitle("")
         group.setProperty("showWhen", spec.show_when)
         group.setProperty("advanced", spec.advanced)
         self._group_contents[spec.label] = self.widget()
@@ -158,7 +176,7 @@ class ClassicPage(DockScroll):
                     control.setMinimumSize(0, 0)
                     control.setMaximumSize(MAX_WIDGET_SIZE_PX, MAX_WIDGET_SIZE_PX)
                 caption: str = row.label or self._label_for(key)
-                is_fidelity_group: bool = row.control_id is not None
+                is_fidelity_group: bool = row.control_id is not None and not row.template_extra
                 self_labelled: bool = is_fidelity_group and isinstance(control, (QPushButton, QCheckBox))
                 show_caption: bool = bool(caption) and row.show_label and not is_fidelity_group
                 label: QLabel | None = QLabel(caption, content) if show_caption else None
@@ -278,18 +296,30 @@ class ClassicPage(DockScroll):
             elif template.button_style == "BS_AUTORADIOBUTTON":
                 control = QRadioButton(row.label, parent)
                 control.setChecked(row.control_id == ENVIRONMENT_VIEW_ALL_CONTROL_ID)
+                if self.spec.id == "objects":
+                    control.setChecked(row.control_id == OBJECT_CURRENT_CONTROL_ID)
+                    control.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
             elif template.kind == "Button":
                 control = QCheckBox(row.label, parent) if template.button_style in ("BS_AUTOCHECKBOX", "BS_CHECKBOX") else QPushButton(row.label, parent)
             else:
                 control = QLineEdit(parent)
-            control.setEnabled(False)
+            is_enabled_presentation: bool = (row.control_id in ENABLED_PLACEHOLDER_IDS.get(self.spec.id, ())
+                or self.spec.id == "objects" and isinstance(control, QRadioButton))
+            control.setEnabled(is_enabled_presentation)
+            if is_enabled_presentation and isinstance(control, ClassicFloatSpin):
+                control.setReadOnly(True)
+            if self.spec.id == "cinematics" and row.control_id == EXPLOSION_JITTER_CONTROL_ID:
+                control.setChecked(True)
             control.setToolTip(UNAVAILABLE_REASON)
         elif row.widget_id == "cinematic_tracks":
             # Defer page widget imports until their owning page is constructed.
             from .cinematic import CinematicTracks
             control = CinematicTracks(self, parent)
+        elif row.widget_id == "cinematic_extras":
+            control = self.controls["cinematics.slot"][0].extra_body
         elif row.widget_id == "cinematic_timeline":
-            control = QSlider(Qt.Orientation.Vertical, parent)
+            from .cinematic import VerticalTimeline
+            control = VerticalTimeline(parent)
             control.setRange(0, DEFAULT_TIMELINE_END_FRAME)
             self.scope.bind(control, key)
         elif row.widget_id == "cinematic_key_strip":
@@ -311,6 +341,9 @@ class ClassicPage(DockScroll):
         elif row.widget_id == "object_preview":
             from .object_tree import ObjectPreview
             control = ObjectPreview(self.pane.shell, parent)
+        elif row.widget_id == "zone_colour":
+            from .page_editors import ZoneColourSwatch
+            control = ZoneColourSwatch(self.pane.shell.window.controllers.zones, parent)
         elif row.widget_id == "object_properties":
             from .page_editors import ClassicObjectProperties
             control = ClassicObjectProperties(self.pane.shell, self.scope, parent)
@@ -321,6 +354,13 @@ class ClassicPage(DockScroll):
                                "cinematic_selected_object", "cinematic_distance"):
             control = QLineEdit(parent)
             control.setReadOnly(True)
+            if row.widget_id in ("zone_centre", "environment_available", "cinematic_selected_object", "cinematic_distance"):
+                control.setProperty(READOUT_PROPERTY, True)
+                # The Classic style replaces this stylesheet when it takes ownership.
+                control.setStyleSheet(f"QLineEdit {{ background-color: {READOUT_FACE_COLOUR}; color: black; "
+                                     "border: 1px solid; border-color: white #a0a0a0 #a0a0a0 white; }")
+            if row.widget_id == "environment_available":
+                control.setAlignment(Qt.AlignmentFlag.AlignCenter)
             if key:
                 self.scope.register_editor(key, control)
         elif row.widget_id in ZONE_TOGGLE_MODES:
@@ -332,7 +372,7 @@ class ClassicPage(DockScroll):
             from .page_editors import ClampCheckBox
             control = ClampCheckBox(parent)
         elif key == "decals.picker":
-            from .decal_picker import ClassicDecalPicker
+            from .page_editors import ClassicDecalPicker
             control = ClassicDecalPicker(self.pane.shell, self.scope, parent)
             self.scope.register_editor(key, control)
         elif row.widget_id == "height_operation":
@@ -352,6 +392,9 @@ class ClassicPage(DockScroll):
             for shape in ("circle", "square"):
                 control.addItem("Additive Code Brush" if shape == "circle" else "Square Code Brush", shape)
             control.addItem("Passability", "Paint passability")
+            self.scope.register_editor(key, control)
+        elif key == "tracks.texture":
+            control = QPushButton("None", parent)
             self.scope.register_editor(key, control)
         elif key in registry._commands:
             control = QPushButton(row.label or self._label_for(key), parent)
@@ -399,9 +442,9 @@ class ClassicPage(DockScroll):
             self.scope.register_editor(key, control)
             return control
         if setting.editor_id == "colour":
-            from .swatch_button import SwatchButton
+            from .field_row import ClassicSwatchButton
             controller: ToolController = self.pane.shell.window.controllers.registry.setting(key)[0]
-            control = SwatchButton(controller, controller.preview_field(setting.name), parent)
+            control = ClassicSwatchButton(controller, controller.preview_field(setting.name), parent)
             self.scope.bind(control, key, signal=control.colour_selected)
             return control
         if setting.type is bool:
@@ -680,6 +723,8 @@ class ClassicPage(DockScroll):
             name: str = row.key.removeprefix("water.")
             if row.spec.control_id == WATER_SKY_COLOUR_CONTROL_ID:
                 caption = ""
+            elif name in ("bump_scroll_tilt", "water_scroll_tilt"):
+                caption = "Tilt"
             elif name in WATER_MODE_LABEL_KEYS:
                 # The original leaves unused colour faces and the third
                 # unused texture unlabelled, but names the first two Unused.
@@ -758,8 +803,7 @@ class ClassicPage(DockScroll):
             elif row.spec.widget_id == "zone_centre":
                 zone: ZoneInfo | None = hub.zones.current()
                 has_centre: bool = zone is not None and zone.centre is not None
-                _write_text(row.control, f"{zone.centre[0]:.{DISPLAY_DECIMAL_PLACES}f}, "
-                            f"{zone.centre[1]:.{DISPLAY_DECIMAL_PLACES}f}" if has_centre else "")
+                _write_text(row.control, ", ".join(f"{coordinate:.0f}" for coordinate in zone.centre) if has_centre else "")
             elif row.spec.widget_id == "track_counts":
                 track: TrackInfo | None = hub.tracks.current()
                 properties: dict[str, object] = dict(track.properties) if track is not None else {}
@@ -795,6 +839,28 @@ class ClassicPage(DockScroll):
             elif row.command is not None and row.spec.widget_id != "zone_connect_toggle":
                 if row.control.statusTip() != state.reason:
                     row.control.setStatusTip(state.reason)
+            if row.key == "tracks.texture":
+                _write_text(row.control, hub.tracks.get("texture") or "None")
+                row.control.setEnabled(False)
+                reason: str = state.reason or UNAVAILABLE_REASON
+                if row.control.statusTip() != reason:
+                    row.control.setStatusTip(reason)
+            elif row.key == "tracks.segment_width" and isinstance(row.control, ClassicFloatSpin):
+                row.control.display_decimals = 0
+                _write_text(row.control.lineEdit(), row.control.textFromValue(row.control.value()))
+            if row.key == "passability.code" and row.label is not None:
+                row.label.setEnabled(row.control.isEnabled())
+            if row.key == "environment.mirror_sun":
+                row.control.setEnabled(False)
+            if row.key in ("cinematics.frame", "cinematics.start_frame", "cinematics.end_frame") and isinstance(row.control, QAbstractSpinBox):
+                row.control.setReadOnly(True)
+                if row.control.palette().color(QPalette.ColorRole.Base) != QColor(READOUT_FACE_COLOUR):
+                    palette: QPalette = row.control.palette()
+                    palette.setColor(QPalette.ColorRole.Base, QColor(READOUT_FACE_COLOUR))
+                    row.control.setPalette(palette)
+            if row.key == "tracks.apply_river_passability":
+                # Command dispatch still validates the controller gate on click.
+                row.control.setEnabled(hub.session.map_document is not None)
             if row.spec.widget_id == "height_operation":
                 row.control.setCurrentIndex(row.control.findData(tool))
             elif row.spec.widget_id == "object_mode":
@@ -805,6 +871,8 @@ class ClassicPage(DockScroll):
             elif row.key == "passability.code":
                 controller, setting = row.controller, row.setting
                 row.control.setEnabled(state.enabled and tool == "Paint passability")
+                if row.label is not None:
+                    row.label.setEnabled(row.control.isEnabled())
                 reason: str = (state.reason or PASSABILITY_REASON) if tool != "Paint passability" else state.reason
                 tooltip = reason or setting.tooltip or setting.label
                 if row.control.toolTip() != tooltip:

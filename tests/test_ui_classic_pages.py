@@ -37,7 +37,7 @@ from tededit.ui.classic.float_spin import DISPLAY_DECIMAL_PLACES, ClassicFloatSp
 from tededit.ui.classic.object_tree import AddListCombo, ObjectPreview, ObjectTypeTree
 from tededit.ui.classic.pages import PAGES, PAGE_BY_ID, Group, Page, Row
 from tededit.ui.classic.pane import ClassicPage, ToolPane
-from tededit.ui.classic.page_editors import BrushGlyph, ClampCheckBox, ClassicObjectProperties, TextureResource
+from tededit.ui.classic.page_editors import BrushGlyph, ClampCheckBox, ClassicObjectProperties, TextureResource, ZoneList
 from tededit.ui.classic.slot_grid import CELL_SIZE_PX, NO_GAME_REASON, SLOT_COUNT, SlotGrid
 from tededit.ui.classic.swatch_button import RGB, SwatchButton
 from tededit.ui.colour_dialog import LiveColourDialog
@@ -63,6 +63,7 @@ HIGHER_DECIMAL_PLACES = 3
 OUT_OF_RANGE_SHININESS = 512.125
 SHININESS_EDIT_RANGE = (1., 256.)
 PASSABILITY_RADIUS_WORLD_UNITS = 173.12
+DECAL_CELL_SIZE_PX = 64 / 1.5
 
 # These independent captions pin the SS templates, including deliberate omissions
 # and TED-Edit additions specified in legacy-classic §3.3–3.9.
@@ -72,17 +73,16 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
         ("Material Settings", ("Texture Path:", "Bump Texture:", "Surface Type:", "Material Diffuse Color :",
             "Material Specular Color :", "Material Shininess :", "Texture Scale :", "Z Angle:", "Tilt Angle:",
             "Lock Settings", "Hard Edge", "Hole")),
-        ("Brush Style", ("Brush Style", "Brush Radius :", "TerrainPassability :", "Strength", "Falloff")),
+        ("Brush Style", ("Brush Style", "Brush Radius :", "TerrainPassability :")),
     )),
     ("height", "SS §6.4", (
-        ("Brush Style", ("Operation", "Shape")),
-        ("Height Brush Settings", ("Radius:", "Intensity:", "Smooth Weight:", "Terrain Passability :", "Falloff", "Target height", "Noise seed")),
+        ("Brush Style", ("Operation",)),
+        ("Height Brush Settings", ("Radius:", "Intensity:", "Smooth Weight:", "Terrain Passability :")),
         ("Water Settings", ("Water Table Height",)),
         ("Height Map", ("Min:", "Max:", "Recompute Height Map", "", "Load", "Save As")),
     )),
     ("water", "SS §6.5", (
-        ("Water Settings", ("Water Table Height", "Render Mode", "Opacity", "Fallback Opacity", "Edge Fade Depth",
-            "Edge Fade Opacity", "Reflection Distortion", "Refraction Distortion")),
+        ("Water Settings", ("Water Table Height", "Render Mode", "Opacity", "Reflection Distortion", "Refraction Distortion")),
         ("Texture/Color", ("Sky Color", "Water Color 1", "Water Color 2", "Water Texture 1", "Water Texture 2", "Water Texture 3")),
         ("Behavior", ("Size", "Tilt Angle", "Velocity", "Direction", "Size", "Tilt Angle", "Velocity", "Direction")),
     )),
@@ -98,28 +98,28 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
         ("Environment Set Operations", ("Save", "Load", "Merge")),
     )),
     ("objects", "SS §6.7", (
-        ("Add Object", ("Filter", "Object Types", "Add List", "Clear Object List")),
+        ("Add Object", ("Object Types", "Add List", "Clear Object List")),
         ("Preview", ("Preview",)),
-        ("Object Add Tools", ("Mode", "Scatter Radius", "Objects per second", "Spacing", "Cell Snap", "Random Angle")),
+        ("Object Add Tools", ("Scatter Radius", "Objects per second", "Spacing", "Cell Snap", "Random Angle")),
         ("Selected Object", ("Properties",)),
         ("Current Faction Owner", ("",)),
     )),
     ("zones", "SS §6.8", (
-        ("Auto Zoning", ("Total AI Hint Zone Count", "Preserve Existing User Defined Zones", "Automatically Generate AI Hint Zones")),
-        ("AI Zone Editing", ("Zones", "Add Zone", "Paint Zone", "Delete Zone", "Brush Type", "Cell Radius")),
+        ("Auto Zoning", ("Total AI Hint Zone Count", "Automatically Generate AI Hint Zones")),
+        ("AI Zone Editing", ("Zones", "Delete Zone", "Brush Type", "Cell Radius")),
         ("AI Zone Parameters", ("Current Zone Name", "Current Zone Center Point", "Connection Type:", "Connect Zone",
-            "Current Zone Connections", "Auto Connect Zones", "Hint List:", "Add Hint", "Delete Hint", "Hint Token:", "Hint Value:")),
+            "Current Zone Connections", "Hint List:", "Add Hint", "Delete Hint", "Hint Token:", "Hint Value:")),
     )),
     ("decals", "SS §6.9", (
         ("Decals", ("Decal texture",)),
         ("Decal Properties", ("Render Mode", "Scale X and Y Simultaneously", "Scale X", "Scale Y", "Angle", "Intensity")),
     )),
     ("tracks", "SS §6.10", (
-        ("Track", ("Type", "Texture", "Set texture", "Track Width", "Segment Width", "U Scroll", "V Scroll", "Opacity",
+        ("Track", ("Type", "Texture", "Track Width", "Segment Width", "U", "V Scroll", "Opacity",
             "Start Opacity", "End Opacity", "Edge1 Opacity", "Edge2 Opacity", "U Stretch (Texture Tiling)",
             "Clamp Texture U", "Clamp Texture V", "Z Adjust (Rivers only)", "Apply River Passability", "Remove")),
         ("Current Control Point", ("Width", "Remove")),
-        ("", ("Ctrl + Shift + Left Click to start a new track. Shift + Left Click to add a point to the track.",)),
+        ("", ("Ctrl + Shift + Left Click to start a new track.\nShift + Left Click to add a point to the track.",)),
     )),
     ("cinematics", "SS §6.12", (
         ("Cinematics", ("Timeline", "")),
@@ -129,7 +129,7 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
         ("Cinematic Options", ("Player ID", "Anti-Alias", "Enable Explosion Jitter", "Reaction", "Inertia", "Auto Key Frame", "Preserve Z")),
         ("Save/Load Cinematic Camera", ("Save", "Load")),
         ("Save/Load Game Replay", ("Save", "Load")),
-        ("Capture Options", ("Capture Width", "Capture Height", "Directory", "Choose Capture Folder", "Shot Name", "Capture", "Cinematic View")),
+        ("Capture Options", ("Capture Width", "Capture Height", "Directory", "Shot Name", "Capture", "Cinematic View")),
         ("Game Recording", ("Stop", "Pause", "Play", "Previous", "Next")),
     )),
 
@@ -289,7 +289,7 @@ def test_two_decimal_display_never_writes(
             if group.isCheckable():
                 group.setChecked(True)
         for control in page.findChildren(ClassicFloatSpin):
-            assert control.display_decimals >= DISPLAY_DECIMAL_PLACES and control.suffix() == ""
+            assert (control.display_decimals >= DISPLAY_DECIMAL_PLACES or control.objectName() == "tracks.segment_width") and control.suffix() == ""
             if control.objectName() != "unavailable":
                 assert repr(control.value()) in control.toolTip()
     assert window.shell.validate_pending() is None
@@ -489,7 +489,7 @@ def test_type_tree_categories_add_list_and_preview(
     page.controls["objects.clear_add_list"][0].click()
     run_until(app, lambda: recent.count() == 0)
     assert objects.get("add_list") == () and recent.count() == 0
-    run_until(app, lambda: preview.image.text() == "No preview")
+    run_until(app, lambda: preview.image.text() == "" and bool(preview.image.toolTip()))
     assert preview.notice.text()
     path: Path = tmp_path / "type.png"
     colours: tuple[str, ...] = ("red", "green", "blue", "yellow")
@@ -642,7 +642,7 @@ def test_decal_picker_atlas(
     assert ATLAS_NAME in picker.loader.images
     assert picker._image.pixelColor(0, 0).getRgb() == SYNTHETIC_RGBA
     assert all(worker != threading.get_ident() for worker in synthetic_textures.worker_threads)
-    QTest.mouseClick(picker, Qt.MouseButton.LeftButton, pos=QPoint(picker.width() - 1, picker.height() - 1))
+    QTest.mouseClick(picker, Qt.MouseButton.LeftButton, pos=QPoint(round((ATLAS_CELLS - 1) * DECAL_CELL_SIZE_PX + 1), round((ATLAS_CELLS - 1) * DECAL_CELL_SIZE_PX + 1)))
     assert window.controllers.decals.get("column") == ATLAS_CELLS - 1
     assert window.controllers.decals.get("row") == ATLAS_CELLS - 1
     assert document.preview_bytes == before
@@ -670,11 +670,11 @@ def test_groups_labels_and_order_match_the_inventory(
     window.shell.tool_pane.select_page(page_id)
     page: ClassicPage = window.shell.tool_pane.pages[page_id]
     assert citation in page.spec.source and "REF:" in page.spec.source
-    fixed_groups: tuple[Group, ...] = tuple(group for group in page.spec.groups if not group.advanced and group.show_when is None)
+    fixed_groups: tuple[Group, ...] = tuple(group for group in page.spec.groups if not group.advanced and group.show_when is None and group.label != "TED-Edit")
     assert tuple(group.label for group in fixed_groups) == tuple(name for name, _labels in groups)
     expected_groups: list[str] = [name for name, _labels in groups]
-    if page_id == "height":
-        expected_groups[2:2] = ["Terrace", "Ramp", "Plateau", "Protect", "Path"]
+    expected_groups.append("TED-Edit")
+    expected_groups.extend(group.label for group in page.spec.groups if group.show_when is not None)
     assert list(page.groups) == expected_groups
     for group, (_name, labels) in zip(fixed_groups, groups):
         assert tuple(row.label or page._label_for(row.key) for row in group.rows)[:len(labels)] == labels
@@ -700,6 +700,8 @@ def test_groups_labels_and_order_match_the_inventory(
                 runtime_captions: dict[str, str] = {"Sky Color": "", "Water Color 1": "Color", "Water Color 2": "",
                     "Water Texture 1": "High LOD", "Water Texture 2": "Low LOD", "Water Texture 3": ""}
                 visible_caption = runtime_captions.get(row.spec.label, visible_caption)
+                if row.key in ("water.bump_scroll_tilt", "water.water_scroll_tilt"):
+                    visible_caption = "Tilt"
             assert row.label.text() == visible_caption
         if row.key in window.controllers.registry._commands and row.spec.widget_id != "zone_connect_toggle":
             assert isinstance(row.control, QPushButton)
@@ -718,9 +720,9 @@ def test_groups_labels_and_order_match_the_inventory(
             elif field.swatch is not None:
                 assert isinstance(field.swatch, SwatchButton) and field.editor is None
         elif row.spec.widget_id in ("zone_list", "zone_connections", "zone_hints"):
-            assert isinstance(row.control, QListWidget)
+            assert isinstance(row.control, ZoneList)
         elif row.spec.widget_id == "track_clamp":
-            assert isinstance(row.control, QCheckBox) and row.control.isTristate()
+            assert isinstance(row.control, QCheckBox) and not row.control.isTristate()
         elif row.key == "objects.properties":
             assert isinstance(row.control, ClassicObjectProperties)
     if page_id == "objects":
@@ -736,7 +738,6 @@ def test_groups_labels_and_order_match_the_inventory(
             ("Cloud Settings", "Size", "field:env.wind_size"),
             ("Cloud Settings", "Speed", "field:env.wind_speed2"),
             ("", "Cloud Texture", "field:env.cloud_texture"),
-            ("", "Cloud texture", "field:terrain.cloud_texture"),
         )
 
 
@@ -829,15 +830,15 @@ def test_ai_centre_and_connections_are_formatted(
     zones: QListWidget = page.controls["zones.record"][0]
     centre: QLineEdit = page.controls["zones.centre"][0]
     connections: QListWidget = page.controls["zones.connections"][0]
-    assert [zones.item(row).text() for row in range(zones.count())] == ["Alpha", "Beta"]
-    assert centre.text() == "1.25, -2.50" and centre.isReadOnly()
-    assert [connections.item(row).text() for row in range(connections.count())] == ["Beta (Water)"]
+    assert [zones.item(row).text(0) for row in range(zones.count())] == ["Alpha", "Beta"]
+    assert centre.text() == "1, -2, 4" and centre.isReadOnly()
+    assert [(connections.item(row).text(0), connections.item(row).text(1)) for row in range(connections.count())] == [("Water", "Beta")]
     before: bytes = document.preview_bytes
     zones.setCurrentRow(1)
     app.processEvents()
     assert window.controllers.zones.record == 1
-    assert centre.text() == "10.00, 10.00"
-    assert connections.item(0).text() == "Alpha (Steep, Water)"
+    assert centre.text() == "10, 10, 0"
+    assert (connections.item(0).text(0), connections.item(0).text(1)) == ("Steep, Water", "Alpha")
     assert document.preview_bytes == before
 
 
@@ -867,14 +868,16 @@ def test_track_clamp_checkbox_partial_never_writes(
         for state in (ValueState.UNSET, ValueState.MIXED):
             binding.setting = replace(original_setting, value_state=lambda _controller, displayed=state: displayed)
             window.shell.binder.refresh()
-            assert checkbox.checkState() is Qt.CheckState.PartiallyChecked
+            assert checkbox.checkState() is Qt.CheckState.Unchecked
+            assert checkbox.binding_value() is None
             checkbox.setFocus()
             checkbox.clearFocus()
             app.processEvents()
             assert window.shell.validate_pending() is None
             assert switch(window, app, "modern") == (True, "")
             assert switch(window, app, "legacy") == (True, "")
-            assert checkbox.checkState() is Qt.CheckState.PartiallyChecked
+            assert checkbox.checkState() is Qt.CheckState.Unchecked
+            assert checkbox.binding_value() is None
             assert writes == []
         binding.setting = original_setting
         checkbox.set_binding_value(None)
@@ -1148,7 +1151,7 @@ def test_hidden_classic_object_editor_defers_edits_and_deleted_selection(
 
 
 @pytest.mark.parametrize("tool, family", [("Paint texture", "texture"), ("Paint passability", "passability")])
-def test_visible_brush_glyph_updates_with_its_controller(
+def test_visible_brush_glyph_keeps_its_pattern_with_controller_changes(
     make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
     app: QApplication, monkeypatch: pytest.MonkeyPatch, tool: str, family: str,
 ) -> None:
@@ -1171,4 +1174,4 @@ def test_visible_brush_glyph_updates_with_its_controller(
     controller.set("shape", "square")
     assert calls
     app.processEvents()
-    assert glyph.grab().toImage() != before
+    assert glyph.grab().toImage() == before

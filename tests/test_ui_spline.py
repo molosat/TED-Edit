@@ -847,7 +847,8 @@ def test_settings_and_commands_reachable_in_both_shells(
         assert {row.key for row in spline_rows} == {key for key in PHASE7_OBJECT_KEYS
                                                    if key.startswith("objects.spline_")}
         for row in spline_rows:
-            assert page.template_layout.row_groups[row.control] == "Object Add Tools", row.key
+            # Owner policy keeps TED-Edit spline controls after the original groups.
+            assert page.template_layout.row_groups[row.control] == "TED-Edit", row.key
             assert row.control.isVisibleTo(window), row.key
             assert row.label is not None and row.label.isVisibleTo(window), row.key
         assert window.controllers.objects.set("mode", "Place")

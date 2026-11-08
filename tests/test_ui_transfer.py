@@ -57,9 +57,10 @@ def test_height_commands_in_both_shells(shape_window: MainWindow) -> None:
     file_menu: QMenu = window.file_menu
     actions: list[QAction] = file_menu.actions()
     if window.shell.name == "legacy":
-        # LF-D1 places imports after Open and exports after Save As.
-        assert actions.index(window.import_menu.menuAction()) == actions.index(window.command_actions["file.open"]) + 1
-        assert actions.index(window.export_menu.menuAction()) == actions.index(window.command_actions["file.save_as"]) + 1
+        assert actions[-1].menu() is window.shell.classic_menus.ted_edit_menus["file"]
+        actions = actions[-1].menu().actions()
+        assert actions[0] is window.import_menu.menuAction()
+        assert actions.index(window.export_menu.menuAction()) > actions.index(window.import_menu.menuAction())
     else:
         titles: list[str] = [action.text() for action in actions]
         assert titles.index("Import") == titles.index("Export lobby preview\u2026") + 1

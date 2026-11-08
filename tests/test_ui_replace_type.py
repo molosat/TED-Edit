@@ -158,6 +158,8 @@ def test_replace_reachable_in_both_shells(
         assert switch(window, app, "modern") == (True, "")
     assert "objects.replace_type" in window.shell.reachable()
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    if window.shell.name == "legacy":
+        edit = window.shell.classic_menus.ted_edit_menus["edit"]
     actions = edit.actions()
     rotate = next(i for i, a in enumerate(actions) if a.data() == "objects.rotate")
     if shell == "legacy":

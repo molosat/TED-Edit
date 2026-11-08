@@ -101,6 +101,8 @@ def test_f7_runs_and_lists_findings(check_window, app):
     assert hub.registry.conflicts() == []
     assert QKeySequence("F7") in window.command_actions["map.check"].shortcuts()
     tools = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Tools")
+    if window.shell.name == "legacy":
+        tools = window.shell.classic_menus.ted_edit_menus["tools"]
     assert window.check_map_action in tools.actions()
     assert not panel_shown(window)
     controller = hub.gameplay

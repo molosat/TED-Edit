@@ -196,6 +196,8 @@ def test_groups_reachable_in_both_shells(make_window, app, shell):
     assert hub.registry.command("objects.ungroup")[1].shortcut == ("Ctrl+Shift+U",)
     assert hub.registry.conflicts() == []
     edit = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    if window.shell.name == "legacy":
+        edit = window.shell.classic_menus.ted_edit_menus["edit"]
     texts = [a.text() for a in edit.actions()]
     assert "Group" in texts and "Ungroup" in texts
     menu = object_context_menu(window, window)

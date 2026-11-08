@@ -55,20 +55,19 @@ def tracks(window: MainWindow) -> CinematicTracks:
     return window.shell.tool_pane.pages["cinematics"].controls["cinematics.slot"][0]
 
 
-def test_tabs_in_the_original_order_single_row(cinematic_window: MainWindow) -> None:
+def test_tabs_in_the_original_order_multiple_rows(cinematic_window: MainWindow) -> None:
     tab_bar: QTabBar = tracks(cinematic_window).tabs
     assert tuple(tab_bar.tabText(index) for index in range(tab_bar.count())) == ("Camera", "Target", "Events", "FOV", "Roll", "Shake", "Fog")
     tab_bar.setFixedWidth(NARROW_WIDTH_PX)
     QApplication.processEvents()
-    assert tab_bar.usesScrollButtons()
-    assert len({tab_bar.tabRect(index).y() for index in range(tab_bar.count())}) == 1
+    assert not tab_bar.usesScrollButtons()
+    assert len({tab_bar.tabRect(index).y() for index in range(tab_bar.count())}) == 3
     window: MainWindow = cinematic_window
     timeline: QSlider = window.shell.tool_pane.pages["cinematics"].controls["cinematics.frame"][0]
     window.controllers.cinematics.set("frame", LATER_FRAME)
     window.shell.tool_pane.pages["cinematics"].refresh()
     assert timeline.maximum() >= LATER_FRAME and timeline.value() == LATER_FRAME
-    assert all(tab_bar.tabRect(index).right() < tab_bar.tabRect(index + 1).left()
-               for index in range(tab_bar.count() - 1))
+    assert tab_bar.tabRect(3).y() < tab_bar.tabRect(5).y() < tab_bar.tabRect(0).y()
 
 
 def test_tab_selects_the_track_slot(cinematic_window: MainWindow) -> None:
