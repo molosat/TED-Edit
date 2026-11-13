@@ -13,7 +13,9 @@ as a script with PYTHONPATH naming the kernel (see ``__main__``).
 """
 import collections
 import hashlib
+import random
 import struct
+import time
 
 import pytest
 
@@ -311,6 +313,89 @@ def test_cold_view_really_rewalks_per_op(monkeypatch):
                           lambda: plan_ops(data, _batch(20), "land", ted=ted))
     assert counts["walk"] >= 20
     assert counts["records"] >= 20
+
+
+def test_bulk_delete_planning_cpu_budget() -> None:
+    """Include a coupled team deletion for every object; time only planning."""
+    count = 5010
+    data = land_map(*(
+        object_record(5000 + i, 0xA0, (float(i), 0.0, 0.0), (0.0, 0.0, 0.0))
+        for i in range(count)), team_entries=tuple(
+            team_entry(5000 + i, key=i) for i in range(count)))
+    ted = parse(data)
+    ops = [DeleteObject(5000 + i) for i in range(count)]
+
+    start = time.thread_time()
+    remaining, satisfied = plan_ops(data, ops, "land", ted=ted)
+    elapsed = time.thread_time() - start
+
+    assert [item.op for item in remaining] == ops
+    assert all(len(item.writes) == 1 for item in remaining)
+    assert satisfied == []
+    # The quadratic planner took 18.89 thread-CPU seconds on this fixture.
+    # Leave ample headroom for slower machines, excluding scheduling delays.
+    assert elapsed < 3.0, f"bulk-delete planning took {elapsed:.3f} CPU seconds"
+    print(f"5010 coupled deletes: {elapsed:.6f} thread CPU seconds")
+
+
+@pytest.mark.parametrize("delete_first", [False, True])
+@pytest.mark.parametrize("health", [0.5, 1.0])
+def test_delete_contains_write_conflict(delete_first: bool, health: float) -> None:
+    ops = [SetField("object.health", {"objectid": 1001}, health),
+           DeleteObject(1001)]
+    if delete_first:
+        ops.reverse()
+    with pytest.raises(ted_edit.ConflictingOps) as exc:
+        plan_ops(_mixed_map(), ops, "land")
+    assert str(exc.value) == "an operation owns bytes inside a deleted record"
+
+
+def test_delete_contains_other_delete_conflict() -> None:
+    with pytest.raises(ted_edit.ConflictingOps) as exc:
+        plan_ops(_mixed_map(), [DeleteObject(1001), DeleteObject(1001)], "land")
+    assert str(exc.value) == "an operation owns bytes inside a deleted record"
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+def test_duplicate_field_target_conflict(metadata: bool) -> None:
+    target = {"objectid": 1001}
+    if metadata:
+        # Ignored selectors still participate in target equality, including
+        # nested unhashable values; dictionary insertion order does not.
+        target["metadata"] = [{"values": [1, 2]}]
+    other = dict(reversed(list(target.items())))
+    with pytest.raises(ted_edit.ConflictingOps) as exc:
+        plan_ops(_mixed_map(), [
+            SetField("object.health", target, 1.0),
+            SetField("object.health", other, 0.5),
+        ], "land")
+    assert str(exc.value) == (
+        f"more than one op addresses ('object.health', {other!r})")
+
+
+def test_delete_containment_index_matches_pairwise_check() -> None:
+    """Exercise equal bounds, crossing spans and same-owner exclusion."""
+    rng = random.Random(5010)
+    for _ in range(500):
+        owned = []
+        for _ in range(rng.randrange(1, 12)):
+            spans = []
+            for _ in range(rng.randrange(8)):
+                start = rng.randrange(20)
+                spans.append((start, rng.randrange(start, 25)))
+            owned.append(tuple(spans))
+        deletes = [(index, span) for index, spans in enumerate(owned)
+                   for span in spans if rng.randrange(3) == 0]
+        conflict = any(
+            index != delete_index and delete_start <= start and end <= delete_end
+            for delete_index, (delete_start, delete_end) in deletes
+            for index, spans in enumerate(owned) for start, end in spans)
+        if conflict:
+            with pytest.raises(ted_edit.ConflictingOps) as exc:
+                ted_edit._check_delete_containment(owned, deletes)
+            assert str(exc.value) == "an operation owns bytes inside a deleted record"
+        else:
+            ted_edit._check_delete_containment(owned, deletes)
 
 
 # --- ObjectIndex keeps resolve_objectid's exact contract --------------------

@@ -1087,6 +1087,49 @@ def _normalize_object_op(before, op, kind, before_tree=None, before_view=None):
     return SetField(field_name, target, final)
 
 
+def _target_key(target: object) -> object:
+    """Hashable target, retaining mapping order independence and sequence types."""
+    if isinstance(target, dict):
+        return (dict, frozenset((_target_key(k), _target_key(v))
+                                for k, v in target.items()))
+    if isinstance(target, (list, tuple)):
+        return (type(target), tuple(_target_key(v) for v in target))
+    if isinstance(target, set):
+        return frozenset(target)
+    return target
+
+
+def _check_delete_containment(
+        owned_by_op: list[tuple[tuple[int, int], ...]],
+        deletes: list[tuple[int, tuple[int, int]]],
+) -> None:
+    """Reject containment in O(S log S + D log S) for S spans, D deletes."""
+    if not deletes:
+        return
+    spans = sorted((start, end, index)
+                   for index, owned in enumerate(owned_by_op)
+                   for start, end in owned)
+    starts = [start for start, _, _ in spans]
+    # For each suffix keep the smallest ends from two different owners.
+    # One may belong to the delete itself; the other is then the smallest
+    # eligible end. This also bounds queries for nested/crossing spans or
+    # many spans owned by one op, without scanning each candidate window.
+    suffix: list[tuple[tuple[int, int], ...]] = [()] * (len(spans) + 1)
+    for pos in range(len(spans) - 1, -1, -1):
+        _, end, index = spans[pos]
+        candidates = sorted(((end, index), *suffix[pos + 1]))
+        first = candidates[0]
+        suffix[pos] = (first,) + tuple(
+            candidate for candidate in candidates[1:]
+            if candidate[1] != first[1])[:1]
+    for delete_index, (delete_start, delete_end) in deletes:
+        pos = bisect.bisect_left(starts, delete_start)
+        if any(index != delete_index and end <= delete_end
+               for end, index in suffix[pos]):
+            raise ConflictingOps(
+                "an operation owns bytes inside a deleted record")
+
+
 def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
              ) -> tuple[list[PlannedOp], list[object]]:
     """Validate operations, reject conflicts, and split remaining/satisfied.
@@ -1179,16 +1222,16 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
         writes.extend(_concomitant_writes(view, row, op, resolved))
         planned.append(PlannedOp(op, resolved, tuple(writes)))
 
-    seen_targets = []
+    seen_targets = set()
     for item in planned:
         if not isinstance(item.op, SetField):
             continue
         key = (item.op.field_name, item.op.target)
-        if any(field_name == key[0] and target == key[1]
-               for field_name, target in seen_targets):
+        target_key = (key[0], _target_key(key[1]))
+        if target_key in seen_targets:
             raise ConflictingOps(
                 f"more than one op addresses ({key[0]!r}, {key[1]!r})")
-        seen_targets.append(key)
+        seen_targets.add(target_key)
 
     owned_by_op = []
     deletes = []
@@ -1213,14 +1256,7 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
             owned_by_op.append(tuple(_owned_span(ted, write, by_type)
                                      for write in item.writes))
 
-    for delete_index, (delete_start, delete_end) in deletes:
-        for op_index, spans in enumerate(owned_by_op):
-            if op_index == delete_index:
-                continue
-            if any(delete_start <= start and end <= delete_end
-                   for start, end in spans):
-                raise ConflictingOps(
-                    "an operation owns bytes inside a deleted record")
+    _check_delete_containment(owned_by_op, deletes)
 
     # Two SetField ops may not own overlapping byte spans. Distinct fields
     # can collide through shared concomitants (wind_heading and wind_speed2
