@@ -336,7 +336,10 @@ def test_same_paths_supported_for_space_otherwise_clear_refusal():
     assert env.current_env(env.add_env(raw)) == 1
     tee = env.export_tee(map_bytes(record(1), record(3), kind=2))
     assert weather_mask(env.load_tee(raw, tee)) == 10
-    missing = file(properties_chunk(mini(1, u(2))), chunk(1, chunk(0x100, env_body(record()))))
+    incomplete = parse(raw)
+    environment = incomplete.find_all(ENV)[0]
+    environment.body.children = [c for c in environment.body.children if c.type_id != 2]
+    missing = incomplete.to_bytes(use_cache=False)
     with pytest.raises(env.EnvSetRefusal) as exc:
         env.env_count(missing)
     assert exc.value.error_class == "unsupported-kind"

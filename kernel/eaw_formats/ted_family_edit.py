@@ -157,6 +157,12 @@ class SetZoneCentre:
 
 
 @dataclass(frozen=True)
+class SetZoneColour:
+    zone_id: int
+    colour: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
 class SetZoneName:
     zone_id: int
     name: str
@@ -195,7 +201,7 @@ TRACK_OPS = (SetTrackProperty, SetTrackTexture, SetTrackWidth, SetPointWidth, Mo
 ZONE_CELL_OPS = (PaintZoneCells, EraseZoneCells)
 ZONE_CONNECTION_OPS = (ConnectZones, DisconnectZones)
 ZONE_GEOMETRY_OPS = ZONE_CELL_OPS + ZONE_CONNECTION_OPS + (SetZoneCentre,)
-ZONE_OPS = (AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue,
+ZONE_OPS = (AddZone, DeleteZone, SetZoneName, SetZoneColour, AddHint, RemoveHint, SetHintValue,
             SetHintToken, ResetZoneConnections, AutoConnectZones) + ZONE_GEOMETRY_OPS
 FAMILY_OPS = DECAL_OPS + TRACK_OPS + ZONE_OPS
 PATHS = {
@@ -234,6 +240,8 @@ def _flag(op):
         return "ZONE_CONNECTION_WRITES_VERIFIED"
     if isinstance(op, SetZoneCentre):
         return "ZONE_CENTRE_WRITES_VERIFIED"
+    if isinstance(op, SetZoneColour):
+        return "ZONE_COLOUR_WRITES_VERIFIED"
     if isinstance(op, (AddZone, DeleteZone)):
         return "ZONE_MEMBERSHIP_WRITES_VERIFIED"
     if isinstance(op, AddDecal):
@@ -428,6 +436,7 @@ def _preserved_node(node, path, context):
                 continue
             owned = ((isinstance(op, (AddHint, RemoveHint)) and m.mini_id == 4)
                      or (isinstance(op, SetZoneName) and m.mini_id == 1)
+                     or (isinstance(op, SetZoneColour) and m.mini_id == zones.COLOUR_MINI_ID)
                      or (isinstance(op, SetHintValue) and index == hint_pair[1]))
         # Strings can grow; every other fixed-field shape is checked by codecs.
         cells.append((m.mini_id, None if owned else m.payload))
@@ -582,6 +591,14 @@ def _mutate(collection, original_records, op, name):
                 keys = ("all_widths",)
         return record, keys, [("point_records", (tuple(point_raw), tuple(width_raw))),
                              ("point_count", len(points))]
+    if isinstance(op, SetZoneColour):
+        _unique_minis(record.minis, zones.COLOUR_MINI_ID, zones._RGBA.size)
+        record.set_colour(op.colour)
+        colour: tuple[float, ...] = tuple(_float(value) for value in op.colour)
+        expected_colour_payload: bytes = zones._RGBA.pack(*colour)
+        if _unique_minis(record.minis, zones.COLOUR_MINI_ID).payload != expected_colour_payload:
+            raise api.UnexpectedBytes("zone colour codec violated exact RGBA byte goal")
+        return record, ("colour",), [("colour", colour)]
     if isinstance(op, SetZoneName):
         record.set_name(op.name)
         return record, ("name",), [("name", op.name)]
@@ -653,6 +670,8 @@ def _keys(op):
         return (f"width.{op.point_index}",)
     if isinstance(op, SetTrackWidth):
         return ("all_widths",)
+    if isinstance(op, SetZoneColour):
+        return ("colour",)
     if isinstance(op, SetZoneName):
         return ("name",)
     if isinstance(op, SetHintValue):

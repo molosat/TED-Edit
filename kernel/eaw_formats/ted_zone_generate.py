@@ -352,7 +352,8 @@ def _cell_order(keys):
     return [key for group in groups.values() for key in group]
 
 
-def generate_zones(ted: TedFile, preserve: bool = False, *, strict: bool = False):
+def generate_zones(ted: TedFile, preserve: bool = False, *,
+                   strict: bool = False) -> tuple[GeneratedZones, list[str]]:
     """Return ``(HintZones, guards)`` without mutating the input TED tree."""
     if type(preserve) is not bool or type(strict) is not bool:
         raise ValueError("preserve and strict must be bool")
@@ -369,11 +370,14 @@ def generate_zones(ted: TedFile, preserve: bool = False, *, strict: bool = False
     protected = {}
     for i, zone in enumerate(collection.zones):
         zone.clear_connections()
-        cells = [(x, y) for x, y, _ in zone.cells if x0 <= x < x1 and y0 <= y < y1]
+        cells: list[tuple[int, int]] = [
+            (x, y) for x, y, _ in zone.cells if x0 <= x < x1 and y0 <= y < y1]
         for cell in cells:
             protected[cell] = i
         if not cells:
-            raise ZoneGenerateRefusal("invalid-grid", "retained zone has no interior cells")
+            # No interior samples can define a replacement centre. Keep its
+            # saved bytes and roster slot; later connection indices use it.
+            continue
         sums = [0.0, 0.0]
         for cell in cells:
             for axis in (0, 1):

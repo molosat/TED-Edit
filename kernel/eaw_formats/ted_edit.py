@@ -128,6 +128,10 @@ ZONE_CONNECTION_WRITES_VERIFIED = True
 # noise (all zones semantically identical), and shipped Naboo with the same
 # edits listed and played in game (TEDEDIT O GEOMETRY).
 ZONE_CENTRE_WRITES_VERIFIED = True
+# The recorded serializer stores mini 0x06 as RGBA f32 (pass29 in
+# the recorded test results). Independent splice tests verify this write;
+# no new editor or in-game survival claim is implied.
+ZONE_COLOUR_WRITES_VERIFIED = True
 # Zone regeneration wave 2026-10-11: the editor's Reset AI Hint Zones (dialog
 # 148, control 1116) on an editor-saved Naboo (156 zones, 846 connections)
 # empties every zone's connection list and changes nothing else; the kernel's
@@ -306,6 +310,10 @@ class ZONE_CENTRE_WRITES_VERIFIEDBlocked(TedEditError):
     pass
 
 
+class ZONE_COLOUR_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
 class ZONE_RESET_WRITES_VERIFIEDBlocked(TedEditError):
     pass
 
@@ -375,7 +383,7 @@ class RotateObject:
 from .ted_family_edit import (  # noqa: E402
     AddDecal, SetDecal, DeleteDecal, SetTrackProperty, SetTrackTexture, SetTrackWidth,
     SetPointWidth, MovePoint, AddPoint, DeletePoint, AddTrack, DeleteTrack,
-    AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
+    AddZone, DeleteZone, SetZoneName, SetZoneColour, AddHint, RemoveHint, SetHintValue, SetHintToken,
     PaintZoneCells, EraseZoneCells, ConnectZones, DisconnectZones, SetZoneCentre,
     ResetZoneConnections, AutoConnectZones,
     FAMILY_OPS, FamilyBatch, plan_families, verify_batch,

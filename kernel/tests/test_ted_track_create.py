@@ -62,7 +62,9 @@ def test_new_record_refuses_invalid_points(points):
 
 @pytest.mark.parametrize("name", ["", "dir/a.tga", "dir\\a.tga", "C:a.dds",
                                   "a\0.tga", "a.png", "caf\u00e9.tga", "a\n.tga",
-                                  "a\x7f.tga", "a" * 252 + ".tga", None])
+                                  "a\x7f.tga", "a" * 252 + ".tga", "dir/a.bmp", "dir\\a.bmp",
+                                  "C:a.bmp", "a\0.bmp", "caf\u00e9.bmp",
+                                  "a\n.bmp", "a" * 252 + ".bmp", None])
 def test_invalid_texture_refused_without_mutation(name):
     raw = track_bytes(extras=True)
     tracks = parse_tracks(raw)
@@ -73,7 +75,8 @@ def test_invalid_texture_refused_without_mutation(name):
         new_track_record(POINTS, texture=name)
 
 
-@pytest.mark.parametrize("name", ["W_River_01.tga", "Road.DDS", "a" * 251 + ".TGA"])
+@pytest.mark.parametrize("name", ["W_River_01.tga", "Road.DDS", "Road.bmp", "Road.BMP",
+                                  "a" * 251 + ".TGA", "a" * 251 + ".BMP"])
 def test_texture_replaces_only_leaf_payload(name):
     raw = track_bytes(extras=True)
     tracks = parse_tracks(raw)
@@ -143,3 +146,12 @@ def test_texture_operation_alone_and_conflicts(monkeypatch):
     after, _ = edit.apply_edits(before, [op, edit.SetTrackProperty(0, "opacity", 0.5)], "land")
     track = read_tracks(parse(after)).tracks[0]
     assert track.texture == op.texture and track.properties.opacity == 0.5
+
+
+def test_bmp_texture_operation_is_byte_exact() -> None:
+    before: bytes = map_bytes(track_bytes(extras=True))
+    old_texture: bytes = b"W_River_07.tga\0"
+    new_texture: bytes = b"W_River_07.BMP\0"
+    assert len(old_texture) == len(new_texture)
+    after, _ = edit.apply_edits(before, [edit.SetTrackTexture(0, "W_River_07.BMP")], "land")
+    assert after == before.replace(old_texture, new_texture, 1)

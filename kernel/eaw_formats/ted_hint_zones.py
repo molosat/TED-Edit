@@ -6,13 +6,18 @@ views of raw records, so untouched float bit patterns are never re-encoded.
 """
 from __future__ import annotations
 
+import math
 import re
 import struct
 from dataclasses import dataclass, field
+from numbers import Real
 
 _CHUNK = struct.Struct("<II")
 _CONTAINER = 0x80000000
 _SIZE_MASK = 0x7fffffff
+COLOUR_MINI_ID = 0x06
+RGBA_COMPONENTS = 4
+_RGBA = struct.Struct("<4f")
 # OBSERVED: TED-Edit pass29, DAT_140f08820 (0xAARRGGBB).
 ZONE_PALETTE = ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255),
                 (255, 255, 0, 255), (255, 0, 255, 255), (0, 255, 255, 255))
@@ -399,6 +404,28 @@ class Zone:
             if xy is not None and flag is not None:
                 result.append((*xy, flag))
         return result
+
+    def set_colour(self, colour: tuple[float, float, float, float]) -> None:
+        """Replace only one RGBA f32 mini; never infer missing properties."""
+        properties: list[Chunk] = [c for c in self.children if c.chunk_id == 0]
+        if (len(properties) != 1 or properties[0].container_flag
+                or properties[0].minis is None):
+            raise ValueError("zone requires exactly one properties leaf")
+        matches: list[Mini] = [m for m in properties[0].minis
+                               if m.mini_id == COLOUR_MINI_ID]
+        if len(matches) != 1 or len(matches[0].payload) != _RGBA.size:
+            raise ValueError("zone requires exactly one 16-byte colour mini 0x06")
+        if not isinstance(colour, (tuple, list)) or len(colour) != RGBA_COMPONENTS:
+            raise ValueError("colour requires four finite RGBA f32 components")
+        if any(isinstance(value, bool) or not isinstance(value, Real) for value in colour):
+            raise ValueError("colour requires four finite RGBA f32 components")
+        try:
+            payload: bytes = _RGBA.pack(*colour)
+        except (OverflowError, struct.error) as exc:
+            raise ValueError("colour requires four finite RGBA f32 components") from exc
+        if not all(math.isfinite(value) for value in _RGBA.unpack(payload)):
+            raise ValueError("colour requires four finite RGBA f32 components")
+        matches[0].payload = payload
 
     def set_name(self, name: str) -> None:
         raw = _encode_text(name)

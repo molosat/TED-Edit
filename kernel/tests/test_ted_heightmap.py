@@ -18,6 +18,8 @@ from ted_fixtures import canvas_land_template, chunk, height_grid, land_map, mod
 F = np.float32
 SCALE = F(ted_terrain.HEIGHT_SCALE)
 CELLS = (("c", 1), ("c", 0x101), ("c", 5))
+ABOVE_EDITOR_CAP_VERTICES = 622
+SMALL_EDITOR_AXIS_VERTICES = 32
 
 
 def land(samples=(0, 0, 0, 0), width=2, height=2, records=(), **kwargs):
@@ -123,8 +125,8 @@ def test_shrink_object_offset_uses_original_grid_and_team_fractions_clamp():
         assert [m.payload for m in entry.body.minis if m.mini_id in (0x0E, 0x0F)] == [bits(1), bits(1)]
 
 
-@pytest.mark.parametrize("dims", [(374, 2), (2, 374)])
-def test_image_above_patch_cap_refused(dims):
+@pytest.mark.parametrize("dims", [(ABOVE_EDITOR_CAP_VERTICES, 2), (2, ABOVE_EDITOR_CAP_VERTICES)])
+def test_image_above_patch_cap_refused(dims: tuple[int, int]) -> None:
     w, h = dims
     with pytest.raises(hm.HeightmapRefusal) as err:
         hm.import_heights(land(), [[0] * w for _ in range(h)], 0, 1)
@@ -296,3 +298,12 @@ def test_object_readback_detects_a_lost_record(monkeypatch):
     with pytest.raises(hm.HeightmapRefusal) as err:
         hm.recompute_heights(raw, 100, 200)
     assert err.value.error_class == "readback-failed"
+
+
+@pytest.mark.parametrize("vertices", [404, 621])
+def test_heightmap_load_accepts_thirteen_through_twenty_patches(vertices: int) -> None:
+    raw: bytes = canvas_land_template(SMALL_EDITOR_AXIS_VERTICES, SMALL_EDITOR_AXIS_VERTICES)
+    red_rows: list[list[int]] = [[0] * vertices for _ in range(SMALL_EDITOR_AXIS_VERTICES)]
+    after: bytes = hm.import_heights(raw, red_rows, 0, 1)
+    grid: ted_terrain.HeightGrid = ted_terrain.read_height_grid(parse(after))
+    assert (grid.width, grid.height) == (vertices, SMALL_EDITOR_AXIS_VERTICES)

@@ -51,7 +51,7 @@ def _walk_chunks(nodes, parent=()):
             yield from _walk_chunks(node.body.children, path)
 
 
-@pytest.mark.parametrize("patches", [(3, 3), (3, 2), (1, 1), (1, 3)])
+@pytest.mark.parametrize("patches", [(3, 3), (3, 2), (1, 1), (1, 3), (13, 1), (1, 13), (20, 20)])
 def test_resize_preserves_origin_overlap_and_unrelated_bytes(patches):
     raw = _template()
     staged = tc.resize_land(raw, patches)
@@ -131,7 +131,7 @@ def test_refuses_space_map():
 
 
 @pytest.mark.parametrize("patches, error_class", [
-    ((13, 1), "dims-out-of-range"), ((1, 13), "dims-out-of-range"),
+    ((21, 1), "dims-out-of-range"), ((1, 21), "dims-out-of-range"),
     ((0, 1), "invalid-arguments"), ((-1, 1), "invalid-arguments"),
     ((1.5, 1), "invalid-arguments"), ((True, 1), "invalid-arguments"),
     ((1,), "invalid-arguments"), ("2x2", "invalid-arguments"),
@@ -154,3 +154,12 @@ def test_resize_retains_grow_template_validation():
     with pytest.raises(tc.CanvasRefusal) as error:
         tc.resize_land(raw, (1, 1))
     assert error.value.error_class == "template-invalid"
+
+
+@pytest.mark.parametrize("patch_count", [13, 20])
+def test_new_land_dimensions_accept_editor_limit_without_override(patch_count: int) -> None:
+    raw: bytes = fx.canvas_land_template(63, 63)
+    facts: tc.TemplateFacts = tc.validate_template(parse(raw), "land", "new", raw=raw)
+    vertices: int = tc.PATCH_VERTICES * patch_count + 1
+    assert tc.plan_land_dims(f"{patch_count}x{patch_count}", None, "new", facts) == (
+        (vertices, vertices), (patch_count, patch_count))

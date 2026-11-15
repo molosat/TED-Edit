@@ -171,7 +171,7 @@ def test_dims_rule_law_range_and_exclusivity():
             (None, None, "invalid-arguments"),
             (None, "40x32", "dims-not-editor-law"),
             (None, "31x32", "dims-not-editor-law"),
-            ("13x1", None, "dims-out-of-range"),
+            ("21x1", None, "dims-out-of-range"),
             ("0x1", None, "invalid-arguments"),
             ("ax1", None, "invalid-arguments"),
             (None, "63", "invalid-arguments")):

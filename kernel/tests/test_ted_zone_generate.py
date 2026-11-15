@@ -148,6 +148,105 @@ def test_preservation_retains_loaded_identity_and_exposes_unsaved_flag(monkeypat
     assert {(x, y) for z in fresh.zones for x, y, _ in z.cells} == set(cells)
 
 
+@pytest.mark.parametrize("id_width", [4, 8])
+def test_preservation_keeps_empty_and_exterior_zone_slots_byte_exact(
+        monkeypatch: pytest.MonkeyPatch, id_width: int) -> None:
+    from eaw_formats.ted_zone_generate import GeneratedZones, generate_zones
+    from eaw_formats.ted_format import ChunkNode, TedFile
+
+    map_cells_per_axis = 16
+    split_column = 8
+    left_cells: tuple[tuple[int, int], ...] = tuple(
+        (x, y) for y in range(1, map_cells_per_axis - 1)
+        for x in range(1, split_column))
+    right_cells: tuple[tuple[int, int], ...] = tuple(
+        (x, y) for y in range(1, map_cells_per_axis - 1)
+        for x in range(split_column, map_cells_per_axis - 1))
+    source: TedFile = parse(autoconnect_image(
+        width=id_width, size=(map_cells_per_axis, map_cells_per_axis),
+        hi=(300, 300, 0), codes={},
+        roster=[(7, (), ((8, 4),)), (8, left_cells, ((7, 4),)),
+                (9, ((0, 1), (15, 15)), ((10, 4),)),
+                (10, right_cells, ((9, 4),))]))
+    node: ChunkNode = source.find_all((("c", 1), ("c", 0x10B)))[0]
+    expected: hints.HintZones = hints.parse(node.body.payload)
+    expected.zones[0].set_centre((-0.0, 2.0, 3.0))
+    node.body.payload = expected.to_bytes()
+    before: bytes = source.to_bytes()
+    for zone in expected.zones:
+        zone.clear_connections()
+    expected.zones[1].set_centre((80.0, 150.0, 0.0))
+    expected.zones[-1].set_centre((220.0, 150.0, 0.0))
+    expected.zones[1].set_connection_bit(10, 1, id_width)
+    expected.zones[-1].set_connection_bit(8, 1, id_width)
+
+    generated: GeneratedZones
+    guards: list[str]
+    generated, guards = generate_zones(source, preserve=True, strict=True)
+    assert generated.to_bytes() == expected.to_bytes()
+    assert generated.user_defined_flags == (True, True, True, True)
+    assert guards == []
+    assert source.to_bytes() == before
+    assert [zone.zone_id for zone in generated.zones] == [7, 8, 9, 10]
+    assert [zone.list_index for zone in generated.zones] == [0, 1, 2, 3]
+    assert [zone.zone_id_width for zone in generated.zones] == [id_width] * len(
+        generated.zones)
+
+    monkeypatch.setattr(edit, "ZONE_GENERATE_WRITES_VERIFIED", True)
+    operations: list[edit.GenerateZones] = [edit.GenerateZones(preserve=True, strict=True)]
+    planned: list[edit.PlannedOp]
+    planned, _ = edit.plan_ops(before, operations, "land")
+    after: bytes
+    after, _ = edit.apply_edits(before, operations, "land")
+    node.body.payload = expected.to_bytes()
+    assert after == source.to_bytes()
+    edit.verify_readback(before, after, planned, edit.derive_script(before, planned))
+
+
+def test_empty_preserved_zones_keep_indices_before_new_generation() -> None:
+    from eaw_formats.ted_zone_generate import GeneratedZones, generate_zones
+    from eaw_formats.ted_format import TedFile
+
+    source: TedFile = parse(autoconnect_image(
+        size=(16, 16), hi=(300, 300, 0), codes={},
+        roster=[(7, (), ((9, 4),)), (8, ((0, 1),), ((9, 4),)),
+                (9, ((8, 8),), ((7, 4),))]))
+    before: bytes = source.to_bytes()
+    generated: GeneratedZones
+    guards: list[str]
+    generated, guards = generate_zones(source, preserve=True)
+    retained_count = 3
+    retained_ids: list[int | None] = [zone.zone_id for zone in generated.zones[:retained_count]]
+    new_zones: list[hints.Zone] = generated.zones[retained_count:]
+    assert retained_ids == [7, 8, 9]
+    assert new_zones
+    assert generated.user_defined_flags == ((True,) * retained_count
+                                            + (False,) * len(new_zones))
+    assert [zone.list_index for zone in generated.zones] == list(range(len(generated.zones)))
+    assert generated.zones[0].connections == generated.zones[1].connections == []
+    generated_ids: set[int | None] = {zone.zone_id for zone in new_zones}
+    assert min(generated_ids) > max(retained_ids)
+    assert {edge.target_id for edge in generated.zones[retained_count - 1].connections} == generated_ids
+    assert all(edge.target_id in retained_ids + list(generated_ids)
+               for zone in generated.zones for edge in zone.connections)
+    assert source.to_bytes() == before
+
+
+@pytest.mark.parametrize("cells", [(), ((0, 1),)])
+def test_empty_preserved_zones_do_not_bypass_strict_region_guards(
+        cells: tuple[tuple[int, int], ...]) -> None:
+    from eaw_formats.ted_zone_generate import ZoneGenerateRefusal, generate_zones
+    from eaw_formats.ted_format import TedFile
+
+    source: TedFile = parse(autoconnect_image(
+        size=(16, 16), hi=(300, 300, 0), codes={}, roster=[(7, cells, ())]))
+    before: bytes = source.to_bytes()
+    with pytest.raises(ZoneGenerateRefusal) as refused:
+        generate_zones(source, preserve=True, strict=True)
+    assert refused.value.check == "invalid-neighbour"
+    assert source.to_bytes() == before
+
+
 def test_cell_map_order_matches_shared_editor_hash_across_growth():
     from eaw_formats.ted_zone_generate import _cell_order
     from eaw_formats.ted_zone_autoconnect import umap_insert

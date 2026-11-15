@@ -120,7 +120,7 @@ def _open(raw):
         if kind == "space":
             # No inferred space layout: support only the same proven paths.
             for path, body in ((_LIST, ChunkBody), (_MARKER, RawBody),
-                               (_ENV + (("c", 2),), RawBody), (_TPROPS, MiniBody)):
+                               (_ENV + (("c", 2),), RawBody)):
                 try:
                     _one(ted, path, body)
                 except EnvSetRefusal as exc:
@@ -184,21 +184,28 @@ def _constructor(number):
     return ChunkNode(6, 0, MiniBody(minis), _NEW)
 
 
-def _refresh(ted, records, index):
+def _refresh(ted: TedFile, records: list[ChunkNode], index: int) -> list[ted_edit.PlannedWrite]:
     # Plan companions only. Re-encoding primaries would corrupt verbatim
     # imports (notably radian angles and the uninitialized bloom mini).
-    view = MapView(ted, kind="land")
-    writes = []
+    kind: str = ted_populate.header_kind(ted)
+    # Fresh space maps have fog mirrors but no terrain/cloud mirror owner.
+    # Keep the existing terrain-bearing path strict, including on legacy space.
+    has_terrain: bool = bool(ted.find_all((("c", 1), ("c", 0x101))))
+    mirror_kind: str = "land" if kind == "land" or has_terrain else "space"
+    view: MapView = MapView(ted, kind=mirror_kind)
+    writes: list[ted_edit.PlannedWrite] = []
     try:
         for row in ted_fields.REGISTRY.values():
             if (not row.name.startswith("env.") or not row.concomitants
                     or any(c.get("derive") == "weather-mask" for c in row.concomitants)):
                 continue
+            if mirror_kind == "space" and row.applicability == "land":
+                continue
             payload = _mini(records[index], row.mini_id).payload
             value = row.codec.decode(payload)
             op = ted_edit.SetField(row.name, {"env": index}, value)
             # Paths, rather than registry UI applicability, gate space maps.
-            primary = ted_edit.resolve_write(view, op, "land")
+            primary = ted_edit.resolve_write(view, op, mirror_kind)
             writes.extend(ted_edit._concomitant_writes(view, row, op, primary))
         for write in writes:
             occurrence = write.resolved.occurrence

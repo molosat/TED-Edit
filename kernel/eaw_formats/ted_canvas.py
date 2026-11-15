@@ -39,7 +39,7 @@ __all__ = [
     "PlaneFacts", "Site", "MintResult", "CAMERA_STREAM", "CAMERA_STREAM_IDS", "CAMERA_STREAM_BYTES", "VIEW_STATE_MINI",
     "PATCH_VERTICES", "PATCH_CAP",
     "parse_pair", "validate_template", "plan_land_dims", "plan_space_extent",
-    "transform_planes", "bake_sites", "mint_canvas", "resize_land",
+    "transform_planes", "bake_sites", "mint_canvas", "resize_land", "resize_space",
     "oracle_identity_gate", "canvas_differential_gate", "readback_gate",
     "template_invariants_gate", "canvas_survival_check", "pack_team_table",
 ]
@@ -78,7 +78,8 @@ class FreshFill(NamedTuple):
 FRESH_FILL: FreshFill | None = FreshFill(RESIZE_FILL_HEIGHT, RESIZE_FILL_CODE)
 
 PATCH_VERTICES = 31          # a dimension is 31 * p + 1 per axis
-PATCH_CAP = 12               # p > 12 per axis needs --allow-large (373 = corpus max)
+# OBSERVED 2026-09-22: Map Context accepts 1-20 patches (the recorded test results).
+PATCH_CAP = 20               # larger grids remain an explicit --allow-large probe
 
 HEADER_PATH = (("c", 0x00),)
 TERRAIN_PATH = (("c", 0x01), ("c", 0x101))
@@ -136,6 +137,9 @@ EXIT2_CLASSES = frozenset({
 
 _BIT31 = 0x80000000
 _SIZE_MASK = 0x7FFFFFFF
+_SPACE_DIM_MINIS = (0x10, 0x11)
+_SPACE_BOUND_MINIS = (0x04, 0x05, 0x07, 0x08)
+_SPACE_HALF_RATIO = 0.5
 _CHUNK_HEADER = struct.Struct("<II")
 
 
@@ -499,7 +503,7 @@ def plan_land_dims(patches, dims, mode, facts: TemplateFacts, allow_large=False)
     if max(patch_counts) > PATCH_CAP and not allow_large:
         raise CanvasRefusal(
             "dims-out-of-range",
-            f"{max(patch_counts)} patches per axis exceeds the corpus maximum "
+            f"{max(patch_counts)} patches per axis exceeds the editor maximum "
             f"{PATCH_CAP}; pass --allow-large to probe beyond it")
     if mode == "grow":
         m0, m1 = facts.dims
@@ -523,6 +527,8 @@ def plan_space_extent(extent):
             raise CanvasRefusal("extent-invalid", f"extent axis {text!r} is not a number")
         if not math.isfinite(value) or value <= 0:
             raise CanvasRefusal("extent-invalid", "extent axes must be finite and positive")
+        if value > ted_populate.F32_MAX:
+            raise CanvasRefusal("extent-invalid", "extent axis overflows binary32")
         if _f32(value) != value or _f32(value / 2) != value / 2:
             raise CanvasRefusal(
                 "extent-invalid",
@@ -823,6 +829,97 @@ def resize_land(raw: bytes, patches: tuple[int, int], *, update_bounds: bool = T
     staged = ted.to_bytes(use_cache=False)
     canvas_differential_gate(raw, staged, sites)
     return staged
+
+
+def _space_resize_sites(ted: TedFile, extent: tuple[float, float]) -> list[Site]:
+    """Preserve edge insets using the verified space-canvas bounds layout.
+
+    A shrink that would require the editor's unmeasured inset clamping is
+    refused; no guessed repair is written to the file.
+    """
+    header_table: dict[int, MiniNode] = _header_facts(ted)[1]
+    old_extent: tuple[float, float] = tuple(
+        _f32_mini(header_table, mini_id, "c:0 header")
+        for mini_id in _SPACE_DIM_MINIS)
+    plan_space_extent(f"{old_extent[0]}x{old_extent[1]}")
+    bounds_node: ChunkNode = _sole(ted.find_all(BOUNDS_PATH), "bounds (c:1/c:103)")
+    bounds_table: dict[int, MiniNode] = _minis_by_id(bounds_node, "c:1/c:103")
+    corners: list[tuple[float, float, float]] = [
+        _vec3_mini(bounds_table, mini_id, "c:1/c:103")
+        for mini_id in _SPACE_BOUND_MINIS]
+    outer_min, outer_max, playable_min, playable_max = corners
+    new_corners: list[list[float]] = [list(corner) for corner in corners]
+    for axis, (old_axis, new_axis) in enumerate(zip(old_extent, extent)):
+        old_half: float = old_axis * _SPACE_HALF_RATIO
+        new_half: float = new_axis * _SPACE_HALF_RATIO
+        if outer_min[axis] != -old_half or outer_max[axis] != old_half:
+            raise CanvasRefusal(
+                "template-invalid", "space header and outer extent must agree exactly")
+        is_inside: bool = (
+            outer_min[axis] <= playable_min[axis] < playable_max[axis] <= outer_max[axis])
+        if not is_inside:
+            raise CanvasRefusal(
+                "template-invalid", "space playable extent must lie inside the outer extent")
+        if new_axis == old_axis:
+            continue
+        lower_inset: float = _f32(playable_min[axis] - outer_min[axis])
+        upper_inset: float = _f32(outer_max[axis] - playable_max[axis])
+        new_min: float = _f32(-new_half + lower_inset)
+        new_max: float = _f32(new_half - upper_inset)
+        if not (-new_half <= new_min < new_max <= new_half):
+            raise CanvasRefusal(
+                "extent-invalid", "space resize would require unverified playable-inset "
+                "clamping; capture a stock-editor shrink with overlapping insets")
+        for corner, value in zip(new_corners, (-new_half, new_half, new_min, new_max)):
+            corner[axis] = value
+    if extent == old_extent:
+        return []
+    sites: list[Site] = [
+        Site("mini", HEADER_PATH, mini_id, struct.pack("<f", value),
+             len(header_table[mini_id].payload))
+        for mini_id, value in zip(_SPACE_DIM_MINIS, extent)]
+    sites.extend(
+        Site("mini", BOUNDS_PATH, mini_id, struct.pack("<fff", *corner),
+             len(bounds_table[mini_id].payload))
+        for mini_id, corner in zip(_SPACE_BOUND_MINIS, new_corners))
+    return sites
+
+
+def resize_space(raw: bytes, extent: tuple[float, float]) -> bytes:
+    """Resize a space map to (width, height) in world units, without moving objects.
+
+    Update c:0 m:0x10/0x11 and c:103 outer 0x04/0x05 and playable
+    0x07/0x08 only. The verified space-canvas law preserves each playable
+    edge inset, z component, camera and every unrelated byte (canvas
+    design section 3.5; editor-survival evidence 2026-09-17).
+    Existing team tables and shrink cases needing inset clamping refuse
+    pending stock-editor before/after resize captures of those carriers.
+    """
+    if (not isinstance(extent, tuple) or len(extent) != len(_SPACE_DIM_MINIS)
+            or any(type(value) not in (int, float) for value in extent)):
+        raise CanvasRefusal(
+            "invalid-arguments", "extent must be (width_world_units, height_world_units) numbers")
+    target: tuple[float, float] = plan_space_extent(f"{extent[0]}x{extent[1]}")
+    ted: TedFile = oracle_identity_gate(raw)
+    try:
+        kind: str | None = ted_populate.header_kind(ted)
+    except ted_populate.PopulateRefusal as exc:
+        raise CanvasRefusal("template-invalid", str(exc)) from exc
+    if kind != "space":
+        raise CanvasRefusal("kind-mismatch", "resize_space requires a space map header")
+    has_land_chunks: bool = any(ted.find_all(path) for path in (
+        TERRAIN_PATH, PASSABILITY_PATH, ZONES_PATH, CAMERA_PATH))
+    if has_land_chunks:
+        raise CanvasRefusal("template-invalid", "a space map cannot carry land-only chunks")
+    if any(root.type_id == TEAM_ROOT for root in ted.roots):
+        raise CanvasRefusal(
+            "template-invalid", "space resize with a root c:2 team table needs a "
+            "stock-editor resize capture to verify normalized team positions")
+    sites: list[Site] = _space_resize_sites(ted, target)
+    _apply_sites(ted, sites)
+    staged: bytes = ted.to_bytes(use_cache=False)
+    canvas_differential_gate(raw, staged, sites)
+    return raw if staged == raw else staged
 
 
 @dataclass

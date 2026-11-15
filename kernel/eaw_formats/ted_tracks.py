@@ -20,6 +20,10 @@ _CONTAINER = 0x80000000
 _SIZE_MASK = 0x7fffffff
 _PATH = (("c", 1), ("c", 0x101), ("c", 9))
 DEFAULT_TRACK_TEXTURE = "W_Generic_White.tga"
+_TEXTURE_EXTENSIONS = (".tga", ".dds", ".bmp")
+_TEXTURE_MAX_BYTES = 255
+_ASCII_PRINTABLE_MIN = 32
+_ASCII_PRINTABLE_MAX = 126
 
 # Property name, mini ID and little-endian scalar format in leaf 0x101.
 _PROPERTIES = (
@@ -139,10 +143,10 @@ def _f32(value: float) -> float:
 
 
 def _texture_payload(name: str) -> bytes:
-    if (not isinstance(name, str) or not name or len(name) > 255
-            or any(not 32 <= ord(c) <= 126 or c in "/\\:" for c in name)
-            or not name.lower().endswith((".tga", ".dds"))):
-        raise ValueError("texture must be a printable ASCII .tga/.dds basename of at most 255 bytes")
+    if (not isinstance(name, str) or not name or len(name) > _TEXTURE_MAX_BYTES
+            or any(not _ASCII_PRINTABLE_MIN <= ord(c) <= _ASCII_PRINTABLE_MAX or c in "/\\:" for c in name)
+            or not name.lower().endswith(_TEXTURE_EXTENSIONS)):
+        raise ValueError("texture must be a printable ASCII .tga/.dds/.bmp basename of at most 255 bytes")
     return name.encode("ascii") + b"\0"
 
 
