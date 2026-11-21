@@ -1,8 +1,24 @@
 """Pure placement geometry from the proven Petroglyph editor build."""
+from dataclasses import dataclass
 import math
 import struct
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .gamedata import GameData
+    from .templates import XmlCatalogue
+
+MODEL_CENTRE_RATIO = 0.5
+LAND_OBSTACLE_BEHAVIOR = "LAND_OBSTACLE"
+# Sub-mesh effects that draw a shadow volume (MeshShadowVolume, RSkinShadowVolume), never a surface a unit could meet.
+SHADOW_VOLUME_SHADER_TOKEN = "SHADOWVOLUME"
+DEGENERATE_TRIANGLE_AREA_SQUARE_WORLD = 1e-9
+# Points on a shared triangle edge count as covered by both triangles.
+BARYCENTRIC_TOLERANCE = 1e-6
+# Point x triangle elements measured at once by measure_highest_surfaces (about 8 MB per float64 array).
+SURFACE_CHUNK_ELEMENTS = 1_000_000
 
 
 class Unresolved:
@@ -119,17 +135,29 @@ def _footprint_chain(synth, catalogue, names, type_crc):
     ValueError when the type's or its proxy's variant chain cannot be
     resolved (a missing base, a cycle) or the proxy is not defined."""
     chain = synth._type_chain(catalogue.definitions, names[type_crc])
-    behaviors = set()
-    for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
-        node = synth._nearest(chain, tag)
-        if node is not None:
-            behaviors.update(synth._tokens(node.text))
-    if "LAND_OBSTACLE" not in behaviors:
+    if LAND_OBSTACLE_BEHAVIOR not in _read_behaviors(synth, chain):
         return None
     proxy = synth._nearest(chain, "OBSTACLE_PROXY_TYPE")
     if proxy is not None and (proxy.text or "").strip():
         chain = synth._type_chain(catalogue.definitions, proxy.text.strip())
     return chain
+
+
+def _read_behaviors(synth: Any, chain: Any) -> set[str]:
+    behaviors: set[str] = set()
+    for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
+        node: Any = synth._nearest(chain, tag)
+        if node is not None:
+            behaviors.update(synth._tokens(node.text))
+    return behaviors
+
+
+def is_land_obstacle(catalogue: "XmlCatalogue", type_name: str) -> bool:
+    """Whether the type's own behaviors make it a LAND_OBSTACLE, whose footprint blocks ground units.
+    KeyError or ValueError when its variant chain cannot be resolved."""
+    from . import kernel
+    synth: Any = kernel.import_kernel_module("ted_object_synth")
+    return LAND_OBSTACLE_BEHAVIOR in _read_behaviors(synth, synth._type_chain(catalogue.definitions, type_name))
 
 
 def _model_name(synth, chain):
@@ -199,6 +227,128 @@ def occupancy(game_data, catalogue, names, type_crc):
     if not triangles:
         return dims, np.zeros((0, 3, 3))
     return dims, np.concatenate(triangles) * scale
+
+
+@dataclass(frozen=True)
+class ModelExtent:
+    size_x_world: float
+    size_y_world: float
+    centre_x_world: float
+    centre_y_world: float
+    top_world: float
+    size_z_world: float
+
+
+def _read_scaled_model(game_data: "GameData", catalogue: "XmlCatalogue", type_name: str) -> tuple[str, Any, float]:
+    """The type's visual model file name, parsed model and Scale_Factor. ValueError, KeyError, OSError, AloError or
+    MegError when any of them cannot be read."""
+    from . import kernel
+    from .alo import parse_alo
+
+    synth: Any = kernel.import_kernel_module("ted_object_synth")
+    chain: Any = synth._type_chain(catalogue.definitions, type_name)
+    name: str = _model_name(synth, chain)
+    if not name:
+        raise ValueError("LAND_MODEL_NAME is absent")
+    scale_node: Any = synth._nearest(chain, "SCALE_FACTOR")
+    scale: float = float(scale_node.text.strip()) if scale_node is not None else 1.0
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("SCALE_FACTOR must be finite and positive")
+    return name, parse_alo(game_data.read("DATA/ART/MODELS/" + name)), scale
+
+
+def measure_model_extent(game_data: "GameData", catalogue: "XmlCatalogue", type_name: str) -> ModelExtent:
+    """Visual bounds relative to the pivot, independent of obstacle behavior or proxy."""
+    from . import kernel
+    from .alo import AloError, model_box
+
+    meg: Any = kernel.import_kernel_module("meg_format")
+    try:
+        name: str
+        model: Any
+        scale: float
+        name, model, scale = _read_scaled_model(game_data, catalogue, type_name)
+        box: tuple[np.ndarray, np.ndarray] | None = model_box(model)
+        if box is None:
+            raise ValueError(f"{name}: model bounds are absent")
+        low: np.ndarray = np.asarray(box[0], dtype=np.float64) * scale
+        high: np.ndarray = np.asarray(box[1], dtype=np.float64) * scale
+        size: np.ndarray = high - low
+        has_invalid_bounds: bool = not np.all(np.isfinite((low, high))) or np.any(size[:2] <= 0) or size[2] < 0
+        if has_invalid_bounds:
+            raise ValueError(f"{name}: model bounds must be finite with positive horizontal extents")
+        centre: np.ndarray = (low + high) * MODEL_CENTRE_RATIO
+        return ModelExtent(float(size[0]), float(size[1]), float(centre[0]), float(centre[1]), float(high[2]), float(size[2]))
+    except (OSError, ValueError, KeyError, AloError, meg.MegError) as exc:
+        raise ValueError(f"{type_name}: cannot measure visual model ({exc})") from exc
+
+
+def _read_drawn_triangles(model: Any, scale: float) -> np.ndarray:
+    """(n, 3, 3) pivot-relative world corners of every triangle a static render draws, shadow volumes excluded."""
+    from .alo import static_meshes
+
+    triangles: list[np.ndarray] = []
+    for index in static_meshes(model):
+        transform: np.ndarray = model.mesh_transform(index)
+        for submesh in model.meshes[index].submeshes:
+            if SHADOW_VOLUME_SHADER_TOKEN in submesh.shader.upper():
+                continue
+            corners: np.ndarray = np.c_[submesh.vertices["position"].astype(np.float64),
+                                        np.ones(len(submesh.vertices))] @ transform
+            triangles.append(corners[np.asarray(submesh.indices, dtype=np.int64).reshape(-1, 3), :3])
+    return np.concatenate(triangles) * scale if triangles else np.zeros((0, 3, 3))
+
+
+def measure_highest_surfaces(triangles: np.ndarray, points_world: np.ndarray) -> np.ndarray:
+    """The highest of ``triangles`` (n, 3, 3) straight above or below each (x, y) of ``points_world``, NaN where none
+    covers it. Points are measured in chunks so a large model over many points stays within memory."""
+    first: np.ndarray = triangles[:, 0]
+    edge_a: np.ndarray = triangles[:, 1, :2] - first[:, :2]
+    edge_b: np.ndarray = triangles[:, 2, :2] - first[:, :2]
+    determinant: np.ndarray = edge_a[:, 0] * edge_b[:, 1] - edge_a[:, 1] * edge_b[:, 0]
+    # Triangles seen edge-on from above (walls) cover no area to stand on.
+    has_area: np.ndarray = np.abs(determinant) > DEGENERATE_TRIANGLE_AREA_SQUARE_WORLD
+    safe_determinant: np.ndarray = np.where(has_area, determinant, 1.0)
+    rise_a: np.ndarray = triangles[:, 1, 2] - first[:, 2]
+    rise_b: np.ndarray = triangles[:, 2, 2] - first[:, 2]
+    points: np.ndarray = np.asarray(points_world, dtype=np.float64).reshape(-1, 2)
+    heights: np.ndarray = np.full(len(points), math.nan)
+    chunk: int = max(1, SURFACE_CHUNK_ELEMENTS // max(1, len(triangles)))
+    for start in range(0, len(points), chunk):
+        offset: np.ndarray = points[start:start + chunk, None, :] - first[None, :, :2]
+        weight_a: np.ndarray = (offset[..., 0] * edge_b[:, 1] - offset[..., 1] * edge_b[:, 0]) / safe_determinant
+        weight_b: np.ndarray = (edge_a[:, 0] * offset[..., 1] - edge_a[:, 1] * offset[..., 0]) / safe_determinant
+        is_covering: np.ndarray = (has_area & (weight_a >= -BARYCENTRIC_TOLERANCE)
+                                   & (weight_b >= -BARYCENTRIC_TOLERANCE)
+                                   & (weight_a + weight_b <= 1 + BARYCENTRIC_TOLERANCE))
+        surface: np.ndarray = np.where(is_covering, first[:, 2] + weight_a * rise_a + weight_b * rise_b, -np.inf)
+        highest: np.ndarray = surface.max(axis=1, initial=-np.inf)
+        heights[start:start + chunk] = np.where(np.isfinite(highest), highest, math.nan)
+    return heights
+
+
+def read_drawn_triangles(game_data: "GameData", catalogue: "XmlCatalogue", type_name: str) -> np.ndarray:
+    """(n, 3, 3) pivot-relative world corners of every triangle the type's visual model draws, Scale_Factor applied.
+    ValueError when the model cannot be read."""
+    from . import kernel
+    from .alo import AloError
+
+    meg: Any = kernel.import_kernel_module("meg_format")
+    try:
+        model: Any
+        scale: float
+        _, model, scale = _read_scaled_model(game_data, catalogue, type_name)
+    except (OSError, ValueError, KeyError, AloError, meg.MegError) as exc:
+        raise ValueError(f"{type_name}: cannot read visual model ({exc})") from exc
+    return _read_drawn_triangles(model, scale)
+
+
+def measure_top_surface(game_data: "GameData", catalogue: "XmlCatalogue", type_name: str,
+                        points_world: np.ndarray) -> np.ndarray:
+    """Height of the highest drawn triangle over each pivot-relative (x, y) point of the type's visual model, in world
+    units, NaN where none covers it: the surface a unit standing on the model would meet (a bridge deck's walk
+    height). ValueError when the model cannot be read."""
+    return measure_highest_surfaces(read_drawn_triangles(game_data, catalogue, type_name), points_world)
 
 
 def obstacle_footprint(game_data, catalogue, names, type_crc):

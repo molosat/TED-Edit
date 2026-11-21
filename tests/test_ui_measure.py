@@ -156,7 +156,8 @@ def test_m_selects_measure_and_rail_entry_exists(shape_window, flat_map, app):
         assert window.tools_dock.measure_clear.isVisibleTo(window.tools_dock)
     else:
         shell = window.shell
-        assert shell.RAIL[10] == "Measure" and shell.rail_buttons["Measure"].toolTip() == "Measure (M)"
+        assert shell.RAIL[shell.RAIL.index("Animation") + 1] == "Measure"
+        assert shell.rail_buttons["Measure"].toolTip() == "Measure (M)"
         hub.session_controller.set("tool", "Select")
         shell.rail_buttons["Measure"].click()
         assert hub.tool() == "Measure" and shell.entry == "Measure"

@@ -13,10 +13,16 @@ Qt-free; the Check panel runs it as a background task.
 """
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from . import balance, gameplay, kernel, symmetry, symmetry_check, tactical
+from . import balance, gameplay, kernel, paths, sidecar, symmetry, symmetry_check, tactical
+from .slope_rule import CLEAR
+
+if TYPE_CHECKING:
+    from .document import MapDocument
+    from .model import ObjectInfo
 
 RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12")
 SEVERITIES = ("error", "warning", "info")
@@ -179,9 +185,16 @@ def _c2(ctx):
     document = ctx.document
     if ctx.kind != "land" or document.heights is None:
         return [_skipped("C2", "only land objects sit on the ground")]
-    from .templates import layer_z_adjust
+    from .templates import is_flying_type, layer_z_adjust
     xml = ctx.types.xml
     adjusts = {}
+    flying_by_crc: dict[int, bool] = {}
+
+    def is_flying(type_crc: int) -> bool:
+        if type_crc not in flying_by_crc:
+            name: str | None = ctx.types.lookup(type_crc)[0]
+            flying_by_crc[type_crc] = xml is not None and name is not None and is_flying_type(xml, name)
+        return flying_by_crc[type_crc]
 
     def adjust(type_crc):
         if type_crc not in adjusts:
@@ -198,9 +211,16 @@ def _c2(ctx):
     tolerance = ctx.tolerance
     objects = document.objects
     grounds = ground_heights(document, [obj.position[:2] for obj in objects])
+    deck_offsets: dict[int, float] = _measure_bridge_deck_offsets(document)
     for index, obj in enumerate(objects):
         if index % 256 == 0:
             ctx.check()
+        if obj.objectid in deck_offsets:
+            out.extend(_judge_bridge_deck(obj, deck_offsets[obj.objectid], tolerance))
+            continue
+        # every agent-placed bird read 50 below; fliers never sit on the ground (templates.FLYING_MOVEMENT_CLASS).
+        if is_flying(obj.type_crc):
+            continue
         z = obj.position[2]
         base = grounds[index]
         known = adjust(obj.type_crc)
@@ -215,6 +235,38 @@ def _c2(ctx):
                                        f"Object {obj.objectid} floats {offset:.1f} above the ground plus its "
                                        f"Layer_Z_Adjust{unknown}", (obj,)))
     return out
+
+
+def _measure_bridge_deck_offsets(document: "MapDocument") -> dict[int, float]:
+    """Each place_bridge deck's walk surface over the higher ground at its two ends, where its graded abutments
+    carry it, by object id. place_bridge sets a bridge's z to its deck less the walk height, so judging the object's
+    z against the ground under it buries every walkable bridge. Editor-made maps record
+    no decks, so C2 judges them as before."""
+    # Lint also runs on bare synthetic map views that carry no sidecar, as _read_bridged_river_view allows.
+    extra: tuple[tuple[str, str], ...] = getattr(getattr(document, "sidecar", None), "extra", ())
+    if not any(key == sidecar.AGENT_BRIDGE_DECKS_KEY for key, _ in extra):
+        return {}
+    # Loaded only here: the agent package takes seconds to import, which a map without deck records never pays.
+    from .agent import bridge_decks
+    offsets: dict[int, float] = {}
+    for deck in bridge_decks.find_recorded_decks(document):
+        half_span: np.ndarray = np.asarray(deck.direction) * deck.span_world * bridge_decks.HALF_RATIO
+        deck_ends: list[np.ndarray] = [np.asarray(deck.midpoint) - half_span, np.asarray(deck.midpoint) + half_span]
+        offsets[deck.object_id] = deck.surface_world - float(ground_heights(document, deck_ends).max())
+    return offsets
+
+
+def _judge_bridge_deck(bridge: "ObjectInfo", deck_offset_world: float, tolerance: float) -> list[Finding]:
+    """C2 for a recorded bridge: its deck buried in or floating over its abutments, by the same limits as any object."""
+    if deck_offset_world < -tolerance:
+        return [_object_finding("C2", "warning", CONFIDENCE["C2"],
+                                f"Bridge {bridge.objectid}'s deck sits {-deck_offset_world:.1f} below its abutments "
+                                f"(tolerance {tolerance:g})", (bridge,))]
+    if deck_offset_world > FLOATING_LIMIT:
+        return [_object_finding("C2", "info", CONFIDENCE["C2"],
+                                f"Bridge {bridge.objectid}'s deck floats {deck_offset_world:.1f} above its abutments",
+                                (bridge,))]
+    return []
 
 
 def ground_heights(document, points):
@@ -299,7 +351,7 @@ def _c4(ctx):
     return out
 
 
-C5_CODES = ("start-gap", "start-duplicate", "player-count",
+C5_CODES = ("start-gap", "start-duplicate", "player-count", gameplay.TEAM_REINFORCEMENT_CODE,
             "team-station", "team-spawn", "spawn-without-start",     # on space (M9 Decision 1)
             "arrival-blocked", "arrival-damaging")                   # on space (M9 Decision 3)
 
@@ -308,7 +360,7 @@ def _c5(ctx):
     marker = ctx.marker
     by_id = {obj.objectid: obj for obj in ctx.document.objects}
     out = []
-    for warning in marker.warnings:
+    for warning in (*marker.warnings, *gameplay.find_team_reinforcement_gaps(marker)):
         if warning.code not in C5_CODES:
             continue      # owners and bounds are C4 and C1
         objects = [by_id[oid] for oid in warning.objectids if oid in by_id]
@@ -421,21 +473,47 @@ def _c6(ctx):
     component = labels[source[1], source[0]]
     kinds = {oid: kind for oid, kind, *_ in inputs.targets}
     teams = {oid: team for team, oid, *_ in inputs.starts}
+    spawn_teams: dict[int, int] = {row.objectid: row.team for row in ctx.marker.rows
+                                   if gameplay.TEAM_SPAWN_PATTERN.match(row.name)}
+    spawns: list[tuple[int, float, float]] = [(row.objectid, *row.position[:2]) for row in ctx.marker.rows
+                                              if row.objectid in spawn_teams]
     out = []
     for oid, x, y in [(oid, x, y) for _t, oid, x, y in inputs.starts[1:]] + [(oid, x, y) for oid, _k, x, y in
-                                                                              inputs.targets]:
+                                                                              inputs.targets] + spawns:
+        # Starting squads appear at the spawn marker itself, so attaching it within balance.ATTACH_RADIUS would pass
+        # one standing on a Steep knoll beside open ground.
+        if oid in spawn_teams and not _is_on_crossable_vertex(codes_ok, x, y):
+            obj = by_id.get(oid)
+            out.append(_object_finding("C6", "warning", CONFIDENCE["C6"],
+                                       f"Team_{spawn_teams[oid]:02d} spawn marker {oid} stands on ground its squads "
+                                       f"cannot cross ({label})", (obj,) if obj else ()))
+            continue
         cells = released(oid)
         vertex = balance.attach(mask, x, y, cells)
         reached = vertex is not None and _reaches(mask, labels, cells, vertex, component)
         if reached:
             continue
-        what = (f"Team_{teams[oid]:02d}'s start" if oid in teams
-                else f"{gameplay.KIND_LABELS[kinds[oid]]} {oid}")
+        if oid in teams:
+            what = f"Team_{teams[oid]:02d}'s start"
+        elif oid in spawn_teams:
+            what = f"Team_{spawn_teams[oid]:02d} spawn marker {oid}"
+        else:
+            what = f"{gameplay.KIND_LABELS[kinds[oid]]} {oid}"
         obj = by_id.get(oid)
         out.append(_object_finding("C6", "warning", CONFIDENCE["C6"],
                                    f"{what} is not reachable from Team_{team0:02d}'s start ({label})",
                                    (obj,) if obj else ()))
     return out
+
+
+def _is_on_crossable_vertex(codes_ok: np.ndarray, x: float, y: float) -> bool:
+    """Is the terrain vertex nearest world (x, y) crossable? False off the map."""
+    if not np.isfinite((x, y)).all():
+        return False
+    ix: int = round(x / balance.STEP)
+    iy: int = round(y / balance.STEP)
+    height, width = codes_ok.shape
+    return 0 <= ix < width and 0 <= iy < height and bool(codes_ok[iy, ix])
 
 
 def _c7(ctx):
@@ -476,6 +554,8 @@ def _c8(ctx):
     river = kernel.import_kernel_module("ted_river_passability")
     passability = document.passability
     height, width = passability.shape
+    bridged: BridgedRiverView | None = _read_bridged_river_view(document)
+    wet_level_world: float | None = _read_wet_river_level_world(document)
     out = []
     for index, track in enumerate(tracks):
         if track.properties.track_type != 2:
@@ -490,15 +570,91 @@ def _c8(ctx):
         if not cells:
             continue
         rows, columns = np.asarray(cells, dtype=np.intp).T
+        if bridged is not None:
+            # A live deck's causeway, its skirt too, is raised ground on purpose: units cross the river there.
+            off_causeway: np.ndarray = ~bridged.causeway_cells[rows, columns]
+            rows, columns = rows[off_causeway], columns[off_causeway]
         dry = passability[rows, columns] != WATER
+        judged_count, judged_cells, remedy = len(cells), "ribbon cells", "Apply river passability writes it"
+        if wet_level_world is not None:
+            # Where carve_path planned the water, the water is the river, not the ribbon: it codes the ground under
+            # its table, and shipped ribbons stand over the table on banks coded by slope.
+            is_under = document.heights[rows, columns].astype(np.float64) * document.height_scale < wet_level_world
+            dry &= is_under
+            judged_count, judged_cells = int(is_under.sum()), "ribbon cells under the water table"
+            remedy = "carve_path River writes it; undo and carve again"
         count = int(dry.sum())
+        if count:
+            x, y = float(columns[dry].mean()) * sidecar.CELL, float(rows[dry].mean()) * sidecar.CELL
+            out.append(Finding("C8", "warning", CONFIDENCE["C8"],
+                               f"River track {index}: {count} of {judged_count} {judged_cells} lack the Water code "
+                               f"({remedy})", (), (x, y)))
+        if bridged is not None:
+            out.extend(_judge_bridged_ribbon(index, rows, columns, passability, bridged))
+    return out
+
+
+def _read_wet_river_level_world(document: "MapDocument") -> float | None:
+    """The rendered water table on a map whose sidecar stores a River path with the River track (one carve_path
+    planned water for); None elsewhere, so editor-made maps keep the ribbon rule. A draped stream on a map with no
+    table stands over no water: -inf, so none of its ribbon is judged (shipped Dantooine's ribbon is 91% Clear)."""
+    stored_paths: tuple[paths.StoredPath, ...] = getattr(getattr(document, "sidecar", None), "paths", ())
+    if not any(path.recipe.track == paths.RIVER_TRACK for path in stored_paths):
+        return None
+    # Loaded only here: the agent package takes seconds to import, which a map without a stored River never pays.
+    from .agent import reference
+    from .agent.draped_streams import is_draped_stream
+    level_world: float | None = reference.read_water_level_world(document)
+    if level_world is None and any(is_draped_stream(path.recipe) for path in stored_paths):
+        return -np.inf
+    return level_world
+
+
+@dataclass(frozen=True)
+class BridgedRiverView:
+    """What C8 also reads on a map whose sidecar holds place_bridge deck records (an agent-built map). Editor-made
+    maps hold none, so C8 judges them exactly as before."""
+    causeway_cells: np.ndarray        # vertices under a live recorded deck or its causeway's falloff skirt
+    heights_world: np.ndarray
+    water_level_world: float | None   # None while water does not render
+
+
+def _read_bridged_river_view(document: "MapDocument") -> BridgedRiverView | None:
+    extra: tuple[tuple[str, str], ...] = getattr(getattr(document, "sidecar", None), "extra", ())
+    if not any(key == sidecar.AGENT_BRIDGE_DECKS_KEY for key, _ in extra):
+        return None
+    # Loaded only here: the agent package takes seconds to import, which a map without deck records never pays.
+    from .agent import bridge_decks, reference, tools_terrain
+    causeway_cells: np.ndarray = np.zeros(document.heights.shape, dtype=bool)
+    for deck in bridge_decks.find_recorded_decks(document):
+        # the skirt rows beside two decks stood over the water table, 15 false dry-ribbon cells.
+        causeway_cells |= tools_terrain.find_causeway_region(document, deck)
+    return BridgedRiverView(causeway_cells,
+                            document.heights.astype(np.float64) * document.height_scale,
+                            reference.read_water_level_world(document))
+
+
+def _judge_bridged_ribbon(index: int, rows: np.ndarray, columns: np.ndarray, passability: np.ndarray,
+                          bridged: BridgedRiverView) -> list[Finding]:
+    """A river's off-deck ribbon cells that are dry ground on an agent-built map: standing over the water table, or
+    Clear."""
+    findings: list[Finding] = []
+    named: tuple[tuple[np.ndarray, str], ...] = (
+        (passability[rows, columns] == CLEAR, "are Clear with no bridge deck over them, a crossing no bridge "
+                                              "stands on"),)
+    if bridged.water_level_world is not None:
+        is_above: np.ndarray = bridged.heights_world[rows, columns] > bridged.water_level_world
+        named += ((is_above, f"stand above the water table at {bridged.water_level_world:g}, dry ground under the "
+                             "river"),)
+    for flagged, reason in named:
+        count: int = int(flagged.sum())
         if not count:
             continue
-        x, y = float(columns[dry].mean()) * 20., float(rows[dry].mean()) * 20.
-        out.append(Finding("C8", "warning", CONFIDENCE["C8"],
-                           f"River track {index}: {count} of {len(cells)} ribbon cells lack the Water code "
-                           f"(Apply river passability writes it)", (), (x, y)))
-    return out
+        position: tuple[float, float] = (float(columns[flagged].mean()) * sidecar.CELL,
+                                         float(rows[flagged].mean()) * sidecar.CELL)
+        findings.append(Finding("C8", "warning", CONFIDENCE["C8"],
+                                f"River track {index}: {count} ribbon cells off its bridges {reason}", (), position))
+    return findings
 
 
 def _c9(ctx):

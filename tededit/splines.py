@@ -11,12 +11,23 @@ editor's track splines over that layout's 3D coefficients. The chords of
 64 samples per segment measure a placement spline's arc to well under
 0.1 %."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Sequence
+
 import math
 
 import numpy as np
+from numpy.random import Generator
+
+from . import symmetry
+from .gameplay import team_of
+from .placement_tools import cell_free, footprint_cells, world_cell
+from .templates import TemplateChoice
 
 HEADING_MODES = ("tangent", "random", "fixed")
 SAMPLES = 64
+FULL_TURN_DEGREES = 360.0
 
 
 def tangent_heading(dx, dy) -> float:
@@ -81,8 +92,10 @@ def spline_length(points) -> float:
     return float(_arc(curve)[-1]) if len(curve) else 0.0
 
 
-def spline_positions(points, interval, *, jitter_along=0., jitter_across=0., heading_mode="tangent",
-                     heading_offset=0., fixed_heading=0., rng=None) -> list[tuple[float, float, float]]:
+def spline_positions(points: Sequence[tuple[float, float]], interval: float, *,
+                     jitter_along: float = 0., jitter_across: float = 0., heading_mode: str = "tangent",
+                     heading_offset: float = 0., fixed_heading: float = 0.,
+                     rng: Generator | None = None, lateral_offset: float = 0.) -> list[tuple[float, float, float]]:
     """(x, y, heading) every ``interval`` units of arc from the first point,
     the last one included when the arc is a whole multiple. Under two
     distinct points (a zero-length spline) there are none.
@@ -118,7 +131,7 @@ def spline_positions(points, interval, *, jitter_along=0., jitter_across=0., hea
     length = np.hypot(tangent[:, 0], tangent[:, 1])
     unit = np.divide(tangent, length[:, None], out=np.zeros_like(tangent), where=length[:, None] > 0)
     normal = np.stack((-unit[:, 1], unit[:, 0]), axis=1)
-    xy = xy + normal * ((2 * draws[:, 1] - 1) * jitter_across)[:, None]
+    xy = xy + normal * ((2 * draws[:, 1] - 1) * jitter_across + lateral_offset)[:, None]
     result = []
     for n in range(count):
         if heading_mode == "tangent":
@@ -129,3 +142,119 @@ def spline_positions(points, interval, *, jitter_along=0., jitter_across=0., hea
             heading = _wrap(float(fixed_heading))
         result.append((float(xy[n, 0]), float(xy[n, 1]), heading))
     return result
+
+
+class SplinePlan:
+    """What Enter places: positions, headings and types, plus the counts the
+    status reports."""
+
+    def __init__(self, positions: Sequence[tuple[float, float]] = (),
+                 headings: Sequence[float] = (), choices: Sequence[TemplateChoice] = (),
+                 dropped: int = 0, skipped: int = 0, step: float | None = None,
+                 fallback: bool = False, missing: int = 0, mirrored: int = 0,
+                 team: int = 0, refusal: str = "", z: float | None = None) -> None:
+        self.refusal = refusal     # why Skip occupied cannot judge the cells (an unknown footprint)
+        self.z = z                 # Fixed height: every object's world z; None follows the terrain
+        self.positions, self.headings, self.choices = tuple(positions), tuple(headings), tuple(choices)
+        self.dropped, self.skipped, self.missing = dropped, skipped, missing
+        self.step, self.fallback = step, fallback
+        self.mirrored, self.team = mirrored, team    # live mirror (W4): images placed, Team_NN skipped
+
+
+
+def plan_positions(
+    raw: Sequence[tuple[float, float, float]], choices: Sequence[TemplateChoice | None], *,
+    extent: tuple[float, float, float, float], skip: bool = False,
+    passability: np.ndarray | None = None, blocked: Collection[tuple[int, int]] = (),
+    bounds: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    footprint: Callable[[TemplateChoice], tuple[float, float] | None] | None = None,
+    mode: str = "Off", width: int = 0, height: int = 0,
+    points: Sequence[tuple[float, float]] = (), palette: bool = False,
+    interval: float | None = None, fallback: bool = False, missing: int = 0,
+) -> SplinePlan:
+    """Filter sampled placements against retained map inputs; never reads a GUI or writes a map."""
+    x0, y0, x1, y1 = extent
+    occupied: set[tuple[int, int]] = set(blocked) if skip else set()
+    positions: list[tuple[float, float]] = []
+    headings: list[float] = []
+    kept: list[TemplateChoice] = []
+    dropped = skipped = 0
+    mirrored = team = 0
+    mirror_skipped: int
+    if mode != "Off":
+        # A Team_NN type places once under live mirror (W4), chosen before
+        # Skip occupied so the free-cell test judges that one position:
+        # the current type at the first control point (the press), a
+        # palette's Team_NN type at its first sample. Its other samples
+        # are dropped and counted.
+        once: list[tuple[tuple[float, float, float], TemplateChoice | None]] = []
+        placed: set[str] = set()
+        for (x, y, heading), choice in zip(raw, choices):
+            if choice is None or team_of(choice.name) is None:
+                once.append(((x, y, heading), choice))
+                continue
+            team += 1
+            if choice.name.upper() in placed:
+                continue
+            placed.add(choice.name.upper())
+            if not palette:
+                x, y = (float(v) for v in points[0])
+            once.append(((x, y, heading), choice))
+        raw, choices = [r for r, _c in once], [k for _r, k in once]
+    for (x, y, heading), choice in zip(raw, choices):
+        if not (x0 <= x <= x1 and y0 <= y <= y1):
+            dropped += 1          # off the map: dropped, never moved onto the edge
+            continue
+        if choice is None:
+            continue
+        if skip:
+            if not cell_free(*world_cell(x, y), passability, occupied, bounds):
+                skipped += 1
+                continue
+            dims: tuple[float, float] | None = footprint(choice) if footprint is not None else None
+            if dims:
+                # Earlier points block later ones (Cell Snap's occupancy).
+                occupied.update(footprint_cells(x, y, float(np.float32(heading)), *dims))
+        positions.append((x, y))
+        headings.append(heading)
+        kept.append(choice)
+    if mode != "Off" and width and height:
+        mirrored, mirror_skipped = _append_mirrored_positions(
+            positions, headings, kept, mode=mode, width=width, height=height,
+            skip=skip, passability=passability, occupied=occupied, bounds=bounds, footprint=footprint)
+        skipped += mirror_skipped
+    return SplinePlan(positions, headings, kept, dropped, skipped, interval, fallback, missing,
+                      mirrored, team)
+
+
+def _append_mirrored_positions(
+    positions: list[tuple[float, float]], headings: list[float], choices: list[TemplateChoice], *,
+    mode: str, width: int, height: int, skip: bool,
+    passability: np.ndarray | None, occupied: set[tuple[int, int]],
+    bounds: tuple[tuple[float, float], tuple[float, float]] | None,
+    footprint: Callable[[TemplateChoice], tuple[float, float] | None] | None,
+) -> tuple[int, int]:
+    # Originals precede images; axis coincidences and images of symmetric curves
+    # are skipped, with each accepted image blocking subsequent images.
+    seen: set[tuple[float, float]] = {symmetry.position_key(x, y) for x, y in positions}
+    mirrored = skipped = 0
+    for (x, y), heading, choice in list(zip(positions, headings, choices)):
+        if team_of(choice.name) is not None:
+            continue
+        for mx, my, image_index in symmetry.images(mode, x, y, width, height):
+            key: tuple[float, float] = symmetry.position_key(mx, my)
+            if key in seen:
+                continue
+            seen.add(key)
+            angle: float = symmetry.mirror_heading(mode, image_index, heading)
+            if skip and not cell_free(*world_cell(mx, my), passability, occupied, bounds):
+                skipped += 1
+                continue
+            dims: tuple[float, float] | None = footprint(choice) if skip and footprint is not None else None
+            if dims:
+                occupied.update(footprint_cells(mx, my, float(np.float32(angle)), *dims))
+            positions.append((mx, my))
+            headings.append(angle)
+            choices.append(choice)
+            mirrored += 1
+    return mirrored, skipped

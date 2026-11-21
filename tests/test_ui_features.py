@@ -185,11 +185,11 @@ def test_current_enabled_commands(window, feature_map):
     geometry = {("zones", label) for label in ("Paint cells", "Erase cells", "Connect", "Set centre")}
     assert enabled == geometry | {("decals", label) for label in ("Place decal", "Place decal at view centre", "Move", "Delete decal", "Rotate", "Scale",
                                                        "Apply fields")} | {
-        ("tracks", label) for label in ("New track", "Set texture", "Add track", "Delete track", "Add point", "Move point", "Delete point",
+        ("tracks", label) for label in ("New track", "Browse texture", "Set texture", "Add track", "Delete track", "Add point", "Move point", "Delete point",
                                         "Apply properties", "Apply point width", "Apply track width",
                                         "Apply river passability")} | {
-        ("zones", label) for label in ("Add zone", "Delete zone", "Add hint", "Apply hint value",
-                                       "Apply parameters", "Remove hint", "Replace token", "Reset connections", "Auto connect", "Generate zones")}
+        ("zones", label) for label in ("Mark All As User Defined", "Add zone", "Delete zone", "Add hint", "Apply hint value",
+                                       "Apply parameters", "Remove hint", "Replace token", "Reset AI Hint Zones", "Reset connections", "Auto connect", "Generate zones")}
 
 
 def test_decal_click_drag_delete_and_history(window, app, feature_map):
@@ -248,7 +248,7 @@ def test_hint_add_and_value_buttons(window, feature_map):
     c["token"].setCurrentText("Chokepoint")
     c["value"].setValue(7.25)
     dock.commands["zones"]["Add hint"].click()
-    assert doc.zones[0].hints[-1] == ("Chokepoint", 7.25)
+    assert doc.zones[0].hints[-1] == ("Chokepoint", 0.)
     dock.hints.setCurrentCell(2, 0)
     c["value"].setValue(3.5)
     dock.commands["zones"]["Apply hint value"].click()
@@ -591,7 +591,7 @@ def test_generate_button_zero_zones_and_warning(window, feature_map, monkeypatch
     monkeypatch.setattr(edit, "apply_edits", apply)
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
     button.click()
-    assert calls == [[edit.GenerateZones(preserve=preserve, strict=False)]]
+    assert calls == [[edit.DeleteZone(1234)], [edit.GenerateZones(preserve=preserve, strict=False)]]
     assert f"{len(doc.zones)} zones" in window.statusBar().currentMessage()
     assert len(warnings) == 1
     assert all(text in warnings[0] for text in ("Petroglyph", "would crash", "divide-by-zero", "invalid-neighbour", "safe fallbacks"))

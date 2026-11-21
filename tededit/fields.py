@@ -4,7 +4,13 @@ Values use the kernel API units: notably f32_radians already reads/writes
 degrees, and RGB values are float channels in [0, 1]. No codec is reimplemented.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .document import MapDocument
 
 from . import kernel
 
@@ -68,7 +74,7 @@ def view(document):
     return current
 
 
-def list_fields(document):
+def list_fields(document: MapDocument) -> tuple[Field, ...]:
     """List applicable settings, including absent and read-only rows.
 
     Targets are precisely the kernel's {'env': index} / {'slot': index}
@@ -90,9 +96,11 @@ def list_fields(document):
         if selector:
             count = sum(len(current.ted.find_all(p.path)) for p in spec.paths)
             targets = tuple({selector: index} for index in range(count))
+        # The local adapter verifies renames while the external registry still marks env.name read-only.
         result.append(Field(spec.name, _group(spec.name),
                             spec.name.split(".", 1)[1].replace("_", " ").capitalize(),
-                            spec.codec_name, spec.access, dict(spec.constraints), targets, spec.grade,
+                            spec.codec_name, "read-write" if spec.name == "env.name" else spec.access,
+                            dict(spec.constraints), targets, spec.grade,
                             spec.applicability))
     return tuple(result)
 

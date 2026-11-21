@@ -165,7 +165,8 @@
     ],
     "pastebin": null,
     "plugins": [
-     "no:cacheprovider"
+     "no:cacheprovider",
+     "no:anyio"
     ],
     "px": [],
     "pyargs": false,
@@ -391,7 +392,8 @@
     "override_ini": null,
     "pastebin": null,
     "plugins": [
-     "no:cacheprovider"
+     "no:cacheprovider",
+     "no:anyio"
     ],
     "px": [],
     "pyargs": false,
@@ -622,7 +624,8 @@
     ],
     "pastebin": null,
     "plugins": [
-     "no:cacheprovider"
+     "no:cacheprovider",
+     "no:anyio"
     ],
     "px": [],
     "pyargs": false,
@@ -853,7 +856,8 @@
     ],
     "pastebin": null,
     "plugins": [
-     "no:cacheprovider"
+     "no:cacheprovider",
+     "no:anyio"
     ],
     "px": [],
     "pyargs": false,

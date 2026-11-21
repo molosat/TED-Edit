@@ -369,6 +369,14 @@ class RightPanel(QWidget):
             else:
                 groups[setting.group].addRow(caption, row_control)
             labels[key] = groups[setting.group].labelForField(row_control)
+        if controller_id == "height":
+            from ..classic.height_preview import HeightPreview
+            preview: HeightPreview = HeightPreview(None, page, self.window.controllers)
+            preview.setObjectName("heightMinimap")
+            layout.addWidget(preview)
+            self.scope._links.connect(self.window.session.document_edited, lambda *_: preview.refresh())
+            self.scope._links.connect(self.window.session.document_replaced, lambda *_: preview.refresh())
+            preview.refresh()
         from .context_bar import BAR_TRAIL
         for key in BAR_TRAIL.get(controller_id, ()):
             # Another controller's setting on this tool's bar (the live mirror,
@@ -523,6 +531,9 @@ class RightPanel(QWidget):
         """The shell is unbinding: the console stops following the controller."""
         if self.console is not None:
             self.console.release()
+        from ..classic.height_preview import HeightPreview
+        for preview in self.findChildren(HeightPreview):
+            preview.release()
 
     def current_tab(self):
         return self.tabs.tabText(self.tabs.currentIndex())

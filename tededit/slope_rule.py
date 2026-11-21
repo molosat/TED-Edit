@@ -181,6 +181,18 @@ def slope_plane(heights):
     return np.degrees(np.arccos(np.clip(nz, -1.0, 1.0))).astype(np.float32)
 
 
+def slope_plane_world(heights_world: np.ndarray) -> np.ndarray:
+    """``slope_plane`` of unquantised heights in world units (the kernel's height scale converts them back)."""
+    height_scale, _, _ = _constants()
+    return slope_plane(np.asarray(heights_world, dtype=np.float64) / float(height_scale))
+
+
+def steep_plane_world(heights_world: np.ndarray) -> np.ndarray:
+    """``steep_plane`` of unquantised heights in world units, as Reset Passability would code them once written."""
+    height_scale, _, _ = _constants()
+    return steep_plane(np.asarray(heights_world, dtype=np.float64) / float(height_scale))
+
+
 def slope_window(heights, rows, cols):
     """``slope_plane(heights)[rows, cols]`` computed over the window only
     (its one-vertex halo read), as float32 degrees."""

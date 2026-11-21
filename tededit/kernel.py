@@ -8,12 +8,23 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import numpy as np
 
 from . import collector
 from .collector import paused
 from .model import MapModel, ObjectInfo
+
+ENVIRONMENT_NAME_MAX_PAYLOAD_BYTES = 255
+
+
+LAND_PATCH_LIMIT = 20
+LAND_PATCH_CELLS = 31
+TERRAIN_CELL_WORLD_UNITS = 20
+SPACE_MIN_EXTENT_WORLD_UNITS = 1000
+SPACE_MAX_EXTENT_WORLD_UNITS = 100000
 
 
 class KernelNotFound(RuntimeError):
@@ -82,6 +93,101 @@ def error_message(exc: Exception) -> str:
 def document_kind(tree) -> str:
     """Use the header, rather than terrain presence, to decide editability."""
     return import_kernel_module("ted_populate").header_kind(tree)
+
+
+@dataclass(frozen=True)
+class MapInformation:
+    """Discovery metadata only; never owns terrain samples or object records."""
+    num_players: int | None
+    kind: str
+    size_world_units: tuple[float, float]
+    planet: str | None
+    environments: tuple[str, ...]
+    skydomes: tuple[str, ...]
+
+
+_MAP_HEADER_PATH = (("c", 0),)
+_MAP_BODY_PATH = (("c", 1),)
+_REFERENCE_CHUNK_PATHS = frozenset({
+    _MAP_HEADER_PATH,
+    _MAP_BODY_PATH + (("c", 0x100),),
+    _MAP_BODY_PATH + (("c", 0x101), ("c", 0)),
+    _MAP_BODY_PATH + (("c", 0x101), ("c", 5)),
+    _MAP_BODY_PATH + (("c", 0x103),),
+})
+_CHUNK_HEADER_BYTES = 8
+
+
+def _read_information_chunks(
+    raw: bytes, start: int, end: int, parent: tuple[tuple[str, int], ...],
+    wanted: frozenset[tuple[tuple[str, int], ...]], fmt: ModuleType,
+) -> list[Any]:
+    nodes: list[Any] = []
+    offset: int = start
+    while end - offset >= _CHUNK_HEADER_BYTES:
+        type_id: int
+        size_word: int
+        type_id, size_word = fmt._CHUNK_HEADER.unpack_from(raw, offset)
+        chunk_end: int = offset + _CHUNK_HEADER_BYTES + (size_word & fmt._SIZE_MASK)
+        path: tuple[tuple[str, int], ...] = parent + (("c", type_id),)
+        if chunk_end > end:
+            raise fmt.TedParseError("chunk body overruns the data", offset, path)
+        if path in wanted:
+            nodes.append(fmt.decode_chunk(raw, offset, path))
+        elif any(candidate[:len(path)] == path for candidate in wanted):
+            # Preserve the kernel's opaque-body fallback when a container does not tile.
+            frames: list[tuple[int, int, int, int]] | None = fmt._tile_chunks(
+                raw, offset + _CHUNK_HEADER_BYTES, chunk_end)
+            if frames is None:
+                nodes.append(fmt.decode_chunk(raw, offset, path))
+            else:
+                children: list[Any] = _read_information_chunks(
+                    raw, offset + _CHUNK_HEADER_BYTES, chunk_end, path, wanted, fmt)
+                nodes.append(fmt.ChunkNode(type_id, size_word, fmt.ChunkBody(children),
+                                           fmt.SrcSpan(offset, chunk_end - offset)))
+        offset = chunk_end
+    return nodes
+
+
+def read_map_information(raw: bytes, *, min_players: int = 0) -> MapInformation | None:
+    """Read discovery fields through kernel codecs, skipping rosters and terrain decoding."""
+    fmt: ModuleType = import_kernel_module("ted_format")
+    views: ModuleType = import_kernel_module("ted_views")
+    roots: list[Any] = _read_information_chunks(
+        raw, 0, len(raw), (), frozenset({_MAP_HEADER_PATH}), fmt)
+    tree: Any = fmt.TedFile(roots, b"", [])
+    kind: str = document_kind(tree)
+    view: Any = views.MapView(tree, kind)
+    num_players: int | None = view.get("map.num_players").value
+    if (num_players or 0) < min_players:
+        return None
+    tree = fmt.TedFile(_read_information_chunks(
+        raw, 0, len(raw), (), _REFERENCE_CHUNK_PATHS, fmt), b"", [])
+    view = views.MapView(tree, kind)
+    values: dict[str, list[str]] = {}
+    registry: Any = import_kernel_module("ted_fields").REGISTRY
+    for name in ("map.planet_name", "env.name", "env.skydome_primary", "env.skydome_secondary"):
+        targets: tuple[dict[str, int] | None, ...] = (None,)
+        if name.startswith("env."):
+            count: int = sum(len(tree.find_all(site.path)) for site in registry[name].paths)
+            targets = tuple({"env": index} for index in range(count))
+        values[name] = [str(value) for target in targets
+                        if (value := view.get(name, target=target).value)]
+    if kind == "land":
+        terrain: ModuleType = import_kernel_module("ted_terrain")
+        width: int
+        height: int
+        width, height = terrain.height_grid_dims(tree)
+        size: tuple[float, float] = ((width - 1) * terrain.CELL_WORLD_UNITS,
+                                    (height - 1) * terrain.CELL_WORLD_UNITS)
+    else:
+        # Extent validation needs bounds and header dimensions, not object preflight.
+        populate: ModuleType = import_kernel_module("ted_populate")
+        size = tuple(populate.space_extent(tree, tree.find_all(_MAP_BODY_PATH)[0]))
+    planets: list[str] = values["map.planet_name"]
+    return MapInformation(num_players, kind, size, planets[0] if planets else None,
+                          tuple(values["env.name"]),
+                          tuple(values["env.skydome_primary"] + values["env.skydome_secondary"]))
 
 
 def _seals(fmt=None):
@@ -687,7 +793,10 @@ def new_map_bytes(kind, patches=None, extent=None) -> bytes:
         raw = blank.build_new_land() if kind == "land" else blank.build_new_space()
         facts = canvas.validate_template(parse(raw), kind, "new", raw=raw)
         if kind == "land":
-            dims, _ = canvas.plan_land_dims("5x5" if patches is None else patches, None, "new", facts)
+            dims, counts = canvas.plan_land_dims("5x5" if patches is None else patches, None, "new", facts,
+                                               allow_large=True)
+            if max(counts) > LAND_PATCH_LIMIT:
+                raise canvas.CanvasRefusal("dims-out-of-range", f"Land maps allow 1..{LAND_PATCH_LIMIT} patches per axis")
             size = {"dims": dims}
         else:
             size = {"extent": canvas.plan_space_extent("10000x10000" if extent is None else extent)}
@@ -1664,6 +1773,8 @@ class MapTransformOperation:
     red: bytes = b""
     red_width: int = 0
     red_height: int = 0
+    extent_world_units: tuple[float, float] | None = None
+    reference_range: tuple[float, float] | None = None
 
     def __post_init__(self):
         # Intent must own its pixels even if a caller supplies a mutable buffer.
@@ -1688,6 +1799,29 @@ def export_heights(raw):
         raise WriteRefusal("heightmap-refused", error_message(exc)) from exc
 
 
+def _recompute_heights_from_range(module: ModuleType, before: bytes,
+                                  operation: MapTransformOperation) -> bytes:
+    if operation.reference_range is None:
+        return module.recompute_heights(before, operation.hmin, operation.hmax)
+    # The external public API rescans extrema. Reuse its verified byte writer
+    # and object reseating with our retained reference range instead.
+    tree: Any
+    grid: Any
+    tree, grid = module._land(before)
+    low: np.float32
+    high: np.float32
+    low, high = map(np.float32, operation.reference_range)
+    span: np.float32 = np.float32(high - low)
+    new_low: np.float32 = np.float32(operation.hmin)
+    new_span: np.float32 = np.float32(max(operation.hmin, operation.hmax) - new_low)
+    samples: list[int] = []
+    for sample in grid.s16_values:
+        height: np.float32 = np.float32(np.float32(sample) * np.float32(module.ted_terrain.HEIGHT_SCALE))
+        fraction: np.float32 = np.float32(0) if span == 0 else np.float32(np.float32(height-low) / span)
+        samples.append(module._sample_to_s16(np.float32(np.float32(fraction*new_span) + new_low)))
+    return module._write(before, tree, grid, samples)
+
+
 def stage_map_transform(before, operation):
     if operation.kind in ("reset_passability", "convert_water"):
         module = import_kernel_module("ted_passreset")
@@ -1707,13 +1841,15 @@ def stage_map_transform(before, operation):
                 rows = np.frombuffer(operation.red, dtype=np.uint8).reshape(height, width)
                 staged = module.import_heights(before, rows, operation.hmin, operation.hmax)
             else:
-                staged = module.recompute_heights(before, operation.hmin, operation.hmax)
+                staged = _recompute_heights_from_range(module, before, operation)
             return staged, []
         except module.HeightmapRefusal as exc:
             raise WriteRefusal("heightmap-refused", error_message(exc)) from exc
     if operation.kind == "resize":
         canvas = import_kernel_module("ted_canvas")
         try:
+            if operation.extent_world_units is not None:
+                return canvas.resize_space(before, operation.extent_world_units), []
             return canvas.resize_land(before, (operation.width_patches, operation.height_patches)), []
         except canvas.CanvasRefusal as exc:
             raise WriteRefusal("resize-refused", error_message(exc)) from exc
@@ -1762,6 +1898,7 @@ class EnvironmentOperation:
     kind: str
     index: int | None = None
     tee: bytes = b""
+    name: str = ""
 
     def __post_init__(self):
         object.__setattr__(self, "tee", bytes(self.tee))
@@ -1775,8 +1912,10 @@ def _environment_call(name, raw, *args):
         raise WriteRefusal("environment-refused", error_message(exc)) from exc
 
 
-def stage_environment_operation(before, op):
+def stage_environment_operation(before: bytes, op: EnvironmentOperation) -> bytes:
     """Dry-apply a record operation through the kernel's writer and gates."""
+    if op.kind == "rename":
+        return _rename_environment(before, op.index, op.name)
     if op.kind == "select":
         return _environment_call("select_env", before, op.index)
     if op.kind in ("load_tee", "merge_tee"):
@@ -1785,6 +1924,44 @@ def stage_environment_operation(before, op):
     if name is None:
         raise WriteRefusal("environment-refused", f"Unknown environment operation {op.kind}")
     return _environment_call(name, before)
+
+
+def _rename_environment(before: bytes, index: int | None, name: str) -> bytes:
+    """Dialog 134 Current edits only env mini 0x14 (inventory section 18).
+
+    Keep this adapter writer until the external registry exposes env.name.
+    The kernel still owns string encoding, parsing and serialization.
+    """
+    fmt: ModuleType = import_kernel_module("ted_format")
+    registry: ModuleType = import_kernel_module("ted_fields")
+    spec: Any = registry.REGISTRY["env.name"]
+    tree: Any = fmt.parse(before)
+    if tree.to_bytes(use_cache=False) != before:
+        raise WriteRefusal("environment-refused", "Environment rename requires a lossless map")
+    records: list[Any] = [record for placement in spec.paths for record in tree.find_all(placement.path)]
+    is_valid_environment_index: bool = (isinstance(index, int) and not isinstance(index, bool)
+                                        and 0 <= index < len(records))
+    if not is_valid_environment_index:
+        raise WriteRefusal("environment-refused", "Environment index must be in range")
+    payload: bytes = spec.codec.encode(name)
+    if len(payload) > ENVIRONMENT_NAME_MAX_PAYLOAD_BYTES:
+        raise WriteRefusal("environment-refused", f"Environment name exceeds {ENVIRONMENT_NAME_MAX_PAYLOAD_BYTES} payload bytes")
+    names: list[Any] = [mini for mini in records[index].body.minis if mini.mini_id == spec.mini_id]
+    if len(names) != 1:
+        raise WriteRefusal("environment-refused", "Environment must have exactly one name mini")
+    previous_payload: bytes = names[0].payload
+    names[0].payload = payload
+    result: bytes = tree.to_bytes(use_cache=False)
+    checked: Any = fmt.parse(result)
+    checked_records: list[Any] = [record for placement in spec.paths for record in checked.find_all(placement.path)]
+    checked_names: list[Any] = [mini for mini in checked_records[index].body.minis if mini.mini_id == spec.mini_id]
+    if len(checked_names) != 1 or checked_names[0].payload != payload:
+        raise WriteRefusal("environment-refused", "Environment name readback failed")
+    # Reverting just the fresh name must restore every original byte, including unknown minis.
+    checked_names[0].payload = previous_payload
+    if checked.to_bytes(use_cache=False) != before:
+        raise WriteRefusal("environment-refused", "Environment rename changed unrelated bytes")
+    return result
 
 
 def env_count(raw):
@@ -1818,7 +1995,7 @@ def _environment_readonly(raw):
             raise module.EnvSetRefusal("unsupported-kind", "Environment Set requires land or space")
         if kind == "space":
             for path, body in ((module._LIST, module.ChunkBody), (module._MARKER, module.RawBody),
-                               (module._ENV + (("c", 2),), module.RawBody), (module._TPROPS, module.MiniBody)):
+                               (module._ENV + (("c", 2),), module.RawBody)):
                 try:
                     module._one(tree, path, body)
                 except module.EnvSetRefusal as exc:

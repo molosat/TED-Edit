@@ -327,7 +327,7 @@ def test_keys_table_keeps_its_widgets_across_edits_and_adds(make_window, app, fl
     app.processEvents()
     dropped = widgets()
     assert len(dropped) == 3 and dropped[0] == before[0] and dropped[1] == after[1]   # rows kept by position
-    assert [tec.key(0, i).frame for i in range(3)] == [0, 100, 200]
+    assert [tec.key(0, i).frame for i in range(3)] == [-1, 100, 200]
     assert dropped[1][column].value() == pytest.approx(tec.key(0, 1).position[0])
     assert dropped[2][column].value() == 400. and all(w is not None for w in dropped[2])
     print(f"camera drop with auto key: {elapsed:.1f} ms offscreen (informational)")

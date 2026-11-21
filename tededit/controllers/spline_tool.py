@@ -19,6 +19,8 @@ Random choices (jitter, random headings, palette types) come from
 first point is placed, so the preview is exactly what Enter places.
 """
 
+from typing import TypedDict
+
 import math
 import zlib
 
@@ -28,7 +30,10 @@ from ..document import footprint_refusal
 from .. import kernel, seeded, splines, symmetry
 from ..gameplay import team_of
 from ..palette import Palette
-from ..placement_tools import cell_free, footprint_cells, world_cell
+from ..splines import SplinePlan
+from ..placement_tools import footprint_cells
+from ..document import MapDocument
+from ..templates import TemplateChoice
 from .object_tools import SplineOverlay
 
 MODE = "Spline"
@@ -46,18 +51,14 @@ def type_crc(choice):
     return zlib.crc32(choice.name.upper().encode("ascii")) & 0xffffffff
 
 
-class SplinePlan:
-    """What Enter places: positions, headings and types, plus the counts the
-    status reports."""
-
-    def __init__(self, positions=(), headings=(), choices=(), dropped=0, skipped=0, step=None,
-                 fallback=False, missing=0, mirrored=0, team=0, refusal="", z=None):
-        self.refusal = refusal     # why Skip occupied cannot judge the cells (an unknown footprint)
-        self.z = z                 # Fixed height: every object's world z; None follows the terrain
-        self.positions, self.headings, self.choices = tuple(positions), tuple(headings), tuple(choices)
-        self.dropped, self.skipped, self.missing = dropped, skipped, missing
-        self.step, self.fallback = step, fallback
-        self.mirrored, self.team = mirrored, team    # live mirror (W4): images placed, Team_NN skipped
+class SplineInputs(TypedDict):
+    land: bool
+    world: np.ndarray | None
+    extent: tuple[float, float, float, float]
+    bounds: tuple[tuple[float, float], tuple[float, float]] | None
+    blocked: frozenset[tuple[int, int]]
+    passability: np.ndarray | None
+    refusal: str
 
 
 class SplineTool:
@@ -402,79 +403,18 @@ class SplineTool:
             height = float(self._ground(inputs, self.points[:1])[0])
         return float(np.float32(height))
 
-    def _plan_positions(self, doc, inputs, raw, choices, skip, interval, fallback, missing):
-        c = self.c
-        x0, y0, x1, y1 = inputs["extent"]
-        blocked = set(inputs["blocked"]) if skip else None
-        positions, headings, kept = [], [], []
-        dropped = skipped = 0
-        mode, mirrored, team = c.mirror_mode(), 0, 0
-        if mode != "Off":
-            # A Team_NN type places once under live mirror (W4), chosen before
-            # Skip occupied so the free-cell test judges that one position:
-            # the current type at the first control point (the press), a
-            # palette's Team_NN type at its first sample. Its other samples
-            # are dropped and counted.
-            once, placed = [], set()
-            for (x, y, heading), choice in zip(raw, choices):
-                if choice is None or team_of(choice.name) is None:
-                    once.append(((x, y, heading), choice))
-                    continue
-                team += 1
-                if choice.name.upper() not in placed:
-                    placed.add(choice.name.upper())
-                    if c.get("spline_types") != "Palette":
-                        x, y = (float(v) for v in self.points[0])
-                    once.append(((x, y, heading), choice))
-            raw, choices = [r for r, _c in once], [k for _r, k in once]
-        for (x, y, heading), choice in zip(raw, choices):
-            if not (x0 <= x <= x1 and y0 <= y <= y1):
-                dropped += 1          # off the map: dropped, never moved onto the edge
-                continue
-            if choice is None:
-                continue
-            if skip:
-                if not cell_free(*world_cell(x, y), inputs["passability"], blocked, inputs["bounds"]):
-                    skipped += 1
-                    continue
-                dims = self._retained(doc, type_crc(choice))
-                if dims:
-                    # Earlier points block later ones (Cell Snap's occupancy).
-                    blocked.update(footprint_cells(x, y, float(np.float32(heading)), *dims))
-            positions.append((x, y))
-            headings.append(heading)
-            kept.append(choice)
-        # Live mirror (W4): every kept position's images, after the curve's
-        # own (which mirroring leaves as they are), each through the same
-        # free-cell test with everything placed before it blocking it.
-        if mode != "Off" and doc.width and doc.height:
-            # As single placement (ObjectsController.mirror_images): an image
-            # on any position the gesture places, original or image (an axis
-            # position, 4-way's coinciding images, a symmetric curve), is
-            # skipped; the originals are always kept.
-            seen = {symmetry.position_key(x, y) for x, y in positions}
-            for (x, y), heading, choice in list(zip(positions, headings, kept)):
-                if team_of(choice.name) is not None:
-                    continue
-                for mx, my, k in symmetry.images(mode, x, y, doc.width, doc.height):
-                    key = symmetry.position_key(mx, my)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    angle = symmetry.mirror_heading(mode, k, heading)
-                    if skip:
-                        if not cell_free(*world_cell(mx, my), inputs["passability"], blocked, inputs["bounds"]):
-                            skipped += 1
-                            continue
-                        dims = self._retained(doc, type_crc(choice))
-                        if dims:
-                            blocked.update(footprint_cells(mx, my, float(np.float32(angle)), *dims))
-                    positions.append((mx, my))
-                    headings.append(angle)
-                    kept.append(choice)
-                    mirrored += 1
-        return SplinePlan(positions, headings, kept, dropped, skipped, interval, fallback, missing,
-                          mirrored, team)
+    def _plan_positions(self, doc: MapDocument, inputs: SplineInputs,
+                        raw: list[tuple[float, float, float]], choices: list[TemplateChoice | None],
+                        skip: bool, interval: float, fallback: bool, missing: int) -> SplinePlan:
+        def footprint(choice: TemplateChoice) -> tuple[float, float] | None:
+            return self._retained(doc, type_crc(choice))
+
+        return splines.plan_positions(
+            raw, choices, extent=inputs["extent"], skip=skip, passability=inputs["passability"],
+            blocked=inputs["blocked"], bounds=inputs["bounds"], footprint=footprint,
+            mode=self.c.mirror_mode(), width=doc.width, height=doc.height, points=self.points,
+            palette=self.c.get("spline_types") == "Palette", interval=interval,
+            fallback=fallback, missing=missing)
 
     def update(self):
         doc = self._document if self._document is self.c.session.map_document else None

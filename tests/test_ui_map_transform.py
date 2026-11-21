@@ -26,7 +26,8 @@ def test_menu_enabled_only_on_editable_land(window, transform_map):
     window.show_model(doc.to_model())
     assert all(not action.isEnabled() for action in actions)
     window.show_document(MapDocument.from_bytes(fx.space_map(), "space.ted"))
-    assert all(not action.isEnabled() for action in actions)
+    assert not window.shift_map_action.isEnabled() and not window.rotate_map_action.isEnabled()
+    assert window.resize_map_action.isEnabled()
     doc.heights = None
     window.show_document(doc)
     assert all(not action.isEnabled() for action in actions)
@@ -45,7 +46,7 @@ def test_dialog_ranges_defaults_and_caveats(app):
         assert word in warning
     resize = ResizeMapDialog(63, 32)
     for spin in (resize.width_patches, resize.height_patches):
-        assert (spin.minimum(), spin.maximum()) == (1, 12)
+        assert (spin.minimum(), spin.maximum()) == (1, 20)
     assert (resize.width_patches.value(), resize.height_patches.value()) == (2, 1)
     assert "63 × 32 vertices" in resize.result_size.text()
     assert "1260 × 640 world units" in resize.result_size.text()

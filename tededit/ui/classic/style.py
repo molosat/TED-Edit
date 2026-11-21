@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import shiboken6
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QAction, QTransform, QColor, QFont, QKeySequence, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtGui import QAction, QTransform, QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QCommonStyle, QLineEdit, QAbstractSpinBox, QMenu, QMenuBar, QProxyStyle, QStyle, QStyleFactory, QStyleHintReturn, QStyleOption, QStyleOptionComplex, QStyleOptionMenuItem, QStyleOptionToolButton, QStyleOptionViewItem, QTabBar, QTabWidget, QToolBar, QTreeView, QWidget
 
 from ..theme import THEME_PENDING_PROPERTY
@@ -63,6 +63,17 @@ COMMAND_BAR_HEIGHT_PX = round(27 / CHROME_REFERENCE_SCALE_RATIO)
 COMMAND_BUTTON_PITCH_PX = round(24 / CHROME_REFERENCE_SCALE_RATIO)
 COMMAND_FONT_SIZE_PX = round(12 / CHROME_REFERENCE_SCALE_RATIO)
 COMMAND_TEXT_GAP_PX = round(3 / CHROME_REFERENCE_SCALE_RATIO)
+# These two reference captions start beside narrow marks inside the icon cell.
+COMMAND_COMPACT_CAPTION_INSETS_PX: dict[str, int] = {
+    "Animation": round(3 / CHROME_REFERENCE_SCALE_RATIO),
+    "Cinematic": round(6 / CHROME_REFERENCE_SCALE_RATIO),
+}
+# The nine-letter reference captions span 49 and 47 physical pixels at 150%.
+COMMAND_COMPACT_CAPTION_SPACING_PX: dict[str, float] = {
+    "Animation": 2.5 / (8 * CHROME_REFERENCE_SCALE_RATIO),
+    "Cinematic": 1 / (8 * CHROME_REFERENCE_SCALE_RATIO),
+}
+COMMAND_COMPACT_CAPTION_TOP_INSET_PX = 1 / CHROME_REFERENCE_SCALE_RATIO
 COMMAND_CONTENT_INSET_PX = 0
 COMMAND_SEPARATOR_HEIGHT_PX = 18 / CHROME_REFERENCE_SCALE_RATIO
 COMMAND_SEPARATOR_WIDTH_PX = round(4 / CHROME_REFERENCE_SCALE_RATIO)
@@ -147,8 +158,8 @@ CONTROL_ARROW_DISABLED_COLOUR = "#6d6d6d"
 CONTROL_ARROW_TAPER_PX = 2
 COMMAND_GRIP_DOT_COUNT = 5
 COMMAND_GRIP_SHADE_SIZE_PX = 2 / CHROME_REFERENCE_SCALE_RATIO
-# Qt geometry uses logical pixels for the final caption extension.
-COMMAND_FINAL_CAPTION_EXTENSION_PX = 12
+# The reference's narrow film edge and compact inset fit Cinematic in one pitch.
+COMMAND_FINAL_CAPTION_EXTENSION_PX = 0
 COMMAND_FINAL_PANEL_CAPTION = "Cinematic"
 CONTROL_TOP_EDGE_COLOUR = "#ececec"
 CONTROL_DISABLED_FACE_COLOUR = "#f9f9f9"
@@ -797,22 +808,39 @@ class ClassicStyle(QProxyStyle):
             else option.rect.left() + (option.rect.width() - option.iconSize.width()) * CENTRE_RATIO)
         icon_top_px: float = option.rect.top() + (option.rect.height() - option.iconSize.height()) * CENTRE_RATIO
         enabled: bool = bool(option.state & QStyle.StateFlag.State_Enabled)
-        option.icon.paint(painter, round(icon_left_px), round(icon_top_px),
-                          option.iconSize.width(), option.iconSize.height(), Qt.AlignmentFlag.AlignCenter,
-                          option.icon.Mode.Normal if enabled else option.icon.Mode.Disabled)
+        icon_mode: QIcon.Mode = option.icon.Mode.Normal if enabled else option.icon.Mode.Disabled
+        is_compact_caption: bool = beside_icon and option.text in COMMAND_COMPACT_CAPTION_INSETS_PX
+        if not is_compact_caption:
+            option.icon.paint(painter, round(icon_left_px), round(icon_top_px),
+                              option.iconSize.width(), option.iconSize.height(), Qt.AlignmentFlag.AlignCenter,
+                              icon_mode)
         if not beside_icon:
             return
-        text_left_px: float = icon_left_px + option.iconSize.width() + COMMAND_TEXT_GAP_PX
+        text_left_px: float = icon_left_px + COMMAND_COMPACT_CAPTION_INSETS_PX.get(
+            option.text, option.iconSize.width() + COMMAND_TEXT_GAP_PX
+        )
         text_rect: QRectF = QRectF(text_left_px, option.rect.top(),
                                    option.rect.right() + 1 - text_left_px, option.rect.height())
+        if is_compact_caption:
+            text_rect.translate(0, COMMAND_COMPACT_CAPTION_TOP_INSET_PX)
         painter.save()
         caption_font: QFont = QFont(option.font)
         caption_font.setStyleStrategy(QFont.StyleStrategy.NoAntialias)
+        if is_compact_caption:
+            caption_font.setLetterSpacing(
+                QFont.SpacingType.AbsoluteSpacing, COMMAND_COMPACT_CAPTION_SPACING_PX[option.text]
+            )
         painter.setFont(caption_font)
         painter.setPen(QColor(TEXT_COLOUR if enabled else DISABLED_TEXT_COLOUR))
         # Keep glyph proportions intact; toolbar labels use the full button face.
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, option.text)
         painter.restore()
+        if is_compact_caption:
+            # Preserve the asterisk over the caption bearing, and avoid resampling
+            # its 17-pixel SVG cell into an 11-logical-pixel (16.5 physical) face.
+            painter.drawPixmap(QPointF(icon_left_px, icon_top_px), option.icon.pixmap(
+                option.iconSize, painter.device().devicePixelRatioF(), icon_mode
+            ))
 
     def sizeFromContents(self, kind: QStyle.ContentsType, option: QStyleOption,
                          size: QSize, widget: QWidget | None = None) -> QSize:

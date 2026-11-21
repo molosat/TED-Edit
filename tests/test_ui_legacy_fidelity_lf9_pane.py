@@ -286,7 +286,7 @@ def test_zone_columns_and_integer_centre(
     centre: QLineEdit = page.controls["zones.centre"][0]
     assert centre.text() == ", ".join(f"{coordinate:.0f}" for coordinate in zone.centre)
     assert page.groups["AI Zone Editing"].isFlat()
-    swatch: QWidget = page.controls["zone_colour"][0]
+    swatch: QWidget = page.controls["zones.colour"][0]
     assert swatch.width() == EXPECTED_SWATCH_WIDTH_PX
     assert swatch.height() == EXPECTED_SWATCH_HEIGHT_PX
 

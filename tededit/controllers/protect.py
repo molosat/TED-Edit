@@ -128,13 +128,7 @@ class ProtectController(ToolController):
         doc = self._document()
         if doc is None:
             return False
-        names = {region.name for region in doc.sidecar.protect}
-        n = len(doc.sidecar.protect) + 1
-        while f"Region {n}" in names:
-            n += 1
-        from ..sidecar import ProtectRegion
-        region = ProtectRegion(f"Region {n}", tuple((float(x), float(y)) for x, y in polygon))
-        return doc.set_sidecar(replace(doc.sidecar, protect=(*doc.sidecar.protect, region)), label="Protect region")
+        return protection.add_region(doc, polygon)
 
     def delete(self):
         doc, index = self._document(), self.selected_index()

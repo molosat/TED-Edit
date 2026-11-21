@@ -4,9 +4,11 @@ import ctypes as ct
 import os
 from pathlib import Path
 import threading
+from typing import NamedTuple
 
 import numpy as np
 
+from .quality import GraphicsQuality
 from .binding import DrawListCache, ParameterShadow, TableShadow, float_token
 
 DLL_PATH = Path(__file__).resolve().parents[1] / "native" / "tedrender.dll"
@@ -94,6 +96,13 @@ class BlockLayout:
     def __init__(self, keys, count, sizes, total, names=()):
         self.keys, self.count, self.sizes, self.total = keys, count, sizes, total
         self.names = tuple(names)
+
+
+class QualityLevels(NamedTuple):
+    requested_shader: int
+    requested_water: int
+    current_shader: int
+    current_water: int
 
 
 class RendererError(RuntimeError):
@@ -187,7 +196,7 @@ def load_dll():
                        "tr_effect_string", "tr_select_engine_technique", "tr_record_block",
                        "tr_record_blocks", "tr_reset_generation", "tr_set_values",
                        "tr_back_buffer_alpha", "tr_set_effect_pass", "tr_adapter_vendor",
-                       "tr_effect_fixed_function", "tr_reset_count", "tr_get_sizes"):
+                       "tr_effect_fixed_function", "tr_reset_count", "tr_get_sizes", "tr_set_quality", "tr_get_quality"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -210,6 +219,7 @@ class Renderer:
         self = super().__new__(cls)
         self._shadow, self._tables, self._draw_cache = ParameterShadow(), TableShadow(), DrawListCache()
         self._recording = None
+        self.graphics_quality = GraphicsQuality()
         return self
 
     def __init__(self, hwnd: int, width: int, height: int):
@@ -225,6 +235,7 @@ class Renderer:
         self._check(self._dll.tr_create(ct.c_void_p(int(hwnd)), self._dimension(width),
                                         self._dimension(height)))
         self._closed = False
+        self.set_graphics_quality(self.graphics_quality)
 
     def _bind(self):
         signatures = {
@@ -235,6 +246,8 @@ class Renderer:
             "tr_effect_string": [ct.c_int, ct.c_char_p, ct.c_void_p, ct.c_int],
             "tr_effect_fixed_function": [ct.c_int],
             "tr_select_engine_technique": [ct.c_int, ct.c_int],
+            "tr_set_quality": [ct.c_int, ct.c_int, ct.c_int],
+            "tr_get_quality": [_INT],
             "tr_set_decl_mesh": [ct.c_void_p, ct.c_int, ct.c_int, _INT, ct.c_int,
                                  ct.c_void_p, ct.c_int, ct.c_int],
             "tr_load_texture": [ct.c_void_p, ct.c_int],
@@ -382,6 +395,19 @@ class Renderer:
         vertex pipeline (its first pass has no vertex shader)."""
         self._guard()
         return self._check(self._dll.tr_effect_fixed_function(effect)) == 1
+
+    def set_graphics_quality(self, quality: GraphicsQuality) -> tuple[int, int]:
+        self._guard()
+        self._check(self._dll.tr_set_quality(quality.requested_shader, quality.requested_water, quality.shader_limit))
+        self.graphics_quality = quality
+        levels: QualityLevels = self.quality_levels()
+        return levels.current_shader, levels.current_water
+
+    def quality_levels(self) -> QualityLevels:
+        self._guard()
+        levels: ct.Array[ct.c_int] = (ct.c_int * len(QualityLevels._fields))()
+        self._check(self._dll.tr_get_quality(levels))
+        return QualityLevels(*levels)
 
     def select_engine_technique(self, effect, max_lod=SHADER_LOD_DX9):
         """Select the technique the engine would (skip max_viewport and LOD

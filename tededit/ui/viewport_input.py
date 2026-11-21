@@ -5,6 +5,7 @@ from time import monotonic
 from typing import Protocol, TYPE_CHECKING, Sequence, Mapping
 
 import numpy as np
+from ..original_brushes import LEVELING_STYLE
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 
@@ -1312,6 +1313,11 @@ class ViewportInput(QObject):
                 cinematics.link_object(hit)
             return True
         marker = self._pick_cinematic_marker(pos)
+        if events.selection_active and marker is None:
+            picker = getattr(self.surface, "pick_object_at", None)
+            hit: int | None = picker(pos) if callable(picker) else None
+            events.select_object(hit, additive=bool(event.modifiers() & Qt.ShiftModifier))
+            return True
         if marker is None:
             if cinematics.document is not None and not cinematics.has_path():
                 ground = self.surface.pick_ground(pos)
@@ -1739,7 +1745,10 @@ class ViewportInput(QObject):
         modifiers = frozenset(name for name, mask in (("Ctrl", Qt.ControlModifier),
             ("Shift", Qt.ShiftModifier), ("Alt", Qt.AltModifier)) if mods & mask)
         buttons = frozenset(({Qt.LeftButton: "LMB", Qt.MiddleButton: "MMB", Qt.RightButton: "RMB"}[button],)) if button else frozenset()
-        return self.controllers.registry.lookup_gesture(tool=self.effective_tool, trigger=trigger,
+        tool: str = self.effective_tool
+        if tool == "Set height" and self.controllers.height.get("original_style") == LEVELING_STYLE:
+            tool = "Raise"  # Original leveling shares Additive's Ctrl and Shift gestures.
+        return self.controllers.registry.lookup_gesture(tool=tool, trigger=trigger,
             buttons=buttons, key=key, modifiers=modifiers, scope="viewport",
             mode=self.controllers.objects.get("mode") if self.effective_tool in ("Select", "Place")
             else (self.controllers.zones.get("zone_mode") or "") if self.effective_tool == "AI Zones" else None)

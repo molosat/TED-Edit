@@ -88,6 +88,11 @@ def _cinematics(p: QPainterPath) -> None:    # a film camera
     p.addEllipse(QPointF(12, 5.5), 2.5, 2.5)
 
 
+def _animation(path: QPainterPath) -> None:    # a play triangle beside a bar
+    _lines(path, (8, 4), (20, 12), (8, 20), (8, 4))
+    _lines(path, (3, 4), (3, 20))
+
+
 def _environment(p: QPainterPath) -> None:   # a sun
     p.addEllipse(QPointF(12, 12), 4, 4)
     for x0, y0, x1, y1 in ((12, 2.5, 12, 5), (12, 19, 12, 21.5), (2.5, 12, 5, 12), (19, 12, 21.5, 12),
@@ -180,7 +185,7 @@ def _chevron_down(p: QPainterPath) -> None:
 
 ICONS = {"Height": _height, "Texture": _texture, "Passability": _passability, "Water": _water,
          "Objects": _objects, "Decals": _decals, "Tracks": _tracks, "AI Zones": _zones,
-         "Cinematics": _cinematics, "Environment": _environment, "Measure": _measure, "Settings": _settings,
+         "Cinematics": _cinematics, "Animation": _animation, "Environment": _environment, "Measure": _measure, "Settings": _settings,
          # The right panel's tabs.
          "Selection": _selection, "Outliner": _outliner, "Layers": _layers, "History": _history,
          "Tool Details": _details, "Gameplay": _gameplay, "Check": _check, "Game Log": _game_log,

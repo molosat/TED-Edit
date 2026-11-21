@@ -25,13 +25,15 @@ from . import shaping, splines
 from .terrain import sample_heights
 
 KINDS = ("Corridor", "Cliff")
-GRADES = ("Flatten across", "Follow terrain", "Descend")
+GRADE_FOLLOW_TERRAIN = "Follow terrain"
+GRADES = ("Flatten across", GRADE_FOLLOW_TERRAIN, "Descend")
 TRACKS = ("None", "Road track", "River track")
 PASSABILITY = ("Off", "Water in the bed", "River rule")
 SIDES = ("Left", "Right")
 
 STEP = 10.0
 TRACK_STEP = 100.0
+DIAMETER_TO_RADIUS_RATIO = 0.5
 
 # Ruling G3 (2026-11-01): E13 OBSERVED in game, face for face as the D3D9 preview draws it.
 CLIFF_NOTE = ("Faces stretch along their slope; a layer's Tilt angle, with its Z angle facing the cliff, "
@@ -79,6 +81,25 @@ class Recipe:
         return tuple(found)
 
 
+@dataclass(frozen=True)
+class OrganicRecipe(Recipe):
+    """Agent-only path variation; editor Recipe fields and defaults stay unchanged."""
+    width_variation: float = 0.0
+    edge_roughness: float = 0.0
+    seed: int = 0
+
+
+CORRIDOR_KIND = "Corridor"
+RIVER_TRACK = "River track"
+
+
+def is_land_route(recipe: Recipe) -> bool:
+    """A road units travel on: a corridor graded at the ground (no carve), not a river. A River recipe on an arid
+    planet keeps its carve with track None (a dry canyon), so the track alone counted canyons as roads (an earlier desert test:
+    "a stored route climbs 76.7 degrees" up a canyon wall)."""
+    return recipe.kind == CORRIDOR_KIND and recipe.track != RIVER_TRACK and recipe.carve == 0
+
+
 # field: (label, lo, hi). The Descend end height is a world height, bounded
 # by the map's range in the controller.
 RANGES = {
@@ -115,7 +136,10 @@ def _number(value):
 
 
 def recipe_to_json(recipe: Recipe) -> dict:
-    return {f.name: getattr(recipe, f.name) for f in fields(Recipe)}
+    return {f.name: getattr(recipe, f.name) for f in fields(recipe)}
+
+
+ORGANIC_FIELDS = ("width_variation", "edge_roughness", "seed")
 
 
 def recipe_from_json(data) -> Recipe | None:
@@ -124,7 +148,8 @@ def recipe_from_json(data) -> Recipe | None:
     if not isinstance(data, dict):
         return None
     values = {}
-    for f in fields(Recipe):
+    recipe_type: type[Recipe] = OrganicRecipe if any(key in data for key in ORGANIC_FIELDS) else Recipe
+    for f in fields(recipe_type):
         if f.name not in data:
             continue
         value = data[f.name]
@@ -134,6 +159,12 @@ def recipe_from_json(data) -> Recipe | None:
         elif f.name in ("texture", "impassable"):
             if not isinstance(value, bool):
                 return None
+        elif f.name == "seed":
+            if not isinstance(value, int) or isinstance(value, bool):
+                return None
+        elif f.name in ("width_variation", "edge_roughness"):
+            if not _number(value) or not 0 <= value <= 1:
+                return None
         elif f.name == "texture_slot":
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
                 return None
@@ -142,7 +173,7 @@ def recipe_from_json(data) -> Recipe | None:
                 return None
             value = float(value)
         values[f.name] = value
-    return Recipe(**values)
+    return recipe_type(**values)
 
 
 # -- curve and field ----------------------------------------------------------------
@@ -256,7 +287,10 @@ def path_field(curve, arc, shape, reach) -> PathField | None:
 
 
 def corridor_reach(recipe: Recipe) -> float:
-    return max(recipe.width / 2 + recipe.bank, recipe.texture_width / 2 if recipe.texture else 0.0)
+    variation_ratio: float = getattr(recipe, "width_variation", 0.0)
+    roughness_ratio: float = getattr(recipe, "edge_roughness", 0.0)
+    texture_reach_world: float = recipe.texture_width * DIAMETER_TO_RADIUS_RATIO * (1 + roughness_ratio) if recipe.texture else 0.0
+    return max(recipe.width * DIAMETER_TO_RADIUS_RATIO + recipe.bank, texture_reach_world) * (1 + variation_ratio)
 
 
 def cliff_reach(recipe: Recipe) -> float:
@@ -295,16 +329,35 @@ class CorridorPlan:
 def corridor(field: PathField, world, recipe: Recipe, centre, arc) -> CorridorPlan:
     """The bed at ``centre - carve`` over the width, the bank falloff beyond;
     the texture band and the water bed as masks over the field's window."""
+    # Local import: terrain_noise imports this module at load time.
+    from . import terrain_noise
+    variation_ratio: float = getattr(recipe, "width_variation", 0.0)
+    roughness_ratio: float = getattr(recipe, "edge_roughness", 0.0)
+    seed: int = int(getattr(recipe, "seed", 0))
+    width_ratio: np.ndarray = terrain_noise.width_factors(field.along, recipe.width, variation_ratio, seed)
     g = np.interp(field.along, arc, centre)
     target = g - recipe.carve
     weight = np.where(field.inside,
-                      shaping._smoothstep_falloff(field.distance - recipe.width / 2, recipe.bank), 0.0)
+                      shaping._smoothstep_falloff(field.distance - recipe.width * width_ratio * DIAMETER_TO_RADIUS_RATIO, recipe.bank), 0.0)
     if recipe.texture:
-        texture = field.inside & (field.distance <= recipe.texture_width / 2)
+        texture_radius_world: np.ndarray = recipe.texture_width * width_ratio * DIAMETER_TO_RADIUS_RATIO
+        if roughness_ratio:
+            grid_x: np.ndarray
+            grid_y: np.ndarray
+            grid_x, grid_y = shaping._grid(field.rows, field.cols)
+            noise: np.ndarray = terrain_noise.fbm(grid_x / recipe.width, grid_y / recipe.width, seed)
+            texture_radius_world *= 1 + roughness_ratio * noise
+        if roughness_ratio:
+            feather_world: np.ndarray = shaping.CELL * (1 + roughness_ratio * noise)
+            coverage: np.ndarray = np.clip((texture_radius_world - field.distance) / feather_world, 0, 1)
+            draws: np.ndarray = np.random.default_rng(seed & terrain_noise.HASH_MASK).random(field.inside.shape)
+            texture = field.inside & (draws < coverage)
+        else:
+            texture = field.inside & (field.distance <= texture_radius_world)
     else:
         texture = np.zeros(field.inside.shape, dtype=bool)
     if recipe.passability == "Water in the bed":
-        water = field.inside & (field.distance <= recipe.width / 2)
+        water = field.inside & (field.distance <= recipe.width * width_ratio * DIAMETER_TO_RADIUS_RATIO)
     else:
         water = np.zeros(field.inside.shape, dtype=bool)
     window = shaping.Window(field.rows, field.cols, weight.astype(np.float32),
@@ -678,7 +731,7 @@ def path_from_json(data) -> tuple[StoredPath | None, str | None]:
         return None, "path"
     # Each known field read alone: a value this build does not know holds the
     # whole recipe verbatim (the field shows its default); unknown keys are kept.
-    known = {f.name for f in fields(Recipe)}
+    known = {f.name for f in fields(OrganicRecipe)}
     values, held = {}, False
     for key in known & set(raw):
         one = recipe_from_json({key: raw[key]})
@@ -686,7 +739,8 @@ def path_from_json(data) -> tuple[StoredPath | None, str | None]:
             held = True
         else:
             values[key] = getattr(one, key)
-    recipe = Recipe(**values)
+    recipe_type: type[Recipe] = OrganicRecipe if any(key in values for key in ORGANIC_FIELDS) else Recipe
+    recipe = recipe_type(**values)
     recipe_extra = tuple(sorted((key, _dumps(value)) for key, value in raw.items() if key not in known))
     record, raw_record, record_source, reason = None, None, None, None
     hold, hold_source = None, None

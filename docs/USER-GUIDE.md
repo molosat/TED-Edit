@@ -18,6 +18,1018 @@ Saving a map does not save either of those files.
 Textures come from your own game installation. The packaged application
 doesn't include game textures or shipped maps.
 
+## Agent editing
+
+Install TED-Edit and set your game and mod folders in the editor first. The
+packaged folder includes `tededit-mcp.exe` beside `TED-Edit.exe`; keep the whole
+folder together. A source install (`py -3.12 -m pip install -e .`) provides
+`tededit-mcp` in that Python environment's Scripts folder.
+
+Choose **Tools > Set up agent...** (**Tools > TED-Edit > Set up agent...** in
+Legacy). Select Claude Desktop or Claude Code, review the exact config file and
+`mcpServers.tededit` entry, then confirm. Cancel writes nothing. Restart the client.
+Existing servers and preferences remain intact; invalid JSON and a different
+existing `tededit` entry are refused. Close the client while registering to avoid
+concurrent configuration writes.
+
+The command-line equivalent previews the same plan; omit `--dry-run` to apply:
+
+```powershell
+tededit-mcp --register claude_desktop --dry-run
+tededit-mcp --register claude_code --dry-run
+```
+
+Production setup uses `%APPDATA%/Claude/claude_desktop_config.json` for Desktop,
+including redirected roaming folders, and `~/.claude.json` for Code (user scope,
+available across projects). `--config-root` overrides those locations with an
+isolated profile: Desktop uses `AppData/Roaming/Claude/claude_desktop_config.json`
+beneath it and Code uses `.claude.json`. These follow the
+[Desktop documentation](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+and [Code scope documentation](https://code.automation-state.com/docs/en/mcp#mcp-installation-scopes).
+If Desktop's **Settings > Developer > Edit Config** points elsewhere (such as
+a Store-install profile), use that file for manual setup.
+For another MCP client, add a local stdio server named `tededit`, set `command`
+to the full path of `tededit-mcp.exe` (or the source install's command), and set
+`args` to `[]`. The client launches it; no separate server window is needed.
+
+Choose background mode to create or edit files without an editor window; open
+the saved result afterwards. Choose live mode to watch edits in the editor.
+Ask the agent to read `game_folders` to check the configuration it is using.
+Two sessions cannot write the same map at once.
+
+Use the MCP prompt **make_land_map** or **make_space_map**, with your request as
+`description`. Both direct the agent to inspect shipped references, plan and
+review an overlay, build terrain or space fields, dress the map, add gameplay,
+set its environment, check balance, compare game-camera renders, fix and repeat,
+then save. The quality target is Petroglyph's shipped maps, including natural
+landforms, blended textures and clustered props. A valid but ugly map fails it.
+In step 3, block out with `plateau`, then shape every landform with
+`shape_landform` and `erode`. Never leave plateau boxes on a natural planet.
+`shape_landform` accepts a world polygon or open `points` polyline with `width`,
+plus `kind` (`hills`, `ridges`, `dunes`, `mesa`, `basin`, `canyon`), world-unit
+`amplitude` and `feature_scale`, `edge_roughness` (0–1), and `seed`. Canyon needs
+a polyline. Its centripetal spline is faired to a minimum corner radius of
+0.75 times `width`; endpoints remain exact, but interior controls may move to
+meet that radius. The corridor follows this smooth curve, rather than clipping
+back to straight control segments. Seeded width changes follow a wavelength of
+three canyon widths and increase with `edge_roughness`. The inner half of each
+cross-section is a talus foot capped at 30 degrees on flat input (below 35 degrees),
+with steeper upper walls and a rounded terrace halfway up the upper wall. Canyon
+carving caps terrain-triangle slopes at 60 degrees, including closed ends,
+repeated carves and protected edges; existing steeper terrain is retained without
+further steepening it. `width` remains the outer limit. If the requested depth
+cannot fit, the result reports `requested_depth_world_units` and
+`applied_depth_world_units` and warns to widen the canyon for more depth.
+`dress_walls` defaults to true for canyons: measured rock props from the map's
+planet family dress steep wall stretches at about one candidate per 175 world
+units on each wall, with seeded offsets and headings. Oversized or unmeasurable
+props are skipped. Props stay clear of existing objects, map edges and Protect
+regions. `dressing_ids` lists the placed props; `dressed_length_world_units`
+estimates their combined horizontal wall span, merging overlaps on each wall.
+Missing game data, an unknown planet family or unavailable models produce a
+zero-length dressing warning. Set `dress_walls: false` to carve terrain only.
+Hills and ridges take most of their slope from the base noise octave (octave gain 0.5),
+so they read as broad lobes rather than fine diagonal ripples, and their interior warp
+is about half the feature scale. A ridges polygon has zero mean lift, like hills, so
+it no longer raises its outline as a pedestal. Both report
+`crest_wavelength_world_units` (the finest octave, `feature_scale` / 8) and
+`mean_lift_world_units` (the mean height change over the shaped vertices). A polygon
+`shape_landform` whose outline overlaps an earlier interior polygon of the same session
+by more than 60% (intersection over union) warns that stacking landforms on one outline
+makes an island with a visible rim; undo and reshape. Polygons touching the map edge
+(whole-map passes) are not compared.
+Terrain and dressing undo together. Paint the upper walls with rock and inspect
+the game view; material changes alone cannot hide an over-steep face.
+Dunes clamp `feature_scale` below **400 world units** to 400 and return a warning
+naming the minimum. This keeps existing calls usable while giving crests enough
+samples on the 20-unit grid. For dunes, optional `direction` means **wind travel
+direction**, in degrees from +x toward +y; crests run perpendicular to it.
+The windward face occupies about 80% of each wavelength and the steeper lee 20%,
+with seeded crest bending and height variation. For ridges, `direction` remains
+the ridge-axis bearing. These changes apply to agent landforms; Modern and Legacy
+editor shaping/path tools and the Check panel are unchanged. Optional `height` sets an
+absolute mesa/basin target, still bounded by amplitude. Without it relief is
+relative to the existing surface. `plateau` also accepts `edge_roughness` and `seed`; agent plateau edges default to
+roughness 0.3. At this default, plateau falloff width varies by up to 60% above
+or below `falloff`, with seeded low-frequency noise at a 720-world-unit feature
+scale (`PLATEAU_FALLOFF_VARIATION_RATIO` and `PLATEAU_FALLOFF_FEATURE_SCALE_WORLD`).
+Smaller positive roughness reduces that variation proportionally. `edge_roughness: 0`
+uses the exact original constant-width plateau, including its bounding window.
+Agent `paint_texture` polygons also default to roughness 0.3,
+with seeded warped boundaries and varying feather. Keep these defaults on natural
+planets; use `edge_roughness: 0` for cities, platforms and walls with exact edges.
+These defaults do not change the editor UI.
+
+Agent `frame_map` builds the map border in one undo step. Set playable bounds
+and shape the play area first: a mountain rim's height is sized from the
+interior's own hills, so the rim reads as more of the same land rather than a
+wall around a tray. A play area flatter than the flattest shipped mountain map
+(playable neighbour RMS 4.72 world units, Bothawui) is refused with "shape the
+interior first": add `shape_landform` hills over a third of the play area at
+amplitude 80-150 and feature scale 500-900, then smaller hills at 200-300
+everywhere, and call it again.
+
+`frame_type: mountain` places three to five masses (`mass_count`; default 3
+under 4,500 world units of side, 4 under 6,000, else 5). Each mass is a field of
+overlapping rounded hills 200-350 world units across: one row straddles the
+playable edge, a sparser row sits inside it and rows thin out toward the map
+edge. Hills start at 1.0-1.5 times the interior's tallest hills (the 99.9th
+height percentile above the median, at least 80 world units) and are raised
+together, never lowered, until rim relief is about 1.2 times play-area relief
+(at most three times the starting height). Faces steeper than 50 degrees are
+cut back, so the frame never adds very steep ground. Hills and spur tips stay
+400 world units clear of gameplay markers. `gap_count` (default one per mass,
+at least 1) leaves low foothill stretches of 15-40 world units between masses:
+like shipped borders, part of the edge is low and meant for scenery, and
+masses cover 55-75% of the perimeter (shipped median about 0.6). `spur_count`
+adds ridges of hills into the play area (at least one per mass; default one
+more than the masses). Protected regions take precedence.
+
+Results list `uncovered_stretches`: every playable-edge run of at least 200
+world units with no raised, wet or built border, with start and end points,
+perimeter positions (`perimeter_start_world_units`, `perimeter_end_world_units`,
+measured like `open_gaps`), a length and a `suggested_fill` (`scatter_objects`
+preset `forest_stand` with `allow_outside_playable`, or water). Fill them.
+Results also report `interior_hill_height_world_units`, `hill_height_ratio`,
+`mass_peak_range_world_units`, `frame_very_steep_share` (the frame's own
+field) and `pre_existing_very_steep_share` (steep ground the frame did not
+make, such as plate edges, reported but never refused).
+
+Calling `frame_map` again replaces the previous frame instead of stacking on
+it. The first call stores the ground under the frame in the document sidecar
+(`agent_frame_base_v1`); the next call restores it before building, so rims do
+not grow taller or steeper with each rebuild. Border edits made after the frame
+are dropped (`dropped_band_edit_vertices`); play-area edits keep their own
+change. Undo removes the frame and its record together.
+
+Use `open_gaps` only for deliberate river or road exits. For example,
+`"open_gaps": [{"point": [1800, 0], "width_world_units": 240}]` leaves that
+exit clear of both the band and spurs. Each entry takes exactly one `point`
+(world XY, projected to the nearest map edge) or `perimeter_world_units`
+(counter-clockwise from map corner `(0, 0)`: south, east, north, west).
+The clear width defaults to 200 world units, with a 60-unit feather on each
+side. Positions wrap around the perimeter. Openings still count against the
+coverage and longest-run limits.
+
+`frame_type: plateau` raises a broad shelf with a wandering escarpment and
+crest at fixed heights; it needs no interior relief. `none` changes nothing.
+`rim_area_target` sets the raised rim area as a share of the whole map and is
+aimed at within 25%; it must lie inside the shipped cohort range. The mountain
+default is 0.39 of the border band outside the playable bounds (the median
+shipped fill), kept within 0.06-0.20; the plateau default is 0.40. Optional
+`texture_slot` paints frame faces steeper than 35 degrees.
+
+The tool tries eight seeded layouts, bisecting hill size for the area target.
+It accepts a layout only when every rim metric is inside the bounds
+`compare_to_census` applies to the mountain cohort (it calls the census's own
+`measure_allowed_range` on the shipped extrema, so rim relief now has an upper
+bound too), coverage is at least the shipped minimum with no uncovered run over
+13,980 world units, and `find_regular_shapes` finds no straight edge, arc, blob
+or band on the height contours that touch the frame. A frame it writes
+therefore passes both checks on the map as framed. If no layout passes, it
+refuses without edits and reports the best candidate: its `metrics`, every
+entry in `cohort_misses`, and one concrete `fix` (for example "lower
+rim_area_target toward 0.134", "raise gap_count", or "add interior hills"). See
+the W5-frame and W5-frame-2 sections of
+the recorded test results.
+
+`compare_to_census` also gates `playable_neighbour_rms_delta_world_units` and
+`standard_deviation_world_units` on the frame cohort's flattest map, with the
+interior shaping hint above, and `reference_profile` reports each land map's
+census `frame_type` and the most common one under `terrain`.
+
+Agent `plan_layout` plans the road network on finished terrain and makes
+no edits. It reads Team_00 and Team_01 base markers and capture markers (or
+takes `bases` and `captures`), then returns `lane_count` base-to-base lanes
+(default 2) and a dead-end branch to every capture as world polylines that bend
+around high ground, the frame and `avoid` polygons. Its `checks` report: no
+closed loop except the base-to-base lanes themselves, every pair of lanes
+separated by a landform, a lane ending at a capture, per-team road distance to
+each capture within 10% (`BALANCE_TOLERANCE_RATIO`), and the share of road
+cells matching their mirror image under the base swap (at most
+`MAX_MIRROR_RATIO`, 0.55). It also returns choke polygons (existing pinches
+between high ground, or flank hills to raise up to `choke_count`, default 2),
+up to two landmark sites off the base-to-base axis, `suggested_landforms`
+(ready `shape_landform` arguments for separator ridges and choke flanks) and an
+overlay image. The same arguments and `seed` give the same plan. Agent
+`apply_layout` takes the same arguments plus `recipe` (Dirt road, Road or Path
+carve), `texture_slot` and optional `width`, and carves the exact last stored plan in
+one undo step with the stored-path corridor rules. Terrain heights, height scale,
+playable bounds or changed layout arguments/markers trigger a refusal naming what
+changed; call `plan_layout` explicitly again. Apply immediately after the final plan.
+With `trail_mesh: true`, `plan_layout` also adds secondary trails between capture and
+build-pad markers, nearest pairs first, until roads cover `trail_share_ratio` of the
+playable ground (default 0.14, shipped Endor's dirt-trail share; measured at
+`trail_width`, default 80, so pass the width you will apply). Up to 48 trails are added;
+a trail that would push the team capture-distance spread above the plan's own spread
+(or the 10% target) is skipped, and loops closed by trails are accepted in this mode
+only. The result reports `trail_share_ratio` and warns when the target was not reached.
+`forget_path` removes one stored path record by name in one undo step; the carved
+terrain and texture stay. Use it for records left by retried `carve_path` or
+`apply_layout` calls. New stored paths are numbered after the highest stored
+`Path N`, so a name still in the list is never reused after `forget_path`.
+Team distance spread must be under the named 15% apply limit; plans above the 10%
+planning target warn to fix the remainder with pad placement. Roads are stored as
+paths in the sidecar. Raise suggested landforms before the final plan. Planning
+constants live in `tededit/layout_planner.py`; the apply limit lives in the agent adapter.
+
+A map vertex holds one texture slot and the engine blends it over about two
+cells, so agent `paint_texture` never dithers vertex by vertex (that rendered as
+a regular pox of blotches). Partial coverage from `opacity`, the feathered
+polygon edge and a rule's `blend` is drawn from seeded two-octave value noise at
+120 and 400 world units (`PATCH_FINE_SCALE_WORLD`, `PATCH_COARSE_SCALE_WORLD` in
+`tededit/terrain_noise.py`), ranked inside the painted area so `opacity: 0.7`
+covers 70% of it in soft patches. The editor's own brushes and auto-paint dialog
+are unchanged.
+
+Agent `carve_path` requires `texture_slot` for Road, Dirt road and River; omitting
+it returns the map's available slots. Optional `width`, `texture_width` and
+`carve_depth` overrides use the existing recipe ranges in world units.
+Dirt road, River and Path carve meander and vary width by default; Road and Cliff
+stay regular. `meander` and `width_variation` are ratios from 0 to 1; set both
+to 0 for built settings. `seed` makes wander, width and texture feather repeatable.
+Meander preserves both endpoints. Canyon centrelines wander even with sparse
+points, vary in width and taper width and depth over about one width at inland
+ends; ends on the map edge remain open. Each agent call remains one undo step.
+
+The agent-only recipe **Ford** crosses a canyon or river: start and end the polyline on
+the two shoulders and bend it. The textured bed is graded straight from the start
+shoulder height to the end shoulder height, which raises the crossing out of the bed
+and keeps the walls on both sides; it stores no water passability and takes no
+`carve_depth`. The editor's own path presets are unchanged.
+
+A River gets the planet family's river ribbon in the same undo step: temperate,
+swamp and frozen planets use Naboo's `W_River_07.tga` and urban planets Mandalore's
+`W_River_01.tga`, at 0.6 x the bed width (`RIVER_TRACK_WIDTH_RATIO`), with Naboo's
+scroll, faded ends and edges and display flags 5. The result reports the new `track`
+index. Arid and volcanic planets get a dry bed instead (`dry_bed: true`): no track and
+no water passability, as on their shipped maps. `edit_track` action
+`set_track_texture` (or its alias `texture`) replaces any track's ribbon texture.
+
+Once a River, Cliff or Path carve is stored, `shape_landform` hills, dunes and ridges,
+`sculpt` raise, lower and noise, and whole-map `scale_heights` hold its corridor (and
+recorded plates) the way `smooth_relief` does, fading back to full strength over 300
+world units, so later relief no longer fills a carved bed or scales its depth away.
+
+`place_rock_shelves(polygon, texture_slot, count?, shelves_per_100_hectares?, seed?,
+dress?)` adds the reference planet's short steep features: bent ridges 150-400 world
+units long and 25-45 high with one steep face and a gentle back, the face painted in
+`texture_slot` with a slope rule (blend 20), and one rock form (arid) or tree
+(temperate) anchor with 3-8 boulders at its foot. Without `count` it tops the polygon
+up to the planet's shipped shelves per 100 hectares (Tatooine 3.5, Endor 2.3; steep
+components of 4-120 cells on the playable area), counting shelves already there, and
+reports the density and the steep share in shelves before and after. Shelves avoid
+plates, roads and corridors. An explicit `count` or `shelves_per_100_hectares` that
+would pass twice the planet reference, or the densest shipped map (Dagobah 6.5), is
+refused with the reference named (Endor: limit 4.6).
+
+Call `list_bridges()` before drawing a river. It returns every bridge-named
+catalogue type, its planet family and measured usable span and deck width in
+world units. Entries whose visual model cannot be measured remain listed with
+null dimensions and an error. Family comes from the type name; Theed is grouped
+with Naboo and generic or mission bridges have an unknown family.
+`place_bridge` warns when a known bridge family differs from the map planet,
+and when no measured same-family bridge can span the bank points. Size the
+river to a suitable bridge or use a ford. These warnings allow a placement
+that fits the selected model; a span longer than that model still fails.
+See review and bridge calibration for the
+stock measurements and per-map target checks.
+
+Use `place_bridge(start, end, type)` for river and canyon crossings, rather than
+placing a bridge prop directly. Bank points and all distances use world units.
+The known footprint determines deck span, width and heading; the crossing must
+fit the span minus 40 units of total bearing overlap. Both abutments use the
+higher bank elevation, with level pads and soft-edged ramps outside the banks.
+`approach_length` defaults to 160 and `shoulder` to 20 on each side of the deck;
+optional `texture_slot` paints the approaches using an assigned, unlocked slot.
+Keep the connecting road at least as wide as the deck. The result reports the
+bridge id, deck span/width, approach width and both abutment heights, rounded to
+whole world units. Placement and grading undo together.
+
+Calling `render_view(view="game")` without a target returns labelled views of
+every team base, the densest object cluster and the largest landmark in one
+reply. Clusters use a 4 by 4 map grid and target an actual object. Landmarks
+prefer the largest surviving composition recorded by `place_landmark`, then the
+largest named zone (excluding automatically numbered navigation zones), then the
+highest-relief tile inside playable bounds; space falls back to the object type region
+with the largest horizontal bounding area. Each result states the selection
+rule and coordinates. Recorded landmarks follow their surviving object IDs
+through moves and retain their identity through undo, redo, save and reopen.
+Deleted compositions are ignored. Objects, zone cells and relief samples outside
+playable bounds never contribute to landmark selection; unset bounds use the map
+extent. An explicit `target=[x, y]` still requests a single view. Game-camera
+captures hide editor-only markers and track point/spline guides while preserving
+textured river and road ribbons. Top and perspective captures retain those guides.
+`compare_views` expands untargeted game views the same way and uses those exact
+session targets and camera poses on the reference map. It also adds an 80-degree
+`whole playable area (top)` pair, which must appear in the scored review. Both overview
+pairs show slope, steep share, rock texture share and open regularity findings below
+the images. Different map extents do not move the comparison camera. Each pair uses equal world units per pixel,
+including terrain-only fallback previews; a larger reference is cropped to the
+session's world window. Each view reports `world_units_per_pixel` and `scale_basis`.
+The scale describes source captures; delivery resizing applies equally to both halves.
+
+Review renders default to JPEG; request `format="png"` for exact pixels.
+All images in one result share a 4 MiB base64 budget. Larger results are scaled
+down; text and `image_delivery` report resizing and the delivered dimensions.
+The first step requires calling `map_census` for the requested kind and size,
+then `list_reference_maps` and `reference_profile`,
+then rendering shipped references. Unavailable reference data must be reported as
+a limitation; reference quality cannot be established without it.
+
+Both prompts also carry design notes drawn from all 48 shipped skirmish maps:
+how Petroglyph balances maps without mirroring them, frames the playable area,
+blends textures with the terrain and clusters props, plus the sizes per player
+count and the faults that make a map look generated. The **map_design_notes**
+prompt (optional `kind`: `land`, `space` or `all`) returns the notes on their
+own. `map_census` lists every shipped map, campaign maps included, with
+symmetry scores and design measurements; maps the format kernel cannot analyse
+are listed under `skipped` with the reason.
+
+Before painting land, use `list_terrain_textures` (optional `filter` substring)
+and assign reference textures to slots with `set_map_fields`, for example
+`fields=[{"name":"terrain.layer_color","target":{"slot":0},"value":"texture_name"}]`.
+`environment_fields` lists environment, map and terrain names, targets, codec
+types, constraints and current values. A batch can address several slots and
+map properties as one undo entry; a bad field or value rolls back the batch.
+Set `map.num_players` and `map.planet_name` with a null target on land and space.
+Space uses reference fields and backdrops instead of terrain slots.
+
+`map_census` searches every configured TED map, including campaign and story maps.
+It defaults to `source="stock"`; `mod` selects winning mod maps and `both` keeps
+stock and mod rows separately. Filter by `kind`, `role`, `planet`, `min_players` /
+`max_players`, `min_size_world_units` / `max_size_world_units`, `min_symmetry`,
+capture counts or density bounds. Size means the longer placement side; set
+`target_size_world_units` to rank nearby sizes first. `descriptor` searches texture,
+object, environment and field names. `limit` defaults to 30; the summary always
+covers all matches, with size/player/symmetry/capture distributions and density
+ranges. Each row includes terrain bands and roughness, texture shares, gameplay
+layout, top object types per category, and space fields, Z spread and backdrops.
+
+Symmetry compares heights, texture slots and typed XY object positions around
+both axes, normalized diagonals and a half-turn. Scores run from 0 to 1; the
+separate departure fraction describes how much differs from exact symmetry.
+Detailed map queries accept explicit `source="stock"`, `"mod"` or `"both"`,
+so a mod override does not hide a chosen stock reference. Facing, Z and scale are excluded. Diagonals on rectangular maps exchange
+normalized coordinates and resample the planes. Roles use the header: at least
+two players is skirmish; otherwise a planet tag means campaign, and no tag means
+other. This heuristic does not identify individual story missions.
+
+Census entries build lazily on the live worker and persist in TED-Edit's own
+cache. Content hashes reuse unchanged maps after game/mod updates; XML changes
+invalidate derived classifications. Stop cancels between maps. To export all rows:
+`python -m tededit.agent.census GAME_FOLDER OUTPUT.json [--mod MOD_FOLDER] [--source stock|mod|both]`.
+
+Use `find_regular_shapes` to inspect land layouts for geometric repetition. It
+returns long straight texture-coverage boundaries and height contours (0, 50 and
+150 world units), straight band centrelines, long narrow raised or sunken regions,
+parallel groups of those regions, convex oval blobs, circle or ellipse
+arcs, symmetry separately for heights, textures and typed objects, and rows of at least five evenly spaced same-type
+objects, plus closed corridor cycles. Each finding gives world coordinates, a bounding box, measurements and
+an editing hint. Uniform terrain planes do not count as mirrored layouts.
+
+Terrain edits return `warnings` for long, nearly straight supplied paths and large
+elongated convex polygons. `carve_path` and ridge/canyon polylines in `shape_landform`
+warn when the chord spans at least 30% of the shorter map side and lateral deviation
+is below the larger of 3% of the chord or half the landform width. A second straight
+call on the same polyline in an open-map session refuses before editing, including
+reversed points or a different tool. Bend the supplied line before retrying; undo
+does not clear that warning. `plateau` and polygon `shape_landform`
+warn for interior outlines covering 2.5 to 25% of the map, with smoothed convexity
+at least 0.90, fitted ellipse axis ratio 0.20 to 0.70 and radial RMS error at most
+18%. Map-edge scopes are excluded. These warnings suggest bends, notches, lobes
+or asymmetry; polygon warnings stay advisory. Both polygon tools also warn when the
+principal length is at least 50% of the shorter map side, length/width is at
+least 4.5, and the polygon fills at least 55% of its principal rectangle. Long
+thin raised bands read as artificial even with zigzag edges; break them into
+offset hills of different sizes or add substantial bends.
+
+The read-only tool runs on an immutable snapshot in live mode and can be stopped.
+It traces at most 257 vertices per side, smoothing each texture slot's coverage
+and the heights before tracing. This joins dithered paint into broad edges;
+narrow features on large maps may be missed. The most common texture slot is
+omitted to avoid duplicate interfaces, and the outer 1.5 sampled cells are
+excluded because the terrain rim is rectangular by construction.
+For each object type, the row search samples at most 64 anchors and
+12 nearest directions per anchor; small rows buried in dense same-type dressing
+can be missed. Straight runs must span 30% of the shorter terrain side; arcs must span
+65%, cover at least a quarter turn and fit within a 1.8% radial RMS residual.
+Straight edges allow 0.6% of the shorter side in lateral deviation (at least
+0.8 sampled cells). Symmetry flags require per-layer scores of at least 0.962
+for heights, 0.95 for textures and 0.98 for objects. Object rows allow
+0.1% of the shorter side in lateral error and 6% spacing variation.
+Band centrelines must span 50% of the shorter side with maximum lateral
+error of 2.5% of their fitted length, using narrow cross-sections after smoothing.
+Gaps at intersections may span 6% of the side, with at least 85% coverage overall.
+The `elongated_band` check measures closed interior height-contour regions along
+their principal axes using the same 50%, 4.5 and 55% thresholds as the polygon
+warnings. It checks whole outlines, so small zigzag edges do not hide a band.
+Meandering channels occupy too little of their principal rectangle to qualify;
+channels that reach the map edge are also excluded. The check retains one
+outline per region across contour heights. Two or more bands with long axes
+within 12 degrees are reported as one `parallel_bands` finding, with individual
+measurements in `members`. It does not inspect texture-only streets. This height
+detector does not use district-area provenance, so the finding text explicitly exempts
+streets and blocks generated inside a `build_district` area.
+Closed blobs must cover 2.5% of the map, reach 0.94 convexity after low-pass,
+and fit an ellipse with minor/major axis ratio 0.20 to 0.80 and radial RMS error
+at most 13%. Near-circular platforms remain covered by the arc check. These
+defaults were calibrated against 24 shipped land skirmish maps and five generated
+maps. All thresholds live at the top of `tededit/agent/regularity.py`.
+
+`closed_route` checks topology rather than fitting circles. It thins each
+non-background texture slot separately and traces graph faces through junctions,
+including the outer cycle when cross-links subdivide a loop. Dead-end spurs do
+not add to its length. It also checks stored `carve_path` corridors at their
+shaped widths, including banks. A cycle must exceed 0.95 times the shorter map
+side and enclose more than 5% of the map. The proposed 1.2-side cutoff missed the
+reviewed urban cycle, whose perimeter is 0.960 sides. Break flagged loops by
+removing a segment and making two dead-end spurs, or rerouting a side around a
+landform. A cycle by itself is not a ring road: shipped Endor and Dagobah trails form
+a mesh. A cycle long and large enough is reported only when it is ring-like (smoothed
+outline convexity at least 0.85 and fitted-ellipse residual at most 0.13) or when it
+encloses more than 10% of the map with less than 40 world units of relief (p95 minus
+p5 height) inside; findings report `convexity_ratio` and `residual_ratio`. Stored water corridors can complete a visible layout ring; their
+findings say that this does not establish a traversable road circuit.
+
+Agent-built districts record their area in the existing `.tededit.json` sidecar.
+A cycle entirely inside a recorded district is exempt. The area follows the
+district's undo step and survives save/reopen. Keep the sidecar with the map.
+For older districts without area provenance, retained undo entries can prove
+generated texture pixels; otherwise apply the stated built-setting exception
+only to streets and blocks actually generated inside the district area.
+
+Run `choke_report` on land maps to inspect one passable shortest lane between
+each pair of team bases for both ground infantry and ground vehicles. Each lane
+reports its narrowest perpendicular grid transect in world units, its location,
+whether a capture or build pad is within 200 world units, and the number of
+physical cover objects alongside it. The cover band extends 100 world units
+along each side of the section and 100 units beyond each road edge. Markers and
+objective footprints do not count as cover. The first and last 200 units of a
+lane are excluded when its length permits; widths are grid estimates, not unit
+formation clearance. Unreachable lanes are reported explicitly. Alternate
+paths between the same bases are not enumerated.
+
+The report flags lanes with no choke below the shipped median and sections
+without cover. These are design flags: shipped maps also contain both cases.
+`outside_shipped_width_range` separately identifies widths above the shipped
+maximum. The complete measurements and threshold decisions are recorded in
+the design notes, under `W2-routes`.
+
+`paint_passability` warns when an impassable code covers a nonempty area whose
+slopes are all under 25 degrees and which contains no blocking object footprint.
+The paint still applies and can be undone. The warning explains that the player
+cannot see a reason for the blockage and suggests blocking props, steeper walls,
+or water. It examines the selected area even when the requested code is already
+present.
+
+On space maps, `balance_report` returns straight XY arrival distances from each
+team base to every capture, build pad, and mining facility. Every asteroid,
+nebula, or ion field contributes a disk of radius 200 world units. The hazard
+penalty adds the length crossed inside each disk; overlapping fields add their
+contributions, so dense fields cost more. The result includes the straight
+distance, penalty, combined arrival cost, and seconds when `speed` is supplied.
+Locomotor class does not change this space estimate. It does not simulate flight
+paths, detours, height, or engine movement costs. Fairness compares each team's
+nearest objective cost using `(maximum - minimum) / mean`; it does not judge
+access to farther contested objectives. The tolerance is calibrated against
+shipped space maps. Missing bases or objectives produce a warning.
+The elongated-region check adds zero findings on all 24 shipped land skirmish
+maps; calibration measurements
+include the two urban regression bands.
+Bespin, Kamino and city architecture may
+intentionally produce findings. Review locations before applying the hints.
+
+Census cache version 6 recomputes `straight_edge_ratio`, `regular_arc_ratio` and
+`object_row_count` with the calibrated detector. Length ratios divide summed
+reported lengths by the terrain perimeter, may exceed one, and count distinct
+contour levels separately. The
+comparison table measures these against the selected shipped maps automatically;
+they describe geometric evidence rather than proving how a map was authored.
+
+Before claiming G4, run `compare_to_census` on the open map. It measures unsaved
+edits using the census profiler, on the worker in live mode. By default it selects
+skirmish maps of the same kind with a longer side between the current side / 1.5
+and the current side * 1.5. `size_ratio` changes that ratio; `match_size: false`
+removes automatic bounds; `min_size_world_units` and `max_size_world_units`
+override individual bounds. Optional `num_players` and `planet` select an exact
+player count and case-insensitive planet tag; `role` can select campaign or other.
+`source` accepts `stock`, `mod` or `both`, defaulting to both with a configured mod
+and stock otherwise. Overrides remain separate labelled stock/mod observations.
+
+The reply lists every contributing map and its source, count, effective filters,
+and a numeric metric table with the map value, linearly interpolated 25th, 50th
+and 75th percentiles, and below/within/above verdicts (quartile edges included).
+Land metrics cover texture slots strictly above 0.5 percent share, texture
+concentration and transitions, roughness, slopes, height deviation and every
+slope/height band. `rim_rise_world_units` remains descriptive; it has no floor.
+The rim profile measures elevated border area (over 60 world units above the
+playable median), width and crest-height variation along central edge transects,
+neighbour RMS relief relative to playable ground, and the border share over
+60 degrees slope. Crest variation is standard deviation divided by absolute mean
+crest height across the same transects; a missing elevated run contributes zero.
+Full-map or unusable playable bounds use a 10% inset. Shape border ridges with
+spurs, vary their width, retain local relief and keep elevated area below the
+calibrated share. Rim cohorts contain every shipped land skirmish map with the
+same measured frame type: mountain, plateau or none. Inference chooses none for
+a border band with at least 20% built paving, or at least 50% building scenery among its objects (at least three buildings), then for zero mean width or width variation at least 2; otherwise area at least 0.30 and
+width variation at most 0.35 chooses plateau, and the rest choose mountain.
+None keeps rim metrics informational. The two shipped plateaus cannot establish
+verified rim verdicts. Neighbour noise never switches the comparison cohort.
+The calibrated minimum/maximum fields are separate from the quartiles.
+`steep_non_rock_share` measures the fraction of vertices over 35 degrees whose
+dominant texture name contains neither `rock` nor `cliff` (case insensitive).
+It uses the same-planet shipped upper range when available, otherwise all shipped
+land skirmish maps. These name families describe texture intent, not rendered
+material quality. Per-map calibration records
+all values and exceptions. Both kinds include density, exact category/type counts and
+symmetry and `object_clustering_ratio`. The latter is the Clark-Evans mean XY
+nearest-neighbour distance divided by the random expectation (0.5 / square root
+of non-marker point density over the placement area). Lower means more clustered;
+there is no boundary correction, and fewer than two non-marker objects gives null.
+Stock land maps measure about 0.63 to 0.90, median about 0.74. Space adds field
+counts/density and pooled all-object Z statistics.
+Empty space maps have no Z statistics; each metric reports its own sample count.
+Fewer than four measurable comparison maps give an `unverified` verdict and no
+departure; `unverified_metrics` lists each affected metric and its cohort size.
+This also applies to rim profiles, layout similarity and gameplay completeness.
+Unverified evidence cannot establish G4.
+
+`object_clustering_by_category` separates prop XML categories into trees
+(type names containing tree or palm), rocks (rock or boulder) and other props.
+Each category uses its own count and the full placement area; markers and
+non-prop categories are excluded. `object_clustering_worst_ratio` is the largest
+measurable category value, so prop piles cannot hide evenly spread trees. Its cap
+is the same-kind shipped maximum plus 0.02; lower values do not depart. Categories
+with fewer than two placements are null, and no measurable categories gives null.
+The existing pooled clustering metric remains available.
+
+Agent `auto_paint` defaults to seeded, low-frequency threshold jitter: up to
+64 world units in height and 12 degrees in slope, at a 400-world-unit feature
+scale. `band_jitter` scales these amounts from 0 to 1 (default 1); built settings
+can pass 0 for exact thresholds. Both ends of each range move together.
+The reply reports `rule_widths_world` in rule order (null for empty regions),
+using twice the coherent region area divided by its perimeter, including map
+edges, after scope, protection, locks and later-rule overlap, before blend
+dithering. This approximates the cross-section width of long bands without
+counting dither holes as contours. Widths below 75 world units warn with the
+rule number and texture that the band reads as a contour line: widen its height or
+slope range or paint patches with `paint_texture` (a wider blend does not help).
+Slope-only rules on natural planets never warn: every shipped rock slot paints
+bands 10-62 world units across (W11-tools calibration).
+Warnings advise and never refuse the edit.
+
+Agent `auto_paint` also takes an optional `mottle` for natural same-family
+ground variation, like Endor's moss, grass and dirt or Tatooine's sand tones:
+`{"slots": [base, second, third?], "fine_scale", "coarse_scale", "strength"}`.
+After the rules, every editable vertex holding one of the two or three slots is
+re-split between them by seeded noise at two scales (default 80 and 280 world
+units). The base slot keeps `1 - strength` of that ground (`strength` defaults
+to 0.4) and the later slots grade outward from it in soft patches. Shipped land skirmish maps measure
+minor ground patches of 120-240 world units across (quartiles), which the
+defaults approximate. `rules` may be omitted when `mottle` is given; the result
+reports `mottled` vertices, and the whole call is one undo step.
+
+Agent `sculpt` warns when a smooth or flatten footprint covers more than 25%
+of map samples, clipped to the map. Wide smoothing erases relief; smooth only
+the lanes or pads that need it. `shape_landform`, `plateau`, `carve_path` and
+`erode` also advise when over 95% of steep vertices in their edited scope carry
+non-rock textures: `auto_paint` a cliff texture on steep slopes and add rock
+props at the foot. This local warning is deliberately stricter than the census
+acceptance cap for special shipped settings.
+
+`layout_similarity` compares structures, gameplay markers, and (in space) fields
+and backdrop planets against each shipped cohort map. Positions are normalised
+by map size; space also includes Z. Typed symmetric nearest-neighbour matches
+penalise missing types and unequal counts and weight each family equally.
+`layout_similarity_matches` lists the individual scores; a far departure names
+the nearest map when the score exceeds both 0.25 and the strongest distinct
+shipped pair plus 0.02. Self comparison is excluded for shipped rows. Redesign
+the layout instead of copying a reference with small offsets. Census cache
+version 8 stores these measurements.
+
+`far_outside_iqr` lists departures more than `FAR_OUTSIDE_IQR_RATIO = 1.0`
+IQR beyond the nearest quartile; `near_outside_iqr` lists the rest. Both lists
+include editing hints and rank by distance outside the IQR divided by IQR width.
+A zero-width IQR uses the larger of the absolute median and one unit. Fix every
+far departure, or explain why the requested design needs it, before claiming G4.
+Near departures are normal variation and need no chasing: shipped maps typically
+have several near departures and at most about two far ones (special built
+settings such as Bespin can have more). The summary lists far departures to fix
+and counts near departures as normal variation. An empty comparison set needs
+broader filters; visual comparison and map validation remain required.
+
+
+Follow `reference_profile.gameplay_layout` for starts and spawn counts. FoC land
+skirmishes use two team bases, Team_00 and Team_01, even with 4, 6 or 8 players.
+Players share their team base; place multiple `Team_NN_Spawn_Point_Marker`
+objects with `place_objects` for the reference layout. Paint roads with terrain
+textures and dressing along them. Tracks provide rivers, waterfalls, waves and
+lights. After a failed tool call, read the error, inspect state, correct the
+arguments and retry; continue until the requested map is finished.
+
+`place_objects` warns after placement when a new land object's rotated footprint
+overlaps more than 50% of the smaller footprint. Placement still succeeds in one
+undo step. `overlap_count` covers every qualifying pair involving a new object;
+`overlaps` and the warning list at most 10 pairs, with ids, types, world positions,
+overlap shares and `extra_separation_world`. Separation is the shortest translation
+along a footprint edge normal, plus 1 world unit of clearance. It is not a required
+centre-to-centre distance. Existing pairs unaffected by the call do not warn.
+
+The check uses obstacle footprints; Team building slots use their preview model
+bounds when they have no obstacle footprint. Layout markers, build pads, shield
+volumes and known spray/steam effects are excluded. Stock maps deliberately join
+architectural modules (walls, facades, floors, bridges, Bespin platform buildings
+and fuel infrastructure), blend natural prop clusters, and stack cargo crates or
+electrical boxes. Those combinations are excluded too. Physical base buildings,
+capture structures and freestanding building props still warn against each other.
+Unresolved geometry reports an incomplete check. See
+the calibration report for stock counts and
+the urban_r14 pairs.
+
+`check_map` must show no errors. Warnings also produced by shipped reference
+maps of the same type are acceptable. For example, shipped FoC land maps can
+report E3 for four players with two consecutive team base markers; that is the
+normal shared-base layout. Compare warnings with the reference before changing it.
+
+`open_map` accepts game-relative paths such as `DATA/ART/MAPS/_MP_LAND_CORELLIA.TED`
+in background mode, reading configured mod overrides and packed game assets.
+These reference sessions permit reads, renders and edits in memory; `save_map`
+refuses until `save_map_as` writes a user path, and `save_map_as` needs
+`derived_from_reference: true`, which an agent should pass only when you asked
+for a variant of that map; new maps start from `new_land_map` or
+`new_space_map`. Environment presets accept a
+listed path, its filename stem, or an existing `.tee` file path: use
+`new_land_map.environment_preset` or `set_environment.preset` (the full set).
+`copy_environment({"reference_map": "DATA/ART/MAPS/_MP_LAND_MANDALORE.TED"})`
+replaces the current land map's entire environment set in one undoable step,
+including every name, skydome, fog, wind and weather field. A local `.ted` path
+also works. The reference stays read only. Land and space references must match
+the destination kind. The destination keeps its current environment index when
+valid. Space uses field copying with equal record counts; differing counts or
+read-only fields are refused because the kernel's full-set writer requires land
+terrain mirrors.
+
+The agent's `check_map` adds two advisories that the editor Check panel and CLI
+lint do not show: `single_land_environment` (a land map with one environment) and
+`land_fog_disabled` (any land environment, active or not, with fog off).
+These are art review prompts: nine shipped land maps also have one environment. See
+lighting calibration for every shipped map's
+values and exceptions. Copy a suitable reference before tuning shadow darkness
+or fog distance, then compare game-camera views.
+
+The erosion, auto-paint and path schemas list their current preset choices.
+
+`build_district` takes a `composition`. `frontage` (the default) lines every street with
+facades and closes the gaps with walls. `walled` builds Mandalore's kind of city: wall,
+half-wall and tunnel modules fence every block as continuous boundaries, facades line only
+the spine, and block interiors stay empty. On a Mandalore-size map a walled west strip with
+`block_size_range` [550, 900] and the Mandalore fence types placed 315 urban modules (200
+tunnel, 72 half-wall, 29 wall, 14 facade; Mandalore has 362: 158/136/49/19), where the
+an earlier run frontage arguments placed 131, mostly facades. Counts report `blocks_with_buildings`
+and `buildings_per_hectare`. A frontage-coverage warning or a low-fill hint asks for a
+smaller facade type or a lower `block_size_range`: larger blocks mean fewer blocks and fewer
+buildings.
+
+`build_district` builds a land city or industrial neighbourhood in one undoable
+step. Rebuilding an area that overlaps a recorded district removes that district's
+own objects, paint and protection record before building; unrelated objects remain.
+Undo restores the previous district. Give `area` as a polygon covering part of the map. Optional `building_types`
+uses `[{"type": "TYPE_NAME", "weight": 1}]` entries (weights are optional). Omitting
+it selects catalogue building facades plus at most one interior building, under
+the existing height cap. Building props are identified by building/house/facade/
+structure/shop/habitat names and prop catalogue categories. The seeded
+layout makes axis-aligned branching streets and blocks of varied sizes, leaves plazas
+and yards, insets long boundary edges irregularly, and leaves some edge blocks open. Dress the rest of the map as
+natural or ruined ground. Facades have a measured long-side/short-side footprint
+ratio of at least 2.0, regardless of their name. They fill street frontages edge
+to edge with 1-3 world unit seams and a 20 world unit setback from the corridor
+edge. Their long axis follows the street exactly; their negative short axis
+faces the street. This convention also applies to mod assets. Density selects
+whole frontage runs to preserve continuous walls; outer-edge density taper applies
+to interior fill, while boundary setbacks and open blocks keep the ragged silhouette.
+Rejected facade slots retry every 4 world units instead of leaving a whole module gap.
+Supplied streets crossing a
+block get frontage slots on both buildable sides. Other types fill interiors
+behind the frontage band;
+some blocks keep an open courtyard. With game data, building footprints use
+scaled visual model bounds transformed into editor coordinates, avoiding square
+obstacle proxies. Without it, supplied obstacle footprints are used.
+A supplied palette without facades still builds interiors and returns a warning:
+shipped city streets are lined with facades. The warning lists up to five
+catalogue facade suggestions with frontage width and depth. Stock geometry
+qualifies BUILDFACADE_A and C; B and D are too square for this rule despite their
+names. The calibration audit explains the wall modules between Mandalore's D
+buildings. When a palette includes a facade whose inherited `LandBehavior` or
+`Behavior` contains `LAND_OBSTACLE`, selection prefers those facades and keeps
+interior types. If none qualifies, footprint-based selection stays in use. A
+supplied palette without an obstacle-cover facade warns and names up to five
+measured catalogue alternatives. `Is_Decoration` alone does not classify cover:
+stock A/C set it to Yes while also declaring `LAND_OBSTACLE`.
+`building_cover_by_type` reports each resolved building's `classification`
+(`land_obstacle`, `no_land_obstacle`, or `unknown`), `is_facade`, and
+`placed_count`, including zero for a facade removed by the preference.
+`counts.facades`, `counts.cover_facades`, and `counts.unknown_cover_facades`
+count placed building instances of facade types; `counts.facade_cover_share_ratio`
+is the obstacle-cover count divided by all placed facades, or zero if none were
+placed. Unknown XML does not count as cover and retains the footprint fallback.
+This is an XML obstacle-cover proxy: movement obstruction is supported by
+`LAND_OBSTACLE`; projectile interception, a damage bonus, and garrison entry
+require in-game verification. No stock BUILDFACADE has garrison semantics.
+Each block has weighted dominant facade and interior types and its own
+footprint grain. The largest interior type retains the per-block cap; repeated
+facade rows switch type after at most two identical modules along a street. A singleton palette leaves an opening when no alternative fits. Returned streets (at most three points each) and block
+centres, sizes, headings and uses guide capture and marker placement. Geometry
+uses plain floats rounded to whole world units. `counts` and `per_type_counts`
+report placements; `counts.edge_blocks_open` counts boundary yards without buildings.
+`counts.frontage_coverage_ratio` reports the length-weighted share of usable street
+frontage covered by facade footprints. `MIN_FRONTAGE_COVERAGE_RATIO` is 0.75,
+calibrated from Mandalore's nearly continuous wall assemblies with allowance for
+module ends and crossings. `frontage_coverage` reports each buildings block's
+index, available/covered length in world units, and ratio. Measurement samples
+10-world-unit strips at the shallowest facade depth, excludes crossing corridors
+and intentional outer-boundary recesses, and never excludes existing occupancy.
+Every block below the target warns, including residual edges too short for one
+facade. Lower density can deliberately fall below the target. An empty denominator
+reports aggregate coverage zero. `rejected_placements` counts failed geometric
+candidate checks by first reason: `boundary_setback`, `outside_block`,
+`street_corridor`, or `occupied`; these include interior/wall/clutter candidates.
+Type/height failures remain in `skipped_types`; density draws are not geometric
+placement attempts.
+`skipped_types` names each type and its footprint or visual-model failure.
+Building models taller than `MAX_DISTRICT_BUILDING_HEIGHT_WORLD` (210 world
+units) are skipped with their measured height and a reason saying they are too
+tall for the game camera. If every requested building is too tall, the call
+refuses with the heights and cap. Height uses scaled model bounds, including
+mesh bone transforms, independently of obstacle proxies. Dense stock city
+buildings peak at 207.67 world units; isolated landmarks are outside this fill
+budget. Interior buildings also cannot exceed `MAX_INTERIOR_FACADE_HEIGHT_RATIO`
+(0.65) times the tallest measured facade in the selected palette. Taller interior
+types are skipped with measured heights and the allowed limit. The absolute cap
+applies when no facades have measurable heights. This covers interior, corner
+and plaza fill; facade rows set the skyline. Walls and clutter keep their existing selection rules. Headless contexts
+without game data can only check footprints and supplied geometry.
+Result collections are capped at 64 entries; `truncated` reports omitted entries
+(and the number of street polylines simplified). Counts always cover the full build.
+
+Optional `streets` polylines are retained alongside subdivision streets.
+`street_width` (default 70) and `block_size_range` (default [300, 700]) use world
+units. Block sizes are equivalent square sides (square root of area); subdivision
+stops at the maximum and refuses splits producing a block below the minimum.
+The first two subdivision levels form main streets; later branches are secondary.
+Buildings follow the nearest street segment at their footprint centre, including
+interior fill. `orientation_variation` retains its 0–45 degree schema and its
+interior-angle meaning (default 0). Generated streets and block splits stay on map axes even when this legacy parameter is nonzero. It sets building jitter
+around the street heading for interior fill, capped at 4 degrees; zero aligns
+interiors exactly. Facade frontage rows always align exactly to keep seams closed.
+`edge_raggedness` defaults to 0.75, `density` to 0.8, and `seed` to 0. `wall_types` add isolated broken
+segments and `clutter_types` add yard/street dressing, using the same weighted
+entry format. Full obstacle rectangles keep objects out of streets and each other;
+unknown catalogue names refuse with suggestions, and unknown or absent footprints
+are skipped and reported. Existing objects blocking the planned lanes refuse the
+build. Areas outside the map extent refuse. `pavement_slot` and `street_slot` paint
+assigned texture slots. `pavement_slot` paints blocks, yards, plazas and streets.
+If omitted, the tool uses the first loaded non-street paving texture. A second
+distinct, unlocked paving texture adds coherent wear over 22% of the pavement.
+Inside blocks, connected overgrown courtyard and planter patches target 75%
+paved coverage, within the shipped 0 to 81.1% range. These patches use an unlocked
+loaded grass/dirt texture and preserve street paint; `courtyard_slot` and
+`courtyard_cells` report the result. Missing natural materials or insufficient
+space away from streets can prevent that target and produce a warning. A ragged fringe extends roughly 9?111 world units beyond
+the outline where it meets playable open ground, with collision-checked clutter
+when a clutter palette is enabled. The fringe does not extend into the
+non-playable frame. A tile pattern can carry street lines. `street_slot` is
+optional and off by default. When supplied, only street segments within
+`STREET_AXIS_TOLERANCE_DEGREES` (1 degree) of a map axis receive street paint;
+small tolerated drift is snapped to that axis for straight edges. More diagonal
+segments retain pavement paint. Calls warn with zero-based street indices because
+diagonal streets stair-step on the 20-unit terrain grid, even without street
+paint requested. If neither `pavement_slot` nor a loaded paving texture is available, diagonal segments receive no
+paint. Existing calls with `street_slot` remain valid.
+`foundation_height` optionally flattens building blocks to an absolute world
+height; by default terrain is unchanged. Automatic pads refuse exposed edge
+relief above 30 world units against the neighbouring terrain, before any edits.
+Tall decks require explicit retaining assemblies. Undo and redo restore the
+entire build together.
+
+Main streets default to 70 world units, leaving several 20-unit vehicle-path
+grid columns. Widths above 100 or 2.5 times the shallowest facade depth warn.
+Omitted `wall_types` selects measured catalogue wall, halfwall, tunnel and corner
+props; omitted `clutter_types` selects prop generators, crates, electric boxes
+and pipes. Use `[]` to disable either palette. Walls fill residual frontage and
+corner intervals after buildings; all footprint and clearance rules still apply.
+Straight wall assemblies stop at 3425 world units, the rounded shipped maximum;
+modules that would extend a run beyond that limit are omitted to leave gaps.
+The same building type can occupy at most two consecutive positions on a street.
+The next best fitting type replaces it; when no alternative fits, an opening
+breaks the run. Existing block, street-clearance and collision guarantees remain.
+
+`district_measurements` reports actual paved share, longest straight wall run,
+longest same-type building run, tower/facade module shares and playable-edge
+contacts alongside the shipped ranges. Tower share is a shape proxy: square
+building modules count as free-standing, elongated building modules and
+wall/tunnel/corner assemblies count as street facades. It does not classify
+residential use or prove that a particular square model is a tower. The full
+24-map scan and twelve built-prop district measurements are in
+the design notes, under **W4-district**. Shipped paving spans
+0?81.1% because reconstructed outlines include natural gaps and platform voids;
+new districts target 75% paving. Coverage above the shipped maximum warns.
+Facades above `TALL_FACADE_HEIGHT_WORLD` (150 world units) occupy at most 47/65
+of placed facade modules, and no two tall facades continue the same straight
+run. Different tall models still count together. Fitting low facades replace
+excess slabs; otherwise an opening becomes a courtyard. An all-tall palette
+automatically receives a suitable loaded low facade when available, reported as
+`low_facade_types_added`. Without a low alternative, it can leave no facade
+placements. Measurements report
+`tall_facade_share_ratio` and `longest_tall_facade_run_count`, the height threshold,
+and shipped ranges. W5-bases-city in the audit documents the 24-map scan.
+
+A district warns as a thin strip below
+`MIN_DISTRICT_SHORT_LONG_SIDE_RATIO` (0.53), calibrated below Naboo's 0.535
+shorter/longer bounding-side ratio. Widen the outline to make room for plazas
+and yards. A district also warns if it touches no playable edge within 80 world
+units; all twelve shipped built-prop outlines have an edge contact at that
+allowance. `paved_polygon` returns the full-precision interior outline for the
+lead's protected-area integration; the irregular fringe is outside that polygon.
+Streets continue to use `regularity.record_district_route_area` in the same undo
+step. No protected-area store is added by this tool change.
+
+`frontage_gap_ratio` includes these supporting pieces and warns above 25% open
+usable frontage. `frontage_coverage_ratio` continues to count facades alone.
+
+District composition follows Mandalore rather than a centred grid. The first split
+is a spine street: a long axis-aligned street across the whole district, placed
+30-70% across it and running away from the map edge the district stands against
+(within 80 world units of a playable edge counts as against it; with no edge or two
+crossing edges it follows the district's longer side). Supplied `streets` stand in for the
+generated spine: the longest one becomes the spine (the block-size gradient below needs a
+generated spine). `spine_road_slot` (default
+`street_slot`, then `pavement_slot`) paints the spine's continuation as a
+meandering 80-wide road for 22% of the map side into natural ground from its inner
+end; `spine_road` returns its control points. Blocks beside the spine stop splitting
+at 30% of the block-size range and the farthest blocks use all of it, so fine
+frontage lines the main road and large yards sit at the fringe. One block beside
+the spine (an interior one when possible, the one nearest the median size) stays
+open as a landmark plaza: the largest `landmark_types` prop (default: catalogue
+statues, urban first; `[]` leaves a bare plaza) stands at its centre and eight
+smaller props ring it; `landmark_block_index` names it. Touching buildings blocks
+(including across a junction corner) never share a (facade, interior) palette while
+enough palettes exist; `block_palettes` lists each block's pair. On the stock game
+the default palette keeps every square BUILDFACADE interior so palettes can rotate.
+The call warns when the district centre is within 15% of the map side from the map
+centre, when it touches no map edge, when no spine fits the outline, when the spine
+has no road slot, and when there are too few blocks for a landmark block. `spine`
+and `landmark_block` (both default true) switch the composition off.
+
+A base clearing that overlaps a recorded district may be no wider (twice its radius) than
+the district's effective minimum block size; a wider one refuses and asks for the base on a
+yard block or outside the district, because it would clear the city around it. District
+objects that stand on an allowed clearing are removed in the same undo step and reported as
+`district_objects_removed`.
+
+`build_base_site` frames one team base in one undoable step. Automatic contrast selection
+excludes textures whose names contain `concrete01`, `landing` or `pad`, because their painted
+markings repeat across the plate. Urban bases prefer the dominant unmarked pavement inside
+recorded district polygons; `preserve_pad_slot` retains the explicitly requested slot.
+Urban close dressing favors rubble, debris and half-walls over crates and antennae. A fitted
+clearing radius below 300 world units refuses: move the base and structures at least 450
+world units inside the playable bounds (large structures may require more room). Name the base by
+`team` (default 0) or `base_id`. Calling again for the same team replaces its own props, wheel-track
+paint and plate records in one undo step; normal dressing counts do not accumulate.
+The approach road joins the nearest stored road, road track or road-slot texture only when
+that keeps the stored-road graph free of loops: a target on a road already linked to this
+base's clearing (directly or through other stored roads) is skipped, and when every target
+is skipped the approach ends as a spur at the plate edge, with `approach_joined: false` and
+a warning saying which join would have closed a loop.
+The clearing, including levelling falloff, must fit within playable bounds; a refusal
+names the largest fitting radius. Dressing is also clipped to playable bounds.
+`place_marker` with `kind: "team"` places `Team_NN_Base_Position_Marker`, just like
+`kind: "start"`; `kind: "buildpad_position"` places the separate build-pad position.
+On a natural planet (every family except urban) the plate is worn ground: a requested pad
+slot whose texture is pavement (`concrete`, `pavement`, `paving`, `asphalt`, `street`,
+urban tiles, Kamino walkways) refuses with the slot and texture named, and automatic
+contrast selection only picks dirt, gravel, sand, mud, earth or ground slots. The result
+reports `pad_family` (`natural ground` or `pavement`) and `plate_straight_edge_share`.
+Each bearing of the plate reaches at most 1.15 x `radius` and the reach is smoothed, so
+the plate stays a lobed clearing; structures (not build pads) whose footprint plus the
+80-unit margin would cross that cap refuse with the overreach distance and the smallest
+radius that holds them. Levelling falls off over 0.6 x `radius` with a rough edge.
+The plate follows the team's structure markers and
+nearby pads, including their headings and the shipped model footprints, with an
+80-world-unit margin. A seeded irregular core uses 55% of `radius` (default 350 world
+units); the outline reaches out to the actual structures and pads rather than
+painting one round clearing. `clearing_outline` returns that outline. It levels
+the clearing to its median height when its relief exceeds 6 world units, so the
+plate stays within the 30-unit unlined relief limit. At least 65% of the plate
+is a solid pad core. Wear uses broad coherent patches confined to an outer band
+at most 80 world units wide; narrow lobes shrink that band to retain the core.
+The rest of the interior is pad texture, so retained grass cannot punch holes
+through it. Omitted `fringe_slot` chooses an unlocked loaded ground texture;
+an explicit slot also paints four to seven soft patches across the outer edge.
+Each exit receives one worn band (`road_slot`, or the fringe material when
+omitted), narrowing from 60 world units to a zero-width
+tip between 90% and 125% of the local outline radius. This geometric taper fades
+its coverage on the categorical terrain grid. An existing road within 1,600
+world units receives a 70-wide approach connection (`road_slot`, default the
+selected pad). Without a road, the tool leaves the exit bands and reports a
+suggested continuation toward the nearest other base, so plan lanes first.
+
+Small props dress the plate within `CLOSE_DRESSING_DISTANCE_WORLD` (100 world
+units) of structure footprints. The planet's shipped bases supply the palette
+and mean close count; all 51 shipped bases measured 2 to 103 nearby props at
+most 80 units across, median 23. Family crate prefixes supplement references
+dominated by vegetation. Close placement assigns 20% of palette draws to small
+hard props when both hard and soft pools are available.
+Perimeter clumps receive a separate 27-prop default budget. The total cap is 130;
+`dressing_types` and `dressing_count` override the palette and budget. An explicit
+count allocates 75% to close dressing. A planet without shipped references uses
+its family's types and the same split. Close props fit wholly on the plate and
+outside structures; perimeter clumps frame the outline. Both avoid the three
+exit gaps, existing objects and 90-world-unit keep-outs around gameplay markers.
+A ground-vehicle path search drops any cluster that would close an exit. The
+reply reports `close_dressing_count`, `close_dressing_target`, the distance and
+shipped range; constrained placement warns when it misses the close target.
+
+Before painting, the tool compares the pad's mean diffuse RGB against the dominant
+texture in a 100-world-unit ring around the plate. Below the shipped minimum
+0.000464937, it automatically selects the highest-contrast readable, unlocked,
+loaded paving or dirt slot. `preserve_pad_slot: true` keeps the requested slot.
+`pad_slot_used` and `pad_slot_reason` explain the selection; `pad_contrast` measures
+the selected slot. If no eligible alternative is loaded, the requested slot stays
+and the warning explains why. Unreadable pad or surrounding textures leave the
+contrast unverified. See W4-plates and W5-bases-city in
+the design notes for definitions and per-map measurements.
+
+Agent `paint_texture` and `auto_paint` preserve recorded base plates, wheel marks
+and district areas by default. Their replies include `protected_vertices_skipped`.
+They also preserve the painted band of every stored textured corridor (roads and
+trails from `carve_path` and `apply_layout`, river and ford beds) where it still
+holds the path's texture slot, so later rules and mottle no longer erase a trail
+mesh; `protected_road_vertices_skipped` reports those vertices.
+Use `include_protected: true` to repaint those areas deliberately. This override
+still respects editor Protect regions and texture locks. Area records share the
+build call's undo step and survive undo/redo and saving the map with its sidecar,
+in both background and live sessions. Editor painting and Check behavior are unchanged.
+
+Land census rows include `base_plate_contrast`, the mean texture-distribution
+difference between each team base's structure footprint plus margin and its outer
+ring. Identical texture names in different slots count together. New plates also
+record their pad texture name and initial share; contrast is weighted by the
+fraction of that pad share still present, capped at 1. Removing the pad reaches
+zero even when replacement grass or sand remains mottled. Historical maps without
+plate records use the raw distribution contrast, which cannot establish that a
+particular pad material survived. `compare_to_census` checks the shipped minimum, with four
+measured peers required. Space maps and land maps without team base markers leave
+the metric unmeasured. Census cache version 11 stores this metric.
+
+`place_landmark` composes one landmark at `position` from a short catalogue per
+planet family (temperate, arid, frozen, swamp, volcanic, urban; set by `planet`
+or `family`): `ruin_field`, `crashed_ship` (a wreck in a shallow crater with a
+debris trail behind it), `rock_formation` (a raised outcrop of the family's rock
+forms), `monument` (a temple or tomb ringed by statues) and `fortress` (gated wall
+ring around a tower). `list_landmark_kinds` lists the family's kinds and whether
+the configured game defines their props; an unavailable kind refuses with the
+available list. The centrepiece is the catalogue model nearest 1.4 times the
+landmark radius (about 260 world units at `scale` 1), so it reads from the game
+camera; satellites scale with area. Mounds rise 40 and craters sink 18 world units
+times `scale`, and level landmarks flatten uneven ground. `texture_slot` optionally
+paints the ground under it. The call refuses within 90 world units plus its radius
+of a gameplay marker, and refuses (changing nothing) when the balance path search
+finds a start, pad or capture newly unreachable. It warns when the landmark sits
+within 6% of the map side of the base-to-base axis.
+
+Agent tools validate inputs and make one undoable edit per call or nothing.
+They do not execute agent-supplied Python or expose arbitrary file, registry or
+network access. Saves preserve the existing `.bak` rule. The optional
+`test_in_game` tool requires a saved, clean map and configured game and mod
+folders. The client must ask you first: it copies the map into the selected
+mod test slot and launches the game. By default it uses the first shipped slot
+for the map kind from the same slot list as the editor's **Test in game** dialog.
+In the skirmish lobby, choose the map by its stored map name, as described in
+**Test in game**, rather than by the slot filename. Reusing a slot preserves its
+previous map in a timestamped `.bak` beside it; the tool reports `backup_path`.
+
+Choose **Tools > Agent bridge** (**Tools > TED-Edit > Agent bridge** in Legacy)
+to let a local agent edit maps in the open editor. The bridge starts off.
+Your choice is remembered for the next launch;
+turn the menu item off when you want to stop accepting connections.
+
+Connect your agent's TED-Edit tools in live mode to use the current map, open
+another map, or create a land or space map. Opening another map uses the usual
+prompt about unsaved changes. Background mode works on files separately.
+
+While connected, the status area in Modern or Legacy shows **Agent connected**.
+During a call it shows the tool title, such as **Agent: Sculpt**. Each map edit
+makes one Undo entry with that label. You can continue editing; if your edits
+conflict with a long-running call, the agent recomputes once. If the map
+changes again during that computation, it reports the conflict instead of
+applying stale results.
+
+Use **Stop agent** beside the indicator to cancel the current call, disconnect
+the agent and turn the bridge off. A cancelled edit leaves the map as it was
+before that call. Turn **Tools > Agent bridge** on again to allow a new
+connection. The indicator stays hidden when no agent is connected.
+
 ## Phase 8 tools at a glance
 
 The quality-of-life tools added in Phase 8, by area, with links to their
@@ -3487,3 +4499,321 @@ the map does not have (no AI zones, no playable bounds) is not a failure.
   saving, but aren't editable.
 - Events preview destinations only. Kill doesn't play in game, game replay
   IDs differ from map IDs, and Petroglyph's editor drops Deploy and UnDeploy.
+
+
+### Agent gameplay completeness
+
+Before saving an agent-built skirmish map, run `compare_to_census` and clear every
+`gameplay_*` far departure. This gate uses shipped maps of the same kind and player
+count with a longest side within 1.5 times the current map, independently of the
+comparison’s aesthetic filters. It requires each gameplay category to reach the
+smallest count any shipped peer has, so a category one shipped map leaves out is
+never required. An unavailable cohort leaves completeness unverified.
+
+Land layouts measure neutral reinforcement points, skirmish build pads, outpost
+pads, turret/defense pads (including shield variants), mineral processor pads,
+bunkers, other build pads, and team turret structure positions. Native spawn houses
+are reported as optional. Space layouts measure build and mining pads, including
+concrete pad kinds. Explicit faction-owned pads do not satisfy neutral requirements.
+
+The result’s `gameplay_completeness` contains an `is_complete` verdict, the contributing maps, counts,
+quartiles, required counts, deficits and concrete type names. Placement hints give
+measured distances to the nearest base, a straight base-to-base lane segment and
+nearest capture; these geometric proxies do not establish path reachability.
+Use `reference_profile.gameplay_layout.maps[].objects` for individual layouts and
+continue running `check_map` and `balance_report` for markers, zones and paths.
+The gameplay calibration audit lists all
+48 shipped maps and the acceptance-map results, including shipped references that
+fall below their own cohort’s lower quartile.
+
+
+### Agent terrain transforms and repair limits
+
+`offset_heights(delta, polygon?, falloff?)` adds a signed world-unit height offset,
+across the whole land map by default. `scale_heights(factor, pivot_height, polygon?,
+falloff?)` scales relief around a fixed world-unit pivot: `pivot_height + (height -
+pivot_height) * factor`. The factor is non-negative; zero flattens to the pivot. A
+polygon limits either edit and then requires `falloff` of at least 120 world units,
+which smoothly tapers the change outside the polygon; without it every polygon edge
+would become a straight one-cell terrain step, so the tool refuses and names the
+longest edge. Falloff requires a polygon. A polygon edit also returns the same
+blob and long-band shape warnings as `plateau`. Both tools preserve
+protected vertices, reseat ground-relative objects, clamp to stored height limits,
+and create one undo step in live and background sessions.
+
+`smooth_relief(feature_scale?, blend?, polygon?, falloff?)` softens busy relief: many
+small sharp folds, rills or bumps. It blends heights toward a Gaussian low-pass of the
+map that removes wavelengths at and below `feature_scale` (world units, 100 to 1000,
+default 300) by `blend` (0 to 1, default 0.8), so broad hills stay. It covers the whole
+map by default; a polygon needs `falloff` of at least 120 world units, as for
+`offset_heights`. Recorded base plates, district pavement and stored path corridors
+(`carve_path` rivers, canyons and roads, half the width plus the bank) keep their
+heights, fading back to full smoothing over about one feature scale, so carved beds
+keep their depth; a `shape_landform` canyon that has no stored path only loses its
+sharpest wall detail. Protected vertices stay unchanged, objects are reseated, and the
+edit is one undo step. The result reports `fine_relief_rms_before_world_units` and
+`fine_relief_rms_after_world_units`. Prefer it to wide `sculpt` smoothing, which leaves
+ring edges, and to `round_heights`, which terraces. `smooth_relief` and `sculpt` op
+`smooth` also report `stranded_rock_vertices`: rock and cliff paint inside the edited area
+whose ground fell from 12 degrees or more to under 12 (`STRANDED_SLOPE_PAINT_DEGREES`),
+which reads as thin rock lines on flat ground, with a warning. Pass `repaint_ground_slot`
+to paint those vertices with that ground slot in the same undo step (reported as
+`repainted_rock_vertices`); recorded base plates and stored road paint keep their slot.
+Smooth before `auto_paint` where you can.
+
+`fine_relief_rms_world_units` (census rows, `compare_to_census` and the `compare_views`
+overview strip) is the RMS of the playable heights minus their low-pass at 300 world
+units, over open ground: ground within 80 world units of a cliff (slope over 35
+degrees), recorded districts and stored path corridors are left out, because cliffs,
+outcrops and canyon walls are meant to be sharp. `compare_to_census` applies the
+planet-reference rule to it (within a factor of 1.3 of the map planet's shipped
+reference). `erode` now owns its undo step and warns when it raises this value above
+1.3 times the map planet's shipped reference: erosion adds rills, so undo it and use
+`smooth_relief`.
+
+Two more census metrics measure how the ground reads. `texture_edge_contrast` is the
+mean texture-luminance step between neighbouring playable vertices (slot colours read
+from the game's diffuse textures): shipped natural maps measure 0.011-0.040 (Kessel 0.0096),
+ground painted with wide blends and heavy mottle about 0.006-0.012. `compare_to_census` calls it
+a far departure under 0.7 times the map planet's shipped reference. `relief_blob_kurtosis`
+is the kurtosis of the playable mound band (heights low-passed at 250 minus 900 world
+units): many moderate mounds between flats measure 3.4-6.0 on 20 of 24 shipped maps, a
+few big sculpt blobs about 10. It is far above 1.3 times the planet reference or above 10.3
+(shipped Hypori measures 10.29). Both appear in the `compare_views` overview strip
+with the environment each half renders under and, once the terrain tools provide it, each
+carved corridor's depth. The caption warns when the two halves render under different
+environments.
+
+Built planets add two census metrics. `urban_modules_per_district_hectare` counts urban
+modules (facade, tunnel, half-wall, corner and wall props) per hectare of the recorded
+`build_district` area; shipped maps measure it over the bounding box of their dense
+500-unit module cells (Mandalore 0.36, Bespin 0.37, Kamino 0.24). `compare_to_census` calls
+a district far outside a factor of 1.3 of the planet reference; maps without a recorded
+district skip it. `reference_profile` reports each map's `urban_modules`: counts by class,
+dense-cell share, city extent and `wall_row_spacing_world` (Mandalore about 550 x 550).
+`patch_tone_contrast` is the share-weighted mean luminance step from the base ground slot to
+every other non-paving slot; on built planets it is far below 0.06 (shipped built maps
+measure 0.064-0.083 where measurable).
+
+`copy_environment` now also selects the reference map's current environment and reports
+it (`current_environment`, `current_environment_name`), so both `compare_views` halves
+render under the same light; `new_land_map`'s result says its `environment_preset` is a
+placeholder until you copy the reference's set. `record_review` refuses a 4 or 5 (or
+`none`) on an overview row while a stored canyon wider than 300 world units is shallower
+than 60 (`CANYON_MIN_READABLE_DEPTH_WORLD`): record "straight canyon segment".
+
+On natural planets (a known planet whose family is not urban) agent paint keeps texture
+edges crisp: slope and height rules in `auto_paint` and `paint_texture` have their blend
+clamped to 40 world units (`NATURAL_RULE_MAX_BLEND_WORLD`) with a warning; an `auto_paint`
+rule with `slope_min` above 0 but under 18 degrees (`NATURAL_RULE_MIN_SLOPE_DEGREES`) is
+refused, because it traces the fine relief as parallel lines (paint rock on gentle ground
+as `paint_texture` patches); a height-band
+rule over ground whose median slope is under 8 degrees warns that it paints contour lines;
+and mottle stronger than 0.4 (`MOTTLE_MAX_NATURAL_STRENGTH_RATIO`) warns once per session.
+Built (urban) planets and the editor's own auto-paint are unchanged.
+
+Agent `write_plane` height windows above 2% of map vertices require `repair: true`
+and a non-empty `reason`; the result summary records that reason. The limit counts
+the requested window, including unchanged or protected vertices. Use terrain tools
+for regional height changes. Layer and passability planes retain their bulk-write
+behavior, because painting those codes does not synthesize a heightfield.
+
+`ramp(start, end, width, side_falloff?)` softens each side over `side_falloff` world
+units, by default half the width; pass 0 only for built settings. A ramp longer than
+18% of the map's shorter side (`RAMP_WARNING_LENGTH_SIDE_RATIO`, 670 world units on a
+3720 map) reads as a straight terrain band: the first one in a session returns a
+warning, and every later long ramp is refused. Cross canyons and rivers with
+`carve_path` recipe Ford along a bending polyline instead.
+
+`place_bridge` refuses before editing when the requested bank-to-bank span exceeds
+the chosen model's measured usable span, or exceeds the widest measured bridge in
+the map's planet family. The refusal names the widest measurable family bridge and
+its usable span: carve the river or canyon no wider than that span, or use a ford.
+When no family model can be measured, the selected model's span still applies.
+Fitting bridges from another family retain the planet-family mismatch warning.
+Use `list_bridges` before sizing a crossing; usable spans deduct the existing
+40-world-unit bearing overlap from the measured deck length.
+
+Terrain blockout tools defer the `steep_non_rock_share` advisory until a rock/cliff
+texture slot is actually painted somewhere. `auto_paint` reports the map-wide
+measurement and advisory after painting, even if no rock rule was supplied. The
+census measurement is unchanged. An empty `find_regular_shapes` result lists the
+kinds checked; it does not establish that every possible regular shape is absent.
+
+### Agent visual review and saving
+
+An untargeted `render_view` with `view: "game"` reviews each base, the densest object cluster, the largest landmark, and the whole playable area. A two-base map normally returns five images. Base targets use the XY bounding box of the team's base structures and spawn markers. Local views use the skirmish opening camera from `DATA/XML/TACTICALCAMERAS.XML` through the editor's tactical camera table: the built-in fallback is 460 world units at 55 degrees for land, and 1,900 at 50 degrees for space. The whole-area view uses a 45-degree pitch and fits playable bounds and terrain relief. All images share the existing response byte budget. Explicit `target` requests still return one view. `compare_views` expands untargeted game requests in the same way and keeps each session/reference pair on the same camera. It also adds `whole playable area (top)`, an 80-degree overview pair
+at the same world units per pixel within the pair. Both overview pairs include a number
+strip for session/reference playable mean slope, share at or above 25 degrees, rock/cliff
+texture share, and open `find_regular_shapes` findings. The slope-band count appears when
+available; otherwise `straight_band_slope_count_hook` names the pending metric.
+
+After the last edit, call `record_review` with `rows`, one per reviewed view. Each row requires a distinct non-empty `view_label`, non-empty `reference_shows` and `mine_shows` evidence, a `worst_defect`, and an integer `score` from 1 to 5. Defects are: `tray rim`, `stretched cliff texture`, `bare base plate`, `repeating blotch pattern`, `confetti scatter`, `ring road`, `mirrored halves`, `straight canyon segment`, `identical facades`, `black shadow slabs`, `missing landmark`, `straight terrain band`, `busy relief`, `rock-painted hills`, or `none`.
+When a comparison produced `whole playable area (top)`, that row is required. When the map
+has a recorded `build_district`, untargeted game comparisons also add a `district` pair (game
+camera at the district's bounding-box centre) and its row is required too. A whole
+playable area row (game or top) cannot score 4–5 or claim `none` while current
+`find_regular_shapes` findings remain; the refusal names their kinds, layers and locations.
+A low score with a named defect can still record an honest review. The recurring-defect
+stop rule still applies.
+W8 adds the defects `square base plate`, `foreign pavement`, `hard terrain step`,
+`props over the map edge` and `bare steep slope`. A `base N` row cannot score 4–5 or claim
+`none` while that team's plate is pavement on a natural planet (recorded pad, else the
+dominant texture under its structures) or its recorded outline is square (at least 0.45 of
+the perimeter in long straight runs); the refusal names the defect to record. Overview
+refusals for `rectangular_patch` or `edge_overhang` findings name `square base plate` or
+`props over the map edge`. Repeating the previous review's `worst_defect` after edits needs
+one of those edits to come from a tool that fixes it (for `busy relief`: smooth_relief or
+shape_landform; erosion adds rills and is no longer accepted as a fix); otherwise the record
+refuses and lists the edits made since.
+
+```json
+{"rows": [{"view_label": "base 1", "reference_shows": "A clearing framed by structures and trees", "mine_shows": "A clearing with an approach road and perimeter dressing", "worst_defect": "none", "score": 4}]}
+```
+
+Agent `save_map` and `save_map_as` require non-empty `map.name`, a review recorded after the last edit, and every score in the latest review at least 4. If a named defect reappears in a later review after intervening edits, stop and report instead of saving. Another favorable review cannot erase that stop condition. Repeating a review without edits does not count as recurrence; `none` never counts. Reviews are held for the open document, are not persisted in the TED file, and become stale after GUI edits, agent edits, Undo or Redo. Saving alone does not make them stale.
+
+For a human-requested draft or an automated save-path test, either save tool accepts a non-empty `unreviewed_reason`; the result returns that reason. This bypasses review requirements, including recurrence, but still requires `map.name` and retains path, writer and reference-copy protections. The editor's own Save and Check panel are unchanged. `save_reviewed_map` is the live bridge transport used by the two save tools; clients should use `save_map` or `save_map_as`.
+
+
+### Agent census composition measurements (W2)
+
+Census cache version 10 adds `layout_mirror_ratio` with the strongest reflection axis, `texture_repeat_score`, `landmark_count`, `base_dressing_density` with per-base values and the worst base key, and `lane_width_variation_ratio`. These measurements belong to agent census tools; editor Check behavior is unchanged. Mirror/repeat have shipped maximum bounds, landmarks/base dressing have shipped minimum bounds, and road-width variation has a lower bound when measured shipped lanes support it. Missing base or lane evidence stays unmeasured. Every comparison requires four measured peers.
+
+Texture and dressing measurements select shipped biome peers by planet (temperate, arid, swamp, volcanic, ice or built), falling back to all shipped land maps when fewer than four maps match; each metric reports the selected cohort. The planet table, definitions, limits and all per-map calibration values are in the design notes, section W2-census.
+
+The measured all-shipped-pass landmark and base-dressing floors are zero. A zero result identifies absent measured composition but cannot be a far departure from those floors. an earlier run land maps also remain below the repeat caps despite the reviewed plate blotches; inspect localized texture quality in renders. Urban, forest and desert exceed the mirror cap, with desert only slightly above it. Place the landmark off the base-to-base axis and vary the ground between bases.
+
+### Agent clustered dressing and space belts
+
+`scatter_objects` accepts either `types_with_weights` or `preset`. Its density is
+objects per hectare (10,000 square world units). For polygons larger than four
+hectares, omitted cluster settings choose stands automatically from the clipped
+area and requested density. Pass `cluster_count: 0` for the previous even fill.
+An explicit positive `cluster_count`, `cluster_radius_world`, or `cluster_falloff`
+enables clustering on smaller polygons too. Falloff is the exponent in
+`(1 - distance / radius) ** cluster_falloff`; zero gives uniform cluster discs,
+larger values concentrate objects toward the centres. The existing minimum
+spacing and terrain filters can reduce the achieved count.
+
+Add `undergrowth_types_with_weights` for a second weighted palette at twice the
+polygon density, concentrated within 0.55 cluster radii. Understorey and presets
+need clusters; combining them with `cluster_count: 0` is refused. All layers share
+minimum spacing and one undo step. Results include actual ids/count, target,
+existing palette objects, `cluster_centres`, `cluster_radius_world`, and
+`clustering` records with category, count and `clark_evans_ratio`. A ratio below
+one indicates clustering; categories with fewer than two objects report null.
+Statistics describe this call's placements, using the effective clipped area.
+Agent scatter admits up to 16,384 objects across all layers, calibrated from the
+largest shipped land map and the forest preset's density multipliers. The editor
+scatter controller retains its 1,000-object field budget.
+
+`list_reference_maps`, `reference_profile`, `map_census`, `list_bridges` and
+`list_terrain_textures`, `object_catalogue`, `list_backdrop_types` and `list_palettes`
+can read configured game data without a `session` argument.
+With a session they retain the session's game/mod and map context. `compare_views`
+needs the session id for its left side; `reference_map` identifies the read-only right side.
+
+The default clip is the playable rectangle intersected with the polygon and map
+placement extent. `playable_margin_world` defaults to zero; increase it explicitly
+for a narrow scenic margin. Set `allow_outside_playable: true` to dress the wider
+rim within the map extent. Empty intersections make no edit.
+On land the rim clip starts 120 world units inside the terrain edge, and a prop whose model
+(measured from its pivot at any heading) would still reach within that band is dropped;
+`rim_clipped_count` reports them and `overhanging_count` counts placed props whose model
+crosses the terrain edge.
+
+Set `map.planet_name` and configure game data before using `preset: forest_stand`,
+`rock_outcrop`, `desert_scrub` or `forest_floor`. `desert_scrub` scatters the planet's
+reference bushes and undergrowth with a few of its rocks; `forest_floor` its ground cover
+and undergrowth with a few fallen logs. On a temperate planet whose reference maps have no
+rocks (Endor), `rock_outcrop` uses the stock `PROP_TEMPROCK_CLUSTER_00`-`02`. Presets
+default to small clusters: one centre per 8 objects at a cluster radius clamped to
+120-180 world units (explicit `cluster_count` or `cluster_radius_world` still win). Presets choose varied available types from the planet's
+reference profile, weighting by reference frequency and measuring model extents.
+A forest stand puts large canopy trees in the core, smaller trees and bushes in
+an outer annulus, available grass/ferns/ground cover inside, and sparse reference
+fallen logs or rocks. A rock outcrop uses at most two large anchors per centre,
+then smaller rocks and dense scree displaced downhill. Missing suitable reference
+types or unreadable models produce a refusal so the caller can choose an explicit
+palette. Presets use the same seed, filters, bounds, and 1,000-object combined
+budget as scatter. They are an argument on the existing tool to keep one dressing
+workflow and one transaction.
+
+```json
+{"preset":"forest_stand","polygon":[[300,300],[1200,300],[1200,1200],[300,1200]],"density_per_hectare":1,"min_spacing":15,"seed":27}
+```
+
+On space maps, `space_belt` replaces separate hand-placed clumps with one undoable
+belt. Supply a `curve` polyline or an `arc` with `centre`, `radius_world`,
+`start_degrees` and `end_degrees` (counterclockwise from +X; a signed sweep up to
+360 degrees). `width_world` is full width. Choose either a built-in asteroid
+`palette` or asteroid `types_with_weights`. Along-belt clumps and a tapered
+cross-section preserve the requested strip density; the default
+`density_per_hectare` is 0.006, calibrated against shipped asteroid packing.
+Field objects contain many rendered asteroids, so their count is not a fragment
+count. Smaller decorative asteroids may need an explicitly denser palette.
+
+`gap_positions` are normalized distances from 0 to 1 along the curve, each with a
+`gap_width_fraction` (default 0.06 of total curve length). Overlapping gaps combine.
+Gaps and playable clipping reduce the placement budget instead of crowding the
+remaining strip. `z_spread` defaults to [-80,80] world-unit offsets relative to each
+type's XML layer depth; its random stream does not change XY, type or heading.
+Optional `min_spacing` defaults to zero. The seed fixes the result; subsequent
+calls add another belt. A high density or extreme spacing may underfill, so inspect
+returned count and target. Live commits and background calls each undo as one step.
+
+```json
+{"curve":[[-4000,-1500],[-1000,500],[2500,2000]],"width_world":1800,"gap_positions":[0.45],"gap_width_fraction":0.12,"palette":"Asteroid fields (built-in)","z_spread":[-120,80],"seed":11}
+```
+
+The complete shipped-map measurements and tuning rationale are in
+W2-scatter calibration.
+
+
+### Agent terrain cuts and planet comparisons (W7-detect)
+
+`find_regular_shapes` reports `straight_band` findings on the `slopes` layer for axis-facing terrain cuts above 20 degrees. Runs must reach 600 world units and 16% of the map's shorter side, allowing one-cell gaps. Findings include world endpoints, length and a repair hint. Recorded district areas are exempt; local paving and the adjacent 100-world-unit terrace faces also exempt older built blocks, except paving inside a recorded `build_base_site` plate, which is open ground rather than a terrace. Census rows store `straight_band_slope_count`; any positive count is a far departure.
+
+`compare_to_census` adds the current planet's nearest-size shipped reference beside playable mean slope (`playable_mean_slope_degrees`), playable steep share (`playable_steep_share`, slopes of 25 degrees or more inside the playable area, as the compare_views strip reads them), flat slope share, height standard deviation, rock texture share and slope-band count. Pass `reference_map` with a shipped virtual path or filename to choose another reference. Each metric includes its reference value and allowed range. Values below reference / 1.3 or above reference * 1.3 are far; the cohort IQR rule remains in force when tighter. A zero reference permits zero. This comparison needs only one shipped reference; an unmatched planet has no guessed reference. The two playable slope metrics are judged only against the reference, because a flat border lets whole-map slope hide a steep play area; whole-map mean slope and slope bands still take the cohort IQR. Census cache version 15 rebuilds older rows. The W7-detect audit section records all shipped frame inferences and the calibration results.
+
+### Agent relief limits, dune frames and lane bends (W7-shape)
+
+Agent relief limits: `shape_landform` hills, dunes and ridges measure the whole
+playable area with the census slope rule after blending, protection and height
+rounding. Its steep share (slopes above 25 degrees, including cliffs) may reach the
+map planet's shipped reference share plus five percentage points, or the share
+before the edit when that is already higher: canyon walls and plateau rims already
+on the map never block a hill beside them, and only the edit's own steepening is
+limited. Without a shipped land reference, the budget is the shipped p75 17.6% plus
+five points. The tool reduces amplitude as needed and reports the requested/applied
+amplitudes, `playable_steep_share_before`, `playable_steep_share_after` and the limit.
+Canyon depth retains its wall-slope limit.
+
+`frame_map frame_type="dunes"` reuses the mountain frame's lobed masses and spurs
+crossing the playable bounds, with seeded 30-50 world-unit dune detail and gentle
+faces. It uses the mountain census ranges; pass its `comparison_frame_type`
+(`mountain`) to `compare_to_census`. It supports the existing exits, rebuild and
+undo behavior. `frame_type="none"` writes nothing, including after another frame.
+
+Agent layout routes use nine-cell smoothing and seeded lateral offsets of at most
+0.4 planning cells. Their world-point spacing and alternating bends keep straight
+runs below `MAX_STRAIGHT_ROUTE_WORLD` (250 world units), including rounded tool
+replies. Base and capture endpoints remain exact; the same seed gives the same plan.
+
+### Agent square plates and rim props (W8-terrain)
+
+`find_regular_shapes` adds two finding kinds. `rectangular_patch` marks a square-sided
+plate or texture patch: a recorded `build_base_site` plate outline (layer
+`base_plates`, whatever its texture) or a single non-pavement texture patch inside the
+playable area (layer `textures`) that covers at least 1.5% of the map, fills at least
+60% of its bounding box, and has at least half of its outline on straight sides of 200
+or more world units that follow one pair of perpendicular axes. Lobed clearings stay
+below that share. Pavement textures (concrete, street, asphalt, urban, Kamino walkways)
+are not checked as texture patches, and plates inside a recorded district are exempt.
+`edge_overhang` lists the ids of placed objects whose measured model box hangs past the
+terrain edge, reported only when they outnumber the densest shipped rim (0.81 objects
+per 1,000 world units of terrain edge). The overhang check runs when game data is
+available. `rectangular_patch` findings also block a favourable overview row in
+`record_review`. The W8-terrain calibration
+lists every shipped land map.

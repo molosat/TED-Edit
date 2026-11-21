@@ -109,9 +109,11 @@ def test_marker_press_during_playback_pauses_and_drags(hub):
     assert c.end_marker_drag() and c.key_row_at(0, 60) is not None    # Auto Key Frame added the key at 60
     assert c.get("frame") == 60 and clock.state == "paused"
     assert clock.play() and c.get("frame") == 60                        # resumes from the press frame
-    key = next(m for m in c.markers() if m.kind == "key" and m.slot == 0 and m.row == 0)
+    seed_row: int | None = c.key_row_at(0, -1)
+    assert seed_row is not None
+    key = next(m for m in c.markers() if m.kind == "key" and m.slot == 0 and m.row == seed_row)
     assert c.begin_marker_drag(key) and clock.state == "paused"
-    assert c.get("frame") == 0                                           # a key press jumps to its frame
+    assert c.get("frame") == -1                                          # a key press jumps to its seed frame
     c.cancel_marker_drag()
     clock.stop()
 

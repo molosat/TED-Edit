@@ -2,24 +2,42 @@
 
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
+from weakref import ref
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QShowEvent, QHideEvent
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
     QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QStyledItemDelegate)
 
-from ..replay import EVENT_TYPES, OpaqueEntry, hard_point_crc
+from ..replay import EVENT_TYPES, OpaqueEntry, ReplayDocument, hard_point_crc, targetable_hardpoints
+from ..replay_preview import ReplayPreview
 from ..controllers import Controllers
 from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending, widget_row,
                        pending_value, display_matches, values_equal, PendingEdit, PendingInputError)
 from .prompts import QtPrompts
 
 if TYPE_CHECKING:
+    from ..document import MapDocument
     from PySide6.QtCore import QSettings
     from ..session import Session
     from .bindings import Binder, _BindingScope
+
+
+class PreviewInputs(NamedTuple):
+    """What preview_state reads. The documents are weak references so a
+    hidden page keeps no closed document alive."""
+    replay: "ref[ReplayDocument] | None"
+    replay_revision: int | None
+    frame: int
+    map_document: "ref[MapDocument] | None"
+    map_revision: int | None
+
+
+PREVIEW_HEADERS = ("Object", "Player", "Position", "State", "Target / hardpoint", "Animation frame")
+MAX_REPLAY_FRAME = (1 << 26) - 1
 
 
 class UIntSpinBox(QDoubleSpinBox):
@@ -143,7 +161,10 @@ class EventsEditor(QWidget):
         self._classic_stale: bool = False
         self._syncing_playback = False
         self._frame_edit_target = None
+        self._new_event_player: int | None = None
         self._refreshing = False
+        # The inputs the preview table last showed; None until it is first built.
+        self._shown_preview_inputs: PreviewInputs | None = None
         layout = QVBoxLayout(self)
         # Compact (Modern Tool Details): rows become grids that fit the panel.
         columns = 2 if compact else None
@@ -153,7 +174,9 @@ class EventsEditor(QWidget):
             button = QPushButton(label)
             self.binder.bind_command(button, command_id)
             file_buttons.append(button)
-            if label == "Save":
+            if label == "Open":
+                self.open_button: QPushButton = button
+            elif label == "Save":
                 self.save_button = button
             elif label == "Save As":
                 self.save_as_button = button
@@ -171,10 +194,29 @@ class EventsEditor(QWidget):
         self.binder.bind(self.total_frames, "events.total_frames")
         header.addWidget(self.total_frames)
         layout.addLayout(header)
+        preview_controls: QGridLayout = QGridLayout()
+        preview_controls.addWidget(QLabel("Preview Frame"), 0, 0)
+        self.seek_frame: QSpinBox = QSpinBox()
+        self.seek_frame.setRange(0, MAX_REPLAY_FRAME)
+        self.seek_frame.setKeyboardTracking(False)
+        self.seek_frame.setToolTip("Replay frame shown in the viewport preview")
+        # A transport control like Frame: it seeks the playback frame when an edit finishes and is never a pending
+        # editor of its own, so a display that lags a controller update is not read back as user input.
+        self.seek_frame.editingFinished.connect(self._on_seek_frame_editing_finished)
+        preview_controls.addWidget(self.seek_frame, 0, 1)
+        player_row: int = 1 if compact else 0
+        player_column: int = 0 if compact else 2
+        preview_controls.addWidget(QLabel("Player ID"), player_row, player_column)
+        self.player_id: QComboBox = QComboBox()
+        self.binder.bind(self.player_id, "events.player_id")
+        preview_controls.addWidget(self.player_id, player_row, player_column + 1)
+        layout.addLayout(preview_controls)
         # Phase 5 (I5): replay playback to Total Frames (Decision 7); its own row keeps the page's width.
         playback = []
         for name, label, command_id in (("play", "Play", "replay.play"), ("pause", "Pause", "replay.pause"),
-                                        ("stop", "Stop", "replay.stop")):
+                                        ("stop", "Stop", "replay.stop"),
+                                        ("previous", "Previous", "replay.previous_frame"),
+                                        ("next", "Next", "replay.next_frame")):
             button = QPushButton(label)
             self.binder.bind_command(button, command_id)
             setattr(self, f"{name}_button", button)
@@ -210,11 +252,13 @@ class EventsEditor(QWidget):
         self.x, self.y, self.z = self.position_spins
         self.target = UIntSpinBox()
         self.hard_point = UIntSpinBox()
+        self.hard_point_choices: QComboBox = QComboBox()
+        self.hard_point_choices.setAccessibleName("Targetable hardpoints")
         self.hard_point_name = QLineEdit()
         self.hard_point_name.setPlaceholderText("Hard point name; Enter sets CRC")
         widgets = [("Frame", self.current_frame), ("Player", self.player), ("Type", self.type_combo),
                    ("X", self.x), ("Y", self.y), ("Z", self.z), ("Target", self.target),
-                   ("Hard point", self.hard_point), ("Hard point name", self.hard_point_name)]
+                   ("Targetable hardpoints", self.hard_point_choices), ("Hard point CRC", self.hard_point), ("Hard point name", self.hard_point_name)]
         per_row = 1 if compact else 3
         for i, (label, widget) in enumerate(widgets):
             widget.setToolTip(f"{label} of the selected event")
@@ -224,11 +268,12 @@ class EventsEditor(QWidget):
         self.current_frame.setKeyboardTracking(False)
         self.current_frame.valueChanged.connect(self._frame_changed)
         self.current_frame.editingFinished.connect(self._finish_frame_edit)
-        self.player.currentIndexChanged.connect(lambda value: self._edit_selected("player", value))
+        self.player.currentIndexChanged.connect(self._on_player_changed)
         self.type_combo.currentTextChanged.connect(lambda value: self._edit_selected("type", value))
         self.target.editingFinished.connect(lambda: self._edit_selected("target", self.target.value()))
         self.hard_point.editingFinished.connect(lambda: self._edit_selected("hard_point", self.hard_point.value()))
         self.hard_point_name.returnPressed.connect(self._name_crc)
+        self.hard_point_choices.activated.connect(self._on_hardpoint_activated)
         action_buttons = []
         for attr, label, command_id in (("add_button", "Add Event", "replay.add_event"),
                 ("delete_button", "Delete Event", "replay.delete_event"),
@@ -249,6 +294,15 @@ class EventsEditor(QWidget):
             self.binder.bind_command(button, command_id)
             selection_buttons.append(button)
         layout.addLayout(widget_row(selection_buttons, 1 if compact else None))
+        self.preview_table: QTableWidget = QTableWidget(0, len(PREVIEW_HEADERS))
+        self.preview_table.setHorizontalHeaderLabels(PREVIEW_HEADERS)
+        self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(QLabel("Recording preview state"))
+        layout.addWidget(self.preview_table)
+        self.preview_note: QLabel = QLabel("Move arrives immediately; Attack records intent without damage. "
+            "Animation shows elapsed frames; Deploy/UnDeploy retain state. Unknown runtime IDs have no map position.")
+        self.preview_note.setWordWrap(True)
+        layout.addWidget(self.preview_note)
         self.compatibility_note = QLabel()
         layout.addWidget(self.compatibility_note)
         self.notice = QLabel()
@@ -256,12 +310,76 @@ class EventsEditor(QWidget):
         layout.addWidget(self.notice)
         self.binder.register_editor("events.frame", self.current_frame, prepare=self.prepare_frame_pending)
         self.binder.register_editor("events.entries", self.table, prepare=self.prepare_pending)
+        self._links.connect(self.controller.updated, self._on_controller_updated)
+        self._links.connect(self.controller.changed, self._on_controller_changed)
         self._links.connect(self.controller.status, self._status)
         self._links.connect(self.session.record_changed, self._record_changed)
         self._links.connect(self.session.document_replaced, self._on_replaced)
         self._links.connect(self.session.playback_changed, self._playback_changed)
         self._attach(self.session.replay_document, keep_position=True)
         self._classic_initialized = True
+        self._on_controller_updated()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self.controller.set_selection_active(True)
+        self._refresh_preview_if_changed()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        super().hideEvent(event)
+        self.controller.set_selection_active(False)
+
+    def _on_player_changed(self, player: int) -> None:
+        if not self._refreshing:
+            # Explicit per-event player choices remain usable as the next Add default.
+            self._new_event_player = player
+            self._edit_selected("player", player)
+
+    def _on_controller_changed(self, name: str) -> None:
+        if name == "player_id":
+            self._new_event_player = None
+
+    def _on_controller_updated(self) -> None:
+        # A hidden page skips the rebuild (about 75 ms for 2,000 map objects);
+        # showEvent catches up once, so an edit made meanwhile still shows.
+        if self.isVisible():
+            self._refresh_preview_if_changed()
+
+    def _read_preview_inputs(self) -> PreviewInputs:
+        replay: ReplayDocument | None = self.controller.document
+        map_document: MapDocument | None = self.controller.sidecar
+        # Every content change bumps a document's revision (map notifications included).
+        if replay is None:
+            replay_inputs: tuple[ref[ReplayDocument] | None, int | None] = (None, None)
+        else:
+            replay_inputs = (ref(replay), replay.revision)
+        if map_document is None:
+            map_inputs: tuple[ref[MapDocument] | None, int | None] = (None, None)
+        else:
+            map_inputs = (ref(map_document), map_document.revision)
+        return PreviewInputs(*replay_inputs, self.controller.get("frame"), *map_inputs)
+
+    def _refresh_preview_if_changed(self) -> None:
+        inputs: PreviewInputs = self._read_preview_inputs()
+        if inputs == self._shown_preview_inputs:
+            return
+        self._shown_preview_inputs = inputs
+        self._rebuild_preview_table()
+
+    def _rebuild_preview_table(self) -> None:
+        preview: ReplayPreview = self.controller.preview_state()
+        self.preview_table.setToolTip(f"Opaque recording entries preserved without execution: {preview.opaque_entry_count}")
+        self.preview_table.setRowCount(len(preview.objects))
+        for row, actor in enumerate(preview.objects):
+            status: str = actor.command if actor.is_alive else "Dead"
+            if actor.is_deployed:
+                status += " / Deployed"
+            elapsed: str = (str(preview.frame - actor.animation_start_frame)
+                if actor.animation_start_frame is not None else "")
+            values: tuple[str, ...] = (str(actor.object_id), str(actor.player), str(actor.position), status,
+                f"{actor.target_id} / {actor.hard_point}" if actor.target_id is not None else "", elapsed)
+            for column, value in enumerate(values):
+                self.preview_table.setItem(row, column, QTableWidgetItem(value))
 
     @property
     def frame(self):
@@ -294,10 +412,13 @@ class EventsEditor(QWidget):
             return
         self._syncing_playback = True
         blocked = self.current_frame.blockSignals(True)
+        seek_blocked: bool = self.seek_frame.blockSignals(True)
         try:
             self.current_frame.setValue(frame)
+            self.seek_frame.setValue(frame)
         finally:
             self.current_frame.blockSignals(blocked)
+            self.seek_frame.blockSignals(seek_blocked)
             self._syncing_playback = False
 
     def _playback_changed(self, kind, frame):
@@ -313,6 +434,13 @@ class EventsEditor(QWidget):
         self.session.set_playback("replay", value)
         self._display_playback(value)
         self.frame_changed.emit(value)
+
+    def _on_seek_frame_editing_finished(self) -> None:
+        frame: int = self.seek_frame.value()
+        if self._syncing_playback or frame == self.session.playback["replay"]:
+            return
+        self.session.set_playback("replay", frame)
+        self._display_playback(frame)
 
     def _finish_frame_edit(self):
         if self._syncing_playback or self._refreshing or not self.current_frame.isEnabled() \
@@ -451,12 +579,38 @@ class EventsEditor(QWidget):
         opaque = doc is not None and 0 <= self.table.currentRow() < len(doc.entries) and entry is None
         for widget in (self.current_frame, self.player, self.type_combo):
             widget.setEnabled(doc is not None and not opaque)
+        self.seek_frame.setEnabled(doc is not None)
         move, attack = entry is not None and entry.type == "Move", entry is not None and entry.type == "Attack"
         for widget in self.position_spins:
             widget.setEnabled(move)
+        self._refresh_hardpoint_choices()
         for widget in (self.target, self.hard_point, self.hard_point_name):
             widget.setEnabled(attack)
         self.controller.request_refresh()
+
+    def _refresh_hardpoint_choices(self) -> None:
+        self.hard_point_choices.clear()
+        entry = self.selected_entry()
+        map_document = self.controller.sidecar
+        game_data = self.controllers.cinematics.actor_game_data
+        if entry is None or entry.type != "Attack" or map_document is None or game_data is None:
+            self.hard_point_choices.setEnabled(False)
+            return
+        try:
+            target = map_document.object(entry.target)
+            type_name: str = self.controllers.cinematics.actor_type_name(target.type_crc)
+            names: tuple[str, ...] = targetable_hardpoints(game_data, type_name) if type_name else ()
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            self.notice.setText(f"Hardpoints unavailable: {exc}")
+            names = ()
+        for name in names:
+            self.hard_point_choices.addItem(name, hard_point_crc(name))
+        self.hard_point_choices.setCurrentIndex(self.hard_point_choices.findData(entry.hard_point))
+        self.hard_point_choices.setEnabled(bool(names))
+
+    def _on_hardpoint_activated(self, index: int) -> None:
+        if index >= 0:
+            self._edit_selected("hard_point", self.hard_point_choices.itemData(index))
 
     def _edit_selected(self, field, value):
         entry = self.selected_entry()
@@ -542,7 +696,7 @@ class EventsEditor(QWidget):
 
     def add_event(self, *_):
         if self.document is not None:
-            self.controller.add_event(self.player.currentIndex())
+            self.controller.add_event(self._new_event_player)
 
     def delete_event(self, *_):
         return self._run("replay.delete_event")

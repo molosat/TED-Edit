@@ -23,7 +23,7 @@ class Game:
     mod: Path | None = None
 
 
-def load_game(game_root, mod=None) -> Game:
+def load_game(game_root: str | Path, mod: str | Path | None = None) -> Game:
     """The install at ``game_root`` (with ``mod`` layered over it): its type
     names and its Add Object catalogue, as the window's background tasks
     read them. Raises what the readers raise for an unreadable install."""

@@ -16,6 +16,7 @@ import weakref
 from PySide6.QtCore import Signal
 
 from .. import camera_math, kernel, space_backdrop
+from ..document import MapDocument
 from .base import ToolController
 from .prefabs import choice_for
 from .requests import Request
@@ -177,19 +178,17 @@ class BackdropController(ToolController):
 
     # -- geometry ----------------------------------------------------------------------
 
-    def _frame(self, doc):
+    def _frame(self, doc: MapDocument) -> tuple[tuple[float, float], float, tuple[float, float]]:
         """(centre, half, extent) of the space map: the playable rectangle
         (else the extent) and the kernel's space extent."""
-        from ..gameplay import _bounds
-        from ..space_guides import centre_of
-        bounds = _bounds(doc)
-        extent = tuple(float(v) for v in kernel.space_extent(doc.tree))
-        return centre_of(bounds, extent), space_backdrop.half_extent(bounds, extent), extent
+        return space_backdrop.map_frame(doc)
 
     def backdrop(self, name):
         return next((t for t in self.types() or () if t.name == name), None)
 
-    def placement_for(self, values):
+    def placement_for(self, values: tuple[str, float, float, float, float]) -> tuple[
+        space_backdrop.BackdropType, tuple[float, float, float], float
+    ]:
         """(backdrop, (x, y, z), heading) for the dialog's values; raises
         BackdropRefusal when they cannot be placed."""
         doc = self.session.map_document
@@ -200,8 +199,8 @@ class BackdropController(ToolController):
         if backdrop is None:
             raise space_backdrop.BackdropRefusal(NOT_LISTED)
         try:
-            centre, half, extent = self._frame(doc)
-            point = space_backdrop.placement(backdrop, centre, half, extent, bearing, distance, offset)
+            point: tuple[float, float, float] = space_backdrop.placement_for(
+                doc, backdrop, bearing=bearing, distance=distance, offset=offset)
         except space_backdrop.BackdropRefusal:
             raise
         except Exception as exc:       # one refusal path for every caller: no stale ghost, no raise

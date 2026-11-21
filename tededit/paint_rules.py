@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -91,6 +92,17 @@ def slot_names(layer_names) -> dict[str, int]:
     return out
 
 
+def slots_by_name(layer_names: Sequence[str | None]) -> dict[str, frozenset[int]]:
+    """Each casefolded slot name to every slot holding it; unnamed slots are
+    left out. A mask texture matches all of them (a rule on
+    W_TempRockGrn02 matched only slot 1 of its slots 1 and 10-13)."""
+    out: dict[str, set[int]] = {}
+    for slot, name in enumerate(layer_names):
+        if name:
+            out.setdefault(str(name).casefold(), set()).add(slot)
+    return {name: frozenset(slots) for name, slots in out.items()}
+
+
 def resolve(rules, layer_names, locked_slots) -> tuple[int, ...]:
     """Each rule's slot by its texture name (ignoring case; the lowest slot
     when a name repeats). Raises RuleRefusal for a texture with no slot or
@@ -112,10 +124,10 @@ def _has_mask(rule) -> bool:
     return rule.codes is not None or rule.on_textures is not None
 
 
-def match(rule, height, slope, codes, slots, slot_of) -> np.ndarray:
+def match(rule, height, slope, codes, slots, slots_of_name: dict[str, frozenset[int]]) -> np.ndarray:
     """bool per vertex: where ``rule`` applies, judged on the given planes
     (world heights, slope degrees, passability codes or None, slot indexes)
-    through ``scatter.judge``. A slope maximum of 90 or None is off; a mask
+    through ``scatter.judge``; ``slots_of_name`` is ``slots_by_name``'s. A slope maximum of 90 or None is off; a mask
     texture not on the map matches nothing; Invert alone is no mask."""
     ranges = scatter.Filters(max_slope=0.0 if rule.slope_max is None or rule.slope_max >= MAX_SLOPE
                              else float(rule.slope_max),
@@ -128,8 +140,8 @@ def match(rule, height, slope, codes, slots, slot_of) -> np.ndarray:
         return result
     if rule.codes is not None and codes is None:
         return np.zeros_like(result)                    # no passability to judge: an unknown never matches
-    on_slots = None if rule.on_textures is None else frozenset(
-        slot_of[name.casefold()] for name in rule.on_textures if name.casefold() in slot_of)
+    on_slots = None if rule.on_textures is None else frozenset().union(
+        *(slots_of_name.get(name.casefold(), frozenset()) for name in rule.on_textures))
     mask = scatter.Filters(codes=None if rule.codes is None else frozenset(rule.codes), slots=on_slots,
                            zones=None, skip_occupied=False)
     inside = scatter.judge(mask, codes=None if rule.codes is None else codes,
@@ -147,13 +159,21 @@ def claims(hard, blend, rng) -> np.ndarray:
     hard = np.asarray(hard, dtype=bool)
     if not blend:
         return hard.copy()
+    return rng.random(hard.shape) < claim_ratio(hard, blend)
+
+
+def claim_ratio(hard: np.ndarray, blend: float) -> np.ndarray:
+    """``claims``' per-vertex probability: ``hard`` as 0 or 1 when ``blend``
+    is 0, else ``0.5 + (inside - outside) / blend`` clipped to 0-1."""
+    hard = np.asarray(hard, dtype=bool)
+    if not blend:
+        return hard.astype(np.float64)
     inside = openness.chamfer(~hard).astype(np.float64)
     outside = openness.chamfer(hard).astype(np.float64)
-    p = np.clip(0.5 + (inside - outside) / float(blend), 0.0, 1.0)
-    return rng.random(hard.shape) < p
+    return np.clip(0.5 + (inside - outside) / float(blend), 0.0, 1.0)
 
 
-def plan(height, slope, codes, layers, rules, slots, slot_of, locked_slots, seed, editable, progress):
+def plan(height, slope, codes, layers, rules, slots, slots_of_name: dict[str, frozenset[int]], locked_slots, seed, editable, progress):
     """The new layer plane and each rule's final vertex count. ``slots`` is
     ``resolve``'s result. Every rule is judged on the original planes and a
     later one paints over an earlier one; vertices outside ``editable`` or
@@ -166,7 +186,7 @@ def plan(height, slope, codes, layers, rules, slots, slot_of, locked_slots, seed
     open_ = np.asarray(editable, dtype=bool) & ~locked_now
     for i, rule in enumerate(rules):
         progress.step()
-        hard = match(rule, height, slope, codes, layers, slot_of)
+        hard = match(rule, height, slope, codes, layers, slots_of_name)
         take = claims(hard, rule.blend, seeded.rng_for_stream(seed, 0, f"autopaint:{i}")) & open_
         new[take] = slots[i]
         owner[take] = i

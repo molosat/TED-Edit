@@ -7,7 +7,8 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt
 from PySide6.QtWidgets import QWidget
 
 from tededit.d3d import renderer as renderer_module
-from tededit.d3d.renderer import RendererError, WindowLostError
+from tededit.d3d.renderer import QualityLevels, RendererError, WindowLostError
+from tededit.d3d.quality import GraphicsQuality, SHADER_LEVEL_MAX, WATER_LOD_HIGH, WATER_LOD_LOW, WATER_LOD_MEDIUM
 from tededit.ui import d3d_view
 from tededit.ui.d3d_view import D3DTerrainView, D3DView
 from test_ui_smoke import app  # noqa: F401  (sets QT_QPA_PLATFORM=offscreen)
@@ -22,7 +23,22 @@ class FakeRenderer:
         self.result = True
         self.raise_next = None
         self.back_buffer_alpha = True
+        self.graphics_quality = GraphicsQuality()
         FakeRenderer.log.append(("create", hwnd))
+
+    # Real Renderer requires the quality exports in load_dll, even for old DLLs.
+    def quality_levels(self) -> QualityLevels:
+        quality: GraphicsQuality = self.graphics_quality
+        shader: int = min(quality.requested_shader, quality.shader_limit)
+        water_limit: int = WATER_LOD_HIGH if shader == SHADER_LEVEL_MAX else (
+            WATER_LOD_MEDIUM if shader > WATER_LOD_LOW else WATER_LOD_LOW)
+        return QualityLevels(quality.requested_shader, quality.requested_water,
+                             shader, min(quality.requested_water, water_limit))
+
+    def set_graphics_quality(self, quality: GraphicsQuality) -> tuple[int, int]:
+        self.graphics_quality = quality
+        levels: QualityLevels = self.quality_levels()
+        return levels.current_shader, levels.current_water
 
     def render(self, r, g, b, draw_list):
         return self._frame_result()

@@ -65,7 +65,9 @@ def test_command_bar_capture_dimensions(make_window: Callable[[], MainWindow], a
                                   if not action.isSeparator() and action.data()]
     assert buttons[1].x() - buttons[0].x() == BUTTON_PITCH_PX
     assert bars[1].x() == window.width() - sum(bar.width() for bar in bars[1:])
-    assert "Animation" not in {action.text() for bar in bars for action in bar.actions()}
+    assert [action.text() for action in bars[-1].actions() if not action.isSeparator()][-3:] == [
+        "Tracks", "Animation", "Cinematic",
+    ]
     assert window.menuBar().height() == MENU_HEIGHT_PX
     first_menu_label: str = window.menuBar().actions()[0].text().replace("&", "")
     assert window.menuBar().actionGeometry(window.menuBar().actions()[0]).width() == (

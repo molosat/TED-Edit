@@ -121,7 +121,10 @@ def test_show_when_hides_rows_read_only_rows_stay_visible(map_window: MainWindow
     assert target.control.isVisibleTo(window)
     window.controllers.session_controller.set("tool", "Raise")
     app.processEvents()
-    assert target.control.isHidden() and target.label.isHidden()
+    assert target.control.isHidden()
+    intensity: PageRow = next(row for row in page.rows if row.key == "height.strength")
+    assert intensity.control.isVisibleTo(window)
+    assert target.label is intensity.label and target.label.buddy() is intensity.control
     assert code.control.isVisibleTo(window) and not code.control.isEnabled()
     assert code.control.toolTip()
     app.processEvents()

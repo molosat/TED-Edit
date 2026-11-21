@@ -120,7 +120,7 @@ def test_original_menu_groups_precede_additions(make_window: Callable[[], MainWi
         "edit": ("edit.undo", "edit.redo", None, "objects.cut", "objects.copy", "objects.paste", None,
                  "passability.reset", "water.convert"),
         "tools": ("tool.texture", "tool.height", "tool.environment", "tool.objects", None,
-                  "map.compute_shadows", "remove_teams", None, "file.export_preview", "map.rotate", None,
+                  "map.compute_shadows", "remove_teams", None, "file.export_map_preview", "map.rotate", None,
                   "file.test_in_game", None, "object_overview"),
     }
     menus: ClassicMenus = window.shell.classic_menus

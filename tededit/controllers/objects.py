@@ -1456,10 +1456,9 @@ class ObjectsController(ToolController):
             ids = object_layers.expand_groups(doc.sidecar, ids, self.pickable)
         self.select(ids, mode=mode)
 
-    def group(self):
+    def group(self) -> bool:
         """Group the selection (one "Group" entry): its members leave their
         old groups, and a group left with one member dissolves."""
-        from dataclasses import replace
         doc, ids = self.session.map_document, self.selected_ids()
         shared = 0
         if doc is not None:
@@ -1468,19 +1467,10 @@ class ObjectsController(ToolController):
             self.report("warning", "Select at least 2 objects" + (
                 f" ({shared} selected share an id with another object and cannot be grouped)" if shared else ""))
             return False
-        chosen = set(ids)
-        kept = []
-        for group in doc.sidecar.groups:
-            rest = tuple(oid for oid in group.members if oid not in chosen)
-            if len(rest) >= 2:
-                kept.append(group if len(rest) == len(group.members) else replace(group, members=rest))
-        names, n = {group.name for group in kept}, 1
-        while f"Group {n}" in names:
-            n += 1
-        made = object_layers.Group(f"Group {n}", tuple(ids))
-        if self._edit(lambda: doc.set_sidecar(replace(doc.sidecar, groups=(*kept, made)), label="Group"),
+        if self._edit(lambda: doc.set_sidecar(object_layers.with_group(doc.sidecar, ids), label="Group"),
                       refusal_level="warning") is None:
             return False
+        made: object_layers.Group = doc.sidecar.groups[-1]
         self.report("info", f"Grouped {len(ids)} objects as {made.name}")
         self.hub.notify_actions()
         return True

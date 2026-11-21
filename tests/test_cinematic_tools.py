@@ -59,14 +59,14 @@ def marker(c, kind, slot=None, row=None):
                 and (row is None or m.row == row))
 
 
-def test_seed_path_is_one_entry_at_the_current_frame(hub):
+def test_seed_path_is_one_entry_at_original_seed_frames(hub):
     c, session = hub.cinematics, hub.session
     before = map_state(hub)
     c.set("frame", 40)
     assert c.seed_at(100., 200., 10.)
     doc = c.document
     camera, target = doc.key(0, 0), doc.key(1, 0)
-    assert camera.frame == target.frame == 40
+    assert camera.frame == -1 and target.frame == 0
     assert camera.position == (100., 200., 60.) and target.position == (100., 250., 10.)
     assert session.history_entries("cinematic")[1] == 1 and len(doc._undo) == 1
     assert c.get("slot") == 0 and session.record("cinematic.row") == 0

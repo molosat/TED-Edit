@@ -11,7 +11,10 @@ from dataclasses import replace
 import numpy as np
 
 from . import binding
-from .renderer import RendererError, UnknownParameterError
+from .quality import WATER_LOD_LOW, WATER_LOD_MEDIUM, WATER_LOD_HIGH
+from .camera import EditorCamera
+from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_RENDER, STATE_TRANSFORM,
+                       RendererError, UnknownParameterError)
 from .scene import TERRAIN_PRESET, solid_texture
 from .terrain_lighting import terrain_lighting
 from . import water as water_module
@@ -25,10 +28,13 @@ from .terrain_passes import chunks_touching
 # and the editor's cull mode, CW for the main and refraction passes and CCW
 # for the mirrored reflection (OBSERVED, pass42 section 5).
 WATER_PRESET, REFLECTION_PRESET, REFRACTION_PRESET = 6, 8, 9
+D3DRS_CULLMODE = 22
 _CULL_CW, _CULL_CCW = 2, 3
 _NOT_READY = -4
 # DAT_140f0ce48 (OBSERVED 0xFFFFFFFF): Water's reflection clear at LOD 2.
 WHITE = 0xFFFFFFFF
+# Particle matrices end at 4099; sky matrices start at 8192.
+WATER_CAMERA_MATRIX_BASE = 4103
 
 
 def _recoverable(exc):
@@ -63,6 +69,8 @@ class WaterScene:
         self._terrain = None
         self._sky = None
         self._visible = True
+        query = getattr(renderer, "quality_levels", None)
+        self.water_lod: int = query().current_water if query is not None else WATER_LOD_HIGH
         self._texture_bytes = {}
         # _dirty rebuilds everything; _geometry_dirty only the water chunks
         # whose heights or hole vertices changed since _built (heights, holes).
@@ -402,10 +410,10 @@ class WaterScene:
                          + self._target_failures)
 
     def _ensure_targets(self, settings):
-        wanted = {"sky_cube": (CUBE_SIZE, True)} if settings.mode == MODE_WATER else {}
-        if settings.needs_reflection:
+        wanted = {"sky_cube": (CUBE_SIZE, True)} if settings.mode == MODE_WATER and self.water_lod == WATER_LOD_HIGH else {}
+        if settings.needs_reflection and self.water_lod > WATER_LOD_LOW:
             wanted["reflection"] = (REFLECTION_SIZE, False)
-        if settings.needs_refraction:
+        if settings.needs_refraction and self.water_lod == WATER_LOD_HIGH:
             wanted["refraction"] = (REFLECTION_SIZE, False)
         for role in list(self._targets):
             if role not in wanted:
@@ -511,19 +519,43 @@ class WaterScene:
         fog_states = ((28, int(fog.fog_enabled)), (34, 0xFF000000 | (r << 16) | (g << 8) | b))
         for preset, cull in ((WATER_PRESET, _CULL_CW), (REFLECTION_PRESET, _CULL_CCW),
                              (REFRACTION_PRESET, _CULL_CW)):
-            self.renderer.set_render_state_preset(preset, fog_states + ((22, cull),))
+            self.renderer.set_render_state_preset(preset, fog_states + ((D3DRS_CULLMODE, cull),))
         effect = self._effect
         rows, cols = self._model.heights.shape
         for key, value in fog.constants.items():
             self._bind_value(effect, key, value)
-        for key, value in water_constants(settings, seconds, rows, cols).items():
+        for key, value in water_constants(settings, seconds, rows, cols, self.water_lod).items():
             self._bind_value(effect, key, value)
         self._bind_camera(effect, camera, width, height)
+        if self.water_lod == WATER_LOD_LOW:
+            self._bind_fixed_water_camera(effect, camera, width, height, seconds, fog_states)
         textures = {**self._role_textures, **self._targets}
-        for parameter, role in water_texture_parameters(settings.mode).items():
+        texture_parameters = water_texture_parameters(settings.mode)
+        if settings.mode == MODE_WATER and self.water_lod < WATER_LOD_HIGH:
+            texture_parameters = {**texture_parameters, "BaseTexture": "bump_low", "Bump0Texture": "bump_low"}
+        for parameter, role in texture_parameters.items():
             if role in textures:
                 self._bind(effect, "set_texture", parameter, textures[role])
         self._render_targets(settings, camera, width, height, seconds)
+
+    def _bind_fixed_water_camera(self, effect: int, camera: EditorCamera, width: int, height: int,
+                                 seconds: float, fog_states: tuple[tuple[int, int], ...]) -> None:
+        """The low-water effect generates texture coordinates from camera-space positions."""
+        world, view, projection = camera.matrices(width, height)
+        inverse_view: np.ndarray = np.linalg.inv(view).astype(np.float32)
+        self._bind(effect, "set_matrix", "VIEWINVERSE", inverse_view)
+        constants: dict[str, np.ndarray] = water_constants(self.settings, seconds, lod=0)
+        texgen: np.ndarray = np.eye(4, dtype=np.float32)
+        texgen[:, 0], texgen[:, 1] = constants["BaseTexU"], constants["BaseTexV"]
+        self._bind(effect, "set_matrix", "BaseFFTM", (inverse_view @ texgen).T)
+        states: list[tuple[int, int, int, int]] = [(STATE_RENDER, 0, key, value) for key, value in fog_states]
+        states.append((STATE_RENDER, 0, D3DRS_CULLMODE, _CULL_CW))
+        for offset, (kind, matrix) in enumerate(((D3DTS_WORLD, world), (D3DTS_VIEW, view),
+                                                 (D3DTS_PROJECTION, projection))):
+            number: int = WATER_CAMERA_MATRIX_BASE + offset
+            self.renderer.set_texture_transform(number, np.asarray(matrix, dtype=np.float32))
+            states.append((STATE_TRANSFORM, 0, kind, number))
+        self.renderer.set_state_preset(WATER_PRESET, states)
 
     def _render_targets(self, settings, camera, width, height, seconds=0.):
         """Render the sky cube and the reflection and refraction targets. A
@@ -574,7 +606,7 @@ class WaterScene:
                 for name in ("m_sphAll", "m_fogVals"):
                     self._bind_value(self._baked, name, self.lighting.constants[name])
                 self._bind_camera(self._baked, pass_camera, width, height)
-            if (preset == REFLECTION_PRESET and settings.mode != MODE_WATER and self._sky is not None):
+            if (preset == REFLECTION_PRESET and (settings.mode != MODE_WATER or self.water_lod == WATER_LOD_MEDIUM) and self._sky is not None):
                 # OBSERVED trace_ice #22: the dome after the chunks. Water at LOD 2
                 # hides the domes and clears white (FUN_1401e9250, pass42 section 2).
                 draws = draws + self._sky.reflection_draws(pass_camera, width, height, seconds)

@@ -1,4 +1,4 @@
-﻿"""Document editor, asynchronous game data, and two terrain views."""
+"""Document editor, asynchronous game data, and two terrain views."""
 
 import html
 import math
@@ -15,6 +15,11 @@ from threading import Event
 from time import monotonic
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .agent_bridge import AgentBridge
+    from ..gamedata import GameData
 
 import numpy as np
 import shiboken6
@@ -35,6 +40,7 @@ from ..kernel import error_message
 from ..feature_preview import composite_features, decal_image, feature_previews
 from ..model import MapModel
 from ..preview import export_preview, preview_path, render_preview
+from ..map_preview import export_map_preview, map_preview_path, render_map_preview
 from ..session import Session
 from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
@@ -64,6 +70,7 @@ from .background import (Task, index_install, load_slot_images, load_slot_thumbn
                          build_object_templates, build_xml_catalogue, cancel_object_templates)
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
+from .map_properties_dialog import MapPropertiesDialog
 from .game_log import TestLoop
 from .test_game import TestGameDialog, close_running_setting, export_preview_setting
 from .. import testgame
@@ -289,6 +296,9 @@ class MainWindow(QMainWindow):
         self.resize(1100, 750)
         self.setAcceptDrops(True)
         self.settings = QSettings("tededit", "tededit")
+        self.agent_bridge: AgentBridge | None = None
+        self._agent_connected = False
+        self._agent_tool_title = ""
         kernel.prepare_editor_modules()
         self.session = Session(self)
         self.model = None
@@ -452,6 +462,8 @@ class MainWindow(QMainWindow):
         self._bind_object_visibility(self.view)
         self.view.cursor_moved.connect(self.update_readout)
         self.view.stroke_started.connect(self._begin_stroke)
+        self.view.original_stroke_started.connect(self._begin_stroke)
+        self.view.original_repeat_requested.connect(self.controllers.strokes.hold)
         self.view.stroke_moved.connect(self._move_stroke)
         self.view.stroke_finished.connect(self._end_stroke)
         self.view.brush_resize_requested.connect(self._resize_brush)
@@ -598,6 +610,72 @@ class MainWindow(QMainWindow):
         call_later(0, self, self.controllers.presets.load_library)
         # And the type favourites (X8).
         call_later(0, self, self.controllers.favourites.load_library)
+        if self.settings.value("agentBridge", False, type=bool):
+            self.set_agent_bridge(True)
+
+    def toggle_agent_bridge(self) -> None:
+        self.set_agent_bridge(not self.settings.value("agentBridge", False, type=bool))
+
+    def set_up_agent(self) -> None:
+        from ..agent.register_clients import installed_server_executable, production_roaming_root
+        from .agent_setup_dialog import AgentSetupDialog
+
+        executable: Path = installed_server_executable()
+        AgentSetupDialog(self, exe=executable, config_root=Path.home(),
+                         roaming_root=production_roaming_root()).exec()
+
+    def set_agent_bridge(self, enabled: bool) -> None:
+        from .agent_bridge import AgentBridge
+        from ..agent.registry import AgentToolError
+
+        if enabled:
+            if self.agent_bridge is None:
+                self.agent_bridge = AgentBridge(self)
+                self._register_agent_bridge_handlers()
+            try:
+                self.agent_bridge.start()
+            except (AgentToolError, OSError) as error:
+                self.settings.setValue("agentBridge", False)
+                self.agent_bridge_action.setChecked(False)
+                self.statusBar().showMessage(f"Agent bridge unavailable: {error}")
+                return
+        elif self.agent_bridge is not None:
+            self.agent_bridge.stop()
+        self.settings.setValue("agentBridge", enabled)
+        self.agent_bridge_action.setChecked(enabled)
+
+    def _register_agent_bridge_handlers(self) -> None:
+        bridge: AgentBridge = self.agent_bridge
+        bridge.agent_connected.connect(self._on_agent_bridge_connected)
+        bridge.agent_disconnected.connect(self._on_agent_bridge_disconnected)
+        bridge.agent_call_started.connect(self._on_agent_bridge_call_started)
+        bridge.agent_call_finished.connect(self._on_agent_bridge_call_finished)
+
+    def stop_agent(self) -> None:
+        self.set_agent_bridge(False)
+
+    def _refresh_agent_indicators(self) -> None:
+        from .agent_indicator import AgentIndicator
+
+        for indicator in self.findChildren(AgentIndicator):
+            indicator.refresh()
+
+    def _on_agent_bridge_connected(self) -> None:
+        self._agent_connected = True
+        self._refresh_agent_indicators()
+
+    def _on_agent_bridge_disconnected(self) -> None:
+        self._agent_connected = False
+        self._agent_tool_title = ""
+        self._refresh_agent_indicators()
+
+    def _on_agent_bridge_call_started(self, title: str) -> None:
+        self._agent_tool_title = title
+        self._refresh_agent_indicators()
+
+    def _on_agent_bridge_call_finished(self, _title: str) -> None:
+        self._agent_tool_title = ""
+        self._refresh_agent_indicators()
 
     def _prefab_armed_changed(self, armed):
         """A newly armed prefab's ghost assets and footprints load at idle
@@ -874,6 +952,13 @@ class MainWindow(QMainWindow):
 
     def _deliver_terrain_failure(self):
         self._terrain_failed(self._terrain_failure_message)
+
+    def _on_original_limits_toggled(self, checked: bool) -> None:
+        self.controllers.view.set("original_limits", checked)
+
+    def _on_original_limits_changed(self, name: str) -> None:
+        if name == "original_limits":
+            self.original_limits_action.setChecked(self.controllers.view.get(name))
 
     def _view_setting_changed(self, _name):
         self.update_layers()
@@ -1244,6 +1329,7 @@ class MainWindow(QMainWindow):
         self.save_action = self._command_action(file_menu, "file.save")
         self.save_as_action = self._command_action(file_menu, "file.save_as")
         self.revert_action = self._command_action(file_menu, "file.revert")
+        self.map_preview_action = self._command_action(file_menu, "file.export_map_preview")
         self.export_preview_action = self._command_action(file_menu, "file.export_preview")
         # Import and export (Phase 8 X7): File submenus only, no always-visible widget.
         self.import_menu = file_menu.addMenu("Import")
@@ -1308,6 +1394,15 @@ class MainWindow(QMainWindow):
             self._command_action(self.scatter_field_menu, command)
         tools_menu = self._add_window_menu("&Tools")
         self.tools_menu = tools_menu
+        self.agent_bridge_action: QAction = self._command_action(tools_menu, "agent.bridge")
+        self.agent_bridge_action.setCheckable(True)
+        self._command_action(tools_menu, "agent.setup")
+        self.animation_action: QAction = QAction("Animation", self)
+        self.animation_action.setObjectName("animation.open")
+        self.animation_action.setStatusTip("Browse model animations and edit the shared frame-event file")
+        self.animation_action.setToolTip(self.animation_action.statusTip())
+        self.animation_action.triggered.connect(self.show_animation_tool)
+        tools_menu.addAction(self.animation_action)
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
@@ -1341,6 +1436,19 @@ class MainWindow(QMainWindow):
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
         view_menu = self._add_window_menu("&View")
         self.view_menu = view_menu
+        from .graphics_quality import GraphicsMenus
+        self.graphics_menus = GraphicsMenus(self.controllers.view, self)
+        graphics_menu: QMenu = view_menu.addMenu("Graphics quality")
+        for menu in self.graphics_menus.menus:
+            graphics_menu.addMenu(menu)
+        self.original_limits_action = QAction("Original numeric limits", self)
+        self.original_limits_action.setObjectName("originalNumericLimits")
+        self.original_limits_action.setStatusTip("Use the original editor's numeric bounds and angle wrapping")
+        self.original_limits_action.setCheckable(True)
+        self.original_limits_action.setChecked(self.controllers.view.get("original_limits"))
+        self.original_limits_action.toggled.connect(self._on_original_limits_toggled)
+        self.controllers.view.changed.connect(self._on_original_limits_changed)
+        view_menu.addAction(self.original_limits_action)
         self.key_hints_action = QAction("Key hints", self)
         self.key_hints_action.setStatusTip("Show the key hint strip under the view")
         self.key_hints_action.setCheckable(True)
@@ -1766,6 +1874,17 @@ class MainWindow(QMainWindow):
         if messages:
             self.statusBar().showMessage("; ".join(messages))
         self._settle_timer.start(collector.delay_ms())
+
+    def show_animation_tool(self) -> None:
+        from .animation import AnimationDialog
+        dialog: AnimationDialog | None = getattr(self, "animation_dialog", None)
+        if dialog is None:
+            dialog = AnimationDialog(self, self.game_data)
+            self.animation_dialog = dialog
+        dialog.set_game(self.game_data)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def show_model(self, model: MapModel):
         """Keep the viewer snapshot entry point for read-only callers and tests."""
@@ -2507,7 +2626,12 @@ class MainWindow(QMainWindow):
         doc = self.document
         if doc is None or not self.controllers.registry.state("map.resize").enabled:
             return
-        dialog = ResizeMapDialog(doc.width, doc.height, self)
+        if doc.kind == "space":
+            width: float = kernel.read_map_information(doc.preview_bytes).size_world_units[0]
+            height: float = kernel.read_map_information(doc.preview_bytes).size_world_units[1]
+            dialog = ResizeMapDialog(round(width), round(height), self, space=True)
+        else:
+            dialog = ResizeMapDialog(doc.width, doc.height, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.controllers.session_controller.resize(dialog.width_patches.value(), dialog.height_patches.value())
 
@@ -2738,24 +2862,11 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.controllers.session_controller.rotate(dialog.angle.value())
 
-    def show_map_properties(self):
-        """J1 (Ctrl+M): Legacy shows the Settings dock on its Map tab; Modern
-        activates Environment and opens Tool Details on the Map group."""
+    def show_map_properties(self) -> bool:
         if self.document is None:
             return False
-        if self.shell is not None and self.shell.name == "modern":
-            if not self.shell.activate_entry("Environment"):
-                return False
-            panel = self.shell.right_panel
-            panel.focus_details("environment", "environment.fields")
-            editor = panel.controls.get("environment.fields")
-            return editor is not None and editor.show_group("Map")
-        dock = self.settings_dock
-        if dock is None:
-            return False
-        dock.show()
-        dock.raise_()
-        return dock.show_group("Map")
+        dialog: MapPropertiesDialog = MapPropertiesDialog(self.document, self)
+        return dialog.exec() == QDialog.DialogCode.Accepted
 
     def _set_selection(self, ids):
         if self.model is None:
@@ -3211,7 +3322,8 @@ class MainWindow(QMainWindow):
                                            move_enabled=writes, space=objects.space())
 
     def _update_replay_view(self):
-        self.view.set_replay(self.session.replay_document, self.session.playback["replay"])
+        self.view.set_replay(self.session.replay_document, self.session.playback["replay"],
+                             self.controllers.events.preview_state())
 
     def _update_replay(self, *_):
         self._update_replay_view()
@@ -3690,6 +3802,8 @@ class MainWindow(QMainWindow):
                        for other in QApplication.topLevelWidgets()):
                 set_default_variant("dark")
             self.renderer_recovery.cancel_recovery()
+            if self.agent_bridge is not None:
+                self.agent_bridge.stop()
             self._save_layout()
             self.thumbnail_manager.stop()
             self.thumbnail_manager.task_starter = None
@@ -3967,6 +4081,30 @@ class MainWindow(QMainWindow):
         loop = self.test_loop
         self.statusBar().showMessage("Test again: " + "; ".join((*loop.notes, loop.message)))
 
+    def export_original_map_preview(self) -> bool:
+        self._end_stroke()
+        source: MapDocument | MapModel | None = self.document if self.document is not None else self.model
+        if source is None:
+            return False
+        game_data: GameData | None = self.game_data
+        folder: str | None = self.choose_mod_folder()
+        if not folder:
+            return False
+        try:
+            path: Path = map_preview_path(source, folder)
+            image: np.ndarray = render_map_preview(source, self.game_data or game_data)
+            dialog: PreviewDialog = PreviewDialog(image, path, self)
+            dialog.setWindowTitle("Generate Map Preview Image")
+            dialog.replace.setText("Replace the existing map preview")
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            written: Path = export_map_preview(path, image, overwrite=dialog.overwrite)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Map preview export failed", error_message(exc))
+            return False
+        self.statusBar().showMessage(f"Map preview written: {written}")
+        return True
+
     def export_lobby_preview(self):
         self._end_stroke()
         if self.model is None or self.model.heights is None:
@@ -4000,6 +4138,9 @@ class MainWindow(QMainWindow):
         chain a further load (templates -> xml) after the window closed.
         """
         self._closed = True
+        animation_dialog: Any = getattr(self, "animation_dialog", None)
+        if animation_dialog is not None:
+            animation_dialog.close()
         self._background_ready.set()  # let in-flight jobs finish and drop their results
         self.controllers.gameplay.stop_runs()   # a running balance report stops at its next check
         self.controllers.generators.stop_runs()     # an erosion or auto-paint job stops at its next iteration
@@ -4145,10 +4286,14 @@ class MainWindow(QMainWindow):
         return since is not None and monotonic() - since >= LOAD_RESUME_FALLBACK_MS / 1000
 
     def _update_progress(self) -> None:
-        # Thumbnail keys carry the manager's batch ids and generations, not a map generation.
-        active = [key[0] for key in self._tasks if key[1] == self._game_generation
-                  and (key[0] in ("names", "templates", "xml")
-                       or key[0] not in ("thumbnails", "thumbnail_sources") and key[2] == self._map_generation)]
+        # Only map-load keys carry a map generation; catalogue jobs belong to the game.
+        active: list[str] = []
+        for key in self._tasks:
+            if key[0] in ("thumbnails", "thumbnail_sources") or key[1] != self._game_generation:
+                continue
+            if key[0] in MAP_LOAD_TASKS and key[2] != self._map_generation:
+                continue
+            active.append(key[0])
         self.progress.setText("Indexing object names…" if "names" in active else
                               "Loading terrain textures…" if "textures" in active else
                               "Loading map objects…" if "object_assets" in active else
@@ -4166,7 +4311,7 @@ class MainWindow(QMainWindow):
         earlier one are stale (the analysis layers compare it at delivery)."""
         return self._game_generation
 
-    def set_game_folder(self, root):
+    def set_game_folder(self, root: str | Path | None) -> None:
         self.thumbnail_manager.stop()
         self._game_generation += 1
         self.controllers.overlays.game_changed()      # an earlier game's Openness or Symmetry is stale (M6)
@@ -4177,6 +4322,7 @@ class MainWindow(QMainWindow):
         previous = self._game_root, self._mods
         self._game_root = Path(root) if root else None
         self.game_data = None
+        self.controllers.environment.set_resource_choices({})
         self.controllers.tactical.game_changed()       # the camera table is the built-in one until the next is read (M11)
         # Parsed object types, ALOs and textures are shared by one installation's loads.
         self._object_asset_cache = None
@@ -4220,7 +4366,7 @@ class MainWindow(QMainWindow):
         self._start_task(("names", self._game_generation), lambda: index_install(selected, **options))
 
     @Slot(object, object)
-    def _task_finished(self, key, result):
+    def _task_finished(self, key: tuple[Any, ...], result: Any) -> None:
         # A result posted just before close can still arrive after the disconnect.
         if self._closed:
             return
@@ -4268,7 +4414,7 @@ class MainWindow(QMainWindow):
         finally:
             self._end_shell_refresh(token)
 
-    def _apply_task_result(self, key, result):
+    def _apply_task_result(self, key: tuple[Any, ...], result: Any) -> None:
         self._update_progress()
         if key[0] == "callback":
             # run_background: the owner checks its own inputs, whatever the
@@ -4305,6 +4451,10 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
                 return
             self.game_data, names = result
+            from ..gamedata import GameData, load_environment_choices
+            environment_data: GameData = self.game_data
+            self._start_task(("environment_choices", self._game_generation),
+                             lambda: load_environment_choices(environment_data))
             self.controllers.tactical.game_changed()   # its TACTICALCAMERAS table (M11)
             root = self.game_data.root
             options = {"mods": self._mods} if self._mods else {}
@@ -4321,6 +4471,11 @@ class MainWindow(QMainWindow):
             self._request_object_assets()
             self._request_feature_textures()
             self._request_slot_thumbnails()
+        elif key[0] == "environment_choices":
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Environment choices unavailable: {result}")
+            else:
+                self.controllers.environment.set_resource_choices(result)
         elif key[0] == "templates":
             root = self._game_root
             options = {"mods": self._mods} if self._mods else {}
@@ -4676,6 +4831,11 @@ class MainWindow(QMainWindow):
         if self.terrain_view is None or self.model is None:
             return
         try:
+            quality_controller = self.controllers.view
+            if hasattr(self.terrain_view, "set_graphics_quality"):
+                levels = self.terrain_view.set_graphics_quality(quality_controller.graphics_quality)
+                if levels is not None:
+                    quality_controller.current_shader_lod, quality_controller.current_water_lod = levels
             self._upload_terrain_model()
             if hasattr(self.terrain_view, "set_wireframe"):
                 self.terrain_view.set_wireframe(self._layer_state("wireframe")[0])

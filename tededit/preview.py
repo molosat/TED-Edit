@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -11,10 +12,18 @@ from .dds import decode_dds, decode_tga
 from .dds_write import build_mips, write_dds
 from .raster import hillshade, layer_rgba
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from .document import MapDocument
+    from .model import MapModel
+
 _LOG = logging.getLogger(__name__)
 # Why the last GL render returned None ("" after a GL image): the CLI's
 # preview reports it instead of using the software image (M6 Decision 15).
 gl_failure = ""
+
+SOFTWARE_AMBIENT_RATIO = 0.45
+BAKED_LIGHT_MAX = 255
 
 
 class PreviewUnavailable(RuntimeError):
@@ -68,7 +77,8 @@ def _render_gl(model, images, size):
     return image
 
 
-def _render_software(model, images, size):
+def _render_software(model: "MapModel", images: dict[int, np.ndarray], size: int,
+                     lighting: Literal["baked", "fallback_unbaked"] = "baked") -> np.ndarray:
     z = np.asarray(model.heights, dtype=np.float32)
     slots = np.zeros(z.shape, dtype=np.uint8) if model.layers is None else np.asarray(model.layers)
     if slots.shape != z.shape:
@@ -76,11 +86,15 @@ def _render_software(model, images, size):
     colours = layer_rgba(slots).astype(np.float32)
     for slot, image in images.items():
         colours[slots == slot, :3] = image[..., :3].mean(axis=(0, 1))
-    illumination = 0.45 + 0.55 * hillshade(z)
+    illumination: np.ndarray = SOFTWARE_AMBIENT_RATIO + (1 - SOFTWARE_AMBIENT_RATIO) * hillshade(z)
     if model.light is not None:
         if model.light.shape != z.shape:
             raise ValueError("Baked light must match the heightfield")
-        illumination *= np.asarray(model.light, dtype=np.float32) / 255
+        baked_ratio: np.ndarray = np.asarray(model.light, dtype=np.float32) / BAKED_LIGHT_MAX
+        # Fresh and partly baked maps need visible relief in agent review images.
+        if lighting == "fallback_unbaked":
+            baked_ratio = np.where(model.light == 0, 1, baked_ratio)
+        illumination *= baked_ratio
     colours[..., :3] *= illumination[..., None]
     colours[..., 3] = 255
     # Sample the same world bounds as GL, then flip stored +y rows for display.
@@ -95,13 +109,19 @@ def _render_software(model, images, size):
     return np.ascontiguousarray(np.rint(np.clip(bottom * (1 - ty) + top * ty, 0, 255))[::-1], dtype=np.uint8)
 
 
-def render_preview(document, textures=None, size=512, *, require_gl=False) -> np.ndarray:
+def render_preview(document: "MapDocument | MapModel",
+                   textures: "Mapping[int, np.ndarray] | Callable[[int], np.ndarray | None] | gamedata.GameData | None" = None,
+                   size: int = 512, *, require_gl: bool = False, prefer_gl: bool = True,
+                   lighting: Literal["baked", "fallback_unbaked"] = "baked") -> np.ndarray:
     """Render a model/document to top-origin RGBA, preferring offscreen GL.
 
     Software uses mean texture colours, baked light, and world-space hillshade.
     Neither path includes objects or editor overlays. Stored arrays are untouched.
     With ``require_gl`` a GL failure raises PreviewUnavailable(reason)
     instead of falling back to software (the CLI never falls back silently).
+    ``prefer_gl=False`` keeps headless callers from importing the Qt renderer.
+    Agent-only ``lighting="fallback_unbaked"`` uses software hillshade with its
+    ambient floor wherever baked light is absent or zero.
     """
     if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or size < 1:
         raise ValueError("Preview size must be a positive integer")
@@ -115,10 +135,10 @@ def render_preview(document, textures=None, size=512, *, require_gl=False) -> np
     # Singleton axes have no mesh triangles; use software for these small maps.
     if require_gl and min(z.shape) < 2:
         raise PreviewUnavailable("the heightfield is too small for a GL mesh")
-    image = _render_gl(model, images, int(size)) if min(z.shape) > 1 else None
+    image: np.ndarray | None = _render_gl(model, images, int(size)) if prefer_gl and lighting == "baked" and min(z.shape) > 1 else None
     if require_gl and image is None:
         raise PreviewUnavailable(gl_failure or "no desktop OpenGL 3.3 context")
-    return image if image is not None else _render_software(model, images, int(size))
+    return image if image is not None else _render_software(model, images, int(size), lighting)
 
 
 def preview_path(document, mod_root=None, *, path=None) -> Path:

@@ -71,7 +71,7 @@ def test_command_bar_order_separators_and_wrapping(
             assert button.isVisibleTo(window)
     assert panels.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextBesideIcon
     labels: list[str] = [action.text() for action in panels.actions() if not action.isSeparator()]
-    assert labels == ["Texture", "Height", "Water", "Nature", "Objects", "AI Data", "Decal", "Tracks", "Cinematic"]
+    assert labels == ["Texture", "Height", "Water", "Nature", "Objects", "AI Data", "Decal", "Tracks", "Animation", "Cinematic"]
     assert all(action.isSeparator() for action in panels.actions()[1::2])
     for action in panels.actions()[1::2]:
         separator: QWidget = panels.widgetForAction(action)
@@ -137,9 +137,14 @@ def test_labels_shortcuts_and_collision_restoration(
 def test_unavailable_render_choices(make_window: Callable[[], MainWindow]) -> None:
     window: MainWindow = make_window()
     menus: ClassicMenus = window.shell.classic_menus
-    for action in [*(menu.menuAction() for menu in menus.render_menus), menus.anti_aliasing_action]:
-        assert action in window.view_menu.actions()
-        assert not action.isEnabled() and action.toolTip() == UNAVAILABLE_TOOLTIP
+    for menu in menus.render_menus:
+        assert menu.menuAction() in window.view_menu.actions()
+        assert menu.menuAction().isEnabled()
+        assert all(action.isEnabled() and action.isCheckable() for action in menu.actions())
+        assert sum(action.isChecked() for action in menu.actions()) == 1
+    assert menus.anti_aliasing_action in window.view_menu.actions()
+    assert not menus.anti_aliasing_action.isEnabled()
+    assert menus.anti_aliasing_action.toolTip() == UNAVAILABLE_TOOLTIP
 
 
 def test_flat_status_order_progress_and_real_timeout(

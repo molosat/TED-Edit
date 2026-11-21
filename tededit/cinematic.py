@@ -9,9 +9,16 @@ from pathlib import Path
 import tempfile
 
 from .kernel import import_kernel_module
+from .original_limits import DEFAULT_CINEMATIC_FRAME_LIMIT
 
+
+CAMERA_SEED_FRAME = -1
+TARGET_SEED_FRAME = 0
 
 TRACK_NAMES = {0: "Camera", 1: "Target", 2: "Field of View", 3: "Roll", 6: "Shake", 8: "Fog"}
+# Camera and Target keys carry world positions; the other tracks carry scalar or colour values.
+POSITION_TRACK_IDS: tuple[int, ...] = (0, 1)
+FOG_TRACK_ID = 8
 
 
 def codec():
@@ -59,6 +66,8 @@ class CinematicDocument:
     original float bytes as well as track ordering; only typed keys are sorted.
     Callbacks receive the document after an edit, restore, or successful save.
     """
+    original_limits: bool = False
+    numeric_frame_limit: int = DEFAULT_CINEMATIC_FRAME_LIMIT
 
     def __init__(self, tec, path=None, *, max_entries=200):
         if not isinstance(max_entries, int) or max_entries < 0:
@@ -176,14 +185,17 @@ class CinematicDocument:
             self._transaction = None
         self._commit(before, after_bytes)
 
-    def seed_path(self, frame, camera, target):
-        """The first click's camera and target keys at one frame (I3), one entry;
+    def seed_path(self, camera: tuple[float, float, float],
+                  target: tuple[float, float, float]) -> int:
+        """The original seed uses camera -1 and target 0 as one undo entry;
         returns the camera key's index."""
         with self.transaction():
-            index = self.add_key(0, frame)
+            index = self.add_key(0, CAMERA_SEED_FRAME)
             self.set_key_field(0, index, "position", camera)
-            target_index = self.add_key(1, frame)
+            self.set_key_field(0, index, "transition", 0)
+            target_index = self.add_key(1, TARGET_SEED_FRAME)
             self.set_key_field(1, target_index, "position", target)
+            self.set_key_field(1, target_index, "transition", 0)
         return index
 
     @staticmethod
@@ -225,7 +237,10 @@ class CinematicDocument:
         self.key(slot, index)
         return self._edit(lambda: self.slot(slot).records.pop(index))
 
-    def move_key_frame(self, slot, index, frame):
+    def move_key_frame(self, slot: int, index: int, frame: int) -> int:
+        if self.original_limits:
+            from .original_limits import constrain_key
+            frame = constrain_key(self, slot, index, "frame", frame)
         frame = self._frame(frame)
         key = self.key(slot, index)
         self._unique(slot, frame, index)
@@ -235,7 +250,10 @@ class CinematicDocument:
             return next(i for i, entry in enumerate(self.slot(slot).records) if entry is key)
         return self._edit(operation)
 
-    def set_key_field(self, slot, index, field, value):
+    def set_key_field(self, slot: int, index: int, field: str, value: object) -> int | None:
+        if self.original_limits and field != "frame":
+            from .original_limits import constrain_key
+            value = constrain_key(self, slot, index, field, value)
         key = self.key(slot, index)
         if field not in {f.name for f in fields(key) if not f.name.startswith("_")}:
             raise ValueError(f"Unknown editable field: {field}")

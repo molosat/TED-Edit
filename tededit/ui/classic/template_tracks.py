@@ -24,7 +24,12 @@ if TYPE_CHECKING:
     from .pane import ClassicPage
 
 EVENTS_TAB_DIALOG_ID = 159
-TAB_DIALOG_IDS = (157, 158, EVENTS_TAB_DIALOG_ID, 160, 161, 162, 163)
+FOG_KEYS_DIALOG_ID = 163
+FOG_COLOUR_CONTROL_ID = 1057
+TAB_DIALOG_IDS = (157, 158, EVENTS_TAB_DIALOG_ID, 160, 161, 162, FOG_KEYS_DIALOG_ID)
+CAMERA_TAB_DIALOG_ID = 157
+TARGET_TAB_DIALOG_ID = 158
+POSITION_TAB_DIALOG_IDS: frozenset[int] = frozenset((CAMERA_TAB_DIALOG_ID, TARGET_TAB_DIALOG_ID))
 KEY_FIELDS: dict[int, tuple[tuple[int, str, int | None], ...]] = {
     157: ((1233, "frame", None), (1234, "transition", None), (1235, "tension", None),
           (1236, "ease_in", None), (1237, "ease_out", None), (1238, "position", 0),
@@ -38,11 +43,11 @@ KEY_FIELDS: dict[int, tuple[tuple[int, str, int | None], ...]] = {
           (1021, "ease_in", None), (1022, "ease_out", None)),
     162: ((1016, "frame", None), (1021, "duration", None), (1020, "frequency", None),
           (1023, "up_down", None), (1024, "left_right", None), (1025, "ease_in", None), (1026, "ease_out", None)),
-    163: ((1016, "frame", None), (1170, "transition", None), (1231, "position", 0),
-          (1232, "position", 1), (1021, "ease_in", None), (1022, "ease_out", None)),
+    163: ((1016, "frame", None), (1170, "transition", None), (1231, "vector3", 0),
+          (1232, "vector3", 1), (1021, "ease_in", None), (1022, "ease_out", None)),
 }
 EVENT_FIELDS: dict[int, str] = {1016: "current_frame", 1208: "type_combo", 1164: "x", 1012: "y",
-                                1013: "z", 1213: "target", 1209: "hard_point"}
+                                1013: "z", 1213: "target", 1209: "hard_point_choices"}
 
 
 @dataclass
@@ -77,7 +82,7 @@ class CinematicTemplatePage(QWidget):
         self.decorations: list[QWidget] = []
         self.homes: list[EditorHome] = []
         self._links: Links = Links()
-        self._signature: tuple[int, int, int, int] | None = None
+        self._signature: tuple[int, int, int, int, bool] | None = None
         self._button_sources: dict[QPushButton, QPushButton] = {}
 
     def restore_editors(self) -> None:
@@ -96,7 +101,10 @@ class CinematicTemplatePage(QWidget):
 
     def refresh(self, index: int, editor: CinematicsEditor | EventsEditor) -> bool:
         table_row: int = editor.table.currentRow()
-        signature: tuple[int, int, int, int] = (index, id(editor), table_row, id(editor.document))
+        # The original XYZ controls show object-relative offsets only while linked (pass20 section 5).
+        is_linked: bool = (TAB_DIALOG_IDS[index] in POSITION_TAB_DIALOG_IDS and table_row >= 0
+            and editor.document.slot(editor.slot_id).records[table_row].index != -1)
+        signature: tuple[int, int, int, int, bool] = (index, id(editor), table_row, id(editor.document), is_linked)
         if signature == self._signature and all(shiboken6.isValid(home.widget) for home in self.homes):
             self._refresh_button_states()
             return False
@@ -142,12 +150,18 @@ class CinematicTemplatePage(QWidget):
         if self.dialog_id == EVENTS_TAB_DIALOG_ID:
             widgets: dict[int, QWidget] = {identity: getattr(editor, name) for identity, name in EVENT_FIELDS.items()}
         else:
-            widgets = {identity: editor.table.cellWidget(table_row, editor.columns.index((name, axis)))
-                for identity, name, axis in KEY_FIELDS[self.dialog_id]
-                if table_row >= 0 and (name, axis) in editor.columns}
+            widgets = {}
+            for identity, name, axis in KEY_FIELDS[self.dialog_id]:
+                if is_linked and name == "position":
+                    name = "vector3"
+                if table_row >= 0 and (name, axis) in editor.columns:
+                    widgets[identity] = editor.table.cellWidget(table_row, editor.columns.index((name, axis)))
         for identity, widget in widgets.items():
             if widget is not None:
                 self._place_editor(identity, widget)
+        if self.dialog_id == FOG_KEYS_DIALOG_ID:
+            editor.fog_colour.setFixedSize(self.controls[FOG_COLOUR_CONTROL_ID].size())
+            self._place_editor(FOG_COLOUR_CONTROL_ID, editor.fog_colour)
         self._register_handlers(editor)
         return True
 
@@ -171,6 +185,8 @@ class CinematicTemplatePage(QWidget):
     def _register_handlers(self, editor: CinematicsEditor | EventsEditor) -> None:
         buttons: list[QPushButton] = [widget for widget in self.controls.values() if isinstance(widget, QPushButton)]
         for button in buttons:
+            if button is getattr(editor, "fog_colour", None):
+                continue
             source: QPushButton = editor.add_button if button.text() == "Add" else editor.delete_button
             if button.text().startswith("Link"):
                 source = editor.link_button

@@ -2,8 +2,11 @@
 
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QLabel, QSpinBox, QVBoxLayout,
+    QLabel, QSpinBox, QVBoxLayout, QWidget,
 )
+
+
+from .. import kernel
 
 
 def _buttons(dialog, layout):
@@ -60,17 +63,22 @@ class RotateMapDialog(QDialog):
 
 
 class ResizeMapDialog(QDialog):
-    def __init__(self, width, height, parent=None):
+    def __init__(self, width: int, height: int, parent: QWidget | None = None,
+                 *, space: bool = False) -> None:
         super().__init__(parent)
+        self.space: bool = space
         self.setWindowTitle("Resize Map")
         layout = QVBoxLayout(self)
+        if space:
+            self._build_space(layout, width, height)
+            return
         layout.addWidget(QLabel(
             f"Current size: {(width - 1) / 31:g} × {(height - 1) / 31:g} patches "
             f"({width} × {height} vertices)"))
         form = QFormLayout()
         self.width_patches, self.height_patches = QSpinBox(), QSpinBox()
         for spin, vertices in ((self.width_patches, width), (self.height_patches, height)):
-            spin.setRange(1, 12)
+            spin.setRange(1, kernel.LAND_PATCH_LIMIT)
             spin.setValue(round((vertices - 1) / 31))
         form.addRow("Width (patches)", self.width_patches)
         form.addRow("Height (patches)", self.height_patches)
@@ -86,7 +94,22 @@ class ResizeMapDialog(QDialog):
         layout.addWidget(note)
         _buttons(self, layout)
 
-    def _update_size(self):
+    def _build_space(self, layout: QVBoxLayout, width: int, height: int) -> None:
+        form: QFormLayout = QFormLayout()
+        self.width_patches, self.height_patches = QSpinBox(), QSpinBox()
+        for name, spin, extent in (("Width", self.width_patches, width), ("Height", self.height_patches, height)):
+            spin.setRange(kernel.SPACE_MIN_EXTENT_WORLD_UNITS, kernel.SPACE_MAX_EXTENT_WORLD_UNITS)
+            spin.setSingleStep(kernel.SPACE_MIN_EXTENT_WORLD_UNITS)
+            spin.setValue(extent)
+            form.addRow(name + " (world units)", spin)
+        layout.addLayout(form)
+        note: QLabel = QLabel("Resizes around the map centre while preserving playable edge insets. "
+                              "Objects keep their positions. Undo reverts it.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        _buttons(self, layout)
+
+    def _update_size(self) -> None:
         width = 31 * self.width_patches.value() + 1
         height = 31 * self.height_patches.value() + 1
         self.result_size.setText(f"Result: {width} × {height} vertices; "

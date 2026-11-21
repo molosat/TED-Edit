@@ -132,14 +132,14 @@ def test_local_actions_mirror_changes_once_and_only_when_different(
     assert len(toolbar.links._items) == registered_links
 
 
-def test_no_print_help_or_animation(make_window: Callable[[], MainWindow]) -> None:
+def test_print_help_and_animation_toolbar_entries(make_window: Callable[[], MainWindow]) -> None:
     window: MainWindow = make_window()
     labels: list[str] = [
         action.text().replace("&", "").lower()
         for bar in window.shell.toolbars.bars
         for action in bar.actions()
     ]
-    assert "print" in labels and "help" in labels and "animation" not in labels
+    assert "print" in labels and "help" in labels and "animation" in labels
     assert not window.shell.profile_combo.parentWidget() in window.shell.toolbars.bars
 
 
@@ -272,7 +272,14 @@ def test_panel_buttons_check_the_current_page(map_window: MainWindow) -> None:
     window: MainWindow = map_window
     actions: list[QAction] = [action for action in window.shell.toolbars.bars[2].actions()
                               if not action.isSeparator()]
-    assert [action.text() for action in actions] == [spec.label for spec in PAGES]
+    assert [action.text() for action in actions] == [
+        *[spec.label for spec in PAGES[:-1]], "Animation", PAGES[-1].label,
+    ]
+    assert actions[-2].source is window.animation_action
+    actions[-2].trigger()
+    assert window.animation_dialog.isVisible()
+    window.animation_dialog.close()
+    actions = [action for action in actions if action.source is not window.animation_action]
     for action in actions:
         assert isinstance(action, ToolbarAction)
         assert action.source is window.shell.tool_pane.page_actions[action.data()]

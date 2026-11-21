@@ -17,10 +17,12 @@ import hashlib
 
 import numpy as np
 
+from tededit.d3d.quality import GraphicsQuality, SHADER_LEVEL_MAX, WATER_LOD_HIGH, WATER_LOD_LOW, WATER_LOD_MEDIUM
+
 from tededit.d3d.renderer import (D3DLIGHT9_SIZE, D3DMATERIAL9_SIZE, D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD,
                                   FRAME_TEXTURE, STATE_TRANSFORM, TOPOLOGY_CLEAR_COLOUR, TOPOLOGY_CLEAR_DEPTH, TOPOLOGY_COPY_FRAME,
                                   TOPOLOGY_COPY_TARGET, TOPOLOGY_SET_TARGET, BlockLayout, Renderer,
-                                  RendererError, UnknownParameterError, _floats)
+                                  QualityLevels, RendererError, UnknownParameterError, _floats)
 
 _OPS = (TOPOLOGY_CLEAR_DEPTH, TOPOLOGY_COPY_FRAME, TOPOLOGY_COPY_TARGET, TOPOLOGY_CLEAR_COLOUR, TOPOLOGY_SET_TARGET)
 
@@ -56,6 +58,7 @@ class RecordingRenderer:
     def __init__(self, hwnd=0, width=1, height=1, *, strings=None, known=None, fixed_function=None, record=True,
                  keep_detail=True):
         self.width, self.height = int(width), int(height)
+        self.graphics_quality = GraphicsQuality()
         self.strings = strings or _no_strings
         self.known = known or (lambda data, key: True)
         self.fixed_function = fixed_function or (lambda data: False)
@@ -135,6 +138,20 @@ class RecordingRenderer:
     back_buffer_size = view_size
     back_buffer_alpha = True
     adapter_vendor = 0x10DE
+
+    # The native loader requires quality exports; recording views use the same API.
+    def quality_levels(self) -> QualityLevels:
+        quality: GraphicsQuality = self.graphics_quality
+        shader: int = min(quality.requested_shader, quality.shader_limit)
+        water_limit: int = WATER_LOD_HIGH if shader == SHADER_LEVEL_MAX else (
+            WATER_LOD_MEDIUM if shader > WATER_LOD_LOW else WATER_LOD_LOW)
+        return QualityLevels(quality.requested_shader, quality.requested_water,
+                             shader, min(quality.requested_water, water_limit))
+
+    def set_graphics_quality(self, quality: GraphicsQuality) -> tuple[int, int]:
+        self.graphics_quality = quality
+        levels: QualityLevels = self.quality_levels()
+        return levels.current_shader, levels.current_water
 
     # --- effects ------------------------------------------------------------
 

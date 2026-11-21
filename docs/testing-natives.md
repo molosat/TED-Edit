@@ -137,8 +137,10 @@ A file and tier is green only when all of the following hold:
   last-failed and stepwise options, `-n`, `--pdb` and `--trace`, besides
   the filters above. Each must have pytest's default (`REQUIRED_OPTIONS`
   in the runner), except what the runner passes itself: its `-o` values
-  and `-p no:cacheprovider`. DPI child records must show the defaults
-  with the child's own `-p no:cacheprovider` and no `-o`.
+  and `-p no:cacheprovider -p no:anyio`. The mcp dependency brings anyio,
+  whose plugin can shape collection and calls; it is explicitly disabled.
+  DPI child records must show the defaults
+  with the child's own `-p no:cacheprovider -p no:anyio` and no `-o`.
 - The whole configuration is the checked-in one. The specific checks
   above name the settings known to matter; the backstop names none. Every
   process records its whole effective configuration: every registered ini
@@ -161,7 +163,7 @@ A file and tier is green only when all of the following hold:
   role: the whole-file inventory, each tier's inventory, a tier's run (its
   inventory's configuration with `collectonly` false: the two command
   lines differ only by `--collect-only`) and the DPI child (started with
-  the runner's `CHILD_ARGS`, `-q -rs -p no:cacheprovider`, as
+  the runner's `CHILD_ARGS`, `-q -rs -p no:cacheprovider -p no:anyio`, as
   `tests/test_native_editing.py` starts it). Any difference is NOT GREEN
   and the log lists the keys that differ: an ini setting nobody
   enumerated (`console_output_style`, `collect_imported_tests`,

@@ -12,12 +12,17 @@ from __future__ import annotations
 
 import weakref
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from . import erosion, masking, paint_rules, raster, shaping, slope_rule, symmetry_check, tint_drape
 from .d3d import overlays
 from .progress import Cancelled, Progress
+from .scatter import Filters
+
+if TYPE_CHECKING:
+    from .document import MapDocument
 
 CUT_RGB = (220, 60, 40)         # erosion lowered the vertex
 FILL_RGB = (40, 110, 230)       # erosion raised it
@@ -63,6 +68,12 @@ class JobInputs:
     polygon: tuple | None               # the scope polygon's corners, None for the whole map
     filters: object                     # the family's scatter.Filters
     params: object                      # ErosionParams, or (rules, seed) for auto-paint
+
+
+def make_job_inputs(document: MapDocument, kind: str, scope: str,
+                    polygon: tuple[tuple[float, float], ...] | None,
+                    filters: Filters, params: object) -> JobInputs:
+    return JobInputs(kind, weakref.ref(document), document.revision, scope, polygon, filters, params)
 
 
 def editable_mask(snapshot: Snapshot, polygon, filters) -> np.ndarray:
@@ -200,7 +211,7 @@ def paint_job(snapshot: Snapshot, inputs: JobInputs, progress: Progress) -> Pain
     editable = editable_mask(snapshot, inputs.polygon, inputs.filters)
     slots = paint_rules.resolve(rules, snapshot.layer_names, snapshot.locked_slots)
     layers, counts = paint_rules.plan(world, slope_rule.slope_plane(heights), snapshot.passability, snapshot.layers,
-                                      rules, slots, paint_rules.slot_names(snapshot.layer_names),
+                                      rules, slots, paint_rules.slots_by_name(snapshot.layer_names),
                                       snapshot.locked_slots, seed, editable, progress)
     layers = layers.astype(np.uint8)
     differ = layers != snapshot.layers
@@ -217,3 +228,42 @@ def paint_job(snapshot: Snapshot, inputs: JobInputs, progress: Progress) -> Pain
         raise Cancelled()
     _read_only(layers)
     return PaintPreview(inputs, layers, changed, tuple(counts), rgba, tint, summary)
+
+
+def preview_mismatch(kind: str, preview: object, doc: MapDocument) -> str:
+    """Why ``preview``'s arrays cannot be shown or committed on ``doc``
+    ("" when each has the map's shape and dtype)."""
+    if kind == "erosion":
+        if not isinstance(preview, ErosionPreview):
+            return "the job returned no erosion preview"
+        planes: list[tuple[str, np.ndarray, np.ndarray | None, type[np.generic]]] = [
+            ("heights", preview.heights, doc.heights, np.int16)]
+        if preview.passability is not None:
+            planes.append(("passability", preview.passability, doc.passability, np.uint16))
+    else:
+        if not isinstance(preview, PaintPreview):
+            return "the job returned no auto-paint preview"
+        planes = [("layers", preview.layers, doc.layers, np.uint8)]
+    for name, value, current, dtype in planes:
+        if current is None:
+            return f"the map has no {name}"
+        if not isinstance(value, np.ndarray) or value.dtype != dtype or value.shape != current.shape:
+            got: str = (f"{value.dtype} {value.shape}" if isinstance(value, np.ndarray) else type(value).__name__)
+            return f"the {name} do not match the map ({got}, expected {np.dtype(dtype)} {current.shape})"
+    return ""
+
+
+
+def apply_preview(document: MapDocument, preview: ErosionPreview | PaintPreview, *, label: str) -> int:
+    """Commit the exact preview planes; the caller owns any outer transaction."""
+    kind: str = "erosion" if isinstance(preview, ErosionPreview) else "autopaint"
+    reason: str = preview_mismatch(kind, preview, document)
+    if reason:
+        raise ValueError(reason)
+    rows: slice = slice(0, document.heights.shape[0])
+    cols: slice = slice(0, document.heights.shape[1])
+    if isinstance(preview, ErosionPreview):
+        return document.apply_shape(rows, cols, preview.heights, label=label,
+                                    passability=preview.passability, offsets=document.ground_offsets(),
+                                    clamps=preview.clamps)
+    return document._apply_plane("layers", rows, cols, preview.layers, label=label)

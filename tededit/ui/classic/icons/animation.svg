@@ -1,0 +1,4 @@
+<!-- Legacy Animation's 5 by 7 red asterisk, drawn in the standard icon cell. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+<path fill="#ff0000" shape-rendering="crispEdges" d="M2 1h1v7H2zM0 4h5v1H0zM0 2h1v1H0zM4 2h1v1H4zM1 3h1v1H1zM3 3h1v1H3zM1 5h1v1H1zM3 5h1v1H3zM0 6h1v1H0zM4 6h1v1H4z"/>
+</svg>

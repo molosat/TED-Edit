@@ -35,6 +35,7 @@ from tededit.ui.slot_usage import SlotUsage
 from tededit.ui.settings_dock import WaterFieldAdapter
 from editing_helpers import fake_provider
 from test_settings import space_settings_map  # noqa: F401
+from test_environments import environment_map  # noqa: F401
 from test_ui_session import run_until
 from test_ui_shells import app, fake_3d, make_window, settings_map  # noqa: F401
 
@@ -181,6 +182,14 @@ def _check_bespoke_fields(window: MainWindow, application: QApplication, observe
     settings = window.shell.docks["settings"]
     settings.show()
     settings.raise_()
+    from tededit.controllers.environment import FILL_ANGLE_FIELDS, FILL_ALIGNMENT_REASON
+    if window.controllers.environment.get("force_fill"):
+        for name in FILL_ANGLE_FIELDS:
+            _assert_enabled_or_reason(settings.editors[name], name, FILL_ALIGNMENT_REASON)
+        assert settings.show_group("Environment")
+        assert settings.force_fill.isEnabled()
+        settings.force_fill.click()
+        assert not window.controllers.environment.get("force_fill")
     for name, editor in settings.editors.items():
         assert settings.show_group(editor.spec.group), name
         application.processEvents()
@@ -328,13 +337,13 @@ def _visit_space_controls(
 
 
 def test_every_setting_exposable_through_menus_or_panels(
-    make_window: Callable[[], MainWindow], settings_map: tuple[MapDocument, bytes],
+    make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
     space_settings_map: tuple[MapDocument, bytes], app: QApplication, tmp_path: Path,
 ) -> None:
     baseline: ReachableBaseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     assert baseline["revision"] == BASELINE_REVISION
     window: MainWindow = make_window()
-    document, _raw = settings_map
+    document, _raw = environment_map
     window.show_document(document)
     # Viewport commands need their live surface before registry gates can be checked.
     window.view_host.show_workspace("3d")

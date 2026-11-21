@@ -65,6 +65,7 @@ import numpy as np
 from .. import kernel, object_ops, scatter, seeded, space_props, symmetry
 from ..gameplay import team_of
 from ..palette import Palette
+from ..templates import TemplateChoice
 from ..document import footprint_refusal
 from ..placement_tools import footprint_cells
 from .object_tools import FieldOverlay
@@ -84,13 +85,13 @@ TEAM_NOTE = "Team_NN types are placed once: live mirror skipped their images"
 LAYER_DEPTH = "Layer depth"
 IMPASSABLE_OFFSET = 500.0
 DEPTH_UNKNOWN = "Layer depth needs the game XML for: "
-EMPTY_SPREAD = "The Z spread is empty (its minimum is above its maximum)"
+EMPTY_SPREAD = scatter.EMPTY_SPREAD
 # Ring and Polygon fills (M9 Decision 6).
 FIELD_SHAPES = ("Ring", "Polygon")
 RING_EDGE = "Click the ring's outer edge"
-RING_RADIUS = "A ring needs an outer radius above 0"
-POLYGON_CORNERS = "A polygon needs 3 corners"
-POLYGON_AREA = "The polygon encloses no area"
+RING_RADIUS = scatter.RING_RADIUS
+POLYGON_CORNERS = scatter.POLYGON_CORNERS
+POLYGON_AREA = scatter.POLYGON_AREA
 INCOMPLETE = (RING_EDGE, POLYGON_CORNERS)    # still being clicked: said at Enter only
 BRUSH_ERASE = "Erase uses the Brush shape"
 FIELD_HANDLE_PIXELS = 12
@@ -456,16 +457,13 @@ class DensityTool:
             return current if provider is not None and provider.enabled(current) else None
         return self._palette_choices().get(name.upper())
 
-    def palette(self):
+    def palette(self) -> tuple[Palette, tuple[str, ...]]:
         """(the palette the Density fill uses, the names it cannot place): the
         weighted palette, or the current type alone while it is empty."""
-        pal = self.c.get("palette")
-        if not pal:
-            current = self.c.get("placement_type")
-            pal = Palette(((current.name, 100),)) if current is not None else Palette(())
-        missing = tuple(name for name in pal.names if self._choice(name) is None)
-        usable = Palette(tuple(entry for entry in pal.entries if entry[0] not in missing))
-        return usable, missing
+        pal: Palette | None = self.c.get("palette")
+        current: TemplateChoice | None = self.c.get("placement_type")
+        return scatter.field_palette(pal, lambda name: self._choice(name) is not None,
+                                     current.name if current is not None else None)
 
     def members(self):
         """The palette's names, by which Erase and Reapply know their objects
@@ -660,8 +658,8 @@ class DensityTool:
             # Each accepted point places itself and, under live mirror, its images.
             per_point = 1 + symmetry.image_count(c.mirror_mode())
             try:
-                scatter.area_points(stroke.rng, stroke.shape, c.get("scatter_density"), c.get("scatter_spacing"),
-                                    stroke.index, accept, claim=lambda x, y, pick: self._claim(x, y, pick, accept),
+                scatter.fill_area(stroke.rng, stroke.shape, c.get("scatter_density"), c.get("scatter_spacing"),
+                                  stroke.index, ground, filters, claim=lambda x, y, pick: self._claim(x, y, pick, accept),
                                     per_point=per_point)
             except scatter.AreaTooLarge as exc:
                 stroke.reset()            # refused before any candidate: nothing was placed
@@ -780,7 +778,7 @@ class DensityTool:
             # One uniform per placement, mirror images included, even when
             # the minimum equals the maximum.
             low, high = float(self.c.get("scatter_z_min")), float(self.c.get("scatter_z_max"))
-            offset = low + float(stroke.zrng.random()) * (high - low)
+            offset: float = scatter.z_offset(stroke.zrng, low, high)
             z = space_props.field_z(self._depths[crc], offset)
             stroke.zs.append(z)
             stroke.offsets.append(offset)
@@ -848,23 +846,20 @@ class DensityTool:
             outlines = ()
         return FieldOverlay(outlines=outlines, handles=points)
 
-    def _field_shape(self):
+    def _field_shape(self) -> tuple[scatter.Ring | scatter.PolygonShape | None, str]:
         """(the shape of the points, why there is none)."""
         points = self.field_points
-        if self.field_shape_name() == "Ring":
-            if len(points) < 2:
-                return None, RING_EDGE
-            (cx, cy), (ex, ey) = points[:2]
-            outer = math.hypot(ex - cx, ey - cy)
-            if not outer > 0:
-                return None, RING_RADIUS
-            inner = outer * float(self.c.get("scatter_ring_inner")) / 100.0
-            return scatter.Ring(cx, cy, inner, outer), ""
-        if len(set(points)) < 3:
-            return None, POLYGON_CORNERS
-        if not scatter.encloses_area(points):
-            return None, POLYGON_AREA
-        return scatter.PolygonShape(tuple(points)), ""
+        try:
+            if self.field_shape_name() == "Ring":
+                if len(points) < 2:
+                    return None, RING_EDGE
+                (cx, cy), (ex, ey) = points[:2]
+                outer: float = math.hypot(ex - cx, ey - cy)
+                inner: float = outer * float(self.c.get("scatter_ring_inner")) / scatter.PERCENT_SCALE
+                return scatter.ring_field((cx, cy), inner, outer), ""
+            return scatter.polygon_field(tuple(points)), ""
+        except ValueError as error:
+            return None, str(error)
 
     def _field_changed(self):
         """The points changed: the outline now, the fill at idle."""
@@ -1125,4 +1120,3 @@ class DensityTool:
 def _value(value):
     """A setting's value for a key (a palette by its entries)."""
     return value.entries if isinstance(value, Palette) else value
-

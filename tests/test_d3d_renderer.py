@@ -69,7 +69,7 @@ def test_brief_native_calls_keep_the_gil_and_blocking_ones_release_it(monkeypatc
         assert getattr(library, name).handle == "releasing", name
     assert "tr_render_target" in module.RELEASING_CALLS   # it resets a lost device
     assert set(module.RELEASING_CALLS) == set(releasing.functions)
-    assert len(held.functions) + len(releasing.functions) == 45   # every signature is bound
+    assert len(held.functions) + len(releasing.functions) == 47   # every signature, including quality request/readback, is bound
     assert library.tr_set_texture.argtypes == [ct.c_int, ct.c_char_p, ct.c_int]
     assert library.tr_render.restype is ct.c_int and library.tr_set_texture.restype is ct.c_int
     if module.DLL_PATH.is_file():

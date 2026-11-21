@@ -5,6 +5,7 @@ from dataclasses import replace
 from time import monotonic, perf_counter
 
 import numpy as np
+from ..d3d.quality import GraphicsQuality
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QPlatformSurfaceEvent
 from PySide6.QtWidgets import QApplication, QWidget
@@ -14,14 +15,14 @@ from ..d3d.camera import EditorCamera, LookThroughCamera, for_document, map_came
 from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
-from ..d3d.objects import object_request
+from ..d3d.objects import editor_marker_ids, object_request
 from ..d3d.objects_scene import ObjectScene
 from ..d3d.overlay_scene import (TINT_KEYS, OverlayScene, is_overlay_texture_key, object_rings, overlay_texture_names,
                                  select_boxes)
 from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
 from ..d3d.particle_scene import (ParticleScene, merge_far_first, object_sources, particle_request, sky_sources,
                                   weather_scenario_name)
-from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError, WindowLostError
+from ..d3d.renderer import CLEAR_DEPTH_DRAW, TOPOLOGY_LINES, QualityLevels, Renderer, RendererError, WindowLostError
 from ..d3d.post import PostScene
 from ..d3d.shadows import ShadowScene
 from ..d3d.sky import SKY_ASSETS_KEY, sky_settings
@@ -33,6 +34,8 @@ from .viewport_input import CameraSurface, CinematicOverlays, FeatureOverlays, V
 
 
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
+OPAQUE_ALPHA_VALUE = 255
+DRAW_TOPOLOGY_INDEX = 8
 
 # Frame pacing. The scene always animates (terrain clouds, water, sky and
 # particles follow the scene clock), so frames never stop while the view shows.
@@ -189,6 +192,48 @@ class D3DView(CameraSurface, QWidget):
             self.look_through, self._cinematic_camera = saved
         self.request_frame()
         return rgba
+
+    def capture_agent_frame(self, camera: EditorCamera, size_px: int, *, game_view: bool = False,
+                            fog: bool = True) -> np.ndarray:
+        """Capture an agent camera without presenting it or changing controller state."""
+        if self.renderer is None or self._failed:
+            from tededit.agent.render_host import DeviceUnavailable
+            raise DeviceUnavailable("The 3D view is not rendering")
+        saved_strict: bool = getattr(self, "_agent_capture", False)
+        saved_game_view: bool = getattr(self, "_agent_game_capture", False)
+        self._agent_capture = True
+        self._agent_game_capture = game_view
+        saved_camera: object = self.look_through
+        saved_size: object = getattr(self, "_capture_size", None)
+        self.look_through = camera
+        self._capture_size = (size_px, size_px)
+        objects: ObjectScene | None = getattr(self, "_objects", None)
+        saved_hidden: frozenset[int] = objects._hidden_objects if objects is not None else frozenset()
+        if game_view and objects is not None:
+            markers: frozenset[int] = editor_marker_ids(self._model, self._object_assets)
+            objects.set_hidden_objects(saved_hidden | markers)
+        if not fog and self._scene is not None:
+            self._scene.set_fog_off(True)
+        try:
+            self._sync_scene(self.renderer, advance_particles=False)
+            image: np.ndarray = self.renderer.capture(
+                size_px, size_px, self._scene_draws(editing=False), self.clear_colour)
+            image[..., -1] = OPAQUE_ALPHA_VALUE
+            return image
+        finally:
+            self.look_through = saved_camera
+            self._capture_size = saved_size
+            self._agent_game_capture = saved_game_view
+            if game_view and objects is not None:
+                objects.set_hidden_objects(saved_hidden)
+            if not fog and self._scene is not None:
+                self._scene.set_fog_off(self._is_editor_fog_off())
+            # Restore scene camera bindings before the next ordinary frame, without
+            # requesting a frame or touching the viewport's pacing timestamps.
+            try:
+                self._sync_scene(self.renderer, advance_particles=False)
+            finally:
+                self._agent_capture = saved_strict
 
     def camera_matrices(self):
         camera = self.effective_camera
@@ -554,6 +599,8 @@ class D3DTerrainView(D3DView):
         self._show_water = True
         self._show_fog = True
         self._show_objects = True
+        from ..d3d.quality import GraphicsQuality
+        self.graphics_quality = GraphicsQuality()
         self._show_shadows, self._soft_shadows = True, False
         self._heat, self._bloom = True, False
         self._heat_debug = False
@@ -774,11 +821,14 @@ class D3DTerrainView(D3DView):
         if self._overlays is not None:
             self._overlays.set_obstacles(self._obstacles, self._shields)
 
+    def _is_editor_fog_off(self) -> bool:
+        return self._wireframe_on or not self._show_fog
+
     def _push_terrain_overlay(self):
         # The passability brush shows the overlay as View Passability does
         # (DECOMPILED 0x1400a4520, pass48).
         if self._scene is not None:
-            self._scene.set_fog_off(self._wireframe_on or not self._show_fog)
+            self._scene.set_fog_off(self._is_editor_fog_off())
         if self._overlays is not None:
             self._overlays.set_terrain_overlay(self._passability_on or self._tool in PASSABILITY_TOOLS,
                                                self._wireframe_on)
@@ -1244,7 +1294,30 @@ class D3DTerrainView(D3DView):
         # Baked bytes are ignored by the game's terrain vertex shader (pass40).
         pass
 
+    def set_graphics_quality(self, quality: GraphicsQuality) -> tuple[int, int] | None:
+        if self.graphics_quality == quality:
+            if self.renderer is None:
+                return None
+            levels: QualityLevels = self.renderer.quality_levels()
+            return levels.current_shader, levels.current_water
+        self.graphics_quality = quality
+        if self.renderer is None:
+            return None
+        levels: tuple[int, int] = self.renderer.set_graphics_quality(quality)
+        # Materials cache fixed-function flags and parameter blocks. Recreate those
+        # resources together so changing quality cannot reuse a previous technique.
+        if self._scene is not None:
+            self._particles.close()
+            for scene in (self._particles, self._water, self._sky, self._objects, self._prims,
+                          self._shadows, self._post, self._overlays, self._scene):
+                clear = getattr(scene, "clear", None) or getattr(scene, "close", None)
+                if clear is not None:
+                    clear()
+            self._initialize_scene(self.renderer)
+        return levels
+
     def _initialize_scene(self, renderer):
+        renderer.set_graphics_quality(self.graphics_quality)
         if self._effects is None:
             return
         self._scene = TerrainScene(renderer, self._effects)
@@ -1292,6 +1365,20 @@ class D3DTerrainView(D3DView):
         self._push_brush()
         self._set_scene_textures()
 
+    def agent_capture_diagnostics(self) -> list[str]:
+        diagnostics: list[str] = list(getattr(self, "_reported_failures", ()))
+        if self._scene is None or self._model is None:
+            diagnostics.append("Scene has not been initialized")
+        if not getattr(self, "_textures_delivered", False):
+            diagnostics.append("Terrain textures have not been delivered")
+        if self._object_assets is None:
+            diagnostics.append("Object assets have not been delivered")
+        if self._particle_assets is None:
+            diagnostics.append("Particle assets have not been delivered")
+        if self._objects is not None and self._objects.uploads_pending:
+            diagnostics.append("Object material uploads are pending")
+        return diagnostics
+
     def _sync_frame(self, renderer):
         """The frame's scene work, during which the particle worker waits
         (it runs while the device draws and the event loop idles)."""
@@ -1305,7 +1392,7 @@ class D3DTerrainView(D3DView):
             if particles is not None:
                 particles.frame_end(self.next_frame_due(start))
 
-    def _sync_scene(self, renderer):
+    def _sync_scene(self, renderer: Renderer, *, advance_particles: bool = True) -> None:
         if self.waiting_for_textures():
             # Clear-colour frames until the textures land or the wait runs
             # out (expect_textures): no placeholder terrain to build twice.
@@ -1322,10 +1409,14 @@ class D3DTerrainView(D3DView):
                     self._prims.sync(camera, *size, monotonic() - self._clock)
                     prim_failures = self._prims.failures
                 except RendererError as exc:
+                    if getattr(self, "_agent_capture", False):
+                        raise
                     if exc.status == -4:
                         raise  # a pending reset: render() resets and retries
                     prim_failures = [f"Decals and tracks not drawn: {exc}"]
                 except Exception as exc:
+                    if getattr(self, "_agent_capture", False):
+                        raise
                     # Terrain keeps rendering; the prims keep their last good draws.
                     prim_failures = [f"Decals and tracks not drawn: {exc}"]
             sky_failures = self._sync_sky(camera, size)
@@ -1333,7 +1424,7 @@ class D3DTerrainView(D3DView):
             water_failures = self._sync_water(camera, size)
             post_failures = self._sync_post(size)
             overlay_failures = self._sync_overlays(camera, size)
-            particle_failures = self._sync_particles(camera, size)
+            particle_failures = self._sync_particles(camera, size, advance=advance_particles)
             self.draw_list = self._scene_draws()
             delivered = getattr(self, "_textures_delivered", False)
             failures = (tuple(self._scene.failures + prim_failures + sky_failures + water_failures + post_failures
@@ -1365,10 +1456,14 @@ class D3DTerrainView(D3DView):
             self.clear_colour = self._sky.clear_colour or DEFAULT_CLEAR
             return list(self._sky.failures)
         except RendererError as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
             error = exc
         except Exception as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             error = exc
         return [f"Sky not drawn: {error}"]
 
@@ -1394,10 +1489,14 @@ class D3DTerrainView(D3DView):
         except WindowLostError:
             raise  # target rendering lost the HWND; render() recreates the device
         except RendererError as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
             error = exc
         except Exception as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             error = exc
         return [f"Objects not drawn: {error}"]
 
@@ -1410,10 +1509,14 @@ class D3DTerrainView(D3DView):
             self._shadows.sync()
             return list(self._shadows.failures)
         except RendererError as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
             return [f"Shadows not drawn: {exc}"]
         except Exception as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             return [f"Shadows not drawn: {exc}"]
 
     def _sync_post(self, size=None):
@@ -1427,10 +1530,14 @@ class D3DTerrainView(D3DView):
             self._post.sync(*size)
             return list(self._post.failures)
         except RendererError as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
             return [f"Heat and bloom not drawn: {exc}"]
         except Exception as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             return [f"Heat and bloom not drawn: {exc}"]
 
     def _sync_overlays(self, camera=None, size=None):
@@ -1465,33 +1572,52 @@ class D3DTerrainView(D3DView):
             self._overlays.sync(camera, *size)
             return list(self._overlays.failures)
         except RendererError as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
             return [f"Overlays not drawn: {exc}"]
         except Exception as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             return [f"Overlays not drawn: {exc}"]
 
-    def _sync_particles(self, camera=None, size=None):
+    def _sync_particles(self, camera: EditorCamera | LookThroughCamera | None = None,
+                        size: tuple[int, int] | None = None, *, advance: bool = True) -> list[str]:
         """Advance the particle systems by the frame time and record their
         draws (pass53); failures leave the frame without them."""
         if self._particles is None:
             return []
         camera, size = self._frame_inputs(camera, size)
-        now = monotonic()
-        dt = 0. if self._last_frame is None else now - self._last_frame
-        self._last_frame = now
+        elapsed_seconds = 0.0
+        if advance:
+            now_seconds: float = monotonic()
+            elapsed_seconds = 0.0 if self._last_frame is None else now_seconds - self._last_frame
+            self._last_frame = now_seconds
+        if not advance:
+            if getattr(self, "_agent_game_capture", False):
+                markers: frozenset[int] = editor_marker_ids(self._model, self._object_assets)
+                self._particles.rebind_retained(camera, *size, hidden_objects=markers)
+            else:
+                self._particles.rebind_retained(camera, *size)
+            return list(self._particles.failures)
+
         try:
             has_terrain = self._model is not None and self._model.heights is not None
             self._particles.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
             self._particles.set_sky_assets(self._raw_textures.get(SKY_ASSETS_KEY),
                                            getattr(self._sky, "settings", None) if self._sky is not None else None)
-            self._particles.sync(camera, *size, dt)
+            self._particles.sync(camera, *size, elapsed_seconds)
             return list(self._particles.failures)
         except RendererError as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
             return [f"Particles not drawn: {exc}"]
         except Exception as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             return [f"Particles not drawn: {exc}"]
 
     def _sky_lighting(self):
@@ -1512,10 +1638,14 @@ class D3DTerrainView(D3DView):
         except WindowLostError:
             raise  # target rendering lost the HWND; render() recreates the device
         except RendererError as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
             self._water_error = exc
         except Exception as exc:
+            if getattr(self, "_agent_capture", False):
+                raise
             self._water_error = exc
         self._water.suspend()
         return [f"Water not drawn: {self._water_error}"]
@@ -1545,10 +1675,18 @@ class D3DTerrainView(D3DView):
             heat = (merge_far_first(*heat, particles.heat_draws, particles.heat_distances), None)
         volumes = objects.shadow_draws if objects is not None else []
         overlay_terrain = overlays.terrain_draws if overlays is not None else []
+        prim_draws: list[tuple] = self._prims.draws if self._prims is not None else []
+        water_track_draws: list[tuple] = self._prims.water_track_draws if self._prims is not None and self._show_water else []
+        if getattr(self, "_agent_game_capture", False):
+            # Track guides share the prim pass with ribbons, including water tracks.
+            # Filter draw commands so a review never rebuilds or alters the editor's retained prims.
+            prim_draws = [draw for draw in prim_draws
+                          if len(draw) <= DRAW_TOPOLOGY_INDEX or draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_LINES]
+            water_track_draws = [draw for draw in water_track_draws if draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_LINES]
         return ((sky.background_draws if sky is not None else [])
                 + (background + [CLEAR_DEPTH_DRAW] if background else [])
                 + (overlay_terrain or self._scene.draws)
-                + (self._prims.draws if self._prims is not None else [])
+                + prim_draws
                 + (overlays.reference_draws if overlays is not None else [])
                 + (overlays.brush_draws if overlays is not None else [])
                 + (overlays.zone_draws if overlays is not None else [])
@@ -1558,7 +1696,7 @@ class D3DTerrainView(D3DView):
                 + (sky.opaque_draws if sky is not None else [])
                 + volumes + (self._shadows.draws(volumes) if self._shadows is not None else [])
                 + (self._water.draws if self._water is not None else [])
-                + (self._prims.water_track_draws if self._prims is not None and self._show_water else [])
+                + water_track_draws
                 + (sky.transparent_draws if sky is not None else [])
                 + transparent[0]
                 + (overlays.selection_draws if overlays is not None else [])

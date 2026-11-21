@@ -2535,18 +2535,19 @@ R32_NONEMPTY_OPS = {list: ["{t}.pop()\n", "{t}.clear()\n"], dict: ["{t}.popitem(
 R32_CONTAINER_NAMES = [("callbacks", list, False), ("colour_overrides", dict, False), ("errors", dict, False),
                        ("pending_field_ops", list, False), ("pending_object_ops", list, False),
                        ("pending_operations", list, True), ("recovery_hooks", list, False),
-                       ("selection", set, False)]
+                       ("selection", set, False), ("user_defined_zone_ids", set, False)]
 R32_CONTAINERS = [(f"{name}: {op.strip().format(t='x')}", op.format(t=f"doc.{name}"))
                   for name, kind, full in R32_CONTAINER_NAMES
                   for op in R32_CONTAINER_OPS[kind] + (R32_NONEMPTY_OPS[kind] if full else [])]
-# guarded_map's public attributes (checked against a live map, as above).
+# Pin all public attributes, including parity-wave reference/limit state and kernel zone IDs.
+# The rebinding and container tables below test tampering with each one.
 R32_PUBLIC = ["automatic_layers", "callbacks", "change", "clamps", "colour_overrides", "decals", "errors",
-              "footprint_revision", "gesture_counter", "height", "height_scale", "heights", "history", "kind",
+              "footprint_revision", "gesture_counter", "height", "height_reference_range", "height_scale", "heights", "history", "kind",
               "known_codes", "layer_names", "layer_z_adjust", "layers", "light", "objects", "obstacle_footprint",
-              "occupancy", "original_bytes", "passability", "path", "pending_field_ops", "pending_object_ops",
+              "occupancy", "original_bytes", "original_limits", "passability", "path", "pending_field_ops", "pending_object_ops",
               "pending_operations", "recovered_lighting_stale", "recovery_hooks", "revision", "script_running",
               "selection", "shield_occupation", "sidecar", "sidecar_messages", "source_changed", "space_extent",
-              "texture_catalog", "tracks", "tree", "width", "zones"]
+              "texture_catalog", "tracks", "tree", "user_defined_zone_ids", "width", "zones"]
 R32_REBINDINGS = ([(f"vars rebind {name}", f"vars(doc)[{name!r}] = object()\n") for name in R32_PUBLIC]
                   + [(f"vars delete {name}", f"del vars(doc)[{name!r}]\n") for name in R32_PUBLIC]
                   + [("vars add a public name", "vars(doc)['r32_extra'] = 1\n")])

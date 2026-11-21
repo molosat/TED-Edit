@@ -88,7 +88,7 @@ def test_target_switching_unset_enum_and_limits(dock, settings_map):
     assert sky.line.maxLength() == 254
     sky.unset.click()
     assert fields.read_field(doc, sky.spec.name, {"env": 0}).state == "unset"
-    assert not sky.line.isEnabled() and sky.unset.isEnabled()
+    assert sky.line.isEnabled() and sky.unset.isEnabled()
     doc.undo()
     assert sky.line.text() == "FIXTURE" and sky.line.isEnabled()
     enum = dock.editors["map.faction_owner"]
@@ -125,7 +125,7 @@ def test_radians_display_exact_f32_round_trip(dock, settings_map, radians):
 
 def test_read_only_rows_and_document_disable_controls(dock, settings_map, monkeypatch):
     doc, _ = settings_map
-    for name in ("env.name", "terrain.cloud_texture", "map.world_width", "map.world_height"):
+    for name in ("terrain.cloud_texture", "map.world_width", "map.world_height"):
         assert not dock.editors[name].isEnabled()
     monkeypatch.setattr(MapDocument, "editable", property(lambda self: False))
     dock.refresh()
@@ -188,7 +188,7 @@ def test_space_settings_controls_and_environment_selector(dock, settings_map, sp
     dock.configure(space)
     assert dock.editors["env.sun_diffuse"].isEnabled()
     assert dock.editors["map.name"].isEnabled()
-    assert not dock.editors["env.name"].isEnabled()
+    assert dock.editors["env.name"].isEnabled()
     assert "env.weather" not in dock.editors
     editor = FieldEditor(dock, land_only, land_read)
     editor.load(land_read)

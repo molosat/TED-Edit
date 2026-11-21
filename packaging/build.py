@@ -1,4 +1,4 @@
-"""Stage the the format kernel and build the Windows onedir application."""
+"""Stage the kernel and build the GUI and console MCP executables in one Windows onedir."""
 
 from pathlib import Path
 import os
@@ -65,7 +65,11 @@ def main() -> int:
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm",
                     "--distpath", str(ROOT / "dist"), "--workpath", str(ROOT / "build"),
                     str(ROOT / "packaging" / "tededit.spec")], cwd=ROOT, check=True)
-    print(ROOT / "dist" / "TED-Edit", flush=True)
+    distribution: Path = ROOT / "dist" / "TED-Edit"
+    for executable_name in ("TED-Edit.exe", "tededit-mcp.exe"):
+        if not (distribution / executable_name).is_file():
+            raise FileNotFoundError(f"The build did not produce {executable_name}")
+    print(distribution, flush=True)
     return 0
 
 

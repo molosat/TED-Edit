@@ -220,6 +220,18 @@ class History:
     def entries(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         return tuple(e.label for e in self._undo), tuple(e.label for e in reversed(self._redo))
 
+    def relabel_newest(self, label: str, *, previous_entries: int) -> None:
+        """Require exactly one new entry, including entries evicted at the cap."""
+        from .kernel import WriteRefusal
+        added_entries: int = self.evicted + len(self._undo) - previous_entries
+        has_new_entry: bool = bool(self._undo) and added_entries == 1
+        if self.stroke is not None or not has_new_entry:
+            raise WriteRefusal("agent-history", "An own tool must add exactly one undo entry")
+        if self._undo[-1].label == label:
+            return
+        self._undo[-1].label = label
+        self._notify()
+
     def begin_stroke(self, label: str):
         if self.stroke is not None:
             raise RuntimeError("a stroke is already active")
@@ -326,6 +338,9 @@ class History:
                 slice(change.columns.start+c.start, change.columns.start+c.stop),
                 change.before[r, c].copy(), after[r, c].copy(),
             )
+        height_delta_cancelled: bool = "heights" in entry.planes and "heights" not in changes
+        if verdict is None and height_delta_cancelled:
+            self._document._restore_unchanged_height_range(entry.objects_before)
         entry.planes = changes
         if verdict is not None:
             changed = verdict == CHANGED

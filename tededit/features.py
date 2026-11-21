@@ -50,6 +50,7 @@ GATES = {
         "reset_connections": ("ResetZoneConnections", "ZONE_RESET_WRITES_VERIFIED"),
         "auto_connect": ("AutoConnectZones", "ZONE_AUTO_CONNECT_WRITES_VERIFIED"),
         "generate": ("GenerateZones", "ZONE_GENERATE_WRITES_VERIFIED"),
+        "set_colour": ("SetZoneColour", "ZONE_COLOUR_WRITES_VERIFIED"),
         "set": ("SetZoneName", "HINT_ZONE_NAME_WRITES_VERIFIED"),
         "add_hint": ("AddHint", "HINT_ZONE_WRITES_VERIFIED"),
         "set_hint_value": ("SetHintValue", "HINT_ZONE_WRITES_VERIFIED"),
@@ -60,6 +61,9 @@ GATES = {
 
 def capability(family, kind="land", command=None):
     """Memoize gates by kernel evidence and map kind; retain live flag checks."""
+    command = {("tracks", "browse_texture"): "set_texture",
+               ("zones", "mark_all_user_defined"): "set",
+               ("zones", "reset"): "reset_connections"}.get((family, command), command)
     if family == "tracks" and command == "apply_river_passability":
         if kind != "land":
             return Capability(False, "River passability requires editable land")
@@ -213,6 +217,8 @@ def stage(before, operations, *, results=None):
                         "HINT_ZONE_LEGACY_IDS_VERIFIED is False (or unavailable in the kernel): this zone has a legacy 4-byte id")
                 cls = edit.ConnectZones if op.command == "connect" else edit.DisconnectZones
                 planned = [cls(zone.zone_id, other.zone_id, connection_code(op.values[0]))]
+            elif op.command == "set_colour":
+                planned = [edit.SetZoneColour(zone.zone_id, op.values)]
             elif op.command == "set_centre":
                 planned = [edit.SetZoneCentre(zone.zone_id, op.values)]
             elif op.command == "set":

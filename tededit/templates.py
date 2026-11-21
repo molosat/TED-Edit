@@ -11,11 +11,17 @@ validated, and mixed legacy/upgraded maps survived editor and game checks.
 from dataclasses import dataclass, field
 import math
 import re
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 from . import kernel
 # Module level: an import statement inside the per-type calls below costs
 # about 2 us each under PySide's import hook (2222 types per catalogue refresh).
 from .object_categories import browser_chip, editor_category
+
+if TYPE_CHECKING:
+    # The kernel's XML node type; the kernel is loaded from TEDEDIT_FORMAT_DIR at run time (kernel.import_kernel_module).
+    from eaw_formats.xmlsrc import Node
 
 
 IN_MAP_DUPLICATE_VERIFIED = True
@@ -149,6 +155,22 @@ def layer_z_adjust(catalogue, type_name) -> float | None:
         return None
     value = float(text)
     return value if math.isfinite(value) else None
+
+
+# The MovementClass of ambient fliers (shipped BIRD_LIGHT_COLOR): the engine flies them at their Hover_Offset, so
+# their stored z is no ground position; shipped Dantooine stores 37 of its 40 birds at ground + 50 and 3 at ground.
+FLYING_MOVEMENT_CLASS = "FLYING"
+
+
+def is_flying_type(catalogue: XmlCatalogue, type_name: str) -> bool:
+    """Whether the type's MovementClass along its variant chain is Flying; False for a type not in the catalogue."""
+    synth: ModuleType
+    chain: list[Node] | None
+    synth, chain = _type_chain(catalogue, type_name)
+    if chain is None:
+        return False
+    node: Node | None = synth._nearest(chain, "MOVEMENTCLASS")
+    return node is not None and (node.text or "").strip().upper() == FLYING_MOVEMENT_CLASS
 
 
 class TemplateProvider:

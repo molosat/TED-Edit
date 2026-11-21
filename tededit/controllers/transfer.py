@@ -346,12 +346,7 @@ class TransferController(ToolController):
         if not self._admit(request, "heights", plan, label):
             return False
         document = request.document
-        window = shaping.Window(plan.rows, plan.cols, plan.inside.astype(np.float32),
-                                np.zeros(plan.inside.shape))
-        weight = masking.apply_to_window(document, window, self.hub.height.filters()).weight
-        old = document.heights[plan.rows, plan.cols]
-        new = np.where(weight > 0, plan.values, old).astype(np.int16)
-        count = int(np.count_nonzero(new != old))
+        new, count = raster_import.height_write(document, plan, self.hub.height.filters())
         if not count:
             self.report("info", f"{label}: nothing to change (protected or masked vertices kept)")
             return False

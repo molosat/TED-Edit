@@ -53,21 +53,32 @@ the opening cameras (tactical.openings) read ``start_markers``, which
 matches by type CRC in object order.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 import math
 import re
+from typing import TYPE_CHECKING, Any
+
+from .templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
+
+from . import kernel
+
+if TYPE_CHECKING:
+    from .templates import TemplateProvider
 
 TEAM_PATTERN = re.compile(r"^Team_(\d\d)_", re.IGNORECASE)
 START_PATTERN = re.compile(r"^Team_(\d\d)_Base_Position_Marker$", re.IGNORECASE)
 REINFORCEMENT_PREFIX = "REINFORCEMENT_POINT"
 TEAM_REINFORCEMENT_PATTERN = re.compile(r"^Team_\d\d_Reinforcement_Point", re.IGNORECASE)
 CAPTURE_BEHAVIOUR = "CAPTURE_POINT"
+STARTING_OBJECT_CHUNK_ID = 0x476
 SPACE_START_PATTERN = re.compile(r"^Skirmish_(Rebel|Empire|Underworld)_Star_Base_1$", re.IGNORECASE)
 MINING_NAME = "MINERAL_EXTRACTOR_PAD"
 MINING_TEXT_ID = "TEXT_ASTEROID_MINING_FACILITY"
 TEAM_SPAWN_PATTERN = re.compile(r"^Team_(\d\d)_Spawn_Point_Marker$", re.IGNORECASE)
+TEAM_SPAWN_TYPE_NAME = "Team_NN_Spawn_Point_Marker"
 PLAYER_SPAWN_PATTERN = re.compile(r"^Player_\d_Spawn_Point_Marker$", re.IGNORECASE)
 ENTRY_NAME = "ATTACKER ENTRY POSITION"
 DEFENDER_NAME = "DEFENDING FORCES POSITION"
@@ -130,10 +141,15 @@ KIND_CONFIDENCE = {Kind.START: "OBSERVED (kernel)", Kind.TEAM: "OBSERVED",
                    Kind.PAD: "OBSERVED", Kind.CAPTURE: "OBSERVED",
                    Kind.SPAWN: "OBSERVED (E12)", Kind.DEFENDER: "OBSERVED (E12)",
                    Kind.SLOT: "OBSERVED (E12)", Kind.MINING: "OBSERVED (E12)"}
+# A Team base marker without a Team_NN reinforcement point (land); Check map C5 and the agent blockers read it.
+TEAM_REINFORCEMENT_CODE = "team-reinforcement"
 # Warning codes (Decision 13; M9 Decision 1 for space) and their confidence.
 WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "player-count": "OBSERVED (E3)",
                       "owner-past-factions": "OBSERVED", "outside-bounds": "OBSERVED",
                       "team-station": "OBSERVED", "team-spawn": "OBSERVED", "spawn-without-start": "OBSERVED",
+                      # an earlier run (FoC land skirmish, two agent maps without one): unit cap 0/0, and nothing bought
+                      # could be dropped until the team captured a neutral reinforcement point.
+                      TEAM_REINFORCEMENT_CODE: "OBSERVED (FoC land skirmish)",
                       "arrival-blocked": ("OBSERVED in FoC (XML flag; ships went round rocks at z 0, "
                                           "-140, -1140 and a fake field at z 0, E10)"),
                       "arrival-damaging": ("OBSERVED in FoC (XML flag; passable; damages "
@@ -665,6 +681,26 @@ def build_report(rows, *, factions, bounds, num_players, xml=True, map_kind="lan
                         None if factions is None else tuple(factions), "space" if space else "land")
 
 
+def find_team_reinforcement_gaps(report: MarkerReport) -> tuple[Warning, ...]:
+    """Land: one warning per team whose Team base marker has no Team_NN reinforcement point beside it. At game start
+    that point is the team's only drop point and its unit cap; every team of the 24 shipped land skirmish maps has
+    one. Kept out of ``report.warnings`` so the Gameplay panel's warning list is unchanged; Check map C5 and the
+    agent blockers add it."""
+    if report.kind != "land":
+        return ()
+    teams_with_point: set[int] = {row.team for row in report.rows
+                                  if row.team is not None and TEAM_REINFORCEMENT_PATTERN.match(row.name)}
+    starts: dict[int, list[int]] = {}
+    for row in report.rows:
+        if row.kind is Kind.START and row.team is not None and row.team not in teams_with_point:
+            starts.setdefault(row.team, []).append(row.objectid)
+    return tuple(Warning(
+        TEAM_REINFORCEMENT_CODE,
+        f"Team_{team:02d} has a base marker but no Team_{team:02d}_Reinforcement_Point: the team starts with "
+        f"a unit cap of 0 and can drop nothing it buys until it captures a neutral reinforcement point",
+        tuple(ids), WARNING_CONFIDENCE[TEAM_REINFORCEMENT_CODE]) for team, ids in sorted(starts.items()))
+
+
 def _owner_name(factions, owner):
     return factions[owner] if 0 <= owner < len(factions) else f"owner {owner}"
 
@@ -971,3 +1007,46 @@ def start_markers(document, factions=None) -> tuple:
         start, role = (points[owner][0], "point") if owner in points else (spawns[0], "spawn")
         entries.append(StartMarkers(f"owner:{owner}", label, "eaw", start, spawns, campaign, role))
     return tuple(entries)
+
+
+def marker_type_name(provider: "TemplateProvider", map_kind: str, kind: str, player: int = 0) -> str:
+    """Choose standard FoC names; capture types are selected by the existing XML classification."""
+    canonical: dict[str, str] = {
+        "start": f"Team_{player:02d}_Base_Position_Marker",
+        "spawn": f"Team_{player:02d}_Spawn_Point_Marker",
+        "reinforcement": f"Team_{player:02d}_Reinforcement_Point_Plus2_Cap",
+        "pad": "Skirmish_Build_Pad",
+        "defender": "Defending Forces Position",
+        "slot": "Space Station Position",
+        "mining": "Mineral_Extractor_Pad",
+        "team": (f"Team_{player:02d}_Space_Station" if map_kind == "space"
+                 else f"Team_{player:02d}_Buildpads_Position"),
+    }
+    if kind != Kind.CAPTURE.value:
+        return canonical[kind]
+    table: TypeTable = TypeTable(provider, map_kind)
+    crc: Callable[[str], int] = kernel.import_kernel_module("crc").eaw_crc32
+    templates: Any = kernel.import_kernel_module("ted_templates")
+    candidates: list[str] = []
+    seen: set[str] = set()
+    choices: list[TemplateChoice] = sorted(
+        provider.choices(), key=lambda choice: BROWSER_SOURCE_PREFERENCE.index(choice.source))
+    for choice in choices:
+        if choice.name.casefold() in seen:
+            continue
+        seen.add(choice.name.casefold())
+        type_crc: int = crc(choice.name)
+        name, behaviours = table.lookup(type_crc)
+        if classify(name, behaviours, False, map_kind, table.text_id(type_crc)) != Kind.CAPTURE:
+            continue
+        template: Any
+        _, template = provider.resolve(choice)
+        record: Any
+        _, record = templates.parse_record(template.record_bytes)
+        # The report gives Starting Object records precedence over capture behaviour.
+        is_pad: bool = any(child.type_id == STARTING_OBJECT_CHUNK_ID for child in record.body.children)
+        if classify(name, behaviours, is_pad, map_kind, table.text_id(type_crc)) == Kind.CAPTURE:
+            candidates.append(choice.name)
+    if not candidates:
+        raise ValueError("The catalogue has no capture point type (CAPTURE_POINT behaviour)")
+    return min(candidates, key=str.casefold)

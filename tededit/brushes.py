@@ -11,6 +11,7 @@ from collections import deque
 import math
 
 import numpy as np
+from .original_brushes import TED_EDIT_STYLE
 
 from .kernel import layer_index_max
 
@@ -42,6 +43,7 @@ class Brush:
     # the falloff; tip_angle turns it counter-clockwise, in degrees.
     tip: BrushTip | None = None
     tip_angle: float = 0.0
+    original_style: str = TED_EDIT_STYLE
 
     def __post_init__(self):
         if self.tip is not None and not isinstance(self.tip, BrushTip):
@@ -98,6 +100,9 @@ def tip_weights(brush: Brush, centre_world, width: int, height: int):
 
 def weights(brush: Brush, centre_world, width: int, height: int):
     """Return only the clipped brush bounding window, rows then columns."""
+    from .original_brushes import MASK_ROWS, mask_weights
+    if brush.original_style in MASK_ROWS:
+        return mask_weights(brush.original_style, centre_world, width, height)
     if brush.tip is not None:
         return tip_weights(brush, centre_world, width, height)
     x, y = centre_world
@@ -176,7 +181,8 @@ def _window(document, brush, centre_world, plane="heights", window=None):
 
 def _height_step(document, brush, rows, columns, w, target, label):
     old = document.heights[rows, columns]
-    rounded = np.rint(target)
+    # The original editor truncates heights when converting to stored samples.
+    rounded = np.trunc(target) if brush.original_style != TED_EDIT_STYLE else np.rint(target)
     selected = w > 0
     clamps = int(np.count_nonzero(selected & ((rounded < -32768) | (rounded > 32767))))
     new = np.where(selected, np.clip(rounded, -32768, 32767), old).astype(np.int16)

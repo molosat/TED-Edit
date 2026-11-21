@@ -18,7 +18,7 @@ from tededit.document import MapDocument
 from tededit.controllers.terrain import HeightController, TextureController, WaterController
 from tededit.ui.classic.height_preview import HeightPreview, HeightPreviewJob
 from tededit.ui.classic.pages import PAGES, OBJECT_PROPERTY_IDS
-from tededit.ui.classic.pane import ClassicPage, PageRow, ToolPane
+from tededit.ui.classic.pane import CINEMATIC_UNSUPPORTED_REASON, ClassicPage, PageRow, ToolPane
 from tededit.ui.classic.cinematic import CinematicTracks
 from tededit.ui.classic.page_editors import BRUSH_GLYPH_INSET_PX, BrushGlyph, ClassicObjectProperties
 from tededit.ui.classic.float_spin import ClassicFloatSpin, SPIN_FONT_SIZE_PT

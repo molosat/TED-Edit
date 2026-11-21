@@ -16,11 +16,22 @@ a = Analysis(
     binaries=[(str(root / "tededit" / "native" / "tedrender.dll"), "tededit/native")],
     datas=[(str(root / "packaging" / "staging" / "kernel"), "kernel"),
            (str(root / "tededit" / "ui" / "classic" / "icons"), "tededit/ui/classic/icons")],
-    hiddenimports=collect_submodules("OpenGL"),
+    hiddenimports=collect_submodules("OpenGL") + collect_submodules("mcp"),
     excludes=["PySide6." + name for name in qt_excludes],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="TED-Edit",
           debug=False, strip=False, upx=False, console=False)
-coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="TED-Edit")
+agent = Analysis(
+    [str(root / "packaging" / "agent_entrypoint.py")],
+    pathex=[str(root)],
+    hiddenimports=collect_submodules("mcp"),
+    excludes=["PySide6." + name for name in qt_excludes],
+    noarchive=False,
+)
+agent_pyz = PYZ(agent.pure)
+agent_exe = EXE(agent_pyz, agent.scripts, [], exclude_binaries=True, name="tededit-mcp",
+                debug=False, strip=False, upx=False, console=True)
+coll = COLLECT(exe, agent_exe, a.binaries, a.datas, agent.binaries, agent.datas,
+               strip=False, upx=False, name="TED-Edit")

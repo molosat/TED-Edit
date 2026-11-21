@@ -1,6 +1,7 @@
+"""Offscreen viewer and file-opening checks; no native renderer is required."""
+
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -13,6 +14,7 @@ from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 
+from tededit.document import MapDocument
 from tededit.model import MapModel, ObjectInfo
 from tededit.ui import main_window
 from tededit.ui.main_window import MainWindow
@@ -192,12 +194,8 @@ def test_open_recent_files_partial_errors_and_drop(app, monkeypatch, tmp_path):
     calls = []
     model = synthetic_model()
     model.errors["passability"] = "structure-ambiguous: synthetic failure"
-    document = SimpleNamespace(to_model=lambda: model, callbacks=[], lighting_stale=False, settings_editable=False,
-                               editable=False, heights=model.heights, layer_names=model.layer_names,
-                               decals=model.decals, tracks=model.tracks, zones=model.zones,
-                               preview_bytes=make_editable_map(tmp_path, np.zeros((12, 16), np.int16)).preview_bytes,
-                               path=model.path, dirty=False, can_undo=False, can_redo=False,
-                               history=SimpleNamespace(stroke=None, undo_label=None, redo_label=None))
+    document: MapDocument = make_editable_map(tmp_path, np.zeros((12, 16), np.int16))
+    monkeypatch.setattr(document, "to_model", lambda: model)
     monkeypatch.setattr(main_window.MapDocument, "open", lambda path: calls.append(Path(path)) or document)
     monkeypatch.setattr(main_window.kernel, "known_passability_codes", lambda: {})
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail("partial load must not block"))

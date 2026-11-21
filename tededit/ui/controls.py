@@ -9,9 +9,10 @@ from .theme import apply_theme, theme_batch
 from .theme.widgets import (ColourSwatch, SearchableChoice, SegmentedControl,
                             SwatchStrip, ToggleSwitch, ValueSlider)
 from .settings_dock import FieldEditor, FloatSpin, MODERN_FLOAT_DECIMAL_PLACES, prepare_material_edit
-from .bindings import BoundControl, ChoiceControl, values_equal
+from .bindings import BoundControl, ChoiceControl, _BindingScope, values_equal
 from .. import fields
 from ..controllers.features import ZonesController
+from ..controllers.schema import Setting
 from ..features import ZoneInfo, connection_types
 
 
@@ -359,7 +360,7 @@ def _page_editor(module, name, **options):
 # Settings whose control is part of a page editor: the page editor built for
 # its primary setting already shows them, so build_control returns None.
 # relative_toggle: the ± mode checkbox each Properties surface owns (X3).
-PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets", "relative_toggle"})
+PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets", "relative_toggle", "nature_alignment"})
 
 BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter,
            "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,
@@ -382,7 +383,8 @@ BAR_SEGMENTS = 6
 
 
 @theme_batch()
-def build_control(scope, key, setting, parent, *, surface="details"):
+def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWidget,
+                  *, surface: str = "details") -> QWidget | None:
     controller = scope._binder.registry.setting(key)[0]
     bespoke = False
     if setting.editor_id in PAGE_PARTS and surface != "bar":
@@ -413,6 +415,9 @@ def build_control(scope, key, setting, parent, *, surface="details"):
             raise ValueError(f"Unsupported editor {setting.editor_id!r} for {key}")
     elif key in ("zones.centre", "zones.connections"):
         control = ZoneReadout(controller, setting.name, parent)
+    elif key == "environment.environment":
+        from .settings_dock import CurrentEnvironmentCombo
+        control = CurrentEnvironmentCombo(controller, parent)
     elif setting.type is bool:
         control = ToggleSwitch(parent)
     elif setting.choices is not None:
@@ -436,6 +441,6 @@ def build_control(scope, key, setting, parent, *, surface="details"):
     if not (bespoke and control.toolTip()):   # a bespoke editor's own tooltip carries its reason
         control.setToolTip(setting.tooltip or setting.label)
     if not bespoke:
-        scope.bind(control, key)
+        scope.bind(control, key, signal=control.currentIndexChanged if key == "environment.environment" else None)
     apply_theme(control)
     return control

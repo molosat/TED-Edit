@@ -34,7 +34,7 @@ def run_query(window, text):
 
 def test_alias_finds_new_command(legacy_window):
     registry = legacy_window.controllers.registry
-    assert registry.search("generate map preview")[0].id == "file.export_preview"
+    assert registry.search("generate map preview")[0].id == "file.export_map_preview"
     assert registry.search("reset camera")[0].id == "camera.home"
 
 

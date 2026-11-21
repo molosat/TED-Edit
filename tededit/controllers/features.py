@@ -7,6 +7,12 @@ host hooks the main window provides; without a host they are skipped.
 """
 
 import math
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..document import MapDocument
+    from ..features import ZoneInfo
 
 from PySide6.QtCore import Signal
 
@@ -22,7 +28,7 @@ BUTTONS = {
     "decals": {"Place decal": "add", "Place decal at view centre": "place_centre", "Move": "move", "Rotate": "rotate", "Scale": "scale",
                "Apply fields": "set", "Delete decal": "delete"},
     "tracks": {"New track": "new_track", "Finish track": "finish_track",
-               "Cancel track": "cancel_track", "Set texture": "set_texture", "Add track": "add", "Add point": "add_point", "Move point": "move_point",
+               "Cancel track": "cancel_track", "Browse texture": "browse_texture", "Set texture": "set_texture", "Add track": "add", "Add point": "add_point", "Move point": "move_point",
                "Delete point": "delete_point", "Apply properties": "set", "Delete track": "delete",
                "Apply point width": "set_point", "Apply track width": "set_width",
                "Apply river passability": "apply_river_passability"},
@@ -30,7 +36,7 @@ BUTTONS = {
               "Remove hint": "remove_hint", "Replace token": "replace_hint", "Delete zone": "delete",
               "Apply hint value": "set_hint_value", "Paint cells": "paint_cells",
               "Erase cells": "erase_cells", "Connect": "connect", "Set centre": "set_centre",
-              "Reset connections": "reset_connections", "Auto connect": "auto_connect", "Generate zones": "generate"},
+              "Mark All As User Defined": "mark_all_user_defined", "Reset AI Hint Zones": "reset", "Reset connections": "reset_connections", "Auto connect": "auto_connect", "Generate zones": "generate"},
 }
 ZONE_MODES = ("paint_cells", "erase_cells", "connect", "set_centre")
 ZONE_MODE_LABELS = {"paint_cells": "Paint", "erase_cells": "Erase", "connect": "Connect", "set_centre": "Set centre"}
@@ -191,14 +197,18 @@ class FeatureController(ToolController):
     def record_values(self, record):
         return {}
 
-    def _reset(self, setting):
+    def _reset(self, setting: Setting) -> Any:
+        if setting.type is object:
+            return None
         if setting.choices is not None:
             return None
         return "" if setting.type is str else False if setting.type is bool else 0
 
-    def _fit(self, name, value):
+    def _fit(self, name: str, value: Any) -> Any:
         """The value the old panel's control would show (spins clamp, unknown choices clear)."""
-        setting = self._settings[name]
+        setting: Setting = self._settings[name]
+        if setting.type is object:
+            return value
         if setting.choices is not None:
             return value if value in [choice.value for choice in setting.choice_list(self)] else None
         if setting.type is str:
@@ -235,7 +245,8 @@ class FeatureController(ToolController):
     def command_selected(self, command, selected, records, kind):
         return selected
 
-    GATE_ALIASES = {"finish_track": "new_track", "cancel_track": "new_track", "place_centre": "add"}
+    GATE_ALIASES = {"finish_track": "new_track", "cancel_track": "new_track", "place_centre": "add",
+                    "browse_texture": "set_texture", "mark_all_user_defined": "set", "reset": "reset_connections"}
 
     def gate(self, command):
         kind, records = self.kind(), getattr(self.model, self.family, None)
@@ -267,7 +278,9 @@ class FeatureController(ToolController):
         enabled = available and gate.enabled and not readonly and (index >= 0 or self.family == "decals")
         enabled = self.field_enabled(key, enabled, available, kind)
         tooltip = f"Kernel lacks the operation for {key}" if readonly else gate.reason
-        return Applicability.when(enabled, tooltip or "Unavailable", self.field_tooltip(key, enabled, tooltip))
+        if not enabled and not tooltip:
+            tooltip = "Select a record" if index < 0 else "Unavailable"
+        return Applicability.when(enabled, tooltip, self.field_tooltip(key, enabled, tooltip))
 
     def field_tooltip(self, key, enabled, tooltip):
         return tooltip
@@ -758,6 +771,14 @@ class TracksController(FeatureController):
     def record_label(self, record):
         return record.texture
 
+    def browse_texture(self) -> bool:
+        chosen: str | None = self.prompts.choose_open("Track texture", "", "Track textures (*.tga *.bmp *.TGA *.BMP)")
+        if not chosen:
+            return False
+        texture_name: str = Path(chosen).name
+        self.set("texture", texture_name)
+        return bool(self.execute("set_texture"))
+
     def set_textures(self, names):
         self.textures = tuple(names)
         self.changed.emit("texture_names")
@@ -860,7 +881,7 @@ class TracksController(FeatureController):
             return None
         return super().execute(command)
 
-    def perform(self, doc, command):
+    def perform(self, doc: "MapDocument", command: str) -> Any:
         index, point = self.record, self.point
         if command == "apply_river_passability":
             self.hub.pending_window = (None, "passability")
@@ -883,6 +904,8 @@ class TracksController(FeatureController):
                 self.clear_pending()
                 self._host("select_feature_record", "tracks", len(doc.tracks) - 1, True)
             return result
+        if command == "browse_texture":
+            return self.browse_texture()
         if command == "set_texture":
             return doc.set_track_texture(index, self.get("texture"))
         if command == "add":
@@ -939,7 +962,13 @@ class ZonesController(FeatureController):
         _field("token", str, None, "Hint Token", 10, choices=tuple((token, token) for token in HINT_TOKENS),
                group="Hints"),
         _field("value", float, 0.0, "Hint Value", 11, range=(-2e40, 2e40), group="Hints"),
-        _field("preserve", bool, True, "Preserve existing zones", 12, tool=True, group="Generation"),
+        _field("preserve", bool, True, "Preserve user defined zones", 12, tool=True, group="Generation"),
+        *(Setting(name, str, "", label, "Generation", order, state_source=StateSource.RECORDS, applicability=lambda _controller: Applicability.when(False, "Read-only statistic"))
+          for order, (name, label) in enumerate((("total_count", "Total Zone Count"),
+              ("minimum_size", "Min Size (cells)"), ("maximum_size", "Max Size (cells)"),
+              ("average_size", "Average Size (cells)")))),
+        Setting("colour", object, None, "Current Zone Color", "Zone", 14, editor_id="colour",
+                state_source=StateSource.RECORDS, applicability=lambda controller: controller.field_gate("colour")),
     )
     COMMANDS = _commands("zones")
 
@@ -1077,6 +1106,18 @@ class ZonesController(FeatureController):
         super().close_transients()
         self.stroke = None
 
+    def first_unused_hint_token(self) -> str | None:
+        zone = self.current()
+        used: set[str] = {token for token, _value in zone.hints} if zone is not None else set()
+        return next((token for token in HINT_TOKENS if token not in used), None)
+
+    def delete_unmarked_zones(self, document: "MapDocument") -> None:
+        marked: set[int] = document.user_defined_zone_ids if self.get("preserve") else set()
+        # Reverse indices keep each subsequent DeleteZone aimed at the original record.
+        for index in reversed(range(len(document.zones or ()))):
+            if document.zones[index].zone_id not in marked:
+                document.delete_zone(index)
+
     def record_label(self, record):
         return record.name
 
@@ -1086,12 +1127,20 @@ class ZonesController(FeatureController):
             return {"token": token, "value": value}
         return {}
 
-    def record_values(self, record):
+    def record_values(self, record: "ZoneInfo | None") -> dict[str, Any]:
         self.hint = -1
+        sizes: list[int] = [len(zone.cells) for zone in self.records()]
+        values: dict[str, Any] = {
+            "total_count": str(len(sizes)), "minimum_size": str(min(sizes, default=0)),
+            "maximum_size": str(max(sizes, default=0)),
+            "average_size": str(sum(sizes) / len(sizes) if sizes else 0.),
+        }
         if record is None:
-            return {"token": HINT_TOKENS[0]}
-        values = {"name": record.name, "centre": record.centre, "identity": record.zone_id,
-                  "connections": record.connections, "counts": f"{len(record.cells)} / {record.hint_count}"}
+            values["token"] = HINT_TOKENS[0]
+            return values
+        values.update({"name": record.name, "centre": record.centre, "identity": record.zone_id,
+            "connections": record.connections, "counts": f"{len(record.cells)} / {record.hint_count}",
+            "colour": record.colour[:3] if record.colour is not None else None})
         if record.hints:
             self.hint = 0
             values.update(self.hint_values(record))
@@ -1103,12 +1152,17 @@ class ZonesController(FeatureController):
         self.request_refresh()
 
     # The hint table (editor zone_hints) reads and sets the current hint row.
-    def get(self, name):
+    def get(self, name: str) -> Any:
         if name == "hints":
             return self.hint
         return super().get(name)
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: Any, *, force: bool = False) -> bool:
+        if name == "colour":
+            document: MapDocument | None = self.session.map_document
+            if document is None or not self.field_gate(name).enabled:
+                return False
+            return bool(self._run(lambda: document.set_zone_colour(self.record, tuple(value))))
         if name == "hints":
             record = self.current()
             if type(value) is not int or record is None or not 0 <= value < len(record.hints):
@@ -1124,18 +1178,33 @@ class ZonesController(FeatureController):
             self.set("zone_mode", "")
         super().refresh()
 
-    def command_selected(self, command, selected, records, kind):
+    def command_selected(self, command: str, selected: bool, records: object, kind: str) -> bool:
+        if command == "add_hint":
+            return selected and self.first_unused_hint_token() is not None
+        if command == "mark_all_user_defined":
+            return bool(records)
         if command == "generate":
             selected = self.editable_land and kind == "land"
-        if command in ("reset_connections", "auto_connect"):
+        if command in ("reset", "reset_connections", "auto_connect"):
             selected = bool(records)
         if command in ("remove_hint", "replace_hint", "set_hint_value"):
             selected = selected and self.hint >= 0
         return selected
 
-    def field_command(self, key):
-        return {"preserve": "generate", "token": "add_hint", "value": "set_hint_value", "brush": "paint_cells",
+    def field_command(self, key: str) -> str:
+        return {"colour": "set_colour", "preserve": "generate", "token": "add_hint", "value": "set_hint_value", "brush": "paint_cells",
                 "cell_radius": "paint_cells", "connection_type": "connect"}.get(key, "set")
+
+    def field_gate(self, key: str) -> Applicability:
+        state: Applicability = super().field_gate(key)
+        if key != "colour" or not state.enabled:
+            return state
+        record: ZoneInfo | None = self.current()
+        if record is None or record.colour is None:
+            return Applicability.when(False, "The zone has no RGBA colour")
+        can_pick_rgb: bool = all(math.isfinite(component) and 0 <= component <= 1
+                                 for component in record.colour[:3])
+        return Applicability.when(can_pick_rgb, "Zone RGB is outside the colour picker's 0..1 range")
 
     def field_enabled(self, key, enabled, available, kind):
         if key == "preserve":
@@ -1149,18 +1218,27 @@ class ZonesController(FeatureController):
             self._host("select_feature_record", "zones", len(doc.zones) - 1, True)
         return result
 
-    def perform(self, doc, command):
+    def perform(self, doc: "MapDocument", command: str) -> Any:
         if command in ZONE_MODES:
             self.set("zone_mode", command, force=True)  # re-announced even when already active
             return None
+        if command == "mark_all_user_defined":
+            doc.user_defined_zone_ids = {zone.zone_id for zone in doc.zones or ()}
+            return True
         if command == "reset_connections":
             return doc.reset_zone_connections()
+        if command == "reset":
+            with doc.grouped("Reset AI hint zones"):
+                self.delete_unmarked_zones(doc)
+                return doc.reset_zone_connections()
         if command == "auto_connect":
             return doc.auto_connect_zones()
         if command == "generate":
             if not doc.editable or doc.kind != "land":
                 raise kernel.WriteRefusal("read-only-map", "Zone generation requires editable land")
-            results = doc.generate_zones(preserve=self.get("preserve"))
+            with doc.grouped("Generate AI hint zones"):
+                self.delete_unmarked_zones(doc)
+                results = doc.generate_zones(preserve=self.get("preserve"))
             self.report("info", f"Generate zones: {len(doc.zones or ())} zones")
             guards = tuple(dict.fromkeys(guard for result in results for guard in result.guards))
             if guards:
@@ -1172,7 +1250,12 @@ class ZonesController(FeatureController):
         if command == "set":
             return doc.set_zone_parameters(index, name=self.get("name"))
         if command == "add_hint":
-            return doc.add_hint(index, self.get("token") or "", self.get("value"))
+            token: str | None = self.first_unused_hint_token()
+            if token is None:
+                return False
+            result = doc.add_hint(index, token, 0.)
+            self.select_hint(next(row for row, hint in enumerate(doc.zones[index].hints) if hint[0] == token))
+            return result
         if command == "set_hint_value":
             return doc.set_hint_value(index, hint, self.get("value"))
         if command == "replace_hint":

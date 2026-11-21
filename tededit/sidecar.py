@@ -57,6 +57,13 @@ GROUPS_FORMAT = 1
 LAYERS_FORMAT = 1
 CELL = 20.0
 SUFFIX = ".tededit.json"
+# The ``extra`` key of the agent's place_bridge deck records (tededit.agent.bridge_decks writes them). Named here so
+# the editor's Check map can tell an agent-bridged map without loading the agent package.
+AGENT_BRIDGE_DECKS_KEY = "agent_bridge_decks_v1"
+# The ``extra`` key of the cells the agent's shape_reference_relief generated: tededit.agent.tools_terrain owns the
+# record (GeneratedReliefRecord: the grid shape and the heap and valley-skeleton bits), writes it for tools_relief and
+# reads it back in read_generated_heaps and read_generated_valley_skeleton on a reopened map.
+AGENT_GENERATED_RELIEF_KEY = "agent_generated_relief_v1"
 
 
 @dataclass(frozen=True)

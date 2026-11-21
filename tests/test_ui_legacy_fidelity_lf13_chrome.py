@@ -38,7 +38,9 @@ def test_toolbar_cluster_reserves_original_trailing_space(
     last_button: QToolButton = panels.widgetForAction(panels.actions()[-1])
     last_button_right_px: int = last_button.mapTo(window, QPoint(last_button.width(), 0)).x()
     assert abs(window.width() - last_button_right_px - PANEL_TRAILING_SPACE_PX) <= 1
-    assert "Animation" not in {action.text() for action in panels.actions()}
+    assert [action.text() for action in panels.actions() if not action.isSeparator()][-3:] == [
+        "Tracks", "Animation", "Cinematic",
+    ]
 
 
 def test_pane_allocation_keeps_measured_viewport_start(

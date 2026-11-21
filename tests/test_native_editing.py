@@ -443,7 +443,9 @@ def test_overlay_visibility_and_stacking_at_every_scaling(renderer, scale, tmp_p
     bootstrap = ("import os,pytest,sys; original=os.mkdir; "
                  "os.mkdir=lambda path,mode=511,**kw: original(path,511,**kw); "
                  "raise SystemExit(pytest.main(sys.argv[1:]))")
+    # The mcp dependency brings anyio, whose plugin can shape collection and calls.
     result = subprocess.run([sys.executable, "-c", bootstrap, "-q", "-rs", "-p", "no:cacheprovider",
+                             "-p", "no:anyio",
         __file__+"::test_overlay_groups_child", "--basetemp", str(tmp_path/"native-dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
     assert result.returncode == 0, result.stdout+result.stderr

@@ -24,6 +24,8 @@ def stylesheet(tokens):
         f'QPushButton{SCOPE}:disabled {{ color: {p.text_muted}; }}',
         f'QPushButton{SCOPE}[role="primary"] {{ background-color: {p.accent}; color: {p.accent_text}; '
         f'border-color: {p.accent}; }}',
+        # The agent indicator's Stop button sits in the fixed-height status row.
+        f'QPushButton#agentStopButton{SCOPE} {{ padding-top: 0px; padding-bottom: 0px; }}',
         f'QLineEdit{SCOPE} {{ background-color: {p.surface}; '
         f'border: 1px solid {p.border}; border-radius: {r["small"]}px; padding: 3px; selection-background-color: {p.accent}; }}',
         f'QLineEdit{SCOPE}:focus {{ border-color: {p.focus}; }}',

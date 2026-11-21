@@ -115,7 +115,15 @@ def display_value(obj, field, document=None):
     return value
 
 
-def field_operations(field, document, objectids, value=MIXED):
+def field_operations(field: ObjectField, document: "MapDocument", objectids: Iterable[int], value: object = MIXED) -> list:
+    if getattr(document, "original_limits", False) and value is not MIXED:
+        from .original_limits import OBJECT_HEALTH_BOUNDS, OBJECT_ENABLE_LEVEL_BOUNDS, clamp, wrap_angle_once
+        if field.key.startswith("angle_"):
+            value = wrap_angle_once(float(value))
+        elif field.key == "health":
+            value = clamp(float(value), OBJECT_HEALTH_BOUNDS)
+        elif field.key == "enable_level":
+            value = int(clamp(int(value), OBJECT_ENABLE_LEVEL_BOUNDS))
     operations = []
     for oid in objectids:
         if field.key in BEHAVIOUR_FIELDS or field.key == "vertical_offset":

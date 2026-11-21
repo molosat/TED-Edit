@@ -4,15 +4,18 @@ import dataclasses
 import functools
 import hashlib
 import json
+import logging
 import math
 import operator
 import os
 import struct
 import threading
 import types
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -22,6 +25,10 @@ from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids,
 from .collector import paused
 from .history import CHANGED, REVERTED, History, Stroke, _set as _private_set, _unset as _private_unset
 from .model import MapModel
+
+if TYPE_CHECKING:
+    from .features import ZoneInfo
+    from .templates import TemplateChoice, TemplateProvider
 
 # X2: the whole-map form of reset_region, through the plane hook.
 RESET_SLOPES = "Reset Passability (slope codes only)"
@@ -122,6 +129,21 @@ class SidecarBaseline:
             raise SaveRefused("sidecar-changed", f"{path.name} changed on disk since it was opened or saved "
                               "(another program wrote, created or deleted this map's data); "
                               "save under another name")
+
+
+class AgentNotificationFailed(RuntimeError):
+    """An agent edit completed, but its notification listeners failed."""
+
+
+def _release_transaction_notifications(release: Callable[[int], None], depth: int,
+                                       failures: list[str] | None) -> None:
+    try:
+        release(depth)
+    except Exception as error:
+        if failures is None:
+            raise
+        logging.getLogger(__name__).exception("Agent notification failed after commit")
+        failures.append(f"{type(error).__name__}: {error}")
 
 
 class SaveRefused(RuntimeError):
@@ -578,7 +600,7 @@ _LIGHT_COPY_INDEPENDENT_FEATURES = {
     "tracks": frozenset({"add", "new_track", "set_texture", "add_point", "move_point", "delete_point",
                          "set", "set_point", "set_width", "delete", "apply_river_passability"}),
     "zones": frozenset({"add", "delete", "paint_cells", "erase_cells", "connect", "disconnect",
-                        "set_centre", "reset_connections", "auto_connect", "generate", "set",
+                        "set_centre", "set_colour", "reset_connections", "auto_connect", "generate", "set",
                         "add_hint", "set_hint_value", "remove_hint", "replace_hint"}),
 }
 
@@ -943,6 +965,7 @@ class MapDocument:
         # tests replace) is unchanged otherwise.
         opened = (kernel.open_document(path, data) if persist_cache
                   else kernel.open_document(path, data, persist_cache=False))
+        self.user_defined_zone_ids: set[int] = set()
         self.path = Path(path) if path is not None else None
         self.original_bytes = opened.original_bytes
         self.tree = opened.tree
@@ -952,6 +975,8 @@ class MapDocument:
         self.layer_names = opened.model.layer_names
         # Lowercase texture stems from game data; the window fills it in.
         self.texture_catalog = None
+        # The agent's last plan_layout result; only tededit/agent/tools_layout reads or writes it.
+        self._agent_layout_plan: object | None = None
         # The hook for a type's obstacle footprint (placement_tools.
         # obstacle_footprint: dims, None or Unresolved); the window fills it
         # in. Nothing else calls it: edits read known_footprint, which
@@ -1051,6 +1076,8 @@ class MapDocument:
         self.selection = set()
         self._settings_signature = self._saved_settings_signature = None
         self._initial_settings_signature = None
+        self.height_reference_range: tuple[float, float] = tuple(map(float, self.height_range())) if self.heights is not None else (0.0, 0.0)
+        self.original_limits = False
         self._transform_state = self._saved_transform_state = self._transform_snapshot()
         # {type CRC: automatic layer name} from the catalogue (X5); None, or
         # a CRC missing from it, means unknown: no automatic layer.
@@ -1490,7 +1517,8 @@ class MapDocument:
                 None if self.light is None else self.light.tobytes(),
                 None if self._lit_heights is None else self._lit_heights.tobytes(),
                 tuple(self.errors.items()), (self.height, self.width),
-                tuple((name, plane.tobytes()) for name, plane in self._snapshots().items()))
+                tuple((name, plane.tobytes()) for name, plane in self._snapshots().items()),
+                self.height_reference_range)
 
     @classmethod
     def open(cls, path, data=None, **kwargs):
@@ -1621,6 +1649,16 @@ class MapDocument:
                 self.decals, self.tracks, self.zones, self._transform_state, self._check,
                 self._preview_origin, self.sidecar)
 
+    def _restore_unchanged_height_range(self, state: tuple | None) -> None:
+        """Discard a canceled brush's range expansion unless a transform also changed."""
+        if state is None:
+            return
+        transform_state: tuple = state[9]
+        if self._transform_state[:-1] != transform_state[:-1]:
+            return
+        self._write("height_reference_range", transform_state[-1])
+        self._transform_state = transform_state
+
     def _restore_objects(self, state):
         (operations, objects, self._object_preview_bytes,
          fields, ordered, self._settings_signature, decals, tracks, zones,
@@ -1633,7 +1671,9 @@ class MapDocument:
         self._write("pending_operations", list(ordered))
         if transform_state[0] != self._transform_state[0]:
             self._write("tree", kernel.parse_sealed(self.preview_bytes))
-            _, light, lit_heights, errors, shape, planes = transform_state
+            if self.kind == "space":
+                self.space_extent = kernel.space_extent(self.tree)
+            _, light, lit_heights, errors, shape, planes, _ = transform_state
             self._write("height", shape[0])
             self._write("width", shape[1])
             # Whole planes belong to the transform snapshot: History's brush
@@ -1650,7 +1690,9 @@ class MapDocument:
                                 np.frombuffer(lit_heights, dtype=np.int16).reshape(shape).copy())
             self._file_lit_heights = None
             self._write("errors", dict(errors))
-            self._transform_state = transform_state
+        # Brush undo restores the reference range even when preview bytes did not change.
+        self._write("height_reference_range", transform_state[-1])
+        self._transform_state = transform_state
         if self._run is not None:
             self._record_lists()        # restored by the document's own restore
         self._refresh_layer_names()
@@ -1748,14 +1790,25 @@ class MapDocument:
                           for node in current.ted.find_all(path))
         return fields.signature(source), materials
 
-    def _field_operation(self, name, target, value):
+    def _field_operation(self, name: str, target: dict[str, int] | None, value: object,
+                         *, initialize_matching_bump: bool = True,
+                         original_bounds: tuple[float, float] | None = None) -> Any:
         """Build the same field intent for validation and committing."""
         if not self.settings_editable:
             raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
         from copy import deepcopy
+        if self.original_limits:
+            from .original_limits import constrain_field
+            value = constrain_field(self, name, target, value, original_bounds)
+        if name == "env.name":
+            if not isinstance(target, dict) or set(target) != {"env"}:
+                raise kernel.WriteRefusal("environment-refused", "Choose one environment to rename")
+            return kernel.EnvironmentOperation("rename", index=target["env"], name=value)
         edit = kernel.import_kernel_module("ted_edit")
         options = {}
-        if name == "terrain.layer_color" and self.texture_catalog is not None:
+        if name == "terrain.layer_color" and not initialize_matching_bump:
+            options["texture_catalog"] = frozenset()
+        elif name == "terrain.layer_color" and self.texture_catalog is not None:
             # The editor's picker derives the bump from the texture catalog.
             options["texture_catalog"] = self.texture_catalog
         return edit.SetField(name, None if target is None else dict(target), deepcopy(value), **options)
@@ -1836,11 +1889,39 @@ class MapDocument:
             raise kernel.WriteRefusal("protected-bounds",
                                       "The playable bounds would move across a protect region")
 
-    def set_field(self, name, target, value):
+    def set_field(self, name: str, target: dict[str, int] | None, value: object,
+                  *, initialize_matching_bump: bool = True,
+                  original_bounds: tuple[float, float] | None = None) -> bool:
         """Validate a SetField before touching history, pending ops or preview."""
         self._check_playable_bounds(name, value)
-        op = self._field_operation(name, target, value)
+        op = self._field_operation(name, target, value, initialize_matching_bump=initialize_matching_bump, original_bounds=original_bounds)
         return self._stage_field(op, f"Set {name}")
+
+    def apply_map_properties(self, changes: tuple[tuple[str, object], ...], *,
+                             size: tuple[int, int] | None = None) -> bool:
+        if size is not None:
+            self._require_no_stroke("Finish the stroke before changing Map Properties")
+            operation: kernel.MapTransformOperation = self._resize_operation(*size)
+            with self.grouped("Map Properties"):
+                resized, _ = self._apply_map_transform(operation, "Map Properties", join_stroke=True)
+                changed: bool = self.apply_map_properties(changes)
+            return resized or changed
+        from . import bounds_edit, fields
+        writes: tuple[tuple[str, object], ...] = tuple(
+            (name, value) for name, value in changes if fields.read_value(self, name) != value)
+        if not writes:
+            return False
+        names: tuple[str, str] = bounds_edit.FIELDS["space" if self.kind == "space" else "land"]
+        final: dict[str, object] = dict(writes)
+        if any(name in final for name in names):
+            old: tuple[object, ...] = tuple(fields.read_value(self, name) for name in names)
+            new: tuple[object, ...] = tuple(final.get(name, value) for name, value in zip(names, old))
+            self._check_bounds_rect(names, old, new, degenerate=False)
+        # Judge both corners together; an intermediate corner may invert a valid final rectangle.
+        with self.grouped("Map Properties"):
+            for name, value in writes:
+                self._stage_field(self._field_operation(name, None, value), "Map Properties")
+        return True
 
     BOUNDS_FORM = "The playable bounds are stored in a form TED-Edit cannot drag"
 
@@ -2681,7 +2762,7 @@ class MapDocument:
     def _transform_sidecar(self, operation, opened):
         """(the sidecar after ``operation``, its messages, the protected
         vertices it changes as a callable count)."""
-        old_shape, new_shape = (self.height, self.width), opened.heights.shape
+        old_shape, new_shape = (self.height, self.width), (opened.model.height, opened.model.width)
         kind = operation.kind
         moved, messages = sidecars.transform(
             self.sidecar, kind, dx=getattr(operation, "dx", 0) or 0, dy=getattr(operation, "dy", 0) or 0,
@@ -2703,10 +2784,14 @@ class MapDocument:
             return protection.changed_count(mask, old, new, source) + removed
         return moved, messages, count
 
-    def _apply_map_transform(self, operation, label, *, confirm=None):
-        if self.kind != "land" or not self.editable:
+    def _apply_map_transform(self, operation: kernel.MapTransformOperation, label: str, *,
+                             confirm: Callable[[int], bool] | None = None,
+                             join_stroke: bool = False) -> tuple[bool, list[int] | tuple[()]]:
+        can_resize_space: bool = self.kind == "space" and operation.kind == "resize" and self.settings_editable
+        if not can_resize_space and (self.kind != "land" or not self.editable):
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
-        self._require_no_stroke("Finish the stroke before transforming the map", script_message=TRANSFORM_IN_SCRIPT)
+        if not join_stroke:
+            self._require_no_stroke("Finish the stroke before transforming the map", script_message=TRANSFORM_IN_SCRIPT)
         if operation.kind in sidecars.DROPS_RECORDS and sidecars.unreadable_sections(self.sidecar):
             # Data this build cannot read cannot be moved with the map, and
             # would name the wrong ground for a build that reads it.
@@ -2729,6 +2814,13 @@ class MapDocument:
         current = kernel.stage_operations(current, extra)
         staged, deleted = kernel.stage_map_transform(current, operation)
         if staged == current:
+            if operation.kind in ("heightmap_load", "heightmap_recompute"):
+                requested_range: tuple[float, float] = (operation.hmin, max(operation.hmin, operation.hmax))
+                if requested_range != self.height_reference_range:
+                    self.height_reference_range = requested_range
+                    self._transform_state = (*self._transform_state[:-1], requested_range)
+                    self._notify(FULL)
+                    return True, deleted
             return False, deleted
         from . import object_ops
         _, spared = object_ops.spare_protected(self, deleted)
@@ -2758,14 +2850,17 @@ class MapDocument:
         # All staging/readback must succeed before clearing redo or mutating state.
         # A prior save may have baked lighting since the last transform.
         self._transform_state = (self._transform_state[0], *self._transform_snapshot()[1:])
-        self.begin_stroke(label)
+        automatic: bool = self.history.stroke is None
+        if automatic:
+            self.begin_stroke(label)
         self.history.capture_objects()
         self.pending_operations.extend([*extra, operation])
         # Replayed from the verified checkpoint through the full gates.
         self._object_preview_bytes, self.tree, self._check = staged, opened.tree, None
         self._preview_origin = origin
         self.width, self.height = opened.model.width, opened.model.height
-        self._own(heights=opened.heights.copy(),
+        self.space_extent = opened.model.space_extent
+        self._own(heights=None if opened.heights is None else opened.heights.copy(),
                   layers=None if opened.model.layers is None else opened.model.layers.copy(),
                   passability=None if opened.model.passability is None else opened.model.passability.copy())
         self.light = self._readonly(opened.model.light)
@@ -2785,7 +2880,7 @@ class MapDocument:
         elif operation.kind == "shift":
             # The shift wraps the baked light plane with the heightfield.
             self._lit_heights = np.roll(self._lit_heights, (operation.dy, operation.dx), axis=(0, 1))
-        else:
+        elif self.heights is not None:
             # Preserve stale lighting in the overlap; the kernel's new fill
             # has matching heights/light and needs no additional bake.
             lit = self.heights.copy()
@@ -2793,8 +2888,13 @@ class MapDocument:
             columns = min(lit.shape[1], self._lit_heights.shape[1])
             lit[:rows, :columns] = self._lit_heights[:rows, :columns]
             self._lit_heights = lit
+        if operation.kind in ("heightmap_load", "heightmap_recompute"):
+            self.height_reference_range = (operation.hmin, max(operation.hmin, operation.hmax))
+        elif operation.kind == "resize" and self.heights is not None:
+            self.height_reference_range = tuple(map(float, self.height_range()))
         self._transform_state = self._transform_snapshot()
-        self.end_stroke()
+        if automatic:
+            self.end_stroke()
         self._notify(FULL)
         return True, deleted
 
@@ -2838,10 +2938,17 @@ class MapDocument:
                                                confirm=confirm)
         return deleted
 
-    def resize_map(self, width_patches, height_patches, *, confirm=None):
-        changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
-            "resize", width_patches=width_patches, height_patches=height_patches), "Resize map",
-            confirm=confirm)
+    def _resize_operation(self, width: int, height: int) -> kernel.MapTransformOperation:
+        # Land sizes are in patches; space sizes are the world-unit extent.
+        if self.kind == "space":
+            return kernel.MapTransformOperation("resize", extent_world_units=(float(width), float(height)))
+        return kernel.MapTransformOperation("resize", width_patches=width, height_patches=height)
+
+    def resize_map(self, width: int, height: int, *,
+                   confirm: Callable[[int], bool] | None = None) -> bool:
+        """Width and height are patches on a land map and world units on a space map."""
+        changed, _ = self._apply_map_transform(self._resize_operation(width, height),
+                                              "Resize map", confirm=confirm)
         return changed
 
     def height_range(self):
@@ -2872,7 +2979,7 @@ class MapDocument:
 
     def recompute_height_map(self, hmin, hmax, *, confirm=None):
         changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
-            "heightmap_recompute", hmin=hmin, hmax=hmax), "Recompute height map", confirm=confirm)
+            "heightmap_recompute", hmin=hmin, hmax=hmax, reference_range=self.height_reference_range), "Recompute height map", confirm=confirm)
         return changed
 
     def delete_objects(self, objectids, *, label="Delete objects"):
@@ -3013,8 +3120,10 @@ class MapDocument:
     def delete_track(self, track):
         return self._apply_feature("tracks", "delete", track)
 
-    def add_zone(self, name, centre):
-        return self._apply_feature("zones", "add", values=(name, tuple(centre)))
+    def add_zone(self, name: str | None, centre: tuple[float, float, float]) -> bool:
+        result = self._apply_feature("zones", "add", values=(name, tuple(centre)))
+        self.user_defined_zone_ids.add(self.zones[-1].zone_id)
+        return result
 
     def reset_zone_connections(self):
         return self._apply_feature("zones", "reset_connections")
@@ -3029,6 +3138,12 @@ class MapDocument:
 
     def auto_connect_zones(self):
         return self._apply_feature("zones", "auto_connect")
+
+    def set_zone_colour(self, zone: int, colour: tuple[float, float, float]) -> bool:
+        current: ZoneInfo = self._zone(zone)
+        if current.colour is None:
+            raise kernel.WriteRefusal("zone-colour-unavailable", "The zone has no RGBA colour")
+        return self._apply_feature("zones", "set_colour", zone, values=(*colour, current.colour[-1]))
 
     def set_zone_parameters(self, zone, **parameters):
         return self._apply_feature("zones", "set", zone, values=tuple(parameters.items()))
@@ -3296,14 +3411,16 @@ class MapDocument:
         self._apply_objects(operations, "Duplicate objects")
         return ids
 
-    def replace_type(self, objectids, provider, choice, *, label=REPLACE_TYPE) -> ReplaceResult:
-        """Replace each object with a new object of ``choice`` (P8-D3, X3):
-        one entry that places the new objects at the same position and
-        rotation with the same team entry, carries the owner and every
-        other field the new type holds, deletes the old objects and moves
-        the sidecar's memberships to the new ids. Owner and team entry are
-        kept or the whole command refuses with nothing changed; every
-        value is read before anything is staged."""
+    def replace_type(self, objectids: Iterable[int], provider: "TemplateProvider", choice: "TemplateChoice", *,
+                     label: str = REPLACE_TYPE) -> ReplaceResult:
+        """Replace each object with a fresh template of ``choice`` (P8-D3, X3).
+
+        One undo entry keeps positions, rotations, owners and every other field
+        the new type holds, deletes the old objects and remaps sidecar memberships.
+        Existing team entries are retained; entries required by the destination
+        are added. Unreadable or incompatible carried values refuse the whole
+        command before anything is staged.
+        """
         import dataclasses
         import math
         if not self.objects_editable:
@@ -3335,7 +3452,9 @@ class MapDocument:
                                                 [tuple(obj.position) for obj in targets], keep_z=True)
         indices = {}
         for team_entry in {obj.has_team_entry for obj in targets}:
-            variant = dataclasses.replace(template, team_entry=team_entry)
+            # A team-assignable destination must keep its placement template's
+            # entry even when replacing a prop without one (kernel census gate).
+            variant: Any = dataclasses.replace(template, team_entry=team_entry or template.team_entry)
             indices[team_entry] = (type(index)(index.editor_build, {variant.type_name: variant}), variant)
         # The Marker Hint and Starting Object writes, decided before anything is
         # staged from the To template's own record (every new object is that
@@ -3351,7 +3470,7 @@ class MapDocument:
                 "place", new, (*position, *obj.rotation), *indices[obj.has_team_entry],
                 choice.source == "map") for obj, new, position in zip(targets, new_ids, positions)], label)
             for obj, new in zip(targets, new_ids):
-                if self.object(new).has_team_entry != obj.has_team_entry:
+                if self.object(new).has_team_entry != (obj.has_team_entry or template.team_entry):
                     raise kernel.WriteRefusal(
                         "team-entry", f"{name} cannot keep the team entry of OBJECTID {obj.objectid}")
             for text, count in self._carry(
@@ -4013,8 +4132,17 @@ class MapDocument:
         raise kernel.WriteRefusal("active-stroke", message)
 
     @contextmanager
-    def script_run(self):
-        """A script run as one undo entry "Script" or nothing (X12, P8-D8).
+    def script_run(self) -> Iterator[Stroke]:
+        with self._edit_transaction(SCRIPT_LABEL) as stroke:
+            yield stroke
+
+    def agent_step(self, label: str) -> AbstractContextManager[Stroke]:
+        self._require_no_stroke()
+        return self._edit_transaction(label, agent_notifications=True)
+
+    @contextmanager
+    def _edit_transaction(self, label: str, *, agent_notifications: bool = False) -> Iterator[Stroke]:
+        """An edit run as one undo entry with the supplied label or nothing (X12, P8-D8).
         Yields the open stroke. Any BaseException abandons the stroke (every
         captured window, the object snapshot, the clamps count and the redo
         stack restored) and is re-raised; a run that captured nothing is
@@ -4036,6 +4164,7 @@ class MapDocument:
         stack, as any edit does. ``_run_verdict`` records the verdict for
         scripting.run's result (a change at max_entries=0 keeps no entry,
         and says so: Ruling R32)."""
+        completed = False
         self._run_verdict = verdict = ""
         self._require_no_stroke()
         self.script_running = True
@@ -4046,7 +4175,7 @@ class MapDocument:
         try:
             self._begin_owned_run()
             run = self._run
-            stroke = self._issue_stroke(_BEGIN_STROKE, history, SCRIPT_LABEL)
+            stroke = self._issue_stroke(_BEGIN_STROKE, history, label)
             run.stroke = stroke             # part of the owned record (R21)
             # The private transaction (R26): the redo stack the run found
             # leaves the public stroke, which only mirrors the run from here.
@@ -4112,15 +4241,19 @@ class MapDocument:
                     self._write("clamps", clamps)
                 if outcome == CHANGED:
                     verdict = ENTRY_KEPT if settings["max_entries"] else NO_ENTRY_KEPT
+            completed = True
         finally:
             self._run_verdict = verdict
             self._end_owned_run()
             self._run_issued = None
             self.script_running = False
+            notification_failures: list[str] | None = [] if agent_notifications and completed else None
             try:
-                self._release_notifications(held)
+                _release_transaction_notifications(self._release_notifications, held, notification_failures)
             finally:
-                history._release_notifications(history_held)
+                _release_transaction_notifications(history._release_notifications, history_held, notification_failures)
+            if notification_failures:
+                raise AgentNotificationFailed("; ".join(notification_failures))
 
     def _reseat_candidates(self, offsets, bounds):
         r0, r1, c0, c1 = bounds
@@ -4420,7 +4553,8 @@ class MapDocument:
                         final, touched, kept, carry, kept_vertices, protected_kept, clamps, stale, old_track, lost,
                         points, offsets)
 
-    def apply_path(self, plan, *, label=APPLY_PATH):
+    def apply_path(self, plan: PathPlan, *, label: str = APPLY_PATH,
+                   before_commit: Callable[[], None] | None = None) -> PathResult:
         """Commit ``plan`` as one undo entry: the earlier track deleted, the
         planes written (through the protection hook), the objects reseated,
         the new track created, the river rule, then the path's record in the
@@ -4502,6 +4636,8 @@ class MapDocument:
                 else:
                     items[plan.index] = stored
                 self.set_sidecar(replace(self.sidecar, paths=tuple(items)), label=label)
+                if before_commit is not None:
+                    before_commit()
                 # Distinct vertices changed: over the box, plus river cells beyond it.
                 diff = np.zeros(before["heights"].shape, dtype=bool)
                 for name, values in before.items():
@@ -4545,7 +4681,9 @@ class MapDocument:
         deleted, kept = object_ops.spare_protected(self, deleted)
         return MirrorPlan(tuple(deleted), tuple(copies), sources, off_grid, kept)
 
-    def mirror_half(self, mode, source, seam, renumber, provider, progress=None):
+    def mirror_half(self, mode: str, source: str, seam: int, renumber: bool,
+                    provider: "TemplateProvider | None", progress: Callable[[str], None] | None = None,
+                    *, before_commit: Callable[[], None] | None = None) -> MirrorResult:
         """Mirror map half (Phase 7 W4), one undo entry "Mirror map": every
         per-vertex plane (heights, texture slots, passability) is copied
         from the source side to the target exactly; the seam band, ``seam``
@@ -4681,6 +4819,8 @@ class MapDocument:
             if plan.deleted:
                 self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in plan.deleted],
                                     "Mirror map")
+            if before_commit is not None:
+                before_commit()
         return MirrorResult(len(plan.deleted), copied, renumbered, kept, tuple(warnings))
 
     @staticmethod
@@ -4768,6 +4908,12 @@ class MapDocument:
             plane[rows, columns] = values
         else:
             self._write_window(name, rows, columns, values)
+        if name == "heights":
+            window_heights: np.ndarray = plane[rows, columns].astype(np.float32) * np.float32(self.height_scale)
+            old_min, old_max = self.height_reference_range
+            self._write("height_reference_range",
+                        (min(old_min, float(window_heights.min())), max(old_max, float(window_heights.max()))))
+            self._transform_state = (*self._transform_state[:-1], self.height_reference_range)
         self.pending_operations.append(kernel.PlaneOperation(
             name, (rows.start, rows.stop), (columns.start, columns.stop),
             plane[rows, columns].tobytes()))
@@ -4869,7 +5015,11 @@ class MapDocument:
         return restored
 
     @paused
-    def save(self, path=None, *, backup=True, recompute_lighting=False) -> SaveResult:
+    def save(self, path=None, *, backup=True, recompute_lighting=False,
+             bake_when_clean: bool = False) -> SaveResult:
+        # bake_when_clean: agents ask for a bake on an unchanged map; the editor's Save
+        # of a clean map stays a no-op whatever its Recompute lighting setting says.
+        bake_requested: bool = recompute_lighting and bake_when_clean
         target = self.path if path is None else Path(path)
         if target is None:
             raise SaveRefused("path-required", "choose a path for the untitled map")
@@ -4877,7 +5027,7 @@ class MapDocument:
             return self.save_copy(target, backup=backup, recompute_lighting=recompute_lighting)
         counts = self._changes()
         own = self.path is not None and target.resolve() == self.path.resolve()
-        if not self.dirty:
+        if not self.dirty and not bake_requested:
             return SaveResult(target, False, (), {}, self.clamps, False, self.lighting_stale)
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before saving")
@@ -4891,7 +5041,7 @@ class MapDocument:
                 raise SaveRefused(type(exc).__name__, str(exc)) from exc
             if changed:
                 raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
-        if own and not self.map_dirty and target.exists():
+        if own and not self.map_dirty and target.exists() and not bake_requested:
             return self._save_sidecar_only(target)
         try:
             # Before anything is staged or written: the preview's deferred
@@ -5181,11 +5331,15 @@ class MapDocument:
 # through private names (_hold_notifications) or through the token.
 RUN_ADMITTED = {
     "MapDocument": frozenset((
+        # This context factory checks _require_no_stroke before creating the
+        # shared transaction; it never admits a nested run.
+        "agent_step",
         # Document-owned edit operations: each reaches _check_provenance (an
         # owned primitive or grouped's run branch) before it snapshots or
         # changes anything, and joins the run's one stroke.
         "add_control_point", "add_decal", "add_environment", "add_hint", "add_track", "add_zone",
-        "apply_river_passability", "apply_shape", "auto_connect_zones", "clear_layer_colors", "connect_zones",
+        # Field-only Map Properties joins a run; its resize branch refuses before staging.
+        "apply_map_properties", "apply_river_passability", "apply_shape", "auto_connect_zones", "clear_layer_colors", "connect_zones",
         "delete_control_point", "delete_decal", "delete_object", "delete_objects", "delete_track", "delete_zone",
         "disconnect_zones", "drop_objects_to_terrain", "duplicate_objects", "erase_zone_cells", "generate_zones",
         "grouped", "load_environment_set", "load_material_set", "merge_environment_set", "mirror_sun",
@@ -5196,7 +5350,7 @@ RUN_ADMITTED = {
         "reset_zone_connections", "rotate_decal", "rotate_object", "rotate_objects", "scale_decal",
         "select_environment", "set_control_point_properties", "set_decal_fields", "set_field", "set_hint_value",
         "set_object_fields", "set_playable_bounds", "set_sidecar", "set_track_properties", "set_track_texture",
-        "set_track_width", "set_zone_centre", "set_zone_parameters",
+        "set_track_width", "set_zone_centre", "set_zone_colour", "set_zone_parameters",
         # Read-only queries: they return values (or copies) and change no
         # document state (a derived-read cache at most).
         "behaviours_of", "bounds_frame", "carried_of", "carried_values", "copy_objects", "current_environment",

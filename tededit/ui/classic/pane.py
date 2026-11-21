@@ -16,8 +16,9 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDockWidg
                                QRadioButton, QSlider, QSpinBox, QStackedWidget, QWidget)
 
 from ...controllers.schema import Applicability, Command, CommitPolicy, Registry, Setting
-from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
+from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS, uses_original_passability
 from ... import fields
+from ...original_brushes import TED_EDIT_STYLE
 from ...features import TOOLS as FEATURE_TOOLS
 from ..bindings import DockScroll, Links, _write_text
 from ..key_strip import EVENT_COLOUR, TRACK_COLOURS
@@ -62,15 +63,10 @@ WATER_SKY_COLOUR_CONTROL_ID = 1160
 WATER_MODE_LABEL_KEYS = frozenset(("color_1", "color_2", "bump_high", "bump_low", "texture_2"))
 SMOOTH_WEIGHT_CONTROL_ID = 1008
 EXPLOSION_JITTER_CONTROL_ID = 1088
-CINEMATIC_PLAYER_ID_CONTROL_ID = 1209
-CINEMATIC_ANTI_ALIAS_CONTROL_ID = 1210
-CINEMATIC_REACTION_CONTROL_ID = 1026
-CINEMATIC_INERTIA_CONTROL_ID = 1029
-# These unsupported options retain the original enabled presentation without bindings.
+CINEMATIC_UNSUPPORTED_REASON = "Not yet supported"
+# Smooth Weight retains its original read-only presentation without a binding.
 ENABLED_PLACEHOLDER_IDS: dict[str, frozenset[int]] = {
     "height": frozenset((SMOOTH_WEIGHT_CONTROL_ID,)),
-    "cinematics": frozenset((CINEMATIC_PLAYER_ID_CONTROL_ID, CINEMATIC_ANTI_ALIAS_CONTROL_ID,
-                             EXPLOSION_JITTER_CONTROL_ID, CINEMATIC_REACTION_CONTROL_ID, CINEMATIC_INERTIA_CONTROL_ID)),
 }
 PASSABILITY_REASON = "Select Paint passability to edit the terrain passability code"
 # Advanced aggregate editors keep their existing optional panel homes.
@@ -342,8 +338,10 @@ class ClassicPage(DockScroll):
             from .object_tree import ObjectPreview
             control = ObjectPreview(self.pane.shell, parent)
         elif row.widget_id == "zone_colour":
-            from .page_editors import ZoneColourSwatch
-            control = ZoneColourSwatch(self.pane.shell.window.controllers.zones, parent)
+            from .swatch_button import SwatchButton
+            controller: ToolController = self.pane.shell.window.controllers.zones
+            control = SwatchButton(controller, "zones.colour", parent)
+            self.scope.bind(control, key, signal=control.colour_selected)
         elif row.widget_id == "object_properties":
             from .page_editors import ClassicObjectProperties
             control = ClassicObjectProperties(self.pane.shell, self.scope, parent)
@@ -377,10 +375,12 @@ class ClassicPage(DockScroll):
             self.scope.register_editor(key, control)
         elif row.widget_id == "height_operation":
             control = QComboBox(parent)
-            original_names: dict[str, str] = {"Raise": "Additive Code Brush", "Lower": "Subtractive Code Brush",
-                "Set height": "Leveling Code Brush", "Smooth": "Smooth Code Brush", "Paint passability": "Passability"}
+            from ...original_brushes import STYLES
+            for style in STYLES:
+                control.addItem(style, style)
             for tool in (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability"):
-                control.addItem(original_names.get(tool, tool), tool)
+                label: str = f"TED-Edit: {tool}" if tool in HEIGHT_TOOLS else "Passability" if tool == "Paint passability" else tool
+                control.addItem(label, tool)
             self.scope.register_editor(key, control)
         elif row.widget_id == "object_mode":
             control = QComboBox(parent)
@@ -389,8 +389,11 @@ class ClassicPage(DockScroll):
             self.scope.register_editor(key, control)
         elif row.widget_id == "texture_brush_style":
             control = QComboBox(parent)
+            from ...original_brushes import STYLES
+            for style in STYLES:
+                control.addItem(style, style)
             for shape in ("circle", "square"):
-                control.addItem("Additive Code Brush" if shape == "circle" else "Square Code Brush", shape)
+                control.addItem(f"TED-Edit: {shape}", shape)
             control.addItem("Passability", "Paint passability")
             self.scope.register_editor(key, control)
         elif key == "tracks.texture":
@@ -412,7 +415,7 @@ class ClassicPage(DockScroll):
         if not control.toolTip() and not isinstance(control, QCheckBox):
             control.setToolTip(row.label or self._label_for(key))
         if row.widget_id == "unavailable":
-            QWidget.setToolTip(control, UNAVAILABLE_REASON)
+            QWidget.setToolTip(control, CINEMATIC_UNSUPPORTED_REASON if self.spec.id == "cinematics" else UNAVAILABLE_REASON)
         control.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         if isinstance(control, QComboBox):
             control.setMinimumContentsLength(CHOICE_MIN_CHARACTERS)
@@ -421,6 +424,11 @@ class ClassicPage(DockScroll):
 
     def _setting_control(self, key: str, setting: Setting, parent: QWidget) -> QWidget:
         control: QWidget
+        if key == "environment.environment":
+            from ..settings_dock import CurrentEnvironmentCombo
+            control = CurrentEnvironmentCombo(self.pane.shell.window.controllers.environment, parent)
+            self.scope.bind(control, key, signal=control.currentIndexChanged)
+            return control
         if setting.editor_id == "optional_number":
             from .page_editors import ClassicOptionalNumber
             controller: ToolController = self.pane.shell.window.controllers.registry.setting(key)[0]
@@ -513,6 +521,8 @@ class ClassicPage(DockScroll):
                 links.connect(row.control.activated, partial(self._on_object_mode_activated, row.control))
             elif isinstance(getattr(row.control, "choose", None), QPushButton):
                 links.connect(row.control.choose.clicked, partial(self._on_resource_clicked, row.key, row.control))
+            elif row.key == "tracks.texture":
+                links.connect(row.control.clicked, self.pane.shell.window.controllers.tracks.browse_texture)
             elif row.key in registry._commands:
                 links.connect(row.control.clicked, partial(self._on_command_clicked, row.key))
             elif isinstance(row.control, QPushButton) and row.control.property("editorKey"):
@@ -607,7 +617,12 @@ class ClassicPage(DockScroll):
             dock.show_group("Layer materials" if family == "texture" else "Water" if family == "water" else "Environment/Lighting")
 
     def _on_operation_activated(self, control: QComboBox, index: int) -> None:
-        self.pane.shell.window.controllers.session_controller.set("tool", control.itemData(index))
+        from ...original_brushes import STYLES
+        hub: Controllers = self.pane.shell.window.controllers
+        choice: str = control.itemData(index)
+        hub.height.set("original_style", choice if choice in STYLES else TED_EDIT_STYLE)
+        if choice not in STYLES:
+            hub.session_controller.set("tool", choice)
 
     def _on_object_mode_activated(self, control: QComboBox, index: int) -> None:
         self.pane.shell.window.controllers.objects.set("mode", control.itemData(index))
@@ -616,6 +631,12 @@ class ClassicPage(DockScroll):
     def _on_brush_style_activated(self, control: QComboBox, index: int) -> None:
         choice: str = control.itemData(index)
         hub: Controllers = self.pane.shell.window.controllers
+        from ...original_brushes import STYLES
+        if choice in STYLES:
+            hub.texture.set("original_style", choice)
+            self.refresh()
+            return
+        hub.texture.set("original_style", TED_EDIT_STYLE)
         if choice == "Paint passability":
             hub.session_controller.set("tool", choice)
             return
@@ -841,8 +862,8 @@ class ClassicPage(DockScroll):
                     row.control.setStatusTip(state.reason)
             if row.key == "tracks.texture":
                 _write_text(row.control, hub.tracks.get("texture") or "None")
-                row.control.setEnabled(False)
-                reason: str = state.reason or UNAVAILABLE_REASON
+                row.control.setEnabled(hub.tracks.gate("set_texture").enabled)
+                reason: str = hub.tracks.gate("set_texture").reason
                 if row.control.statusTip() != reason:
                     row.control.setStatusTip(reason)
             elif row.key == "tracks.segment_width" and isinstance(row.control, ClassicFloatSpin):
@@ -850,8 +871,6 @@ class ClassicPage(DockScroll):
                 _write_text(row.control.lineEdit(), row.control.textFromValue(row.control.value()))
             if row.key == "passability.code" and row.label is not None:
                 row.label.setEnabled(row.control.isEnabled())
-            if row.key == "environment.mirror_sun":
-                row.control.setEnabled(False)
             if row.key in ("cinematics.frame", "cinematics.start_frame", "cinematics.end_frame") and isinstance(row.control, QAbstractSpinBox):
                 row.control.setReadOnly(True)
                 if row.control.palette().color(QPalette.ColorRole.Base) != QColor(READOUT_FACE_COLOUR):
@@ -862,18 +881,18 @@ class ClassicPage(DockScroll):
                 # Command dispatch still validates the controller gate on click.
                 row.control.setEnabled(hub.session.map_document is not None)
             if row.spec.widget_id == "height_operation":
-                row.control.setCurrentIndex(row.control.findData(tool))
+                row.control.setCurrentIndex(row.control.findData(hub.height.get("original_style") if hub.height.get("original_style") != TED_EDIT_STYLE else tool))
             elif row.spec.widget_id == "object_mode":
                 row.control.setCurrentIndex(row.control.findData(hub.objects.get("mode")))
             elif row.spec.widget_id == "texture_brush_style":
-                shape: str = "Paint passability" if tool == "Paint passability" else hub.texture.get("shape")
+                shape: str = "Paint passability" if tool == "Paint passability" else hub.texture.get("original_style") if hub.texture.get("original_style") != TED_EDIT_STYLE else hub.texture.get("shape")
                 row.control.setCurrentIndex(row.control.findData(shape))
             elif row.key == "passability.code":
                 controller, setting = row.controller, row.setting
-                row.control.setEnabled(state.enabled and tool == "Paint passability")
+                row.control.setEnabled(state.enabled and (tool == "Paint passability" or uses_original_passability(hub)))
                 if row.label is not None:
                     row.label.setEnabled(row.control.isEnabled())
-                reason: str = (state.reason or PASSABILITY_REASON) if tool != "Paint passability" else state.reason
+                reason: str = (state.reason or PASSABILITY_REASON) if tool != "Paint passability" and not uses_original_passability(hub) else state.reason
                 tooltip = reason or setting.tooltip or setting.label
                 if row.control.toolTip() != tooltip:
                     row.control.setToolTip(tooltip)

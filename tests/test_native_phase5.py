@@ -19,9 +19,9 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QScrollBar, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QScrollBar, QWidget
 
-from tededit.ui.settings_dock import EnvironmentEditor
+from tededit.ui.map_properties_dialog import MapPropertiesDialog
 from tededit.ui.shells.modern import BANNER_HEIGHT, BANNER_SEEN_KEY, FirstRunBanner
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for, presents_again  # noqa: F401
 from test_native_tools import RENDERERS, settled, tools_window, use_tool  # noqa: F401
@@ -177,8 +177,8 @@ def test_native_theme_switch_budget_and_light_pixels(make_window, renderer, game
 
 
 @pytest.mark.native_timing
-def test_native_shortcuts_and_status_readouts(make_window, renderer, game_root, tmp_path):
-    """J1, J7, D11 and D16 on a real window: Ctrl+M opens the Map group,
+def test_native_shortcuts_and_status_readouts(make_window, renderer, game_root, tmp_path, monkeypatch):
+    """J1, J7, D11 and D16 on a real window: Ctrl+M opens Map Properties,
     Ctrl+E bakes the lighting as one undoable entry that undo returns, the
     render readout shows the presented frame's draw calls within one poll in
     both shells, and Shift and Ctrl read while held with viewport focus."""
@@ -190,14 +190,14 @@ def test_native_shortcuts_and_status_readouts(make_window, renderer, game_root, 
     original, labels = map_bytes(doc), doc.history.labels
     use_tool(window, "Height")
     assert QApplication.focusWidget() is view
+    # J1: Ctrl+M opens the original editor's Map Properties dialog; a stub exec keeps the gate out of a modal loop.
+    opened_dialogs: list[MapPropertiesDialog] = []
+    monkeypatch.setattr(MapPropertiesDialog, "exec",
+                        lambda dialog: opened_dialogs.append(dialog) or QDialog.DialogCode.Rejected)
     QTest.keyClick(view, Qt.Key_M, Qt.ControlModifier)
     QApplication.processEvents()
-    panel = shell.right_panel
-    assert hub.tool() == "Environment" and panel.controller_id == "environment"
-    editor: EnvironmentEditor = panel.controls["environment.fields"]
-    assert editor.isVisibleTo(panel) and editor.tabs is None
-    map_group: QWidget = editor.groups["Map"]
-    assert not map_group.visibleRegion().isEmpty()
+    assert len(opened_dialogs) == 1
+    assert map_bytes(doc) == original and doc.history.labels == labels
 
     view.setFocus(); QApplication.processEvents()
     assert hub.registry.state("map.compute_shadows").enabled, hub.registry.state("map.compute_shadows").reason

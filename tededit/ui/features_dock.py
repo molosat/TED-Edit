@@ -97,8 +97,12 @@ class FeaturesDock(QDockWidget):
                 self.point_selector.currentIndexChanged.connect(self._point_changed)
                 self.point_selector.activated.connect(self._point_changed)
             else:
-                preserve = QCheckBox("Preserve existing zones")
+                preserve = QCheckBox("Preserve user defined zones")
                 self._control(form, family, "preserve", "", preserve)
+                for name, label in (("total_count", "Total Zone Count"), ("minimum_size", "Min Size (cells)"),
+                        ("maximum_size", "Max Size (cells)"), ("average_size", "Average Size (cells)"),
+                        ("colour", "Current Zone Color")):
+                    self._line(form, family, name, label)
                 brush = QComboBox()
                 brush.addItems(["Circle", "Square"])
                 self._control(form, family, "brush", "Brush", brush)

@@ -83,6 +83,9 @@ def test_narrow_pane_can_widen_to_show_original_controls(
     for row in page.rows:
         if row.spec.template_extra:
             continue
+        if row.spec.show_when is not None and window.controllers.tool() not in row.spec.show_when:
+            assert row.control.isHidden()
+            continue
         if row.spec.bind_by_tool and (window.controllers.tool(), row.key) not in row.spec.bind_by_tool:
             continue
         assert row.control.isVisibleTo(page.widget()), row.key or row.spec.widget_id

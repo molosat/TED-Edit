@@ -101,7 +101,7 @@ PAGES: tuple[Page, ...] = (
         )),
         Group("Brush Style", (
             Row("texture.shape", "Brush Style", "texture_brush_style", TEXTURE_TOOLS,
-                (("Paint texture", "texture.shape"), ("Paint passability", "passability.shape")), show_label=False, control_id=1014),
+                (("Paint texture", "texture.shape"), ("Paint passability", "passability.shape")), show_label=False, control_id=1014, editor_keys=("texture.original_style", "texture.passability_code")),
             Row("texture.radius", "Brush Radius :", show_when=TEXTURE_TOOLS,
                 bind_by_tool=(("Paint texture", "texture.radius"), ("Paint passability", "passability.radius")), control_id=1070),
             Row("passability.code", "TerrainPassability :", show_when=TEXTURE_TOOLS, control_id=1017),
@@ -136,6 +136,7 @@ PAGES: tuple[Page, ...] = (
             Row("passability.mask_invert", show_when=PASSABILITY_DRAW),
             Row("passability.mask_polygon_draw", show_when=PASSABILITY_DRAW),
             Row("passability.mask_polygon_clear", show_when=PASSABILITY_DRAW),
+            Row("texture.cadence", show_when=TEXTURE_DRAW),
             Row("texture.preset", show_when=TEXTURE_DRAW),
             Row("passability.preset", show_when=PASSABILITY_DRAW),
             Row("session.mirror"), Row("passability.reset_slopes"),
@@ -143,16 +144,17 @@ PAGES: tuple[Page, ...] = (
     ), land_only=True, controllers=("texture", "passability"), source="SS §6.3; REF:40_mode_texture.png, 41_texture_panel_widened.png", dialog_id=143),
     Page("height", "Height", (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability", "Measure"), (
         Group("Brush Style", (
-            Row("height.operation", "Operation", "height_operation", control_id=1014),
+            Row("height.operation", "Operation", "height_operation", control_id=1014, editor_keys=("height.original_style", "height.passability_code")),
             Row("height.shape", "Shape", show_when=HEIGHT_AND_PASSABILITY, bind_by_tool=HEIGHT_SHAPE_BINDINGS),
         )),
         Group("Height Brush Settings", (
             Row("height.radius", "Radius:", show_when=HEIGHT_AND_PASSABILITY, bind_by_tool=HEIGHT_RADIUS_BINDINGS, control_id=1070),
-            Row("height.strength", "Intensity:", show_when=HEIGHT_BRUSH_TOOLS, control_id=1011),
-            Row(label="Smooth Weight:", widget_id="unavailable", control_id=1008),
+            Row("height.strength", "Intensity:", show_when=HEIGHT_BRUSH_TOOLS - frozenset(("Set height",)), control_id=1011),
+            Row("height.smooth_weight", "Smooth Weight:", control_id=1008),
             Row("passability.code", "Terrain Passability :", show_when=HEIGHT_AND_PASSABILITY, control_id=1017),
             Row("height.falloff", "Falloff", show_when=HEIGHT_BRUSH_TOOLS),
-            Row("height.target", "Target height", show_when=frozenset(("Set height",))),
+            Row("height.cadence"),
+            Row("height.target", "Terrain Level:", show_when=frozenset(("Set height",)), control_id=1011),
             Row("height.seed", "Noise seed", show_when=frozenset(("Noise",))),
         )),
         Group("Terrace", (
@@ -180,7 +182,7 @@ PAGES: tuple[Page, ...] = (
             Row("paths.top_width"), Row("paths.impassable"), Row("paths.new"), Row("paths.store", "Add"),
             Row("paths.delete"), Row("paths.apply"), Row("paths.cancel"),
         ), show_when=frozenset(("Path",))),
-        Group("Water Settings", (Row("water.table_height", "Water Table Height", control_id=1012),)),
+        Group("Water Settings", (Row("height.water_table_height", "Water Table Height", control_id=1012),)),
         Group("Height Map", (
             Row("height.height_min", "Min:", control_id=1009), Row("height.height_max", "Max:", control_id=1010),
             Row("height.recompute", "Recompute Height Map", control_id=1135),
@@ -239,6 +241,7 @@ PAGES: tuple[Page, ...] = (
             Row("environment.fields", "Fog End", "field:env.fog_end", control_id=1018),
             Row("environment.fields", "Fog Color", "field:env.fog_color", control_id=1057),
             Row("environment.fields", "Fog Enabled", "field:env.fog_enabled", control_id=1098),
+            Row("environment.force_fill", "Force Fill Light Alignment", control_id=1085),
             Row("environment.fields", "Weather", "field:env.weather_scenario", section="Weather Scenario", control_id=1097),
         )),
         Group("Fill Light Settings", (
@@ -323,7 +326,11 @@ PAGES: tuple[Page, ...] = (
     ), controllers=("objects", "prefabs", "favourites"), source="SS §6.7; REF:40_mode_objects.png, M_objects_type_selected_panel.png", dialog_id=139),
     Page("zones", "AI Data", ("AI Zones",), (
         Group("Auto Zoning", (
-            Row(label="Total AI Hint Zone Count", widget_id="zone_count", control_id=1255),
+            Row("zones.total_count", "Total AI Hint Zone Count", "zone_count", control_id=1255),
+            Row("zones.minimum_size", "Min Size", control_id=1258),
+            Row("zones.maximum_size", "Max Size", control_id=1256),
+            Row("zones.average_size", "Average", control_id=1259),
+            Row("zones.reset", "Reset AI Hint Zones", control_id=1116),
             Row("zones.preserve", "Preserve Existing User Defined Zones", control_id=1086),
             Row("zones.generate", "Automatically Generate AI Hint Zones", control_id=1115),
         )),
@@ -336,7 +343,9 @@ PAGES: tuple[Page, ...] = (
             Row("zones.connection_type", "Connection Type:", control_id=1170), Row("zones.connect", "Connect Zone", "zone_connect_toggle", control_id=1013),
             Row("zones.connections", "Current Zone Connections", "zone_connections", control_id=1203), Row("zones.auto_connect", "Auto Connect Zones", control_id=1015),
             Row("zones.hints", "Hint List:", "zone_hints", control_id=1195), Row("zones.add_hint", "Add Hint", control_id=1196), Row("zones.remove_hint", "Delete Hint", control_id=1197),
+            Row("zones.mark_all_user_defined", "Mark All As User Defined", control_id=1016),
             Row("zones.token", "Hint Token:", control_id=1198), Row("zones.value", "Hint Value:", control_id=1012),
+            Row("zones.colour", "Current Zone Color", "zone_colour", control_id=1199),
         )),
         Group("Advanced", (
             Row("zones.identity"), Row("zones.counts"), Row("zones.zone_mode", "Other zone modes"), Row("zones.set"),
@@ -359,7 +368,8 @@ PAGES: tuple[Page, ...] = (
     ), land_only=True, controllers=("decals",), source="SS §6.9; REF:40_mode_decal.png, M_decal_panel.png", dialog_id=145),
     Page("tracks", "Tracks", ("Tracks",), (
         Group("Track", (
-            Row("tracks.track_type", "Type", control_id=1170), Row("tracks.texture", "Texture", band="track_texture", control_id=1191),
+            Row("tracks.track_type", "Type", control_id=1170), Row("tracks.texture", "Texture", band="track_texture", control_id=1191,
+                editor_keys=("tracks.browse_texture",)),
             Row("tracks.set_texture", "Set texture", band="track_texture"),
             Row("tracks.track_width", "Track Width", control_id=1192), Row("tracks.segment_width", "Segment Width", control_id=1193),
             Row("tracks.u_scroll", "U", control_id=1195), Row("tracks.v_scroll", "V Scroll", control_id=1196), Row("tracks.opacity", "Opacity", control_id=1194),
@@ -399,7 +409,7 @@ PAGES: tuple[Page, ...] = (
             Row(label="Camera To Target", widget_id="cinematic_distance", control_id=1146),
         )),
         Group("Cinematic Options", (
-            Row(label="Player ID", widget_id="unavailable", control_id=1209),
+            Row("events.player_id", "Player ID", control_id=1209),
             Row(label="Anti-Alias", widget_id="unavailable", control_id=1210),
             Row(label="Enable Explosion Jitter", widget_id="unavailable", control_id=1088),
             Row(label="Reaction", widget_id="unavailable", control_id=1026),
@@ -415,12 +425,14 @@ PAGES: tuple[Page, ...] = (
             Row("cinematics.look_through", "Cinematic View", control_id=1086),
         )),
         Group("Game Recording", (
-            Row("cinematic.stop", "Stop", control_id=1143), Row("cinematic.pause", "Pause", control_id=1125), Row("cinematic.play", "Play", control_id=1117),
-            Row("cinematic.previous_key", "Previous", control_id=1118), Row("cinematic.next_key", "Next", control_id=1119),
+            Row("replay.stop", "Stop", control_id=1143), Row("replay.pause", "Pause", control_id=1125), Row("replay.play", "Play", control_id=1117),
+            Row("replay.previous_frame", "Previous", control_id=1118), Row("replay.next_frame", "Next", control_id=1119),
         )),
         Group("Advanced", (
             Row("cinematic.new"), Row("cinematic.save_as"), Row("cinematic.undo"), Row("cinematic.redo"),
             Row("cinematics.preview_actor_animations"),
+            Row("cinematic.play"), Row("cinematic.pause"), Row("cinematic.stop"),
+            Row("cinematic.previous_key"), Row("cinematic.next_key"),
         ), advanced=True),
     ), controllers=("cinematics", "events"), source="SS §6.12 to §6.19; REF:M_cinematic_panel.png", dialog_id=147),
 )
@@ -428,12 +440,11 @@ PAGES: tuple[Page, ...] = (
 # These template controls are absent from the original runtime UI in the captures.
 EXTRA_TEMPLATE_IDS: dict[str, frozenset[int]] = {
     "water": frozenset((1024, 1025, 1026)),
-    "environment": frozenset((1085,)),
-    "zones": frozenset((1086, 1258, 1259, 1116, 1192, 1200, 1204, 1015, 1016)),
+    "zones": frozenset((1086, 1256, 1258, 1259, 1116, 1192, 1200, 1204, 1015, 1016)),
 }
 EXTRA_TEMPLATE_CAPTIONS: dict[str, frozenset[str]] = {
     "water": frozenset(("Fallback Opacity", "Edge Fade Depth", "Edge Fade Opacity")),
-    "zones": frozenset(("Min Size", "Average", "Invalid Zones:", "Current Zone Color")),
+    "zones": frozenset(("Invalid Zones:",)),
 }
 
 

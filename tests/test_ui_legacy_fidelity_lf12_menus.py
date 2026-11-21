@@ -129,6 +129,7 @@ ADDITION_ROWS: dict[str, list[str]] = {
         "Reference image",
         "Interface",
         "Theme",
+        "Original numeric limits",
         "Panels"
     ],
     "tools": [
@@ -149,6 +150,7 @@ ADDITION_ROWS: dict[str, list[str]] = {
         "Tracks",
         "AI Zones",
         "Cinematics",
+        "Export lobby preview…",
         "Shift Map...",
         "Resize Map...",
         "Mirror Map Half...",
@@ -157,12 +159,15 @@ ADDITION_ROWS: dict[str, list[str]] = {
         "Test again",
         "Check map",
         "Replay Events",
+        "Animation",
         "Look Through Camera",
         "Camera track",
         "Target track",
         "Command palette",
         "Python console",
-        "Macros"
+        "Macros",
+        "Agent bridge",
+        "Set up agent..."
     ]
 }
 
@@ -239,6 +244,8 @@ ADDITION_COMMANDS: dict[str, list[str]] = {
         "view.map_camera"
     ],
     "tools": [
+        "agent.bridge",
+        "agent.setup",
         "bounds.toggle",
         "brush.larger",
         "brush.smaller",

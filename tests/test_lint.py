@@ -118,8 +118,12 @@ def test_c5_start_markers():
     assert gap.objectids == (2,) and gap.confidence == "OBSERVED" and gap.position == (300., 300.)
     count = next(f for f in found if f.message.startswith("num_players"))
     assert count.confidence == "OBSERVED (E3)"
-    doc = gameplay_map([make() for make in BASES], num_players=2)
-    assert check(doc, ("C5",)) == ()
+    # Each team needs its own reinforcement point beside its base: with both, C5 is quiet.
+    points = ("Team_00_Reinforcement_Point_Plus2_Cap", "Team_01_Reinforcement_Point_Plus2_Cap")
+    doc = gameplay_map([make() for make in BASES] + [record(3, points[0], (200, 100, 0)),
+                                                     record(4, points[1], (400, 500, 0))], num_players=2)
+    named = provider_for(doc, names=("Team_00_Base_Position_Marker", "Team_01_Base_Position_Marker", *points))
+    assert check(doc, ("C5",), provider=named) == ()
 
 
 def test_c5_player_count_without_any_base_marker():
@@ -355,3 +359,17 @@ def test_c2_empty_layer_z_adjust_is_unknown():
     assert sorted(found) == [1, 2]
     assert "10.0 below" in found[1].message and "taken as 0" in found[1].message
     assert "taken as 0" not in found[2].message
+
+
+def test_c2_skips_flying_types() -> None:
+    """birds fly at their Hover_Offset, so C2 never calls one buried, at ground + Layer_Z_Adjust or at the ground
+    (shipped Dantooine stores both)."""
+    from gameplay_helpers import TYPES_XML, catalogue
+    bird_xml: bytes = (b'<Indigenous_Unit Name="Bird_Test"><MovementClass>Flying</MovementClass>'
+                       b'<Layer_Z_Adjust>50.0</Layer_Z_Adjust></Indigenous_Unit></GameObjectFiles>')
+    xml: bytes = TYPES_XML.replace(b"</GameObjectFiles>", bird_xml)
+    doc = gameplay_map([record(1, "Bird_Test", (100, 100, 0)), record(2, "Bird_Test", (300, 100, 50)),
+                        record(3, "Prop_Raised", (500, 100, -40))])
+    provider = provider_for(doc)
+    provider.xml = catalogue(xml)
+    assert [f.objectids[0] for f in check(doc, ("C2",), provider=provider)] == [3]

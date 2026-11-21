@@ -185,7 +185,10 @@ class CameraController(ToolController):
                            getattr(self.map_document, "kind", None) == "space")
         self.set_pose(game_pose(self.current(), table))
 
-    def game(self):
+    def game(self) -> bool:
+        if self.get("mode") == "Game camera":
+            self.leaving()
+            return True
         tactical = self._tactical()
         if tactical is not None:
             tactical.end(True)

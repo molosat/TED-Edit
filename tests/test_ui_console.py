@@ -35,8 +35,9 @@ from test_ui_interface_switch import switch
 from test_ui_scripting import LIFT, folder, held_reaper, held_start, open_rig, save_library, stuck, wait_stuck
 from test_ui_shaping import shell  # noqa: F401
 
-# The Tools menu of base ac4fbf6 (command ids; a submenu by its title).
-BASE_TOOLS = ("map.shift", "map.rotate", "map.resize", "map.mirror_half", "map.check", "bounds.toggle",
+# Modern Tools entries, with command ids and submenu titles in presentation order.
+BASE_TOOLS = ("agent.bridge", "agent.setup", "animation.open", "map.shift", "map.rotate", "map.resize",
+              "map.mirror_half", "map.check", "bounds.toggle",
               "space.backdrop", "generators.erosion", "generators.autopaint", "map.properties",
               "map.compute_shadows", "tool.events", "Brush presets", "passability.reset_slopes",
               "passability.reset", "water.convert")
@@ -75,8 +76,10 @@ def console(rig):
     return panel
 
 
-def entry(action):
-    return action.menu().title() if action.menu() is not None else action.data()
+def entry(action: QAction) -> str:
+    if action.menu() is not None:
+        return action.menu().title()
+    return action.data() if action.data() is not None else action.objectName()
 
 
 def open_menu(rig, menu):
@@ -137,7 +140,8 @@ def test_reachable_from_the_tools_menu(rig: SimpleNamespace) -> None:
         assert entries == [*BASE_TOOLS[:presets], "scripting.console", "Macros", *BASE_TOOLS[presets:]]
     else:
         # LF-D4 keeps the additions together in the trailing TED-Edit submenu.
-        assert entries[-3:] == ["palette.open", "scripting.console", "Macros"]
+        assert entries[-5:] == ["palette.open", "scripting.console", "Macros", "agent.bridge", "agent.setup"]
+        assert "animation.open" in entries
         presets_index: int = entries.index("Brush presets")
         assert entries[presets_index - 1] == "generators.autopaint"
         assert entries[presets_index + 1] == "generators.erosion"

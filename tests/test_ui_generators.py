@@ -9,6 +9,7 @@ import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+from collections.abc import Callable
 import dataclasses
 import json
 import re
@@ -850,7 +851,36 @@ def test_inputs_are_built_once(rig, monkeypatch):
     root = Path(generators.__file__).parent
     owners = sorted(path.relative_to(root).as_posix() for path in root.rglob("*.py")
                     if re.search(r"\bJobInputs\(", path.read_text(encoding="utf-8")))
-    assert owners == ["controllers/generators.py"]
+    assert owners == ["generators.py"]
+
+
+def test_editor_and_agent_callers_use_job_input_factory(
+        rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tededit.agent import AgentContext
+    from tededit.agent.tools_paint import compute_auto_paint
+    from tededit.agent.tools_terrain import compute_erode
+    from tededit import headless
+    from tededit.scatter import Filters
+
+    calls: list[generators.JobInputs] = []
+    original_factory: Callable[..., generators.JobInputs] = generators.make_job_inputs
+
+    def counted(document: MapDocument, kind: str, scope: str,
+                polygon: tuple[tuple[float, float], ...] | None,
+                filters: Filters, params: object) -> generators.JobInputs:
+        inputs: generators.JobInputs = original_factory(document, kind, scope, polygon, filters, params)
+        calls.append(inputs)
+        return inputs
+
+    monkeypatch.setattr(generators, "make_job_inputs", counted)
+    context: AgentContext = AgentContext(rig.doc, None, headless.provider_for(rig.doc, None))
+    editor_inputs: list[generators.JobInputs] = [rig.gen._inputs(kind) for kind in KINDS]
+    erosion_preview: generators.ErosionPreview = compute_erode(context, {"preset": "light", "iterations": 1})
+    paint_preview: generators.PaintPreview = compute_auto_paint(context, {"rules": [{"texture": "sand"}]})
+    expected: list[generators.JobInputs] = [*editor_inputs, erosion_preview.inputs, paint_preview.inputs]
+    assert len(calls) == len(expected)
+    assert all(actual is wanted for actual, wanted in zip(calls, expected))
+    assert all(inputs.document() is rig.doc and inputs.revision == rig.doc.revision for inputs in calls)
 
 
 def spy(monkeypatch, controller, name, reached):

@@ -145,6 +145,8 @@ class ClassicField(QWidget):
         # The immutable record preview identifies edits without serializing the map.
         signature: tuple[object, ...] = (document, getattr(document, "_object_preview_bytes", None),
                                          self.controller.get("environment"),
+                                         self.controller.get("force_fill"),
+                                         self.controller.resource_choices(self.name),
                                          self.shell.window.controllers.texture.get("slot"))
         if self._signature == signature:
             return
@@ -179,7 +181,8 @@ class ClassicField(QWidget):
             is_fill_angle: bool = self.name in ("env.fill1_z", "env.fill1_tilt", "env.fill2_z", "env.fill2_tilt")
             is_empty_dome_angle: bool = (self.name in ("env.dome1_z", "env.dome1_tilt", "env.dome2_z", "env.dome2_tilt")
                 and not fields.read_value(document, "env.skydome_primary" if "dome1" in self.name else "env.skydome_secondary", self.target(spec)))
-            is_legacy_readonly: bool = is_fill_angle or is_empty_dome_angle or self.name == "terrain.layer_shininess"
+            is_legacy_readonly: bool = ((is_fill_angle and self.controller.get("force_fill"))
+                or is_empty_dome_angle or self.name == "terrain.layer_shininess")
             self.setEnabled(True)
             if self.swatch is not None and self.swatch.dialog is not None:
                 self.swatch.dialog.reject()
@@ -267,9 +270,8 @@ class ClassicField(QWidget):
 
     def _refresh_choice(self, spec: fields.Field, value: str | None) -> None:
         assert self.choice is not None
-        # Existing records supply suggestions without loading game XML on the UI
-        # thread. Editable combos retain names absent from this map's suggestions.
-        names: set[str] = set()
+        # The worker's game catalogue and map-only names remain available together.
+        names: set[str] = set(self.controller.resource_choices(self.name))
         for target in spec.targets:
             name: object = fields.read_value(self.document, self.name, target)
             if isinstance(name, str):
@@ -300,9 +302,12 @@ class ClassicField(QWidget):
 
     def _on_resource_clicked(self, _checked: bool = False) -> None:
         assert self._field_spec is not None and self.resource is not None
-        selected: str | None = self.resource.choose_name()
-        if selected is not None:
-            self.commit(self._field_spec, selected)
+        from ..resource_dialog import ResourceChoice
+        selected: ResourceChoice | None = self.resource.choose_name(colour=self.name == "terrain.layer_color")
+        if selected is not None and self.document is self.controller.map_document:
+            self.controller.commit_resource(self.name, self.target(self._field_spec), selected.name,
+                                            selected.initialize_matching_bump)
+            self.refresh()
 
     def _build_colour_swatch(self, spec: fields.Field) -> None:
         if spec.codec_name != "vec3_rgb255" and spec.name not in COLOUR_FIELD_NAMES:
@@ -377,7 +382,7 @@ class ClassicField(QWidget):
         from ..bindings import PendingIdentity
 
         def operation(saved_document: MapDocument, _row: int | None) -> object:
-            return saved_document.set_field(self.name, target, value)
+            return self.controller.apply_field(saved_document, self.name, target, value)
 
         return [document_edit(focus, self.key, self.controller, document, "map", operation,
                               identity=PendingIdentity(document, self.name, tuple(sorted((target or {}).items()))),

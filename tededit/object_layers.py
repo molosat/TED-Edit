@@ -49,6 +49,12 @@ import hashlib
 import json
 from collections.abc import Collection
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .sidecar import Sidecar
+
+MIN_GROUP_MEMBERS = 2
 
 AUTOMATIC = ("Gameplay markers", "Props", "Units", "Structures")
 CHIP_LAYER = {"Markers": "Gameplay markers", "Props": "Props", "Vegetation": "Props",
@@ -528,6 +534,49 @@ def group_index_ready(sidecar) -> bool:
 
 def group_of(sidecar, oid):
     return _group_index(sidecar.groups).get(oid)
+
+
+def with_group(sidecar: Sidecar, ids: Collection[int], name: str | None = None) -> Sidecar:
+    """Move members into one group, dissolving groups left too small."""
+    if unreadable(sidecar, "groups"):
+        raise ValueError(GROUPS_UNREADABLE)
+    members: tuple[int, ...] = tuple(dict.fromkeys(ids))
+    if len(members) < MIN_GROUP_MEMBERS:
+        raise ValueError("Select at least 2 objects")
+    chosen: set[int] = set(members)
+    kept: list[Group] = []
+    for group in sidecar.groups:
+        remaining: tuple[int, ...] = tuple(oid for oid in group.members if oid not in chosen)
+        if len(remaining) >= MIN_GROUP_MEMBERS:
+            kept.append(group if remaining == group.members else replace(group, members=remaining))
+    if name is None:
+        names: set[str] = {group.name for group in kept}
+        number = 1
+        while f"Group {number}" in names:
+            number += 1
+        name = f"Group {number}"
+    else:
+        name = name.strip()
+        if not name:
+            raise ValueError("A group name is required")
+    return replace(sidecar, groups=(*kept, Group(name, members)))
+
+
+def with_assignment(sidecar: Sidecar, ids: Collection[int], layer_name: str) -> Sidecar:
+    """Move members to an existing user layer, retaining each layer's state."""
+    if unreadable(sidecar, "layers"):
+        raise ValueError(LAYERS_UNREADABLE)
+    if not any(layer.name == layer_name for layer in sidecar.layers):
+        raise ValueError(f"No user layer named {layer_name}")
+    members_to_assign: tuple[int, ...] = tuple(dict.fromkeys(ids))
+    chosen: set[int] = set(members_to_assign)
+    layers: list[UserLayer] = []
+    for layer in sidecar.layers:
+        members: tuple[int, ...] = tuple(oid for oid in layer.members if oid not in chosen)
+        if layer.name == layer_name:
+            members = (*members, *members_to_assign)
+        layers.append(layer if members == layer.members else replace(layer, members=members))
+    return replace(sidecar, layers=tuple(layers))
 
 
 def layer_of(sidecar, oid):

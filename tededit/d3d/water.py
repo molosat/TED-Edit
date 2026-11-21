@@ -68,6 +68,7 @@ class WaterSettings:
     bump_bank: ScrollBank
     water_bank: ScrollBank
     sky_colour: tuple
+    fallback_opacity: float = 1.0
 
     @property
     def effect(self):
@@ -148,7 +149,7 @@ def water_settings(document, env=None):
         _texture_name(document, "water_bump_high", "W_WaterBump00.tga"),
         _texture_name(document, "water_bump_low", ""), _texture_name(document, "water_texture_2", ""),
         float(t("water_edge_fade_depth", 10.)), float(t("water_edge_fade_opacity", 0.)),
-        _bank(document, "bump"), _bank(document, "water"), tuple(map(float, sky)))
+        _bank(document, "bump"), _bank(document, "water"), tuple(map(float, sky)), float(t("water_fallback_opacity", 1.0)))
 
 
 # --- constants (pass42 section 4) --------------------------------------------
@@ -192,7 +193,7 @@ def _rgb1(rgb, scale=1.):
     return np.array((*(_F(c) * _F(scale) for c in rgb), 1), dtype=np.float32)
 
 
-def water_constants(settings, time=0., rows=2, cols=2):
+def water_constants(settings: WaterSettings, time: float = 0.0, rows: int = 2, cols: int = 2, lod: int = 2) -> dict[str, np.ndarray]:
     """Vectors the editor sets on the mode's effect each frame (FUN_140101070,
     FUN_140100c90, FUN_140101930), keyed by parameter name."""
     out = {}
@@ -202,6 +203,7 @@ def water_constants(settings, time=0., rows=2, cols=2):
         out["BaseTexU"], out["BaseTexV"] = base_u, base_v
         out["Bump0TexU"], out["Bump0TexV"] = scroll_texgen(_turned(settings.bump_bank, _QUARTER_PI), time)
         out["Bump1TexU"], out["Bump1TexV"] = scroll_texgen(_turned(settings.bump_bank, -_QUARTER_PI), time)
+        out["WaterColor"] = np.array((*settings.colour1, settings.fallback_opacity if lod == 0 else settings.opacity), dtype=np.float32)
         opacity = _F(settings.opacity)
         out["WaterReflectC"] = _rgb1(settings.colour1, opacity)
         out["WaterRefractC"] = _rgb1(settings.colour1, _F(1) - opacity)

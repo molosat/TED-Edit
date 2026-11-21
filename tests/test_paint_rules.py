@@ -15,7 +15,7 @@ from tededit.seeded import rng_for_stream
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = ("grass", "rock", "sand", "snow")
-SLOT_OF = paint_rules.slot_names(NAMES)
+SLOTS_OF_NAME = paint_rules.slots_by_name(NAMES)
 
 
 def planes():
@@ -46,9 +46,19 @@ MATCH_CASES = [
 
 @pytest.mark.parametrize("label, rule, expected", MATCH_CASES, ids=[c[0] for c in MATCH_CASES])
 def test_match_table(label, rule, expected):
-    got = paint_rules.match(rule, H, S, C, L, SLOT_OF)
+    got = paint_rules.match(rule, H, S, C, L, SLOTS_OF_NAME)
     assert got.dtype == bool and got.shape == (5, 5)
     assert np.array_equal(got, expected), label
+
+
+def test_mask_texture_matches_every_slot_holding_it():
+    """W_TempRockGrn02 held slots 1 and 10-13, and a rule on it matched slot 1 alone."""
+    repeated_names = ("grass", "rock", "sand", "Rock")
+    layers = np.arange(4, dtype=np.uint8).reshape(1, 4)
+    flat = np.zeros((1, 4))
+    got = paint_rules.match(PaintRule("grass", on_textures=("rock",)), flat, flat, None, layers,
+                            paint_rules.slots_by_name(repeated_names))
+    assert got.tolist() == [[False, True, False, True]]
 
 
 def _compares_a_range(source):
@@ -64,7 +74,8 @@ def _compares_a_range(source):
     def constant(node):
         if isinstance(node, ast.UnaryOp):
             node = node.operand
-        return isinstance(node, ast.Constant)
+        # Named module constants (UPPER_SNAKE) are constants too: the readability standard forbids bare numbers.
+        return isinstance(node, ast.Constant) or (isinstance(node, ast.Name) and node.id.isupper())
 
     found = []
     for node in ast.walk(ast.parse(source)):
@@ -86,13 +97,13 @@ def test_match_is_judge(monkeypatch):
         return real(filters, **inputs)
     monkeypatch.setattr(scatter, "judge", recorder)
     rule = PaintRule("rock", height_min=50.0, slope_max=45.0, codes=frozenset({0x1}), on_textures=("sand",))
-    got = paint_rules.match(rule, H, S, C, L, SLOT_OF)
+    got = paint_rules.match(rule, H, S, C, L, SLOTS_OF_NAME)
     assert np.array_equal(got, (H >= 50) & (S <= 45) & (C == 0x1) & (L == 2))
     assert calls, "match must judge through scatter.judge"
     assert any(f.height_min == 50.0 and f.max_slope == 45.0 for f, _ in calls)
     assert any(f.codes == frozenset({0x1}) and f.slots == frozenset({2}) for f, _ in calls)
     calls.clear()
-    paint_rules.match(PaintRule("rock", slope_min=10.0, slope_max=90.0), H, S, C, L, SLOT_OF)
+    paint_rules.match(PaintRule("rock", slope_min=10.0, slope_max=90.0), H, S, C, L, SLOTS_OF_NAME)
     assert [(f.slope_min, f.max_slope) for f, _ in calls] == [(10.0, 0.0)]     # a maximum of 90 is off
     # The single-owner guard: nothing else in tededit/ judges a vertex against a range.
     owners = {ROOT / "tededit" / "scatter.py", ROOT / "tededit" / "paint_rules.py"}
@@ -108,7 +119,7 @@ def test_match_is_judge(monkeypatch):
 def run_plan(height, slope, codes, layers, rules, *, names=NAMES, locked=frozenset(), seed=1, editable=None):
     slots = paint_rules.resolve(rules, names, locked)
     editable = np.ones(layers.shape, dtype=bool) if editable is None else editable
-    return paint_rules.plan(height, slope, codes, layers, rules, slots, paint_rules.slot_names(names),
+    return paint_rules.plan(height, slope, codes, layers, rules, slots, paint_rules.slots_by_name(names),
                             locked, seed, editable, Progress(len(rules)))
 
 
@@ -235,6 +246,6 @@ def test_plan_cancels(monkeypatch):
     rules = (PaintRule("rock"), PaintRule("sand"))
     layers = np.zeros((5, 5), dtype=np.uint8)
     with pytest.raises(Cancelled):
-        paint_rules.plan(H, S, C, layers, rules, (1, 2), SLOT_OF, frozenset(), 1,
+        paint_rules.plan(H, S, C, layers, rules, (1, 2), SLOTS_OF_NAME, frozenset(), 1,
                          np.ones((5, 5), dtype=bool), progress)
     assert judged == [] and progress.done == 0

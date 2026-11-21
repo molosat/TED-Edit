@@ -476,7 +476,8 @@ def test_post_commit_failure_retains_water_drafts_once(modern_window, land_map, 
     if stage == "rendering":
         monkeypatch.setattr(window.terrain_view, "expect_first_present", original_present)
     fake_3d.fail_on_present, fake_3d.present_after_ms = None, 0
-    assert switch(window, app, destination, workspace="3d")[0]
+    result = switch(window, app, destination, workspace="3d")
+    assert result[0], result[1]
     assert len(land_map.history.labels) == 2
     assert land_map.undo() and land_map.undo()
 

@@ -571,7 +571,7 @@ EXPECTED_REFUSED = {
         "script_run", "settle_replay_base", "shift_map", "undo", "verification_check", "verify_now",
     },
     History: {"abandon_stroke", "begin_stroke", "cancel_stroke", "end_stroke", "last_restored", "redo",
-              "release_dropped", "undo"},
+              "relabel_newest", "release_dropped", "undo"},
 }
 TRANSFORM_NAMES = {"convert_water", "load_height_map", "recompute_height_map", "reset_passability", "resize_map",
                    "rotate_map", "shift_map"}

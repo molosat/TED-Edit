@@ -16,7 +16,7 @@ class NewMapDialog(QDialog):
         if kind == "land":
             self.width_patches, self.height_patches = QSpinBox(), QSpinBox()
             for spin in (self.width_patches, self.height_patches):
-                spin.setRange(1, 12)
+                spin.setRange(1, kernel.LAND_PATCH_LIMIT)
                 spin.setValue(5)
                 spin.valueChanged.connect(self._update_size)
             form.addRow("Width (patches)", self.width_patches)

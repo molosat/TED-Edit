@@ -13,7 +13,8 @@ DEFERRED_REASON = "Not in the Modern interface yet. Switch to Legacy to use it."
 MENU_SETTINGS = ("session.renderer", "session.autosave_minutes", "session.recompute_lighting", "camera.mode", "view.key_hints",
                  "session.theme",   # View > Theme (theme.dark / theme.light)
                  "view.grid", "view.compass",   # View > Grid and View > Compass (X8)
-                 "view.grid_units")             # View > Grid > Custom grid... (X8)
+                 "view.grid_units",            # View > Grid > Custom grid... (X8)
+                 "view.shader_lod", "view.water_lod", "view.detail", "view.original_limits")
 
 
 class Shell(QObject):

@@ -5,6 +5,9 @@ edits no document."""
 from PySide6.QtCore import Signal
 from .. import balance, drop_zones, footprints, openness, symmetry_check
 from .base import ToolController
+from ..d3d.quality import (DETAIL_CHOICES, DETAIL_POST_EFFECTS_MIN, SHADER_LEVEL_MAX, WATER_LEVEL_MAX,
+                           GraphicsQuality, SHADER_CHOICES, WATER_CHOICES, detail_preset)
+from dataclasses import replace
 from .schema import Applicability, Command, Setting, StateSource
 
 LAYER_LABELS = {
@@ -120,6 +123,14 @@ def _layer_settings():
                             state_source=StateSource.VIEW, range=(1.0, 100000.0), decimals=1))
     settings.append(Setting("compass", bool, True, "Compass", "Layers", 103, state_source=StateSource.VIEW,
                             tooltip="The +x (red) and +y (green) arrows in the 3D view's bottom-left corner"))
+    settings.extend((
+        Setting("shader_lod", int, SHADER_LEVEL_MAX, "Shader LOD", "Graphics", 105, choices=SHADER_CHOICES, state_source=StateSource.VIEW),
+        Setting("water_lod", int, WATER_LEVEL_MAX, "Water LOD", "Graphics", 106, choices=WATER_CHOICES, state_source=StateSource.VIEW),
+        Setting("detail", int, SHADER_LEVEL_MAX, "Detail Settings", "Graphics", 107, choices=DETAIL_CHOICES, state_source=StateSource.VIEW),
+    ))
+    settings.append(Setting("original_limits", bool, False, "Original numeric limits", "Compatibility", 104,
+                            state_source=StateSource.VIEW,
+                            tooltip="Constrain edits to the original editor's bounds; loaded values stay untouched"))
     return tuple(settings)
 
 
@@ -164,11 +175,16 @@ class ViewController(ToolController):
         super().__init__(hub)
         self.model = None
         self.notice = ""
+        self.graphics_quality = GraphicsQuality()
+        self.current_shader_lod = SHADER_LEVEL_MAX
+        self.current_water_lod = WATER_LEVEL_MAX
 
     def attached(self):
         settings = getattr(self.host, "settings", None)
         if settings is not None:
             for setting in self.SETTINGS:
+                if setting.name in ("shader_lod", "water_lod", "detail"):
+                    continue
                 stored = settings.value(SETTINGS_GROUP + setting.name)
                 if stored is None:
                     continue
@@ -185,8 +201,15 @@ class ViewController(ToolController):
                     continue
                 if not setting.check(self, value):
                     self._values[setting.name] = value
+        self.session.document_replaced.connect(self._on_session_document_replaced)
         self.changed.connect(self._persist)
         self.hub.session_controller.changed.connect(self._session_changed)
+
+    def _on_session_document_replaced(self, kind: str, document: object) -> None:
+        if document is not None and kind in ("map", "cinematic"):
+            document.original_limits = bool(self.get("original_limits"))
+            if kind == "cinematic":
+                document.numeric_frame_limit = self.hub.cinematics.get("total_frames")
 
     def _session_changed(self, name):
         if name == "mirror":       # the Symmetry differences layer needs a live mirror mode
@@ -195,6 +218,23 @@ class ViewController(ToolController):
     def set(self, name, value, *, force=False):
         if name == "faction_filter":
             value = frozenset(value)
+        if name == "detail":
+            self.graphics_quality = detail_preset(int(value))
+            value = self.graphics_quality.detail
+            for key, selected in (("shader_lod", self.graphics_quality.requested_shader),
+                                  ("water_lod", self.graphics_quality.requested_water),
+                                  ("shadows_visible", value == SHADER_LEVEL_MAX), ("soft_shadows_visible", value == SHADER_LEVEL_MAX),
+                                  ("heat_visible", value >= DETAIL_POST_EFFECTS_MIN), ("bloom_visible", value >= DETAIL_POST_EFFECTS_MIN)):
+                super().set(key, selected, force=True)
+        elif name == "shader_lod":
+            self.graphics_quality = self.graphics_quality.select_shader(int(value))
+        elif name == "water_lod":
+            self.graphics_quality = replace(self.graphics_quality, requested_water=int(value))
+        if name == "original_limits":
+            for kind in ("map", "cinematic"):
+                document = self.session.document(kind)
+                if document is not None:
+                    document.original_limits = bool(value)
         old = self.get(name)
         accepted = super().set(name, value, force=force)
         if accepted and old != self.get(name) and name in ("objects_visible", "faction_filter"):
@@ -223,7 +263,7 @@ class ViewController(ToolController):
 
     def _persist(self, name):
         settings = getattr(self.host, "settings", None)
-        if settings is not None and name != "faction_filter":
+        if settings is not None and name not in ("faction_filter", "shader_lod", "water_lod", "detail"):
             settings.setValue(SETTINGS_GROUP + name, self._values[name])
 
     def configure_model(self, model):

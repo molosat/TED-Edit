@@ -31,6 +31,9 @@ WINDOW_HEIGHT_PX = 933
 HEADER_FONT_SIZE_PT = 8
 NORMAL_FONT_STRETCH_PERCENT = 88
 CAPTION_WIDTH_TOLERANCE_PX = 1
+# The original's two narrow marks share their icon cells with these captions.
+COMPACT_CAPTION_LEFT_CAPTURE_PX: dict[str, int] = {"Animation": 3, "Cinematic": 6}
+COMPACT_CAPTION_WIDTH_CAPTURE_PX: dict[str, int] = {"Animation": 49, "Cinematic": 47}
 CASES = ("captions", "mode_faces", "object_tree", "object_heading", "cinematic_rows")
 
 
@@ -63,15 +66,20 @@ def test_assembled_window(
         panels: QToolBar = window.shell.toolbars.bars[-1]
         buttons: list[QToolButton] = [panels.widgetForAction(action) for action in panels.actions() if not action.isSeparator()]
         for button in buttons:
-            available_px: int = button.width() - style.COMMAND_CONTENT_INSET_PX - button.iconSize().width() - style.COMMAND_TEXT_GAP_PX
+            text_left_px: int = (round(COMPACT_CAPTION_LEFT_CAPTURE_PX[button.text()] / CAPTURE_SCALE_RATIO)
+                if button.text() in COMPACT_CAPTION_LEFT_CAPTURE_PX else
+                style.COMMAND_CONTENT_INSET_PX + button.iconSize().width() + style.COMMAND_TEXT_GAP_PX)
+            available_px: int = button.width() - text_left_px
             assert button.fontMetrics().horizontalAdvance(button.text()) <= available_px, button.text()
             assert button.visibleRegion().boundingRect().width() == button.width()
             assert button.font().stretch() in (0, NORMAL_FONT_STRETCH_PERCENT)
-            text_left_px: int = style.COMMAND_CONTENT_INSET_PX + button.iconSize().width() + style.COMMAND_TEXT_GAP_PX
             origin: QPoint = button.mapTo(window, QPoint())
             caption: QImage = capture.copy(QRect(
                 round((origin.x() + text_left_px) * CAPTURE_SCALE_RATIO), round(origin.y() * CAPTURE_SCALE_RATIO),
                 round(available_px * CAPTURE_SCALE_RATIO), round(button.height() * CAPTURE_SCALE_RATIO)))
+            if button.text() in COMPACT_CAPTION_WIDTH_CAPTURE_PX:
+                assert abs(_dark_bounds(caption).width() - COMPACT_CAPTION_WIDTH_CAPTURE_PX[button.text()]) <= CAPTION_WIDTH_TOLERANCE_PX
+                continue
             reference: QImage = QImage(caption.size(), QImage.Format.Format_ARGB32)
             reference.setDevicePixelRatio(CAPTURE_SCALE_RATIO)
             reference.fill(QColor(style.FACE_COLOUR))

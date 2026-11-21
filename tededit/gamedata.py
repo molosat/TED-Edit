@@ -21,6 +21,8 @@ import struct
 import tempfile
 import threading
 from time import monotonic
+from types import ModuleType
+from typing import Any
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -37,6 +39,42 @@ ARCHIVE_RECHECK_SECONDS = 1.0
 # How long after a new content hash its memo file is rewritten.
 HASH_MEMO_WRITE_DELAY = 2.0
 _HASH_MEMO_LIMIT = 4096
+
+SKYDOME_CHOICE_FIELDS: dict[str, tuple[str, str]] = {
+    "landprimaryskydome": ("land", "env.skydome_primary"),
+    "landsecondaryskydome": ("land", "env.skydome_secondary"),
+    "spaceprimaryskydome": ("space", "env.skydome_primary"),
+    "spacesecondaryskydome": ("space", "env.skydome_secondary"),
+}
+
+
+def load_environment_choices(game_data: GameData) -> dict[tuple[str, str], tuple[str, ...]]:
+    """Build Nature suggestions on a worker using registered, first-winning game definitions."""
+    choices: dict[tuple[str, str], list[str]] = {key: [] for key in SKYDOME_CHOICE_FIELDS.values()}
+    name: str
+    element: Any
+    for name, element in parsed_xml(game_data).definitions.items():
+        key: tuple[str, str] | None = SKYDOME_CHOICE_FIELDS.get(element.tag.casefold())
+        if key is not None:
+            choices[key].append(name)
+    scenarios: list[str] = []
+    try:
+        weather_xml: bytes = game_data.read("DATA/XML/WEATHERSCENARIOS.XML")
+    except FileNotFoundError:
+        # A partial install may offer skies without a weather scenario table.
+        weather_xml = b"<WeatherScenarios/>"
+    parser: ModuleType = import_kernel_module("xml_tolerant")
+    root: Any
+    root, _warnings = parser.parse_bytes(weather_xml)
+    for element in root.children:
+        if element.tag.casefold() != "weather_scenario":
+            continue
+        name: str = next((value.strip().upper() for key, value in element.attrib.items()
+                          if key.casefold() == "name"), "")
+        if name:
+            scenarios.append(name)
+    choices["land", "env.weather_scenario"] = scenarios
+    return {key: tuple(sorted(set(names))) for key, names in choices.items()}
 
 
 def _wait_for_background():

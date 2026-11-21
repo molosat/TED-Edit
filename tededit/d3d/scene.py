@@ -475,6 +475,12 @@ class TerrainScene:
         # Cleared only after a complete rebuild, so a pending reset (-4) retries it.
         self._dirty = False
 
+    def clear(self) -> None:
+        self._release_all()
+        if self.effect is not None:
+            self.renderer.release_effect(self.effect)
+            self.effect = None
+
     def _release_all(self):
         self._release_chunks(self._chunks.values())
         self._release_resources((), (), self._shared)

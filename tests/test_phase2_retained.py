@@ -259,7 +259,8 @@ def test_live_extremes_shrink_after_undo(editing_window, bumpy_map):
     assert bumpy_map.heights.max() == 4096 and bumpy_map.height_range() == (0, 200)
     stroke(window, "Smooth")
     assert bumpy_map.height_range()[1] < 200
-    assert (hub.height.get("height_min"), hub.height.get("height_max")) == pytest.approx(bumpy_map.height_range(), abs=.0005)
+    # Reference Min/Max retain the source range even when live extrema shrink.
+    assert (hub.height.get("height_min"), hub.height.get("height_max")) == (0, 200)
     assert len(bumpy_map.history.labels) == 1 and bumpy_map.undo()
     assert bumpy_map.heights.max() == 4096
     assert (hub.height.get("height_min"), hub.height.get("height_max")) == (0, 200)

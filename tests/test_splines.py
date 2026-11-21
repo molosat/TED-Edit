@@ -1,11 +1,13 @@
 """Spline sampling for placement (W3, verification criteria), Qt-free."""
 
+from collections.abc import Collection, Iterator
 import math
 
 import numpy as np
 import pytest
 
 from tededit import seeded, splines
+from tededit.templates import TemplateChoice
 
 POINTS = [(100.0, 100.0), (300.0, 180.0), (420.0, 400.0), (700.0, 380.0)]
 
@@ -138,3 +140,29 @@ def test_collinear_and_duplicate_points_do_not_raise():
     assert splines.spline_length([(0.0, 0.0), (30.0, 40.0)]) == pytest.approx(50.0)
     back = splines.catmull_rom([(0.0, 0.0), (100.0, 0.0), (0.0, 0.0)])
     assert np.isfinite(back).all()
+
+
+@pytest.mark.parametrize("mode", ["Off", "X"])
+def test_planner_does_not_copy_occupancy_without_skip(mode: str) -> None:
+    class UnreadOccupancy(Collection[tuple[int, int]]):
+        def __contains__(self, cell: object) -> bool:
+            raise AssertionError("Filtering is disabled; occupancy must not be read")
+
+        def __iter__(self) -> Iterator[tuple[int, int]]:
+            raise AssertionError("Filtering is disabled; occupancy must not be copied")
+
+        def __len__(self) -> int:
+            raise AssertionError("Filtering is disabled; occupancy must not be measured")
+
+    extent_world: tuple[float, float, float, float] = (0., 0., 640., 640.)
+    grid_vertices = 33
+    choice: TemplateChoice = TemplateChoice("Prop_Rock", "index")
+    plan: splines.SplinePlan = splines.plan_positions(
+        [(100., 100., 0.), (200., 100., 0.)], [choice, choice],
+        extent=extent_world, blocked=UnreadOccupancy(), skip=False,
+        mode=mode, width=grid_vertices, height=grid_vertices)
+    expected: tuple[tuple[float, float], ...] = ((100., 100.), (200., 100.))
+    if mode == "X":
+        expected += ((540., 100.), (440., 100.))
+    assert plan.positions == expected
+    assert plan.skipped == 0

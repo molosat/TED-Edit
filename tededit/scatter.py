@@ -27,14 +27,18 @@ large to sample (``AreaTooLarge``) before any candidate is drawn.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+
 import math
 import zlib
 from dataclasses import dataclass
 
 import numpy as np
+from numpy.random import Generator
 
 from .placement_tools import footprint_cells, world_cell
 from .shaping import inside_polygon
+from .palette import Palette, WEIGHT_MAX
 
 ATTEMPTS_PER_POINT = 64          # the kernel's SCATTER_ATTEMPTS_PER_POINT
 AREA_UNIT = 10_000.0             # density is objects per this many square units
@@ -46,6 +50,60 @@ CODE_NAMES = ((0x1, "Clear"), (0x2, "Steep"), (0x20, "Water"), (0x80, "InfantryO
 # box may take, and the most objects one fill may place.
 MAX_FIELD_PROBE = 100_000
 MAX_FIELD_OBJECTS = 1000
+MIN_FIELD_CORNERS = 3
+PERCENT_SCALE = 100.0
+RING_RADIUS = "A ring needs an outer radius above 0"
+POLYGON_CORNERS = "A polygon needs 3 corners"
+POLYGON_AREA = "The polygon encloses no area"
+EMPTY_SPREAD = "The Z spread is empty (its minimum is above its maximum)"
+
+# Agent fields are opt-in: editor stamp/fill sampling and draw order stay unchanged.
+AUTO_CLUSTER_AREA_HECTARES = 4.0
+CLUSTER_OBJECTS_PER_CENTRE = 24.0
+CLUSTER_COVERAGE_RATIO = 0.5
+DEFAULT_CLUSTER_FALLOFF = 2.0
+UNDERGROWTH_RADIUS_RATIO = 0.55
+UNDERGROWTH_DENSITY_RATIO = 2.0
+RADIAL_AREA_DIMENSIONS = 2.0
+HALF_RATIO = 0.5
+BELT_ACROSS_SIGMA_RATIO = 0.23
+BELT_CLUMP_FLOOR_RATIO = 0.2
+BELT_CLUMP_WAVELENGTH_WIDTHS = 3.0
+# Squaring the 0-1 clump wave sharpens dense clumps and widens the thin stretches between them.
+BELT_CLUMP_SHARPNESS_EXPONENT = 2.0
+BELT_ARC_SEGMENTS = 128
+
+
+def field_palette(
+    palette: Palette | None, available: Callable[[str], bool], current: str | None = None,
+) -> tuple[Palette, tuple[str, ...]]:
+    if not palette:
+        palette = Palette(((current, WEIGHT_MAX),)) if current is not None else Palette(())
+    missing: tuple[str, ...] = tuple(name for name in palette.names if not available(name))
+    return Palette(tuple(entry for entry in palette.entries if entry[0] not in missing)), missing
+
+
+def z_offset(rng: Generator, low_world: float, high_world: float) -> float:
+    if low_world > high_world:
+        raise ValueError(EMPTY_SPREAD)
+    # A separate stream keeps XY, type and heading stable when only depth changes.
+    return low_world + float(rng.random()) * (high_world - low_world)
+
+
+def ring_field(centre: tuple[float, float], inner: float, outer: float) -> Ring:
+    if outer <= 0:
+        raise ValueError(RING_RADIUS)
+    if inner < 0 or inner > outer:
+        raise ValueError("A ring's inner radius must be between zero and its outer radius")
+    return Ring(*centre, inner, outer)
+
+
+def polygon_field(points: tuple[tuple[float, float], ...]) -> PolygonShape:
+    if len(set(points)) < MIN_FIELD_CORNERS:
+        raise ValueError(POLYGON_CORNERS)
+    if not encloses_area(points):
+        raise ValueError(POLYGON_AREA)
+    return PolygonShape(points)
 
 
 def name_crc(name: str) -> int:
@@ -168,7 +226,7 @@ class Ground:
 def space_extent(document):
     """A space map's placement rectangle: its playable bounds, else its extent."""
     try:
-        bounds = document.playable_bounds()
+        bounds: tuple[tuple[float, float], tuple[float, float]] | None = document.playable_bounds()
         if bounds is not None:
             (x0, y0), (x1, y1) = bounds
             return (x0, y0, x1, y1)
@@ -423,7 +481,11 @@ def encloses_area(points, tolerance=1.0) -> bool:
     return bool(off.max() > max(tolerance, 1e-3 * span[far]))
 
 
-def area_points(rng, shape, density, spacing, existing, accept, *, claim=None, per_point=1) -> Sample:
+def area_points(rng: Generator, shape: Ring | PolygonShape | ClippedPolygon, density: float,
+                spacing: float, existing: SpacingIndex | Iterable[tuple[float, float]],
+                accept: Callable[[np.ndarray], np.ndarray], *,
+                claim: Callable[[float, float, np.ndarray], list[tuple[float, float]] | None] | None = None,
+                per_point: int = 1, max_objects: int | None = None) -> Sample:
     """Points filling ``shape`` (a Ring or a PolygonShape) to ``density``,
     as ``density_points`` fills a disc, over the shape's bounding box.
 
@@ -437,7 +499,7 @@ def area_points(rng, shape, density, spacing, existing, accept, *, claim=None, p
 
     Raises AreaTooLarge before any candidate is drawn when the probe would
     exceed MAX_FIELD_PROBE, or the fill would place more than
-    MAX_FIELD_OBJECTS: ``per_point`` objects for each point needed (1, or
+    max_objects (default MAX_FIELD_OBJECTS): ``per_point`` objects for each point needed (1, or
     under live mirror 1 plus the mode's image count)."""
     index = existing if isinstance(existing, SpacingIndex) else SpacingIndex(existing, spacing)
     x0, y0, x1, y1 = (float(v) for v in shape.bbox)
@@ -463,8 +525,9 @@ def area_points(rng, shape, density, spacing, existing, accept, *, claim=None, p
     if needed <= 0:
         return Sample(empty, empty, eligible, present)
     objects = needed * max(1, int(per_point))
-    if objects > MAX_FIELD_OBJECTS:
-        raise AreaTooLarge(f"This fill would place {objects:,} objects ({MAX_FIELD_OBJECTS:,} at most); lower "
+    object_limit: int = MAX_FIELD_OBJECTS if max_objects is None else max_objects
+    if objects > object_limit:
+        raise AreaTooLarge(f"This fill would place {objects:,} objects ({object_limit:,} at most); lower "
                            "the density or the shape")
     draws = rng.random((needed * ATTEMPTS_PER_POINT, 4))
     points, kept = [], []
@@ -532,3 +595,188 @@ def reapply_ids(objects, palette_names, ground, filters, spacing, *, among=None,
         if dims:
             ground.occupy(footprint_cells(x, y, float(obj.rotation[2]), *dims))
     return removed
+
+
+def fill_area(
+    rng: Generator, shape: Ring | PolygonShape | ClippedPolygon, density: float, spacing: float,
+    existing: SpacingIndex, ground: Ground, filters: Filters, *,
+    claim: Callable[[float, float, np.ndarray], list[tuple[float, float]] | None] | None = None,
+    per_point: int = 1,
+    max_objects: int | None = None,
+) -> Sample:
+    """Fill retained map inputs with the same filtering and sampling in the editor and agent."""
+    def accept(points: np.ndarray) -> np.ndarray:
+        return accept_mask(points, ground, filters)
+
+    return area_points(rng, shape, density, spacing, existing, accept,
+                       claim=claim, per_point=per_point, max_objects=max_objects)
+
+
+
+
+
+@dataclass(frozen=True)
+class ClippedPolygon:
+    polygon: PolygonShape
+    bounds: tuple[float, float, float, float]
+
+    @property
+    def bbox(self) -> tuple[float, float, float, float]:
+        left, bottom, right, top = self.polygon.bbox
+        xmin, ymin, xmax, ymax = self.bounds
+        return max(left, xmin), max(bottom, ymin), min(right, xmax), min(top, ymax)
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        xy: np.ndarray = np.asarray(points).reshape(-1, 2)
+        left, bottom, right, top = self.bounds
+        return (self.polygon.contains(xy) & (xy[:, 0] >= left) & (xy[:, 0] <= right)
+                & (xy[:, 1] >= bottom) & (xy[:, 1] <= top))
+
+
+    @property
+    def area_world_squared(self) -> float:
+        vertices: list[tuple[float, float]] = list(self.polygon.points)
+        # Clip against a rectangle so concave polygon budgets exclude the scenery rim.
+        for axis, boundary, keep_above in ((0, self.bounds[0], True), (1, self.bounds[1], True),
+                                           (0, self.bounds[2], False), (1, self.bounds[3], False)):
+            clipped: list[tuple[float, float]] = []
+            for previous, current in zip(vertices[-1:] + vertices[:-1], vertices):
+                previous_inside: bool = previous[axis] >= boundary if keep_above else previous[axis] <= boundary
+                current_inside: bool = current[axis] >= boundary if keep_above else current[axis] <= boundary
+                if previous_inside != current_inside:
+                    fraction: float = (boundary - previous[axis]) / (current[axis] - previous[axis])
+                    clipped.append(tuple(previous[index] + fraction * (current[index] - previous[index]) for index in range(2)))
+                if current_inside:
+                    clipped.append(current)
+            vertices = clipped
+        return abs(sum(previous[0] * current[1] - current[0] * previous[1]
+                       for previous, current in zip(vertices[-1:] + vertices[:-1], vertices))) * HALF_RATIO
+
+
+def calculate_cluster_defaults(area_world_squared: float, density_per_hectare: float) -> tuple[int, float]:
+    count: int = max(1, math.ceil(area_world_squared * density_per_hectare / AREA_UNIT / CLUSTER_OBJECTS_PER_CENTRE))
+    radius_world: float = math.sqrt(area_world_squared * CLUSTER_COVERAGE_RATIO / (math.pi * count))
+    return count, radius_world
+
+
+def sample_cluster_centres(rng: Generator, shape: PolygonShape | ClippedPolygon, count: int,
+                           accept: Callable[[np.ndarray], np.ndarray] | None = None) -> np.ndarray:
+    """count centres inside shape, and where accept passes them when given (stands kept to forest ground)."""
+    left, bottom, right, top = shape.bbox
+    candidates: np.ndarray = rng.uniform((left, bottom), (max(left, right), max(bottom, top)),
+                                         (max(1, count) * ATTEMPTS_PER_POINT, 2))
+    is_kept: np.ndarray = shape.contains(candidates)
+    if accept is not None:
+        is_kept &= accept(candidates)
+    centres: np.ndarray = candidates[is_kept][:count]
+    if len(centres) != count:
+        raise ValueError("The clipped polygon is too narrow or empty for cluster centres")
+    return centres
+
+
+def sample_and_claim_clustered_points(
+    rng: Generator, shape: PolygonShape | ClippedPolygon, density: float,
+    existing: SpacingIndex, accept: Callable[[np.ndarray], np.ndarray],
+    centres: np.ndarray, radius_world: float, falloff: float,
+    *, inner_radius_ratio: float = 0.0, present_count: int | None = None,
+    max_per_centre: int | None = None,
+    max_objects: int | None = None,
+) -> Sample:
+    """Keep the eligible area budget and claim accepted points in the spacing index.
+
+    Beta(2, falloff + 1) gives radial area density proportional to
+    (1 - radius / cluster_radius)**falloff, rather than a uniform disc.
+    """
+    left, bottom, right, top = shape.bbox
+    expected: float = max(0., right - left) * max(0., top - bottom) * density / AREA_UNIT
+    if expected > MAX_FIELD_PROBE:
+        raise AreaTooLarge("The clustered field exceeds the probe budget; lower density or area")
+    total: int = int(math.floor(expected + float(rng.random())))
+    probe: np.ndarray = rng.uniform((left, bottom), (max(left, right), max(bottom, top)), (total, 2))
+    eligible: int = int(np.count_nonzero(shape.contains(probe) & accept(probe)))
+    present: int = existing.count_in(shape) if present_count is None else present_count
+    needed: int = max(0, eligible - present)
+    object_limit: int = MAX_FIELD_OBJECTS if max_objects is None else max_objects
+    if needed > object_limit:
+        raise AreaTooLarge("The clustered fill exceeds the object budget; lower density or area")
+    attempts: int = needed * ATTEMPTS_PER_POINT
+    centre_ids: np.ndarray = rng.integers(len(centres), size=attempts)
+    angles: np.ndarray = rng.uniform(0., math.tau, attempts)
+    radial: np.ndarray = rng.beta(RADIAL_AREA_DIMENSIONS, falloff + 1., attempts)
+    radial = radius_world * (inner_radius_ratio + (1. - inner_radius_ratio) * radial)
+    candidates: np.ndarray = centres[centre_ids] + np.column_stack((np.cos(angles), np.sin(angles))) * radial[:, None]
+    picks: np.ndarray = rng.random((attempts, 2))
+    points: list[tuple[float, float]] = []
+    kept: list[np.ndarray] = []
+    centre_counts: np.ndarray = np.zeros(len(centres), dtype=int)
+    for index in np.flatnonzero(shape.contains(candidates) & accept(candidates)):
+        centre_index: int = int(centre_ids[index])
+        if max_per_centre is not None and centre_counts[centre_index] >= max_per_centre:
+            continue
+        x, y = (float(value) for value in candidates[index])
+        if existing.near(x, y):
+            continue
+        existing.add(x, y)
+        points.append((x, y))
+        kept.append(picks[index])
+        centre_counts[centre_index] += 1
+        if len(points) == needed:
+            break
+    return Sample(points, kept, eligible, present)
+
+
+def sample_and_claim_belt_points(
+    rng: Generator, curve: np.ndarray, width_world: float, density_per_hectare: float,
+    gaps: tuple[tuple[float, float], ...], existing: SpacingIndex,
+    accept: Callable[[np.ndarray], np.ndarray],
+) -> Sample:
+    """Sample a tapered, clumped polyline strip and claim points in the spacing index.
+
+    Gaps are inclusive intervals in normalized arc length; budget follows the
+    remaining strip area so removing a gap never crowds its neighbours.
+    """
+    segments: np.ndarray = np.diff(curve, axis=0)
+    lengths: np.ndarray = np.linalg.norm(segments, axis=1)
+    if not len(lengths) or np.any(lengths <= 0):
+        raise ValueError("A belt needs at least two distinct consecutive curve points")
+    arc: np.ndarray = np.concatenate(([0.], np.cumsum(lengths)))
+    total_world: float = float(arc[-1])
+    target: int = int(math.floor(total_world * width_world * density_per_hectare / AREA_UNIT + float(rng.random())))
+    if target > MAX_FIELD_OBJECTS:
+        raise AreaTooLarge("The belt exceeds the object budget; lower density or length")
+    attempts: int = target * ATTEMPTS_PER_POINT
+    along: np.ndarray = rng.random(attempts)
+    allowed: np.ndarray = np.ones(attempts, dtype=bool)
+    for start, end in gaps:
+        allowed &= (along < start) | (along > end)
+    indices: np.ndarray = np.minimum(np.searchsorted(arc, along * total_world, side="right") - 1, len(lengths) - 1)
+    tangents: np.ndarray = segments[indices] / lengths[indices, None]
+    normals: np.ndarray = np.column_stack((-tangents[:, 1], tangents[:, 0]))
+    across: np.ndarray = rng.normal(0., width_world * BELT_ACROSS_SIGMA_RATIO, attempts)
+    candidates: np.ndarray = curve[indices] + tangents * (along * total_world - arc[indices])[:, None] + normals * across[:, None]
+    # Budget from the uniformly sampled strip, before density tapering, so clipping
+    # and overlapping gaps remove objects instead of crowding the remaining belt.
+    budget_across: np.ndarray = rng.uniform(-width_world * HALF_RATIO, width_world * HALF_RATIO, attempts)
+    budget_points: np.ndarray = curve[indices] + tangents * (along * total_world - arc[indices])[:, None] + normals * budget_across[:, None]
+    needed: int = int(round(target * float(np.mean(allowed & accept(budget_points))))) if attempts else 0
+    phase: float = float(rng.uniform(0., math.tau))
+    modulation: np.ndarray = BELT_CLUMP_FLOOR_RATIO + (1. - BELT_CLUMP_FLOOR_RATIO) * (
+        HALF_RATIO + HALF_RATIO * np.sin(along * total_world / (width_world * BELT_CLUMP_WAVELENGTH_WIDTHS) * math.tau + phase)) ** BELT_CLUMP_SHARPNESS_EXPONENT
+    allowed &= np.abs(across) <= width_world * HALF_RATIO
+    allowed &= rng.random(attempts) <= modulation
+    allowed &= accept(candidates)
+    picks: np.ndarray = rng.random((attempts, 2))
+    points: list[tuple[float, float]] = []
+    kept: list[np.ndarray] = []
+    if needed == 0:
+        return Sample(points, kept, 0, 0)
+    for index in np.flatnonzero(allowed):
+        x, y = (float(value) for value in candidates[index])
+        if existing.near(x, y):
+            continue
+        existing.add(x, y)
+        points.append((x, y))
+        kept.append(picks[index])
+        if len(points) == needed:
+            break
+    return Sample(points, kept, needed, 0)

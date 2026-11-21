@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHB
 from ..theme import apply_theme, set_default_variant, set_title_bar_dark, system_dark, theme_batch
 from ..theme.qss import menubar_stylesheet, window_menu_stylesheet
 from ..theme.tokens import tokens as make_tokens
-from ..theme.tokens import CONTEXT_BAR_HEIGHT, MIN_MODERN_SIZE, RAIL_WIDTH
+from ..theme.tokens import CONTEXT_BAR_HEIGHT, MIN_MODERN_SIZE, RAIL_WIDTH, STATUS_HEIGHT
 from ..theme.widgets import ProgressPill, RailButton, StatusStrip
 from ..hints import HintBook, HintBubble
 from ..minimap import Minimap
@@ -26,9 +26,10 @@ from ..console_panel import CONSOLE_TAB
 from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
 from ..idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP
+from ..agent_indicator import AgentIndicator
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
-        "Environment", "Measure")
+        "Environment", "Animation", "Measure")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
 STATUS_MESSAGE_DURATION_MS = 6000
 # Notices that only confirm internal state; the texts come from main_window.py
@@ -200,7 +201,7 @@ class ModernShell(Shell):
                 column.addStretch(1)
                 continue
             button = RailButton(name, rail_keys.get(name, ""), self.rail)
-            button.deferred = name not in (*self.RAIL_TOOLS, "Settings")
+            button.deferred = name not in (*self.RAIL_TOOLS, "Animation", "Settings")
             self.rail_group.addButton(button)
             self.rail_buttons[name] = button
             column.addWidget(button)
@@ -217,10 +218,20 @@ class ModernShell(Shell):
         bottom_layout.setSpacing(0)
         self.browser = self.create_widget(AssetBrowser, self.window, self.bottom)
         self.status = self.create_widget(StatusStrip, self.bottom)
+        # The status row must not absorb the collapsed browser's spare height
+        # or redistribute it when the agent indicator becomes visible.
+        self.status.setFixedHeight(STATUS_HEIGHT)
         self.status.segments = dict.fromkeys(("renderer", "render", "modifiers", "budget", "selection",
                                               "hover", "ruler", "message"), "")
         bottom_layout.addWidget(self.browser)
-        bottom_layout.addWidget(self.status)
+        status_row: QHBoxLayout = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(0)
+        self.agent_indicator: AgentIndicator = self.create_widget(AgentIndicator, self.window, self.bottom)
+        status_row.addWidget(self.status, 1)
+        status_row.addWidget(self.agent_indicator)
+        apply_theme(self.agent_indicator, self.variant)
+        bottom_layout.addLayout(status_row)
         self._message_expires = True
         self._status_message_text = ""
         self._message_timer: QTimer = QTimer(self.status)
@@ -530,6 +541,9 @@ class ModernShell(Shell):
         return self.context_message.text()
 
     def activate_entry(self, name):
+        if name == "Animation":
+            self.window.show_animation_tool()
+            return True
         target = self.RAIL_TOOLS.get(name)
         if target is not None:
             if name == "Objects":
@@ -755,6 +769,8 @@ class ModernShell(Shell):
         # bottom. Showing only the chrome parent leaves 220 px missing on resume.
         self.browser.show()
         self.status.show()
+        if self.window._agent_connected:
+            self.agent_indicator.refresh()
         window = self.window
         if not hasattr(self, "_previous_minimum"):
             self._previous_minimum = window.minimumSize()

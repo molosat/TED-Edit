@@ -24,7 +24,7 @@ DELIVERED = {
         ("test_ui_cinematic_editing.py", "test_camera_to_target_distance"),
         ("test_ui_cinematic_editing.py", "test_strip_repaint_budget"),
         ("test_ui_cinematic_editing.py", "test_frames_and_options_in_both_shells")),
- "I3": (("test_cinematic_tools.py", "test_seed_path_is_one_entry_at_the_current_frame"),
+ "I3": (("test_cinematic_tools.py", "test_seed_path_is_one_entry_at_original_seed_frames"),
         ("test_cinematic_tools.py", "test_markers_list_current_keys_and_event"),
         ("test_cinematic_tools.py", "test_drag_key_marker_commits_one_entry_and_selects"),
         ("test_cinematic_tools.py", "test_drag_current_marker_edits_key_at_frame"),
@@ -148,8 +148,8 @@ HAZARDS = {
  "K12": ("Avoided (Phase 3: the lock is enforced, O8)",
          (("test_texture_modes.py", "test_locked_slot_refuses_paint_fill_and_material_load"),
           ("test_ui_command_dispatch.py", "test_dispatch_locked_material_and_denied_resize_are_noops"))),
- "K13": ("Avoided (O7: no Animation tool; nothing writes AnimationSFXMaps.txt)",
-         (("test_phase5_retained.py", "test_hazard_source_pins"),)),
+ "K13": ("Avoided (Animation preserves untouched frame-event records)",
+         (("test_animation_tool.py", "test_animation_table_edit_preserves_other_bytes"),)),
  "K14": (AVOIDED, (("test_ui_session.py", "test_recovered_document_keeps_path_and_saves_through_kernel"),)),
  "K15": (AVOIDED, (("test_map_transform.py", "test_zero_shift_keeps_redo_and_unstaged_paint"),
                    ("test_map_transform.py", "test_direct_parity_reload_undo_redo_save"))),
@@ -273,16 +273,15 @@ def test_hazards_cover_every_parity_row():
     assert set(HAZARDS) == {f"K{n}" for n in range(1, 42)}
 
 
-def test_hazard_source_pins():
-    """K9: no save dialog disables Qt's overwrite prompt. K13: nothing in the
-    package writes the shared AnimationSFXMaps.txt (O7)."""
+def test_hazard_source_pins() -> None:
+    """K9: no save dialog disables Qt's overwrite prompt.
+    K13 byte-preservation is tested by test_animation_tool after wave three."""
     package = Path(__file__).resolve().parents[1] / "tededit"
     sources = [path for path in package.rglob("*.py")]
     assert sources
     for path in sources:
         text = path.read_text(encoding="utf-8")
         assert "DontConfirmOverwrite" not in text, path
-        assert "AnimationSFXMaps" not in text, path
 
 
 def test_open_of_a_bad_path_keeps_the_current_map(make_window, app, tmp_path, monkeypatch):

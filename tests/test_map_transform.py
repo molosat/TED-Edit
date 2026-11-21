@@ -162,7 +162,9 @@ def test_active_stroke_and_read_only_refused(transform_map, kind):
     before = snapshot(doc)
     with pytest.raises(kernel.WriteRefusal) as caught:
         command()
-    assert caught.value.error_class == "read-only-map" and snapshot(doc) == before
+    # Resize now supports space; this relabelled land fixture reaches its kernel kind gate.
+    expected_error: str = "resize-refused" if kind == "resize" else "read-only-map"
+    assert caught.value.error_class == expected_error and snapshot(doc) == before
 
 
 def test_zero_shift_keeps_redo_and_unstaged_paint(transform_map):
@@ -338,7 +340,7 @@ def test_resize_non_square_transform_refuses_atomically(canvas_map, kind):
     assert snapshot(doc) == before
 
 
-@pytest.mark.parametrize("patches", [(0, 1), (13, 1), (1, 0), (1, 13), (1.5, 1)])
+@pytest.mark.parametrize("patches", [(0, 1), (21, 1), (1, 0), (1, 21), (1.5, 1)])
 def test_resize_kernel_refusal_message_and_atomicity(canvas_map, patches):
     doc, _ = canvas_map()
     doc.resize_map(3, 2)

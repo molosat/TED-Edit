@@ -4,6 +4,8 @@ Only explicit selections mutate drafts; refreshing these controls never edits a 
 
 from __future__ import annotations
 
+from itertools import product
+
 from ast import literal_eval
 from typing import TYPE_CHECKING
 
@@ -17,11 +19,12 @@ from ...controllers.schema import Applicability, ValueState
 from ...features import connection_types
 from ... import space_props
 from ..bindings import Links
+from ..resource_dialog import AvailableResourcesDialog, ResourceChoice
 from ..object_editors import ObjectPropertiesEditor
 from ..scatter_editors import OptionalNumber
 from .float_spin import DISPLAY_DECIMAL_PLACES, ClassicFloatSpin
 from .template_layout import (CONNECTION_TYPE_WIDTH_PX,
-    HINT_HEADER_HEIGHT_PX, ZONE_ROW_HEIGHT_PX, ZONE_ROW_PITCH_PX, ZONE_SWATCH_BEVEL_PX, READOUT_FACE_COLOUR,
+    HINT_HEADER_HEIGHT_PX, ZONE_ROW_HEIGHT_PX, ZONE_ROW_PITCH_PX, READOUT_FACE_COLOUR,
     DECAL_CELL_SIZE_PX, DECAL_SELECTION_WIDTH_PX, CAPTURE_SCALE_RATIO)
 from .decal_picker import ClassicDecalPicker as AtlasDecalPicker
 
@@ -166,6 +169,21 @@ class BrushGlyph(QWidget):
         pattern.moveTop(round(pattern.top() * scale_ratio) / scale_ratio)
         bitmap: QImage = QImage(len(BRUSH_BITMAP_ROWS[0]), len(BRUSH_BITMAP_ROWS), QImage.Format.Format_ARGB32)
         bitmap.fill(Qt.GlobalColor.transparent)
+        from ...original_brushes import MASK_ROWS
+        hub = self.shell.window.controllers
+        family = "texture" if hub.tool() == "Paint texture" else "height"
+        style: str = hub.by_id(family).get("original_style")
+        mask_rows: tuple[str, ...] | None = MASK_ROWS.get(style)
+        if mask_rows is not None:
+            bitmap = QImage(BRUSH_GLYPH_SIZE_PX, BRUSH_GLYPH_SIZE_PX, QImage.Format.Format_ARGB32)
+            bitmap.fill(Qt.GlobalColor.transparent)
+            cell_size_px: int = BRUSH_GLYPH_SIZE_PX // len(mask_rows)
+            for pixel_row, pixel_column in product(range(BRUSH_GLYPH_SIZE_PX), repeat=2):
+                if mask_rows[pixel_row // cell_size_px][pixel_column // cell_size_px] == "#":
+                    bitmap.setPixelColor(pixel_column, pixel_row, QColor("black"))
+            painter.drawImage(self.rect(), bitmap)
+            painter.end()
+            return
         for row, bits in enumerate(BRUSH_BITMAP_ROWS):
             for column, bit in enumerate(bits):
                 if bit == "1":
@@ -187,35 +205,18 @@ class TextureResource(QWidget):
         layout.addWidget(self.choose)
         self.dialog: QDialog | None = None
 
-    def choose_name(self) -> str | None:
-        # The existing catalog is already indexed; opening a picker needs no I/O.
+    def choose_name(self, *, colour: bool = False) -> ResourceChoice | None:
         document: MapDocument | None = self.shell.window.session.map_document
-        # No game installation (or an index still loading) leaves the catalog empty;
-        # map layer names and editable text still allow choosing a resource.
-        names: set[str] = set(getattr(self.shell.window.game_data, "texture_catalog", ()) or ())
+        names: set[str] = set(self.shell.window.texture_catalog or ())
         if document is not None:
             names.update(filter(None, document.layer_names))
-        dialog: QDialog = QDialog(self)
+        dialog: AvailableResourcesDialog = AvailableResourcesDialog(
+            names, self.name.text(), colour=colour, parent=self)
         self.dialog = dialog
-        dialog.setWindowTitle("Available Resources")
-        layout: QVBoxLayout = QVBoxLayout(dialog)
-        choices: QComboBox = QComboBox(dialog)
-        choices.setEditable(True)
-        choices.addItems(sorted(names))
-        choices.setCurrentText(self.name.text())
-        layout.addWidget(choices)
-        buttons: QDialogButtonBox = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog)
-        self._register_dialog_handlers(buttons, dialog)
-        layout.addWidget(buttons)
-        selected: str | None = choices.currentText() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        selected: ResourceChoice | None = dialog.choice() if dialog.exec() == QDialog.DialogCode.Accepted else None
         self.dialog = None
         dialog.deleteLater()
         return selected
-
-    def _register_dialog_handlers(self, buttons: QDialogButtonBox, dialog: QDialog) -> None:
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
 
 
 class ZoneRowDelegate(QStyledItemDelegate):
@@ -329,32 +330,6 @@ class ZoneList(QTreeWidget):
 
     def release(self) -> None:
         self._links.release()
-
-
-class ZoneColourSwatch(QWidget):
-    def __init__(self, controller: ZonesController, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.controller: ZonesController = controller
-
-    def refresh(self) -> None:
-        self.update()
-
-    def paintEvent(self, _event: QPaintEvent) -> None:
-        zone: ZoneInfo | None = self.controller.current()
-        colour: QColor = QColor(READOUT_FACE_COLOUR)
-        if zone is not None and zone.colour is not None:
-            colour = QColor.fromRgbF(*zone.colour)
-        painter: QPainter = QPainter(self)
-        # Filling the bevel bands avoids an uncovered outer row at 150 percent.
-        bounds: QRectF = QRectF(self.rect())
-        painter.fillRect(bounds, QColor("white"))
-        painter.fillRect(QRectF(0, 0, bounds.width(), ZONE_SWATCH_BEVEL_PX), QColor("#696969"))
-        painter.fillRect(QRectF(0, 0, ZONE_SWATCH_BEVEL_PX, bounds.height()), QColor("#696969"))
-        painter.fillRect(QRectF(0, 0, bounds.width(), READOUT_EDGE_WIDTH_PX), QColor("#a0a0a0"))
-        painter.fillRect(QRectF(0, 0, READOUT_EDGE_WIDTH_PX, bounds.height()), QColor("#a0a0a0"))
-        painter.fillRect(bounds.adjusted(ZONE_SWATCH_BEVEL_PX, ZONE_SWATCH_BEVEL_PX,
-            -ZONE_SWATCH_BEVEL_PX, -ZONE_SWATCH_BEVEL_PX), colour)
-        painter.end()
 
 
 class ClassicDecalPicker(AtlasDecalPicker):

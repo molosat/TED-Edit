@@ -19,9 +19,10 @@ from typing import TYPE_CHECKING
 import shiboken6
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPaintEvent
-from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QWidget
 
 from ..bindings import Links
+from ..agent_indicator import AgentIndicator
 from .style import (BASE_COLOUR, CHROME_STROKE_WIDTH_PX, STATUS_BAR_HEIGHT_PX,
                     STATUS_DIVIDER_COLOUR, STATUS_DIVIDER_HEIGHT_PX, STATUS_DIVIDER_TOP_PX, STATUS_PANE_WIDTHS_PX,
                     STATUS_NUM_TEXT_INSET_PX, STATUS_TEXT_INSET_PX, STATUS_TEXT_TOP_INSET_PX, apply_classic, mark_legacy_owned)
@@ -103,6 +104,13 @@ class ClassicStatusBar(QObject):
             self.panes[name] = pane
         # The context pane re-elides its full text (the tooltip) when it resizes.
         self.panes["classicContextPane"].installEventFilter(self)
+        stats_pane: QLabel = self.panes["classicStatsPane"]
+        indicator_layout: QHBoxLayout = QHBoxLayout(stats_pane)
+        indicator_layout.setContentsMargins(0, 0, 0, 0)
+        indicator_layout.setSpacing(0)
+        indicator_layout.addStretch(1)
+        self.agent_indicator: AgentIndicator = AgentIndicator(self.window, stats_pane)
+        indicator_layout.addWidget(self.agent_indicator)
         self.mounted = False
         self._render = ""
         self._message = ""

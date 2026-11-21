@@ -184,6 +184,7 @@ def test_real_kernel_preflight_refuses_before_first_stamp(tmp_path, app, monkeyp
 
 def test_cancelled_height_delta_does_not_stage_objects(populated_land, app, monkeypatch):
     doc = populated_land
+    reference_before: tuple[float, float] = doc.height_reference_range
     hub = Controllers(Session())
     hub.session.set_document("map", doc)
     hub.configure_tools(doc, kernel.known_passability_codes())
@@ -199,6 +200,7 @@ def test_cancelled_height_delta_does_not_stage_objects(populated_land, app, monk
     hub.strokes.step(hub.strokes.position)
     np.testing.assert_array_equal(doc.heights, before[0])
     assert not hub.end_stroke()
+    assert doc.height_reference_range == reference_before
     assert (doc.objects, doc.preview_bytes) == before[1:]
     assert doc.history.labels == () and not doc.dirty
 

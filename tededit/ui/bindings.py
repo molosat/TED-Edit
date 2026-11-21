@@ -224,6 +224,8 @@ def prepare_record_edit(widget, key, controller, value):
     value = deepcopy(value)
     def operation(doc, _):
         if not values_equal(value, fields_read(doc, field)):
+            if hasattr(controller, "apply_record_field"):
+                return controller.apply_record_field(doc, field, value)
             return doc.set_field(field, None, value)
     def fields_read(doc, name):
         from .. import fields
@@ -248,8 +250,11 @@ def document_edit(widget, key, controller, document, kind, operation, *, identit
         # These adapters only call set_field/move_object/rotate_object. Reuse
         # their operation construction, stopping before history or staging.
         target, operations = copy(document), []
-        target.set_field = lambda name, selector, value: operations.append(
-            document._field_operation(name, selector, value))
+        def capture_field(name: str, selector: dict[str, int] | None, value: object, *,
+                          original_bounds: tuple[float, float] | None = None) -> None:
+            operations.append(document._field_operation(name, selector, value, original_bounds=original_bounds))
+
+        target.set_field = capture_field
 
         def capture_objects(ops, label):
             if not document.objects_editable:

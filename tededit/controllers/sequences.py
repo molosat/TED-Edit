@@ -6,21 +6,27 @@ availability, the sidecar map and the actor-animation preview. Failures report
 at the "notice" level: Legacy shows them in the dock's notice label, as before.
 """
 
+from dataclasses import replace
+from typing import Any
 from pathlib import Path
 from time import perf_counter
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
-from ..cinematic import TRACK_NAMES, CinematicDocument, rotate_z
+from ..cinematic import POSITION_TRACK_IDS, TRACK_NAMES, CinematicDocument, rotate_z
 from ..cinematic_actors import CinematicActors
-from ..cinematic_eval import evaluate, evaluate_position, path_polylines, resolve_position, track_keys
+from ..cinematic_eval import CinematicSample, evaluate, evaluate_position, path_polylines, resolve_position, track_keys
 from ..replay import ReplayDocument, ReplayEntry, hard_point_crc
+from ..replay_preview import PLAYER_COUNT, ReplayObjectState, ReplayPreview, evaluate_replay
 from .base import ToolController
 from .cinematic_tools import CinematicOverlays, DestinationDrag, Marker, MarkerDrag
 from .schema import Applicability, Command, CommitPolicy, Parameter, Setting, StateSource
 
 LOOK_THROUGH_EDIT = "Leave look-through to edit markers"
 PATH_EXISTS = "A path exists: drag its markers"
+MAX_TOTAL_FRAMES = 3600
+SEED_MARKER_OFFSET_WORLD_UNITS = 50.
+
 FRAME_SPAN = 100   # Start and End frames keep at least this span (inventory §16.1)
 
 
@@ -583,7 +589,7 @@ class CinematicsController(SequenceController):
             return self._set_frame_range(name, value, force=force)
         return super().set(name, value, force=force)
 
-    def _set_frame_range(self, name, value, *, force):
+    def _set_frame_range(self, name: str, value: Any, *, force: bool) -> bool:
         """Start, End and Total keep 0 <= Start <= End - 100 <= Total - 100 by
         clamping the other two (inventory §16.1: a 100-frame minimum span)."""
         setting = self._settings[name]
@@ -605,10 +611,16 @@ class CinematicsController(SequenceController):
             start = min(start, end - FRAME_SPAN)
             if end != value:
                 self.report("info", "End frame keeps a 100-frame span")
+        replay = self.session.replay_document
+        if (name == "total_frames" and replay is not None and replay.frame_count != total
+                and not self.hub.events.is_syncing_total):
+            replay.set_frame_count(total)
         for key, new in (("total_frames", total), ("start_frame", start), ("end_frame", end)):
             if self._values[key] != new or (force and key == name):
                 self._values[key] = new
                 self.changed.emit(key)
+        if self.document is not None:
+            self.document.numeric_frame_limit = total
         return True
 
     def record_value(self, name):
@@ -729,17 +741,17 @@ class CinematicsController(SequenceController):
             return False
         return True
 
-    def seed_at(self, x, y, z):
+    def seed_at(self, x: float, y: float, z: float) -> bool:
         """The first plain click with no path: a camera key at the hit + (0, 0, 50)
-        and a target key at the hit + (0, 50, 0), both at the current frame
-        (Decision 2), as one entry; the Camera track and its key are selected."""
+        and a target key at the hit + (0, 50, 0), at original seed frames -1/0, as one entry; the Camera track and its key are selected."""
         if not self._marker_edits_allowed():
             return False
         if self.has_path():
             self.report("notice", PATH_EXISTS)
             return False
-        document, frame = self.document, self.get("frame")
-        row = self._operate(lambda: document.seed_path(frame, (x, y, z + 50.), (x, y + 50., z)))
+        document = self.document
+        row = self._operate(lambda: document.seed_path((x, y, z + SEED_MARKER_OFFSET_WORLD_UNITS),
+            (x, y + SEED_MARKER_OFFSET_WORLD_UNITS, z)))
         if row is None:
             return False
         self.set("slot", 0)
@@ -884,8 +896,22 @@ class CinematicsController(SequenceController):
         if index is not None:
             self.session.set_record("cinematic.row", index)
 
-    def add_key(self):
-        index = self._operate(lambda: self.document.add_key(self.get("slot"), self.get("frame")))
+    def add_key(self) -> int | None:
+        slot: int = self.get("slot")
+        position: tuple[float, float, float] | None = (
+            evaluate_position(self.document, slot, self.get("frame"), self.resolver)
+            if slot in POSITION_TRACK_IDS else None)
+
+        def insert_key() -> int:
+            with self.document.transaction():
+                row: int = self.document.add_key(slot, self.get("frame"))
+                if slot in POSITION_TRACK_IDS:
+                    self.document.set_key_field(slot, row, "transition", 0)
+                    if position is not None:
+                        self.document.set_key_field(slot, row, "position", position)
+                return row
+
+        index: int | None = self._operate(insert_key)
         self._select_row(index)
         return index
 
@@ -985,9 +1011,22 @@ class CinematicsController(SequenceController):
         self._actor_results[objectid] = result
         return result
 
-    def sample(self):
+    def preview_colour(self, field: str, rgb: tuple[float, float, float]) -> bool:
+        result: bool = super().preview_colour(field, rgb)
+        self.updated.emit()
+        return result
+
+    def end_colour_preview(self) -> None:
+        super().end_colour_preview()
+        self.updated.emit()
+
+    def sample(self) -> CinematicSample | None:
         self.begin_actor_preview()
-        return evaluate(self.document, self.get("frame"), self.resolver) if self.document else None
+        sample: CinematicSample | None = evaluate(self.document, self.get("frame"), self.resolver) if self.document else None
+        preview: tuple[float, float, float] | None = getattr(self.sidecar, "colour_overrides", {}).get("env.fog_color")
+        if sample is not None and sample.fog is not None and preview is not None:
+            sample = replace(sample, fog=replace(sample.fog, colour=preview))
+        return sample
 
     # Decision 6: V, C and T. Plain setting writes; the registry gates them on an open cinematic.
     def toggle_look_through(self):
@@ -998,6 +1037,13 @@ class CinematicsController(SequenceController):
 
     def target_track(self):
         return self.set("slot", 1)
+
+    @property
+    def actor_game_data(self) -> object | None:
+        return self._actor_game_data
+
+    def actor_type_name(self, type_crc: int) -> str:
+        return self._actor_names.get(type_crc, "")
 
 
 def _entry_selected(c):
@@ -1017,8 +1063,11 @@ class EventsController(SequenceController):
     save_title, save_pattern, suffix = "Save replay", "Game Recordings (*.rec)", ".rec"
 
     SETTINGS = (
+        Setting("player_id", int, 0, "Player ID", "Events", 3,
+                choices=tuple((player, str(player)) for player in range(PLAYER_COUNT)),
+                tooltip="Only objects owned by this player can be picked for recording events"),
         Setting("frame", int, 0, "Frame", "Events", 0, state_source=StateSource.SESSION, editor_id="timeline",
-                local=True),
+                local=True, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("total_frames", int, 600, "Total Frames", "Events", 1, state_source=StateSource.RECORDS,
                 range=(100, 3600), applicability=_open, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("entries", object, None, "Events", "Events", 2, state_source=StateSource.RECORDS,
@@ -1037,8 +1086,14 @@ class EventsController(SequenceController):
                 transaction_boundary="none"),
         Command("replay.pause", "Pause", "pause", target_document="none", availability=_pausable,
                 transaction_boundary="none"),
-        Command("replay.stop", "Stop", "stop", target_document="none", availability=_stoppable,
+        Command("replay.stop", "Stop", "stop", target_document="none",
+                availability=lambda c: _when(c.document is not None and
+                    (c.clock.state != "stopped" or c.get("frame") != 0), "Already stopped"),
                 transaction_boundary="none"),
+        Command("replay.previous_frame", "Previous", "previous_frame", target_document="none",
+                availability=lambda c: _when(c.document is not None and c.get("frame") > 0, "At first frame")),
+        Command("replay.next_frame", "Next", "next_frame", target_document="none",
+                availability=lambda c: _when(c.document is not None and c.get("frame") < c.last_frame(), "At last frame")),
         Command("replay.add_event", "Add Event", "add_event", target_document="replay", availability=_open),
         Command("replay.delete_event", "Delete Event", "delete_event", target_document="replay",
                 availability=lambda c: _when(_entry_selected(c), "Select an event")),
@@ -1063,6 +1118,53 @@ class EventsController(SequenceController):
     def __init__(self, hub):
         super().__init__(hub)
         self.destination_drag = None
+        # Set while Total Frames writes the replay header, so the cinematic frame-range echo of that write is ignored.
+        self._syncing_total: bool = False
+        # True while the Events editor is shown; viewport picks then select events by Player ID.
+        self.selection_active: bool = False
+
+    @property
+    def is_syncing_total(self) -> bool:
+        return self._syncing_total
+
+    def preview_state(self) -> ReplayPreview:
+        initial_objects: list[ReplayObjectState] = [ReplayObjectState(
+            actor.objectid, actor.owner, tuple(actor.position)) for actor in self.sidecar.objects] if self.sidecar else []
+        return evaluate_replay(self.document, self.get("frame"), initial_objects)
+
+    def stop(self) -> bool:
+        if self.document is None:
+            return False
+        was_running: bool = self.clock.stop()
+        was_displaced: bool = self.get("frame") != self.first_frame()
+        if was_displaced:
+            self.set("frame", self.first_frame())
+        return was_running or was_displaced
+
+    def previous_frame(self) -> bool:
+        if self.document is None or self.get("frame") <= 0:
+            return False
+        self.clock.pause()
+        return self.set("frame", self.get("frame") - 1)
+
+    def next_frame(self) -> bool:
+        if self.document is None or self.get("frame") >= self.last_frame():
+            return False
+        self.clock.pause()
+        return self.set("frame", self.get("frame") + 1)
+
+    def set_selection_active(self, active: bool) -> None:
+        if self.selection_active and not active:
+            # Pass 17: leaving Events clears its map selection.
+            self.session.set_selection(())
+        self.selection_active = active
+
+    def select_object(self, object_id: int | None, *, additive: bool = False) -> None:
+        if object_id is None or self.sidecar is None:
+            return
+        if self.sidecar.object(object_id).owner != self.get("player_id"):
+            return
+        self.hub.objects.select([object_id], mode="add" if additive else "replace")
 
     def first_frame(self):
         return 0
@@ -1090,7 +1192,11 @@ class EventsController(SequenceController):
             # (and so End) to the replay's frame count (Decision 17).
             cinematics = getattr(self.hub, "cinematics", None)
             if cinematics is not None:
-                cinematics.set("total_frames", max(100, min(3600, int(document.frame_count))))
+                self._syncing_total = True
+                try:
+                    cinematics.set("total_frames", max(FRAME_SPAN, min(MAX_TOTAL_FRAMES, int(document.frame_count))))
+                finally:
+                    self._syncing_total = False
         self.changed.emit("total_frames")
 
     def close_transients(self):
@@ -1135,7 +1241,14 @@ class EventsController(SequenceController):
         self._select_row(index)
         return index is not None
 
-    def document_edited(self):
+    def document_edited(self) -> None:
+        count: int | None = self.document.frame_count if self.document is not None else None
+        if count is not None:
+            self._syncing_total = True
+            try:
+                self.hub.cinematics.set("total_frames", max(FRAME_SPAN, min(MAX_TOTAL_FRAMES, count)))
+            finally:
+                self._syncing_total = False
         self.changed.emit("total_frames")
 
     def set_sidecar(self, document):
@@ -1155,7 +1268,8 @@ class EventsController(SequenceController):
         if self.confirm_unsaved():
             path = str(self.sidecar.path.resolve()) if self.sidecar else ""
             self._operate(lambda: self.set_document(ReplayDocument.new(
-                path, is_space=self.sidecar is not None and self.sidecar.kind == "space")))
+                path, frame_count=self.hub.cinematics.get("total_frames"),
+                is_space=self.sidecar is not None and self.sidecar.kind == "space")))
 
     def selected_row(self):
         row = self.session.record("replay.row", -1)
@@ -1183,15 +1297,19 @@ class EventsController(SequenceController):
             # event moved during sorting. Bare record restoration never seeks.
             self.set("frame", self.document.entry(index).frame)
 
-    def add_event(self, player=None):
+    def add_event(self, player: int | None = None) -> int | None:
         if self.document is None:
             return None
         if player is None:
-            entry = self.selected_entry()
-            player = entry.player if entry is not None else 0
-        # Default Move at the origin; selected IDs and current player/frame are retained.
-        index = self._operate(lambda: self.document.add_entry("Move", self.get("frame"), max(0, player),
-                                                              self.selected_ids()))
+            player = self.get("player_id")
+        selected_ids: list[int] = self.selected_ids()
+        positions: list[tuple[float, float, float]] = [self.sidecar.object(identity).position
+            for identity in selected_ids]
+        centroid: tuple[float, ...] = (tuple(sum(values) / len(positions) for values in zip(*positions))
+            if positions else (0., 0., 0.))
+
+        index: int | None = self._operate(lambda: self.document.add_entry(
+            "Move", self.get("frame"), max(0, player), selected_ids, position=centroid))
         self._select_row(index)
         return index
 

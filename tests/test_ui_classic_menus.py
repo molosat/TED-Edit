@@ -7,7 +7,10 @@ TEDEDIT_WRITE_MENU_GOLDEN=1 py -3.12 -m pytest tests/test_ui_classic_menus.py -k
 
 import json
 import os
+from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -15,8 +18,10 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import QApplication
 
 from tededit.ui.classic.menus import LABELS, STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT
+from tededit.ui.main_window import MainWindow
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_window, make_map  # noqa: F401
 
@@ -66,13 +71,30 @@ def command(window, command_id):
     return window.command_actions[command_id]
 
 
-def test_modern_menu_tree_unchanged(make_window, app):
-    window = make_window()
+def test_modern_menu_tree_unchanged_except_agent_actions(
+    make_window: Callable[[], MainWindow], app: QApplication,
+) -> None:
+    window: MainWindow = make_window()
     assert switch(window, app, "modern") == (True, "")
-    tree = menu_tree(window)
+    tree: list[dict[str, Any]] = menu_tree(window)
+    existing_tree: list[dict[str, Any]] = deepcopy(tree)
+    tools_menu: dict[str, Any] = next(menu for menu in existing_tree if menu["menu"] == "&Tools")
+    assert tools_menu["items"].pop(0) == {
+        "text": "Agent bridge", "data": "agent.bridge", "shortcuts": [], "checkable": True,
+        "icon_null": True, "status_tip": "Agent bridge", "visible": True,
+    }
+    assert tools_menu["items"].pop(0) == {
+        "text": "Set up agent...", "data": "agent.setup", "shortcuts": [], "checkable": False,
+        "icon_null": True, "status_tip": "Set up agent...", "visible": True,
+    }
+    view: dict[str, Any] = next(menu for menu in existing_tree if menu["menu"] == "&View")
+    graphics: dict[str, Any] = view["items"].pop(0)
+    assert graphics["menu"] == "Graphics quality"
+    assert [item["menu"] for item in graphics["items"]] == ["Shader LOD", "Water LOD", "Detail Settings"]
+    assert view["items"].pop(0)["text"] == "Original numeric limits"
     if os.environ.get("TEDEDIT_WRITE_MENU_GOLDEN") == "1":
-        GOLDEN.write_text(json.dumps(tree, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
-    assert tree == json.loads(GOLDEN.read_text(encoding="utf-8"))
+        GOLDEN.write_text(json.dumps(existing_tree, indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
+    assert existing_tree == json.loads(GOLDEN.read_text(encoding="utf-8"))
     # A round trip through Legacy puts back the same tree, labels and checks.
     assert switch(window, app, "legacy") == (True, "")
     assert menu_tree(window) != tree
@@ -100,7 +122,7 @@ def test_classic_menu_order_and_contents(make_window, app):
     tools: list[QAction] = window.tools_menu.actions()
     original_tools: list[QAction] = [command(window, key) for key in ("tool.texture", "tool.height", "tool.environment", "tool.objects",
                        "map.compute_shadows")] + [window.shell.classic_menus.remove_teams_action,
-                       command(window, "file.export_preview"), command(window, "map.rotate"),
+                       command(window, "file.export_map_preview"), command(window, "map.rotate"),
                        command(window, "file.test_in_game"), window.shell.classic_menus.object_overview_action]
     assert [action for action in tools if action in original_tools] == original_tools
     assert tools[tools.index(command(window, "tool.height")) + 1] is command(window, "tool.environment")

@@ -238,7 +238,7 @@ def test_paint_job_matches_plan(tmp_path):
     slots = paint_rules.resolve(RULES, snap.layer_names, locked)
     want, counts = paint_rules.plan(heights.astype(np.float64) * snap.height_scale, slope_rule.slope_plane(heights),
                                     snap.passability, snap.layers, RULES, slots,
-                                    paint_rules.slot_names(snap.layer_names), locked, 5, editable,
+                                    paint_rules.slots_by_name(snap.layer_names), locked, 5, editable,
                                     Progress(len(RULES)))
     assert preview.inputs is inputs
     assert preview.layers.dtype == np.uint8 and np.array_equal(preview.layers, want)

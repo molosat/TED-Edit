@@ -16,7 +16,7 @@ from test_ui_editor import app, window
 def test_dialog_defaults_dimensions_and_space_validation(app):
     land = NewMapDialog("land")
     for spin in (land.width_patches, land.height_patches):
-        assert (spin.minimum(), spin.maximum(), spin.value()) == (1, 12, 5)
+        assert (spin.minimum(), spin.maximum(), spin.value()) == (1, 20, 5)
     assert "156 × 156 vertices" in land.result_size.text()
     assert "3100 × 3100 world units" in land.result_size.text()
     land.width_patches.setValue(8)
@@ -79,7 +79,7 @@ def test_land_custom_size_and_dialog_cancel(window, monkeypatch):
     assert window.model.heights.shape == (187, 249)
 
 
-@pytest.mark.parametrize("kind,options", [("land", {"patches": "13x5"}),
+@pytest.mark.parametrize("kind,options", [("land", {"patches": "21x5"}),
                                            ("space", {"extent": "badx10000"})])
 def test_refusal_keeps_current_document(window, monkeypatch, kind, options):
     doc = MapDocument.new("land")

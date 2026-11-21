@@ -4,9 +4,9 @@ each generator kind's lifecycle.
 Preview on starts a background job (``generators.erosion_job`` or
 ``paint_job``) over a read-only snapshot taken here, on the GUI thread. The
 preview it delivers is shown only when it is the kind's latest request, for
-the current map and exactly the current inputs (``_inputs``, the one owner of
-a ``JobInputs``); a late, cancelled or failed delivery shows nothing. Any
-change to the inputs (the map's own notifications, so the first stamp of a
+the current map and exactly the current inputs (``_inputs`` delegates identity
+and revision capture to ``generators.make_job_inputs``); a late, cancelled or
+failed delivery shows nothing. Any change to the inputs (the map's own notifications, so the first stamp of a
 stroke, a parameter, rule, seed, scope, mask filter or the pending polygon)
 clears a shown preview at once and, while Preview is on, schedules one
 recompute after DEBOUNCE_MS; the debounce waits while a stroke is open or the
@@ -19,7 +19,6 @@ closed) never touches the document."""
 from __future__ import annotations
 
 import json
-import weakref
 from dataclasses import asdict
 from functools import partial
 
@@ -73,28 +72,6 @@ def _run(job, snapshot, inputs, progress):
         return preview, _image(preview.rgba)
     except Exception as exc:      # delivered as a failure with its reason
         return exc
-
-
-def _mismatch(kind, preview, doc) -> str:
-    """Why ``preview``'s arrays cannot be shown or committed on ``doc``
-    ("" when each has the map's shape and dtype)."""
-    if kind == "erosion":
-        if not isinstance(preview, generators.ErosionPreview):
-            return "the job returned no erosion preview"
-        planes = [("heights", preview.heights, doc.heights, np.int16)]
-        if preview.passability is not None:
-            planes.append(("passability", preview.passability, doc.passability, np.uint16))
-    else:
-        if not isinstance(preview, generators.PaintPreview):
-            return "the job returned no auto-paint preview"
-        planes = [("layers", preview.layers, doc.layers, np.uint8)]
-    for name, value, current, dtype in planes:
-        if current is None:
-            return f"the map has no {name}"
-        if not isinstance(value, np.ndarray) or value.dtype != dtype or value.shape != current.shape:
-            got = (f"{value.dtype} {value.shape}" if isinstance(value, np.ndarray) else type(value).__name__)
-            return f"the {name} do not match the map ({got}, expected {np.dtype(dtype)} {current.shape})"
-    return ""
 
 
 def params_text(params: erosion.ErosionParams) -> str:
@@ -301,7 +278,8 @@ class GeneratorController(ToolController):
         """Exactly what ``kind``'s job reads besides the snapshot; None
         without an editable land map, or under a polygon scope with no
         pending polygon. The launch, the delivery check, the invalidation
-        and Apply all call this; nothing else builds a JobInputs."""
+        and Apply all call this; the Qt-free factory captures document
+        identity and revision."""
         doc = self.session.map_document
         if not _editable_land(doc):
             return None
@@ -315,7 +293,7 @@ class GeneratorController(ToolController):
             filters, params = self.hub.height.filters(), self._erosion
         else:
             filters, params = self.hub.texture.filters(), (self._rules, self._seed)
-        return generators.JobInputs(kind, weakref.ref(doc), doc.revision, scope, polygon, filters, params)
+        return generators.make_job_inputs(doc, kind, scope, polygon, filters, params)
 
     def _locked_slots(self, doc) -> frozenset:
         # A lock holds whether or not the slot has a texture name.
@@ -597,7 +575,7 @@ class GeneratorController(ToolController):
                 preview, image = result
             except (TypeError, ValueError):
                 preview, image = None, None
-            message = _mismatch(kind, preview, doc)
+            message = generators.preview_mismatch(kind, preview, doc)
             if not message and preview.inputs != current:
                 message = "the result is for other inputs"
         if message:
@@ -642,7 +620,7 @@ class GeneratorController(ToolController):
             return self._refuse(kind, STALE)
         if doc.history.stroke is not None:
             return self._refuse(kind, STROKE)
-        reason = self.refusal(kind) or _mismatch(kind, preview, doc)
+        reason = self.refusal(kind) or generators.preview_mismatch(kind, preview, doc)
         if reason:
             return self._refuse(kind, reason)
         if not preview.changed:
@@ -657,16 +635,14 @@ class GeneratorController(ToolController):
                 vertices = int(np.count_nonzero(doc.heights != preview.heights))
                 if preview.passability is not None:
                     vertices += int(np.count_nonzero(doc.passability != preview.passability))
-                offsets = doc.ground_offsets()
                 # The views redraw the planes it writes (as a Ramp or Plateau commit).
                 hub.pending_window = ((rows, cols), ("heights", "passability") if preview.passability is not None
                                       else "heights")
-                total = doc.apply_shape(rows, cols, preview.heights, label=label, passability=preview.passability,
-                                        offsets=offsets, clamps=preview.clamps)
+                total = generators.apply_preview(doc, preview, label=label)
                 message = f"Erosion applied: {preview.changed:,} vertices, {total - vertices} objects reseated"
             else:
                 hub.pending_window = (None, "layers")
-                doc._apply_plane("layers", rows, cols, preview.layers, label=label)
+                generators.apply_preview(doc, preview, label=label)
                 message = f"Auto-paint applied: {preview.changed:,} vertices"
         except Exception as exc:
             self.report("error", f"{label} refused: {kernel.error_message(exc)}")

@@ -182,7 +182,12 @@ class ToolController(QObject):
             return self.record_value(name)
         return self._values[name]
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: object, *, force: bool = False) -> bool:
+        from ..original_limits import constrain_tool
+        view = getattr(self.hub, "view", None)
+        if view is not None and view.get("original_limits"):
+            value = constrain_tool(f"{self.id}.{name}", value)
+        value = self.normalize_edit(name, value)
         setting = self._settings[name]
         error = setting.check(self, value)
         if error:
@@ -196,6 +201,10 @@ class ToolController(QObject):
         self._values[name] = value
         self.changed.emit(name)
         return True
+
+    def normalize_edit(self, name: str, value: object) -> object:
+        """Dependent constraints run after optional compatibility bounds, only on edits."""
+        return value
 
     def load(self, values):
         """Replace several values at once (a record load), then announce each change."""

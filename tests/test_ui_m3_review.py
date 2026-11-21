@@ -81,7 +81,8 @@ def test_composite_range_tracks_map_bounds_without_replacing_draft(app, make_map
     control.clear_draft()
     binder.refresh()
     QTest.keyClick(control.slider, Qt.Key.Key_End)
-    assert hub.height.get("height_min") == pytest.approx(round(control.maximum, 3))
+    assert hub.height.get("height_min") == pytest.approx(hub.height.get("height_max"))
+    assert control.maximum == hub.height.setting("height_min").bounds(hub.height)[1]
     binder.release()
     root.deleteLater()
 

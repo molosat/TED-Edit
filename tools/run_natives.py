@@ -159,7 +159,8 @@ import select_natives  # noqa: E402  (tools/select_natives.py: --select and --wr
 
 TIERS = {"behaviour": "not native_timing", "timing": "native_timing"}
 # The pytest options of every run process and of the --collect-only that takes its inventory.
-RUNNER_OPTIONS = ("-q", "-s", "-rs", "-p", "no:cacheprovider", "-o", "faulthandler_timeout=900",
+# The mcp dependency brings anyio, whose plugin can shape collection and calls.
+RUNNER_OPTIONS = ("-q", "-s", "-rs", "-p", "no:cacheprovider", "-p", "no:anyio", "-o", "faulthandler_timeout=900",
                   "--durations=0", "--durations-min=1.0")
 # The repository's collection settings (pyproject.toml sets none of these, so pytest's
 # defaults), passed explicitly on every command line: an ini file or addopts that set
@@ -200,13 +201,13 @@ ALLOWED_HOOKS = {
 # OUTCOME_OPTIONS: pytest's defaults (None when the option is not registered, as lf,
 # failedfirst, newfirst, stepwise and stepwise_skip are without cacheprovider), but for
 # what the runner itself passes (override_ini, plugins; markexpr is the tier's) and the
-# DPI child's own command line (-p no:cacheprovider, no -o).
+# DPI child's own command line (-p no:cacheprovider -p no:anyio, no -o).
 REQUIRED_OPTIONS = {
     "runxfail": False, "setuponly": False, "setupplan": False, "noconftest": False, "confcutdir": None,
     "rootdir": None, "importmode": "prepend", "inifilename": None, "pyargs": False, "doctestmodules": False,
     "doctestglob": [], "keepduplicates": False, "continue_on_collection_errors": False,
     "collect_in_virtualenv": False, "deselect": None, "ignore": None, "ignore_glob": None, "keyword": "",
-    "maxfail": None, "plugins": ["no:cacheprovider"], "disable_plugin_autoload": False, "numprocesses": None,
+    "maxfail": None, "plugins": ["no:cacheprovider", "no:anyio"], "disable_plugin_autoload": False, "numprocesses": None,
     "dist": "no", "looponfail": False, "trace": False, "usepdb": False, "lf": None, "failedfirst": None,
     "newfirst": None, "stepwise": None, "stepwise_skip": None,
 }
@@ -215,7 +216,8 @@ NO_TESTS = 5                       # pytest's exit status when it collected noth
 # (besides its node and --basetemp); the configuration snapshot's child role is
 # collected with these.
 CHILD_NODE = "tests/test_native_editing.py::test_overlay_groups_child"
-CHILD_ARGS = ("-q", "-rs", "-p", "no:cacheprovider")
+# The mcp dependency brings anyio, whose plugin can shape collection and calls.
+CHILD_ARGS = ("-q", "-rs", "-p", "no:cacheprovider", "-p", "no:anyio")
 # The marker names a collected native item may carry (item.iter_markers), with why each
 # cannot change which tests run or their outcome. Any other marker (filterwarnings,
 # usefixtures, skip, skipif, xfail, ...) is NOT GREEN unless ITEM_MARKER_EXEMPT names

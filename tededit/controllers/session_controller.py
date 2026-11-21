@@ -68,6 +68,11 @@ def _land_transform(controller):
                               "Open an editable land map")
 
 
+def _resize_available(controller: "SessionController") -> Applicability:
+    document: MapDocument | None = _doc(controller)
+    return Applicability.when(document is not None and document.settings_editable, "Open an editable map")
+
+
 def _has_map(controller):
     return Applicability.when(_doc(controller) is not None, "Open a map")
 
@@ -243,19 +248,25 @@ class SessionController(ToolController):
     )
 
     COMMANDS = (
-        Command("file.new_land", "New &Land...", "new_land", shortcut=("Ctrl+L",), transaction_boundary="file",
+        Command("agent.setup", "Set up agent...", "set_up_agent", target_document="none",
+                transaction_boundary="none"),
+        Command("agent.bridge", "Agent bridge", "toggle_agent_bridge", target_document="none",
+                transaction_boundary="none"),
+        Command("file.new_land", "New &Land...", "new_land", shortcut=("Ctrl+L", "Ctrl+N"), transaction_boundary="file",
                 legacy_alias="New Land"),
         Command("file.new_space", "New &Space...", "new_space", transaction_boundary="file",
                 legacy_alias="New Space"),
         Command("file.open", "&Open…", "open", shortcut=("std:Open",), transaction_boundary="file"),
         Command("file.save", "&Save", "save", shortcut=("Ctrl+S",), availability=_can_save,
                 transaction_boundary="file"),
-        Command("file.save_as", "Save &As…", "save_as", shortcut=("Ctrl+Shift+S",), availability=_can_save,
+        Command("file.save_as", "Save &As…", "save_as", shortcut=("Ctrl+Shift+S", "Ctrl+A"), availability=_can_save,
                 transaction_boundary="file"),
         Command("file.revert", "&Revert", "revert", shortcut=("Ctrl+R",), availability=_revert,
                 transaction_boundary="file"),
+        Command("file.export_map_preview", "Generate Map Preview Image...", "export_map_preview",
+                availability=_export, transaction_boundary="file", legacy_alias="Generate Map Preview"),
         Command("file.export_preview", "Export lobby preview…", "export_preview", availability=_export,
-                transaction_boundary="file", legacy_alias="Generate Map Preview"),
+                transaction_boundary="file"),
         Command("file.test_in_game", "Test in game…", "test_in_game", shortcut=("Ctrl+G",),
                 availability=_test_game, transaction_boundary="file"),
         # Phase 7 W7 (B24): save, install, preview, close a running game if
@@ -266,12 +277,12 @@ class SessionController(ToolController):
                         "close the running game if allowed and launch (F5)"),
         Command("app.quit", "&Quit", "quit", target_document="none", shortcut=("std:Quit",),
                 transaction_boundary="none"),
-        Command("edit.undo", "Undo", "undo", shortcut=("Ctrl+Z",), availability=_undo),
+        Command("edit.undo", "Undo", "undo", shortcut=("Ctrl+Z", "Alt+Backspace"), availability=_undo),
         Command("edit.redo", "Redo", "redo", shortcut=("Ctrl+Y", "Ctrl+Shift+Z"), availability=_redo),
         Command("map.shift", "Shift Map...", "shift_map", availability=_land_transform, legacy_alias="Shift Map"),
         Command("map.rotate", "Rotate Map...", "rotate_map", availability=_land_transform,
                 legacy_alias="Rotate Map"),
-        Command("map.resize", "Resize Map...", "resize_map", availability=_land_transform,
+        Command("map.resize", "Resize Map...", "resize_map", availability=_resize_available,
                 legacy_alias="Resize Map"),
         # Phase 7 W4 (J13): TED-Edit only, no key.
         Command("map.mirror_half", "Mirror Map Half...", "mirror_map_half", availability=_land_transform),
@@ -410,6 +421,9 @@ class SessionController(ToolController):
 
     def revert(self):
         return self.host.revert_map()
+
+    def export_map_preview(self) -> bool:
+        return self.host.export_original_map_preview()
 
     def export_preview(self):
         return self.host.export_lobby_preview()
@@ -655,6 +669,12 @@ class SessionController(ToolController):
 
     def toggle_interface(self):
         return self._host_call("request_interface", "modern" if self.interface() == "legacy" else "legacy")
+
+    def toggle_agent_bridge(self) -> None:
+        self._host_call("toggle_agent_bridge")
+
+    def set_up_agent(self) -> None:
+        self._host_call("set_up_agent")
 
     def use_legacy(self):
         return self._host_call("request_interface", "legacy")

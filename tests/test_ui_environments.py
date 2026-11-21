@@ -64,6 +64,7 @@ def test_buttons_current_combo_target_and_history(dock, environment_map):
     spin.setValue(.375)
     spin.editingFinished.emit()
     assert fields.read_value(doc, "env.sun_intensity", {"env": 2}) == .375
+    dock.force_fill.click()
     dock.environment_buttons["mirror_sun"].click()
     assert doc.history.labels[-1] == "Mirror Sun"
     dock.environment_buttons["remove"].click()

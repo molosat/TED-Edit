@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 from time import perf_counter
+from typing import Any
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -42,8 +43,9 @@ import numpy as np
 
 from ..alo import AloError, _bone_visible, engine_alt
 from ..particle_alo import is_particle_alo, parse_particle_alo
-from .particles import (DEPTH_TEXTURE_BLENDS, QUAD_INDICES, VERTEX, Camera, Random, SystemBatch, Transform,
-                        frame_batches, ground_collider, particle_data, snapshot)
+from .camera import EditorCamera
+from .particles import (DEPTH_TEXTURE_BLENDS, QUAD_INDICES, VERTEX, Camera, EmitterBatch, Random, SystemBatch,
+                        Transform, frame_batches, ground_collider, particle_data, snapshot)
 from .prims import FVF_LINE, MODE_EFFECTS, RS, STATE_RENDER, STATE_SAMPLER
 from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_TRANSFORM, TOPOLOGY_TRIANGLES,
                        RendererError, UnknownParameterError)
@@ -75,6 +77,9 @@ MAX_WORKER_LAG = 120
 HEAT_DRAW_MODE = 2
 BACKGROUND, TRANSPARENT, HEAT = "background", "transparent", "heat"
 _NOT_READY = -4
+# pass53 §1 (FUN_1400c0d80): this stock dome proxy attaches no particle ALO.
+# Lensflare0 is an XML lens-flare definition, not a missing map particle.
+KNOWN_OPTIONAL_PROXY_FILES = frozenset({"LENSFLARE0.ALO"})
 
 
 def _recoverable(exc):
@@ -771,6 +776,21 @@ class ParticleSystems:
         for _ in range(int(round(float(seconds) / frame))):
             self.advance(frame)
 
+    def retained_batches(self, camera: Camera, view_projection: np.ndarray) -> list[tuple[ParticleSource, EmitterBatch]]:
+        # A review camera reads published snapshots, never particle_data (which
+        # can publish a new snapshot) or the simulator's work/pacing methods.
+        retained: list[tuple[ParticleSource, EmitterBatch]] = []
+        for group in self.groups:
+            for state in group.batch.emitters:
+                published: dict[str, Any] | None = state.cache
+                if published is None:
+                    continue
+                batches: list[EmitterBatch] = frame_batches(
+                    [(group.batch, state)], camera, view_projection, [published],
+                )[0]
+                retained.extend((group.sources[batch.instance], batch) for batch in batches)
+        return retained
+
     def batches(self, camera, view_projection=None):
         """[(source, EmitterBatch)] of the emitters in view, per placement.
         Each emitter's batches are kept until its system changes or the
@@ -1145,6 +1165,13 @@ class ParticleScene:
         self.sim.advance(dt, self.step_budget)
         self.draw_frame(camera, width, height, failures)
 
+    def rebind_retained(self, camera: EditorCamera, width: int, height: int, *,
+                        hidden_objects: frozenset[int] = frozenset()) -> None:
+        if not self._visible:
+            self._lists = ([], [], [], [], [])
+            return
+        self.draw_frame(camera, width, height, retained=True, hidden_objects=hidden_objects)
+
     def _keep_heights(self):
         heights = getattr(self._model, "heights", None)
         self._heights = None if heights is None else np.array(heights, copy=True)
@@ -1201,12 +1228,17 @@ class ParticleScene:
     def _status(self, failures):
         assets = self._assets
         notes = list(assets.failures) if assets is not None else []
-        if assets is not None and assets.missing:
+        missing: tuple[str, ...] = tuple(
+            name for name in assets.missing if name not in KNOWN_OPTIONAL_PROXY_FILES
+        ) if assets is not None else ()
+        if missing:
             notes.append("Particle proxies without a file, not drawn (nor by the editor): "
-                         + ", ".join(assets.missing))
+                         + ", ".join(missing))
         return failures + self.sim.failures + notes
 
-    def draw_frame(self, camera, width, height, failures=None):
+    def draw_frame(self, camera: EditorCamera, width: int, height: int,
+                   failures: list[str] | None = None, *, retained: bool = False,
+                   hidden_objects: frozenset[int] = frozenset()) -> None:
         """Build and record the frame's draws. The particles change only
         when a system steps (10 times a second) or the camera moves; other
         frames keep the last mesh and draws."""
@@ -1214,14 +1246,15 @@ class ParticleScene:
         _, view, projection = camera.matrices(width, height)
         view = np.asarray(view, dtype=np.float64)
         projection = np.asarray(projection, dtype=np.float64)
-        key = (id(self.sim), self.sim.version, view.tobytes(), projection.tobytes(), width, height)
+        key = (id(self.sim), self.sim.version, view.tobytes(), projection.tobytes(), width, height, hidden_objects)
         if key == self._frame_key and self._mesh is not None:
             self.failures = self._status(failures + self._frame_failures)
             return
         self._frame_key = None
         self._lists = ([], [], [], [], [])
         cam = Camera.from_matrices(view, projection)
-        batches = self.sim.batches(cam, view @ projection)
+        batches = (self.sim.retained_batches(cam, view @ projection) if retained
+                   else self.sim.batches(cam, view @ projection))
         self._release_mesh()
         if not batches:
             self.failures = self._status(failures)
@@ -1237,6 +1270,9 @@ class ParticleScene:
         skipped = {}
         groups = {}     # (source key, instance) -> group number
         for source, batch in batches:
+            is_hidden_object: bool = source.key[:1] == ("object",) and source.key[1] in hidden_objects
+            if is_hidden_object:
+                continue
             emitter = batch.emitter
             mode = HEAT_DRAW_MODE if emitter.heat else emitter.blend
             name = MODE_EFFECTS[mode] if 0 <= mode < len(MODE_EFFECTS) else None

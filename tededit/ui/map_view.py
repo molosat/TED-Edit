@@ -4,12 +4,15 @@ import math
 from dataclasses import replace
 
 import numpy as np
+from ..original_brushes import TED_EDIT_STYLE
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                            QTransform, QWheelEvent)
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
-                               QGraphicsRectItem, QGraphicsScene, QGraphicsView, QWidget)
+                               QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QWidget)
 
+from ..replay import ReplayDocument
+from ..replay_preview import ReplayPreview
 from ..model import MapModel
 from ..features import PendingTrack
 from ..feature_preview import decal_image, track_image
@@ -31,6 +34,7 @@ class FeaturePixmapItem(QGraphicsPixmapItem):
         painter.restore()
 
 
+REPLAY_OVERLAY_Z = 16
 # One pen and brush per look, shared by every marker: setPen and setBrush
 # copy them, and parsing a colour string per object was most of a big
 # map's marker build (2000 markers: 62 -> 17 ms).
@@ -131,6 +135,10 @@ class MapView(QGraphicsView):
     cursor_moved = Signal(float, float)
     object_selected = Signal(int)
     stroke_started = Signal(float, float)
+    # MapView emits press hits; MainWindow._begin_stroke forwards them to StrokeEngine.begin.
+    original_stroke_started = Signal(float, float, str)
+    # MapView emits timer ticks; StrokeEngine.hold listens through MainWindow wiring.
+    original_repeat_requested = Signal(int)
     stroke_moved = Signal(float, float)
     stroke_finished = Signal()
     brush_resize_requested = Signal(int)
@@ -187,6 +195,11 @@ class MapView(QGraphicsView):
         self._reference_item = None     # the reference image's pixmap item (X8), z 0.4
         self._reference_image = None    # the QImage it shows
         self._drawing = False
+        from ..original_brushes import REPEAT_INTERVAL_MS
+        from PySide6.QtCore import QTimer
+        self._original_repeat_timer = QTimer(self)
+        self._original_repeat_timer.setInterval(REPEAT_INTERVAL_MS)
+        self._original_repeat_timer.timeout.connect(lambda: self.original_repeat_requested.emit(REPEAT_INTERVAL_MS))
         self._cursor_point = None
         self.object_tool = "Select"
         self.objects_editable = False
@@ -217,6 +230,7 @@ class MapView(QGraphicsView):
         self._cinematic_eye = None   # (marker, sight line or None) of the current eye
         self._cinematic_signature = None   # what the path and key items were built from
         self.replay_items = []
+        self.replay_state_items: list[QGraphicsSimpleTextItem] = []
         self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self._feature_model = None
@@ -356,6 +370,15 @@ class MapView(QGraphicsView):
         """Phase 7 (Decision 4): Ramp, Plateau and Measure run through the shared router."""
         from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
         return self.object_input is not None and self.object_tool in (*GESTURE_SHAPE_TOOLS, PATH_TOOL, "Measure")
+
+    def _uses_original_stroke_input(self) -> bool:
+        if self._brush is None or self.object_input is None:
+            return False
+        from ..controllers.terrain import family_of
+        family: str | None = family_of(self.object_tool)
+        if family not in ("height", "texture"):
+            return False
+        return self._brush.original_style != TED_EDIT_STYLE or self.object_input.controllers.by_id(family).get("cadence") == "Original"
 
     def _routed(self):
         return self._objects_active() or self._cinematics_active() or self._gestures_active()
@@ -1109,6 +1132,7 @@ class MapView(QGraphicsView):
         self._cinematic_signature = None
         self._cinematic_drag_item = None
         self.replay_items = []
+        self.replay_state_items: list[QGraphicsSimpleTextItem] = []
         self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().clear()
@@ -1727,12 +1751,14 @@ class MapView(QGraphicsView):
                 sight.setPath(line)
         self._cinematic_eye = (marker, sight)
 
-    def set_replay(self, document, frame=0):
-        """Show all authored Move destinations and the current object-to-point lines."""
+    def set_replay(self, document: "ReplayDocument | None", frame: int = 0,
+                   preview: "ReplayPreview | None" = None) -> None:
+        """Show authored destinations and simulated actor states without moving map records."""
         from ..replay import ReplayEntry
-        for item in self.replay_items:
+        for item in self.replay_items + self.replay_state_items:
             self.scene().removeItem(item)
         self.replay_items = []
+        self.replay_state_items: list[QGraphicsSimpleTextItem] = []
         self.replay_markers = []
         if document is None:
             return
@@ -1743,7 +1769,7 @@ class MapView(QGraphicsView):
             return self.grid_to_scene(*world_to_grid(*position[:2]))
 
         def remember(item):
-            item.setZValue(16)
+            item.setZValue(REPLAY_OVERLAY_Z)
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.replay_items.append(item)
             return item
@@ -1770,6 +1796,21 @@ class MapView(QGraphicsView):
             label.setBrush(colour)
             label.setPos(destination)
             label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+
+        if preview is not None:
+            for actor in preview.objects:
+                if actor.position is None or (actor.command == "Idle" and not actor.is_deployed):
+                    continue
+                status: str = actor.command if actor.is_alive else "Dead"
+                if actor.is_deployed:
+                    status += " / Deployed"
+                label: QGraphicsSimpleTextItem = self.scene().addSimpleText(f"{actor.object_id}: {status}")
+                label.setZValue(REPLAY_OVERLAY_Z)
+                label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                self.replay_state_items.append(label)
+                label.setBrush(colour)
+                label.setPos(point(actor.position))
+                label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
 
     def set_type_names(self, names) -> None:
         self._type_names = names
@@ -2076,6 +2117,7 @@ class MapView(QGraphicsView):
         starts, as a pan entered mid-stroke always has: a stroke or an object
         drag finishes (one history step), uncommitted drags and previews are
         cancelled, navigation stops."""
+        self._original_repeat_timer.stop()
         if self.object_input is not None and self.object_input.active():
             self.object_input.cancel()
         self._gesture_button = None
@@ -2129,6 +2171,19 @@ class MapView(QGraphicsView):
                 self.terrain_pick_requested.emit(point.x()*20, point.y()*20)
             else:
                 self.centre_camera_requested.emit(point.x()*20, point.y()*20)
+            event.accept()
+            return
+        original_brush: bool = self._uses_original_stroke_input()
+        if original_brush and event.button() in (Qt.LeftButton, Qt.MiddleButton):
+            self.setFocus()
+            self._drawing = True
+            point = self._event_grid(event)
+            mode: str = "smooth" if event.button() == Qt.MiddleButton else "invert" if event.modifiers() & Qt.ControlModifier else "primary"
+            self.original_stroke_started.emit(point.x(), point.y(), mode)
+            hub = self.object_input.controllers
+            family = "texture" if self.object_tool == "Paint texture" else "height"
+            if family == "height" and (hub.height.get("cadence") == "Original" or mode == "smooth" or hub.height.get("build_up")):
+                self._original_repeat_timer.start()
             event.accept()
             return
         alt_hit = False
@@ -2244,6 +2299,8 @@ class MapView(QGraphicsView):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         owner = self._gesture_button
+        if self._drawing and self._uses_original_stroke_input():
+            self.object_input.controllers.strokes.set_modifier(bool(event.modifiers() & Qt.ControlModifier))
         if owner is not None and not event.buttons() & owner:
             # The backstop: the owning button is up but its release never
             # came (taken by a popup or modal); end the gesture before this
@@ -2291,6 +2348,12 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def _release(self, event: QMouseEvent) -> None:
+        if self._drawing and self._uses_original_stroke_input():
+            self._drawing = False
+            self._original_repeat_timer.stop()
+            self.stroke_finished.emit()
+            event.accept()
+            return
         if event.button() == Qt.LeftButton and self._routed() and not self._centring and self._brush is None:
             self.object_input.release(event)
             return

@@ -4,6 +4,9 @@ import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+from collections.abc import Callable
+from pathlib import Path
+
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -11,8 +14,8 @@ import pytest
 
 pytest.importorskip("PySide6", reason="PySide6 is unavailable; offscreen UI tests require Qt")
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QTimer, Signal
-from PySide6.QtGui import QIntValidator
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QDockWidget, QDoubleSpinBox, QLineEdit, QMessageBox, QWidget
+from PySide6.QtGui import QAction, QIntValidator
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QDockWidget, QDoubleSpinBox, QLineEdit, QMessageBox, QMenu, QWidget
 
 from tededit import brushes
 from tededit import controllers as hub_module
@@ -195,7 +198,7 @@ def test_modern_is_themed_editing_shell_and_has_no_docks(map_window, fake_3d):
     assert not [d for d in window.findChildren(QDockWidget) if d.isVisible()]
     assert shell.context_bar.height() == CONTEXT_BAR_HEIGHT and shell.rail.width() == RAIL_WIDTH
     assert list(shell.rail_buttons) == [*ModernShell.RAIL, "Settings"]
-    assert all(shell.rail_buttons[name].deferred == (name not in shell.RAIL_TOOLS) for name in ModernShell.RAIL)
+    assert all(not shell.rail_buttons[name].deferred for name in ModernShell.RAIL)
     # 1024 x 768, clamped to the available screen (offscreen Qt's is 800 x 800).
     available = window.screen().availableGeometry().size()
     frame = window.frameGeometry().size() - window.size()
@@ -820,3 +823,45 @@ def test_phase3_deferred_rows_show_their_reasons(make_window, app, shell_name):
         for chip in ("Decals", "Tracks"):
             window.shell.browser.set_chip(chip)
             assert window.shell.browser.proxy.chip == chip and chips[chip].isChecked()
+
+
+@pytest.mark.parametrize("shell_name", ["legacy", "modern"])
+def test_set_up_agent_action_opens_dialog_in_both_shells(
+    make_window: Callable[[], MainWindow], app: QApplication, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, shell_name: str,
+) -> None:
+    from tededit.ui.agent_setup_dialog import AgentSetupDialog
+
+    roaming: Path = tmp_path / "redirected-roaming"
+    monkeypatch.setenv("APPDATA", str(roaming))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "profile"))
+    opened: list[AgentSetupDialog] = []
+
+    def record_dialog_opened(dialog: AgentSetupDialog) -> int:
+        assert dialog.windowTitle() == "Set up agent"
+        assert dialog.plan is not None
+        assert dialog.plan.config_file == roaming / "Claude/claude_desktop_config.json"
+        assert str(dialog.plan.config_file) in dialog.preview.toPlainText()
+        opened.append(dialog)
+        return 0
+
+    monkeypatch.setattr(AgentSetupDialog, "exec", record_dialog_opened)
+    window: MainWindow = make_window()
+    window._replace_shell(shell_name)
+    app.processEvents()
+    menus: list[QMenu] = [action.menu() for action in window.menuBar().actions()
+                         if action.menu() is not None]
+    actions: list[QAction] = []
+    while menus:
+        menu: QMenu = menus.pop()
+        action: QAction
+        for action in menu.actions():
+            if action.menu() is not None:
+                menus.append(action.menu())
+            elif action.data() == "agent.setup":
+                actions.append(action)
+    assert len(actions) == 1
+    assert actions[0].isEnabled() and actions[0].isVisible()
+    actions[0].trigger()
+    assert len(opened) == 1 and opened[0].parent() is window
+    assert not roaming.exists()

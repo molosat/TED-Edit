@@ -45,6 +45,7 @@ import weakref
 
 import numpy as np
 
+from ..model import MapModel
 from ..alo import (LIGHT_DIRECTIONAL, LIGHT_OMNI, LIGHT_SPOT, AloError, collision_box, engine_lod, max_lod,
                    model_box, object_meshes, parse_alo)
 
@@ -158,6 +159,11 @@ class ObjectType:
     # Is_Decoration (pass54 §1.2 (5)): a decoration is no formation blocker.
     # Bushes, weeds and ground cover carry it (OBSERVED trace_land).
     decoration: bool = False
+    # Is_Marker/MARKER models are editor placement aids, absent from gameplay.
+    editor_only: bool = False
+    # Marker_For_Specific_Object_Type: the game swaps this marker for a real structure at load
+    # (a skirmish base's command centre, factories and build pads), so game views keep it.
+    structure_stand_in: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,6 +192,17 @@ class ObjectAssets:
         """The ObjectType of a loaded type name (a company's member), or None."""
         crc = self.names.get(name.upper())
         return None if crc is None else self.types.get(crc)
+
+
+def editor_marker_ids(model: MapModel | None, assets: ObjectAssets | None) -> frozenset[int]:
+    if model is None or assets is None:
+        return frozenset()
+    # XML semantics keep actual capture points and mines visible in game reviews, and markers
+    # standing in for structures the game builds there.
+    editor_types: set[int] = {crc for crc, definition in assets.types.items()
+                              if definition is not None and definition.editor_only
+                              and not definition.structure_stand_in}
+    return frozenset(placed.objectid for placed in model.objects if placed.type_crc in editor_types)
 
 
 def object_request(model, document=None, extra_types: Iterable[int] = ()):
@@ -252,7 +269,9 @@ def resolve_type(synth, definitions, name, crc, kind):
                       bias[0] if bias else DEFAULT_LOD_BIAS, shield, shield_colour,
                       _bool(text("OCCLUSION_SILHOUETTE_ENABLED")),
                       text("LAND_MODEL_ANIM_OVERRIDE_NAME") if kind == "land" else "",
-                      _bool(text("IS_DECORATION")))
+                      _bool(text("IS_DECORATION")),
+                      _bool(text("IS_MARKER")) or "MARKER" in behaviours,
+                      bool(text("MARKER_FOR_SPECIFIC_OBJECT_TYPE")))
 
 
 def _token_list(synth, text):

@@ -163,7 +163,6 @@ def test_space_settings_undo_redo_save_readback(space_settings_map, monkeypatch)
 
 @pytest.mark.parametrize("name,target,value,category", [
     ("env.weather", {"env": 0}, 0, "FieldInapplicable"),
-    ("env.name", {"env": 0}, "Changed", "FieldReadOnly"),
 ])
 def test_space_settings_refusal_preserves_redo(space_settings_map, name, target, value, category):
     doc, raw = space_settings_map
@@ -248,7 +247,6 @@ def test_codec_edit_save_reopen_undo_redo(settings_map, name, target, value):
     ("env.sun_diffuse", {"env": 0}, (0, 0, 1.1)),
     ("map.name", None, "X" * 200),
     ("map.faction_owner", None, "Unknown"),
-    ("env.name", {"env": 0}, "New"),
     ("terrain.cloud_texture", None, "New"),
     ("env.sun_z", {"env": 999}, 90),
     ("terrain.layer_color", {"slot": 1}, "Gräss"),

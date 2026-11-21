@@ -14,11 +14,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from . import space_props
 from .d3d.camera import SPACE_FAR, SPACE_NEAR, EditorCamera
+
+if TYPE_CHECKING:
+    from .document import MapDocument
 
 GROUPS = ("planet", "moon", "black hole", "death star", "other")
 # OBSERVED (E9, M11): the game's camera at yaw 0 looks from -y toward +y
@@ -27,6 +31,28 @@ GROUPS = ("planet", "moon", "black hole", "death star", "other")
 # that is yaw 0, which is also Space_Mode's Yaw_Default; the plan's -90
 # came from orbit_eye's convention and would look toward -x.
 GAME_SPACE_YAW = 0.0
+SPACE_ONLY = "Backdrops and planets are space map objects"
+
+
+def map_frame(document: MapDocument) -> tuple[tuple[float, float], float, tuple[float, float]]:
+    from . import gameplay, kernel
+    from .space_guides import centre_of
+
+    if document.kind != "space":
+        raise BackdropRefusal(SPACE_ONLY)
+    bounds: tuple[tuple[float, float], tuple[float, float]] | None = gameplay._bounds(document)
+    extent: tuple[float, float] = tuple(float(value) for value in kernel.space_extent(document.tree))
+    return centre_of(bounds, extent), half_extent(bounds, extent), extent
+
+
+def placement_for(
+    document: MapDocument, backdrop: BackdropType, *, bearing: float, distance: float, offset: float,
+) -> tuple[float, float, float]:
+    centre: tuple[float, float]
+    half: float
+    extent: tuple[float, float]
+    centre, half, extent = map_frame(document)
+    return placement(backdrop, centre, half, extent, bearing, distance, offset)
 
 
 class BackdropRefusal(ValueError):

@@ -1,4 +1,5 @@
 """One UI path collector for menus, Legacy panels and later Modern controls."""
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Mapping
 from PySide6.QtWidgets import QFileDialog
@@ -13,6 +14,8 @@ class PathPrompt:
 
 
 PATH_PROMPTS = {
+    "replay.open": PathPrompt("open", "Open replay", "Game Recordings (*.rec)"),
+    "replay.save_as": PathPrompt("save", "Save replay", "Game Recordings (*.rec)"),
     "height.load_png": PathPrompt("open", "Load height map", "PNG images (*.png)"),
     "height.export_png": PathPrompt("save", "Export height map", "PNG images (*.png)"),
     "materials.load": PathPrompt("open", "Load Material Set", "Material Files (*.tem)"),
@@ -43,7 +46,12 @@ class CommandDispatcher:
             dialog = QFileDialog.getOpenFileName if prompt.mode == "open" else QFileDialog.getSaveFileName
             # Modal ownership always follows the active window, including parked panel triggers.
             owner = self.window.window()
-            path, _ = dialog(owner, prompt.title, "", prompt.filter)
+            if command_id in ("replay.open", "replay.save_as"):
+                # Replay panels share the controller's folder and injectable dialog prompts.
+                choose_path: Callable[[str, str, str], str] = controller.prompts.choose_open if prompt.mode == "open" else controller.prompts.choose_save
+                path = choose_path(prompt.title, controller.folder(), prompt.filter)
+            else:
+                path, _ = dialog(owner, prompt.title, "", prompt.filter)
             if not path:
                 return False
             values["path"] = path

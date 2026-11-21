@@ -1036,7 +1036,7 @@ class ObjectScene:
         # its LOD until its factor moves LOD_HYSTERESIS from the one it chose
         # at. The choice runs for the objects in view, and persists across
         # flat rebuilds by objectid.
-        lods, kept = hysteresis_lods(lod_factors(flat.boxes, view, projection, flat.lod_biases), flat.max_lods,
+        lods, kept = hysteresis_lods(lod_factors(flat.boxes, view, projection, flat.lod_biases) * getattr(getattr(self.renderer, "graphics_quality", None), "mesh_detail_ratio", 1.0), flat.max_lods,
                                      flat.last_factors, flat.last_lods)
         seen = np.zeros(len(flat.boxes), dtype=bool)
         seen[flat.object_rows[mask & ~flat.shadow]] = True

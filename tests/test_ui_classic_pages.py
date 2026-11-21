@@ -22,6 +22,7 @@ from tededit.controllers import CONTROLLER_CLASSES, Controllers
 from tededit.controllers.base import ToolController
 from tededit.controllers.objects import ObjectsController
 from tededit import fields
+from tededit.original_brushes import STYLES
 from tededit.document import MapDocument
 from tededit.templates import TemplateChoice, TemplateProvider
 from tededit.thumbnails.cache import YAWS
@@ -89,7 +90,7 @@ PAGE_INVENTORY: tuple[tuple[str, str, tuple[tuple[str, tuple[str, ...]], ...]], 
     ("environment", "SS §6.6", (
         ("Environment Settings", ("View By Weather Type", "View All", "Available", "Add", "Remove", "Current", "Weather", "Intensity", "Z Angle", "Tilt Angle",
             "Ambient Color", "Specular Color", "Diffuse Color", "Shadow Color:", "Fog Start", "Fog End", "Fog Color",
-            "Fog Enabled", "Weather")),
+            "Fog Enabled", "Force Fill Light Alignment", "Weather")),
         ("Fill Light Settings", ("Intensity 1", "Z Angle 1", "Tilt Angle 1", "Diffuse Color", "Mirror Sun",
             "Intensity 2", "Z Angle 2", "Tilt Angle 2", "Diffuse Color:")),
         ("Sky Dome", ("Dome1", "Z", "Tilt", "Dome2", "Z", "Tilt")),
@@ -942,11 +943,10 @@ def test_height_operation_selector_lists_every_operation(
     window.show_document(settings_map[0])
     window.shell.tool_pane.select_page("height")
     operation: QComboBox = window.shell.tool_pane.pages["height"].controls["height.operation"][0]
-    original_names: dict[str, str] = {"Raise": "Additive Code Brush", "Lower": "Subtractive Code Brush",
-        "Set height": "Leveling Code Brush", "Smooth": "Smooth Code Brush"}
     assert tuple(operation.itemText(row) for row in range(operation.count())) == (
-        *(original_names.get(tool, tool) for tool in HEIGHT_TOOLS), *SHAPE_TOOLS, "Passability")
-    assert tuple(operation.itemData(row) for row in range(operation.count())) == (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability")
+        *STYLES,
+        *(f"TED-Edit: {tool}" for tool in HEIGHT_TOOLS), *SHAPE_TOOLS, "Passability")
+    assert tuple(operation.itemData(row) for row in range(operation.count())) == (*STYLES, *HEIGHT_TOOLS, *SHAPE_TOOLS, "Paint passability")
 
 
 def test_operation_projection_follows_the_session_tool(

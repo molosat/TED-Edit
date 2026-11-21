@@ -6,7 +6,8 @@
     "text": "New &Land...",
     "data": "file.new_land",
     "shortcuts": [
-     "Ctrl+L"
+     "Ctrl+L",
+     "Ctrl+N"
     ],
     "checkable": false,
     "icon_null": true,
@@ -52,7 +53,8 @@
     "text": "Save &As\u2026",
     "data": "file.save_as",
     "shortcuts": [
-     "Ctrl+Shift+S"
+     "Ctrl+Shift+S",
+     "Ctrl+A"
     ],
     "checkable": false,
     "icon_null": true,
@@ -68,6 +70,15 @@
     "checkable": false,
     "icon_null": true,
     "status_tip": "Revert",
+    "visible": true
+   },
+   {
+    "text": "Generate Map Preview Image...",
+    "data": "file.export_map_preview",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Generate Map Preview Image...",
     "visible": true
    },
    {
@@ -222,7 +233,8 @@
     "text": "Undo",
     "data": "edit.undo",
     "shortcuts": [
-     "Ctrl+Z"
+     "Ctrl+Z",
+     "Alt+Backspace"
     ],
     "checkable": false,
     "icon_null": true,
@@ -586,6 +598,15 @@
  {
   "menu": "&Tools",
   "items": [
+   {
+    "text": "Animation",
+    "data": null,
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Browse model animations and edit the shared frame-event file",
+    "visible": true
+   },
    {
     "text": "Shift Map...",
     "data": "map.shift",

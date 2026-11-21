@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 
 COMMAND_FONT_STRETCH_PERCENT = 88
 ICON_SIZE_PX = COMMAND_ICON_SIZE_PX
-# Retain the original right-cluster anchor despite the omitted Animation command.
-PANEL_TRAILING_SPACE_LOGICAL_PX = 43
+# Animation fills the original reserved slot; Cinematic remains the final face.
+PANEL_TRAILING_SPACE_LOGICAL_PX = 0
 PANEL_TRAILING_SPACE_PX = PANEL_TRAILING_SPACE_LOGICAL_PX - COMMAND_FINAL_CAPTION_EXTENSION_PX
 ICON_DIRECTORY: Path = Path(__file__).with_name("icons")
 STANDARD_COMMANDS: tuple[str | None, ...] = (
@@ -44,6 +44,8 @@ STANDARD_COMMANDS: tuple[str | None, ...] = (
     "help.about",
 )
 STANDARD_ICONS = ("new", "open", "save", "cut", "copy", "paste", "about", "print", "help")
+# The Animation command opens a dialog rather than a page, so its button icon is not a page id.
+ANIMATION_ICON = "animation"
 MODES = ("Draw", "Sample", "Fill", "Scatter", "Ruler")
 PAGE_MODES: dict[str, tuple[str, ...]] = {
     "texture": ("Draw", "Sample", "Fill", "Ruler"),
@@ -231,6 +233,9 @@ class ClassicToolbars(QObject):
             bar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         for spec in PAGES:
             if panels.actions():
+                panels.addSeparator()
+            if spec.id == "cinematics":
+                self._add_action(panels, self.shell.window.animation_action, ANIMATION_ICON)
                 panels.addSeparator()
             panel_group.addAction(
                 self._add_action(

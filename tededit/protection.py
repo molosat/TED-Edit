@@ -9,10 +9,16 @@ do not pass there and confirm with ``changed_count`` instead.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from . import shaping
+from .sidecar import ProtectRegion
+
+if TYPE_CHECKING:
+    from .document import MapDocument
 
 CELL = shaping.CELL
 PLANES = ("heights", "layers", "passability")
@@ -116,3 +122,13 @@ class ProtectionConfirm:
 
 def protection_confirm(prompts, label, moves=False):
     return ProtectionConfirm(prompts, label, moves)
+
+
+def add_region(document: MapDocument, polygon: tuple[tuple[float, float], ...]) -> bool:
+    names: set[str] = {region.name for region in document.sidecar.protect}
+    number: int = len(document.sidecar.protect) + 1
+    while f"Region {number}" in names:
+        number += 1
+    region: ProtectRegion = ProtectRegion(f"Region {number}", tuple((float(x), float(y)) for x, y in polygon))
+    return document.set_sidecar(replace(document.sidecar, protect=(*document.sidecar.protect, region)),
+                                label="Protect region")

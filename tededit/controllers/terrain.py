@@ -2,7 +2,15 @@
 (the design notes recorded test results). Independent brushes serve each terrain family;
 the per-tool brush memory of §3.1 survives tool changes."""
 
+from __future__ import annotations
+
 from pathlib import Path
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..document import MapDocument
+    from . import Controllers
 from dataclasses import replace
 from functools import partial
 
@@ -10,6 +18,9 @@ import numpy as np
 
 from .. import brushes, fields, kernel, masking, slot_tools, symmetry
 from ..brushes import Brush
+from .. import original_brushes
+from ..original_limits import HEIGHT_PAGE_WATER_TABLE_BOUNDS
+from ..original_brushes import TED_EDIT_STYLE, LEVELING_STYLE, PASSABILITY_STYLE
 from ..document import RESET_SLOPES
 from ..raster import grid_to_world
 from ..protection import protection_confirm
@@ -143,8 +154,14 @@ def _brush_control(controller):
     return Applicability.when(_terrain(controller), "Open an editable land map and pick a terrain tool")
 
 
-def _for_tool(tool):
-    return lambda c: Applicability.when(_terrain(c) and c.hub.tool() == tool, f"Used by {tool}")
+def uses_original_passability(hub: Controllers) -> bool:
+    family: str | None = family_of(hub.tool())
+    return family in ("height", "texture") and hub.by_id(family).get("original_style") == PASSABILITY_STYLE
+
+
+def _for_tool(tool: str) -> Callable[[ToolController], Applicability]:
+    return lambda c: Applicability.when(_terrain(c) and (c.hub.tool() == tool or
+        (tool == "Paint passability" and uses_original_passability(c.hub))), f"Used by {tool}")
 
 
 TIP_HIDDEN = "Load a brush image first: File > Import > Brush image..."
@@ -164,6 +181,10 @@ def _height_bounds(controller):
     if doc is not None and doc.editable and doc.kind == "land":
         return (-32768 * doc.height_scale, 32767 * doc.height_scale)
     return (0.0, 99.99)
+
+
+def _height_water_table(controller: HeightController) -> Applicability:
+    return Applicability.when(_terrain(controller) and water_table_raw(controller) is not None, NO_WATER_TABLE)
 
 
 def _height_map(controller):
@@ -399,7 +420,22 @@ class TerrainController(ToolController):
         self.changed.emit("presets")
         self.request_refresh()
 
-    def set(self, name, value, *, force=False):
+    def get(self, name: str) -> object:
+        if name == "passability_code":
+            return self.hub.passability.get("code")
+        return super().get(name)
+
+    def set(self, name: str, value: object, *, force: bool = False) -> bool:
+        if name == "passability_code":
+            accepted: bool = self.hub.passability.set("code", value, force=force)
+            self.changed.emit(name)
+            return accepted
+        # Original styles choose their matching height operation and reveal code painting.
+        if name == "original_style" and value != TED_EDIT_STYLE:
+            if value == PASSABILITY_STYLE:
+                self.hub.view.set("passability_visible", True)
+            if self.id == "height":
+                self.hub.session_controller.set("tool", "Set height" if value == LEVELING_STYLE else "Raise")
         if name == "preset" and value:
             if not self.apply_preset(value):
                 super().set("preset", self.get("preset"), force=True)    # the combo goes back
@@ -526,9 +562,11 @@ class TerrainController(ToolController):
         return doc is not None and doc.editable
 
     def brush(self):
-        return Brush(self.get("shape"), self.get("radius"),
+        style: str = self.get("original_style") if "original_style" in self._settings else TED_EDIT_STYLE
+        return Brush(self.get("shape") if style == TED_EDIT_STYLE else "circle", self.get("radius"),
                      self.get("strength") if "strength" in self._settings else 1,
-                     self.get("falloff") if "falloff" in self._settings else "constant")
+                     self.get("falloff") if style == TED_EDIT_STYLE and "falloff" in self._settings else "constant",
+                     original_style=style)
 
     def scale_radius(self, factor):
         low, high = self.setting("radius").bounds(self)
@@ -583,6 +621,18 @@ class HeightController(TerrainController):
         Setting("operation", str, "Raise", "Operation", "Brush", -1,
                 choices=tuple((t, t) for t in (*HEIGHT_TOOLS, *SHAPE_TOOLS)),
                 editor_id="segmented", applicability=_brush_control, surface="bar"),
+        Setting("original_style", str, TED_EDIT_STYLE, "Brush Style", "Brush", -2,
+                choices=original_brushes.STYLE_CHOICES, applicability=_brush_control),
+        Setting("cadence", str, "Spaced", "Cadence", "Brush", 7,
+                choices=(("Spaced", "Spaced stamps"), ("Original", "Original editor")), applicability=_brush_control),
+        Setting("passability_code", int, None, "Terrain Passability", "Brush", 9,
+                choices=lambda c: c.hub.passability.choices("code"),
+                applicability=lambda c: Applicability.when(uses_original_passability(c.hub), "Select Passability Code Brush")),
+        Setting("water_table_height", float, None, "Water Table Height", "Water Settings", 10,
+                state_source=StateSource.RECORDS, commit_policy=CommitPolicy.EDITING_FINISHED,
+                range=(-2e40, 2e40), decimals=3, applicability=_height_water_table),
+        Setting("smooth_weight", float, 1.0, "Smooth Weight", "Brush", 8, range=(0.0, 1.0), decimals=2,
+                applicability=_brush_control),
         Setting("shape", str, "circle", "Shape", "Brush", 0, choices=(("circle", "circle"), ("square", "square")),
                 applicability=_brush_control),
         Setting("radius", float, 100.0, "Radius", "Brush", 1, range=(1.0, 100000.0), decimals=2,
@@ -674,8 +724,11 @@ class HeightController(TerrainController):
 
     def brush(self):
         tip = self.tip if self.tip_active() else None
-        return Brush(self.get("shape"), self.get("radius"), self.get("strength"), self.get("falloff"),
-                     tip=tip, tip_angle=float(self.get("tip_angle")) if tip is not None else 0.0)
+        style: str = self.get("original_style")
+        return Brush(self.get("shape") if style == TED_EDIT_STYLE else "circle", self.get("radius"), self.get("strength"),
+                     self.get("falloff") if style == TED_EDIT_STYLE else "linear",
+                     tip=tip if style == TED_EDIT_STYLE else None,
+                     tip_angle=float(self.get("tip_angle")) if tip is not None else 0.0, original_style=style)
 
     def scale_radius(self, factor):
         low, high = self.setting("radius").bounds(self)
@@ -800,10 +853,32 @@ class HeightController(TerrainController):
             super().set("operation", self.hub.tool())
         super()._session_changed(name)
 
-    def set(self, name, value, *, force=False):
+    def record_value(self, name: str) -> float | None:
+        return self.hub.water.record_value("table_height")
+
+    def field_for(self, name: str) -> str:
+        return "terrain.water_table_height"
+
+    def commit_record(self, name: str, value: float) -> bool:
+        return self.apply_record_field(self.map_document, self.field_for(name), value)
+
+    def apply_record_field(self, document: MapDocument, name: str, value: float) -> bool:
+        if document is None or self.hub.water.record_value("table_height") is None:
+            return False
+        return document.set_field(name, None, value,
+            original_bounds=HEIGHT_PAGE_WATER_TABLE_BOUNDS)
+
+    def set(self, name: str, value: object, *, force: bool = False) -> bool:
         if name == "operation" and value in (*HEIGHT_TOOLS, *SHAPE_TOOLS) and self.hub.tool() != value:
             return self.hub.session_controller.set("tool", value, force=force)
         return super().set(name, value, force=force)
+
+    def normalize_edit(self, name: str, value: object) -> object:
+        if name == "height_min":
+            return min(float(value), self.get("height_max"))
+        if name == "height_max":
+            return max(float(value), self.get("height_min"))
+        return value
 
     def height_map_available(self):
         doc = self.map_document
@@ -815,7 +890,7 @@ class HeightController(TerrainController):
         values = (0.0, 0.0)
         if doc is not None and doc.editable and doc.kind == "land":
             try:
-                low, high = doc.height_range()
+                low, high = doc.height_reference_range
             except Exception as exc:
                 self.report("error", kernel.error_message(exc))
                 return
@@ -868,10 +943,13 @@ class HeightController(TerrainController):
     def export_png(self, path):
         doc = self.map_document
         try:
-            current, opened = doc._replay_operations()
-            if not np.array_equal(doc.heights, opened.heights):
-                current = kernel.stage_document(current, {"heights": doc.heights})
-            write_height_png(path, np.asarray(kernel.export_heights(current), dtype=np.uint8))
+            low, high = map(np.float32, doc.height_reference_range)
+            span: np.float32 = np.float32(high-low)
+            heights: np.ndarray = doc.heights.astype(np.float32) * np.float32(doc.height_scale)
+            grey_max = np.float32(255)
+            grey: np.ndarray = (np.zeros_like(heights) if span == 0 else
+                                np.trunc(((heights-low) / span) * grey_max))
+            write_height_png(path, np.flipud(grey.astype(np.int64) & int(grey_max)).astype(np.uint8))
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
             return False
@@ -917,7 +995,8 @@ class TextureController(TerrainController):
         Setting("mode", str, "Draw", "Mode", "Brush", -1,
                 choices=tuple((v, v) for v in ("Draw", "Sample", "Fill", "Polygon")),
                 editor_id="segmented", applicability=_for_tool("Paint texture"), surface="bar", tooltip=POLYGON_TIP),
-        *(replace(s, surface="bar") for s in HeightController.SETTINGS if s.name in ("shape", "radius", "strength", "falloff")),
+        *(replace(s, surface="bar", pane_order=0 if s.name == "original_style" else s.pane_order) for s in HeightController.SETTINGS
+          if s.name in ("shape", "radius", "strength", "falloff", "original_style", "cadence", "passability_code")),
         Setting("slot", int, None, "Texture slot", "Brush", 6, editor_id="layer_swatches", choices=_slot_choices,
                 applicability=_for_tool("Paint texture"), surface="bar"),
         Setting("layer_material", object, None, "Material settings", "Material Settings", 7,
@@ -1551,7 +1630,24 @@ class StrokeEngine:
                 self._clear()
                 hub.height.report("error", kernel.error_message(exc))
                 return False
-        self.settings = (effective, hub.brush_for(tool), hub.height.get("target"), hub.height.get("seed"),
+        brush: Brush = hub.brush_for(tool)
+        style: str = brush.original_style
+        self.original_cadence = hub.by_id(family_of(tool)).get("cadence") == "Original" if family_of(tool) in ("height", "texture") else False
+        target: float = hub.height.get("target")
+        if style == PASSABILITY_STYLE:
+            effective = "Paint passability"
+        elif style != TED_EDIT_STYLE and tool in HEIGHT_TOOLS:
+            if mode == "smooth" or tool == "Smooth":
+                effective = "Smooth"
+                brush = replace(brush, strength=hub.height.get("smooth_weight"))
+            elif style == LEVELING_STYLE:
+                effective = "Set height"
+                target = -target if mode == "invert" else target
+                brush = replace(brush, strength=1.0)
+        elif mode == "smooth" or tool == "Smooth":
+            brush = replace(brush, strength=brush.strength * hub.height.get("smooth_weight"))
+        self.base_target: float = hub.height.get("target")
+        self.settings = (effective, brush, target, hub.height.get("seed"),
                          hub.texture.get("slot"), hub.passability.get("code"))
         # Terrace (X1): the levels and their shape, read once at the press.
         self.terrace = ({"levels": hub.height.terrace_levels(doc), "step": float(hub.height.get("terrace_step")),
@@ -1606,7 +1702,9 @@ class StrokeEngine:
                 self._note_offsets(bounds)
                 self.preflighted_objects.update(doc.preflight_reseat(
                     self.offsets, bounds, checked=self.preflighted_objects))
-            getattr(brushes, OPERATIONS[tool])(doc, brush, centre, **kwargs)
+            operation = (original_brushes.smooth if tool == "Smooth" and brush.original_style != TED_EDIT_STYLE
+                         else getattr(brushes, OPERATIONS[tool]))
+            operation(doc, brush, centre, **kwargs)
             if tool == "Lower" and self.water_floor is not None:
                 stamp = kwargs.get("window", (rows, columns, weight))
                 brushes.mark_water(doc, stamp[0], stamp[1], stamp[2], self.water_floor)
@@ -1638,6 +1736,14 @@ class StrokeEngine:
         if self.once:
             self.position = end         # the image stamp: the press's stamp only
             return
+        if self.original_cadence:
+            previous_hit: np.ndarray = np.trunc(self.position / original_brushes.TEXTURE_MOVE_WORLD_UNITS)
+            current_hit: np.ndarray = np.trunc(end / original_brushes.TEXTURE_MOVE_WORLD_UNITS)
+            # The original hit-changed flag compares whole world units, not each event's distance.
+            if self.base_tool == "Paint texture" and not np.array_equal(previous_hit, current_hit):
+                self.step(end)
+            self.position = end
+            return
         start = self.position.copy()
         delta = end - start
         length = float(np.linalg.norm(delta))
@@ -1651,20 +1757,23 @@ class StrokeEngine:
         self.distance = (self.distance + length) % spacing
         self.position = end
 
-    def set_modifier(self, invert):
+    def set_modifier(self, invert: bool) -> None:
+        if self.active and self.mode != "smooth" and self.settings[1].original_style == LEVELING_STYLE:
+            self.settings = (*self.settings[:2], -self.base_target if invert else self.base_target, *self.settings[3:])
+            return
         if self.active and self.mode != "smooth" and self.base_tool in ("Raise", "Lower"):
             tool = ("Lower" if self.base_tool == "Raise" else "Raise") if invert else self.base_tool
             self.settings = (tool, *self.settings[1:])
 
     def hold(self, dt_ms):
         if not self.active or self.base_tool not in HEIGHT_TOOLS or self.once or not (
-                self.mode == "smooth" or self.hub.height.get("build_up")):
+                self.original_cadence or self.mode == "smooth" or self.hub.height.get("build_up")):
             self.elapsed = 0.0
             return 0
         self.elapsed += max(0.0, float(dt_ms))
         count = 0
-        while self.active and self.elapsed >= 100:
-            self.elapsed -= 100
+        while self.active and self.elapsed >= original_brushes.REPEAT_INTERVAL_MS:
+            self.elapsed -= original_brushes.REPEAT_INTERVAL_MS
             self.step(self.position)
             count += 1
         return count

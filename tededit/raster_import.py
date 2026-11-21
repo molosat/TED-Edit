@@ -12,10 +12,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from . import grey_images, shaping
+from . import grey_images, masking, shaping
+
+if TYPE_CHECKING:
+    from .document import MapDocument
+    from .scatter import Filters
 from .grey_images import GreyImage, ImageRefused
 
 HEIGHT_LABEL = "Import height map"
@@ -205,3 +210,16 @@ def tip_from(image: GreyImage, max_side=TIP_MAX_SIDE):
     from .brushes import BrushTip
     values = grey_images.area_downscale(image.values, max_side) / np.float32(image.maximum)
     return BrushTip(np.ascontiguousarray(np.clip(values, 0.0, 1.0), dtype=np.float32), image.name)
+
+
+def height_write(document: MapDocument, plan: HeightPlan, filters: Filters | None) -> tuple[np.ndarray, int]:
+    """Prepare the import under the height mask; document writes keep protection.
+
+    Counting before the commit preserves the editor's no-change refusal.
+    """
+    window: shaping.Window = shaping.Window(plan.rows, plan.cols, plan.inside.astype(np.float32),
+                                            np.zeros(plan.inside.shape))
+    weight: np.ndarray = masking.apply_to_window(document, window, filters).weight
+    old: np.ndarray = document.heights[plan.rows, plan.cols]
+    values: np.ndarray = np.where(weight > 0, plan.values, old).astype(np.int16)
+    return values, int(np.count_nonzero(values != old))

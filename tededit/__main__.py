@@ -10,6 +10,9 @@ from .kernel import import_kernel_module, locate_kernel
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ["mcp"]:
+        from .agent.server import main as mcp_main
+        return mcp_main()
     if argv and argv[0] in cli.COMMANDS:
         # The headless commands (M6). A map file named "lint" opens as .\lint.
         return cli.main(argv)

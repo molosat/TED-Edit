@@ -364,7 +364,7 @@ class ObjectLayersController(ToolController):
             self.report("info", f"Deleted layer {layer.name}; its {len(layer.members)} objects are in no layer")
         return changed
 
-    def assign(self):
+    def assign(self) -> bool:
         index = self._user_index()
         ids = self.hub.objects.selected_ids()
         if index is None or not ids:
@@ -376,15 +376,8 @@ class ObjectLayersController(ToolController):
                                    "join a layer")
             if not ids:
                 return False
-        chosen = set(ids)
-        layers = []
-        for n, layer in enumerate(doc.sidecar.layers):
-            members = tuple(oid for oid in layer.members if oid not in chosen)
-            if n == index:
-                members = (*members, *ids)
-            layers.append(layer if members == layer.members else replace(layer, members=members))
         name = doc.sidecar.layers[index].name
-        changed = self._set(replace(doc.sidecar, layers=tuple(layers)), "Assign to layer")
+        changed: bool = self._set(object_layers.with_assignment(doc.sidecar, ids, name), "Assign to layer")
         if changed:
             self.report("info", f"Assigned {len(ids)} objects to {name}")
         return changed

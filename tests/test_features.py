@@ -137,6 +137,9 @@ def test_read_all_features_and_preserve_unknowns(feature_map):
     assert kernel.import_kernel_module("ted_format").parse(raw).to_bytes(use_cache=False) == raw
 
 
+ZONE_COLOUR_RGB_RATIOS = (0.125, 0.5, 0.75)
+
+
 CALLS = [
     ("add_decal", (10, 20), {"picker": (1, 4)}),
     ("move_decal", (0, 30, 40), {}), ("rotate_decal", (0, .5), {}),
@@ -147,6 +150,7 @@ CALLS = [
     ("set_control_point_properties", (0, 0), {"width": 50}), ("delete_track", (0,), {}),
     ("add_zone", ("New zone", (10, 20, 0)), {}),
     ("set_zone_parameters", (0,), {"name": "Beta"}),
+    ("set_zone_colour", (0, ZONE_COLOUR_RGB_RATIOS), {}),
     ("add_hint", (0, "Chokepoint", 7.25), {}), ("remove_hint", (0, 0), {}),
     ("replace_hint_token", (0, 0, "High_Ground"), {}),
     ("set_hint_value", (0, 0, 7.25), {}), ("delete_zone", (0,), {}),
@@ -162,6 +166,7 @@ FLAGS = {
     **{name: "TRACK_MEMBERSHIP_WRITES_VERIFIED" for name in ("add_track", "new_track", "delete_track")},
     "set_track_texture": "TRACK_TEXTURE_WRITES_VERIFIED",
     "set_zone_parameters": "HINT_ZONE_NAME_WRITES_VERIFIED",
+    "set_zone_colour": "ZONE_COLOUR_WRITES_VERIFIED",
     "add_hint": "HINT_ZONE_WRITES_VERIFIED", "set_hint_value": "HINT_ZONE_WRITES_VERIFIED",
     "remove_hint": "HINT_ZONE_REMOVE_VERIFIED", "replace_hint_token": "HINT_ZONE_TOKEN_WRITES_VERIFIED",
     "add_zone": "ZONE_MEMBERSHIP_WRITES_VERIFIED", "delete_zone": "ZONE_MEMBERSHIP_WRITES_VERIFIED",
@@ -254,6 +259,9 @@ def test_every_wired_command_stage_save_reparse_undo(feature_map, monkeypatch, n
         assert changed[1] == ()
     elif name == "set_zone_parameters":
         assert changed[2][0].name == "Beta"
+    elif name == "set_zone_colour":
+        assert changed[2][0].colour[:3] == ZONE_COLOUR_RGB_RATIOS
+        assert changed[2][0].colour[-1] == original[2][0].colour[-1]
     elif name == "add_hint":
         assert changed[2][0].hints == original[2][0].hints + (("Chokepoint", 7.25),)
     elif name == "remove_hint":

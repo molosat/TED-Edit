@@ -55,7 +55,7 @@ LABELS = {
     "view.toggle_water": "V&iew Water",
     "view.toggle_fog": "View &Fog",
     "map.compute_shadows": "Compute T&errain Shadows",
-    "file.export_preview": "Generate Map Preview Image",
+    "file.export_map_preview": "Generate Map Preview Image",
     "file.test_in_game": "Test Map In &Game",
     "app.quit": "E&xit",
     "objects.cut": "Cu&t",
@@ -189,18 +189,8 @@ class ClassicMenus(QObject):
             self.layer_actions[key] = action
         for key, _label in HEAT_TOGGLES:
             self.heat_menu.addAction(self.layer_actions[key])
-        self.render_menus: list[QMenu] = []
-        for title, choices in RENDER_CHOICES:
-            menu: QMenu = QMenu(title, window)
-            menu.setToolTipsVisible(True)
-            for label in choices:
-                action: QAction = menu.addAction(label)
-                action.setEnabled(False)
-                action.setToolTip(UNAVAILABLE_TOOLTIP)
-                action.setStatusTip(UNAVAILABLE_TOOLTIP)
-            menu.menuAction().setEnabled(False)
-            menu.menuAction().setToolTip(UNAVAILABLE_TOOLTIP)
-            self.render_menus.append(menu)
+        self.graphics_menus = window.graphics_menus
+        self.render_menus: list[QMenu] = self.graphics_menus.menus
         self.anti_aliasing_action = QAction("Anti-Aliasing", self)
         self.anti_aliasing_action.setEnabled(False)
         self.anti_aliasing_action.setToolTip(UNAVAILABLE_TOOLTIP)
@@ -286,19 +276,20 @@ class ClassicMenus(QObject):
                      *self.workspace_actions.values(), window.profiles_menu, None,
                      window.camera_menu, command("view.fit"), command("view.map_camera"), window.key_hints_action,
                      window.grid_menu, window.compass_action, window.reference_menu, window.interface_menu,
-                     window.theme_menu, self.panels_menu]
+                     window.theme_menu, window.original_limits_action, self.panels_menu]
         tools_menu = [command("tool.texture"), additional["brush.smaller"], additional["brush.larger"],
                       command("generators.autopaint"), window.brush_presets_menu,
                       command("tool.height"), command("generators.erosion"), command("tool.environment"),
                       command("tool.objects"), additional["measure.tool"], additional["measure.clear"],
                       *(additional[f"rail.{index}"] for index in range(RAIL_TOOL_COUNT)), None, command("map.compute_shadows"), self.remove_teams_action, None,
-                      command("file.export_preview"), command("map.rotate"),
-                      command("map.shift"), command("map.resize"), command("map.mirror_half"),
+                      command("file.export_map_preview"), command("map.rotate"),
+                      command("file.export_preview"), command("map.shift"), command("map.resize"), command("map.mirror_half"),
                       command("bounds.toggle"), command("space.backdrop"), None,
                       command("file.test_in_game"), command("file.test_again"), command("map.check"), None,
-                      self.object_overview_action, command("tool.events"),
+                      self.object_overview_action, command("tool.events"), window.animation_action,
                       *(additional[key] for key in ADDITIONAL_COMMANDS if key in LOCAL_CINEMATIC_COMMANDS), None,
-                      additional["palette.open"], command("scripting.console"), window.macros_menu]
+                      additional["palette.open"], command("scripting.console"), window.macros_menu,
+                      command("agent.bridge"), command("agent.setup")]
         original_file: list[QAction | QMenu | None] = [command("file.new_land"), command("file.new_space"),
             command("file.open"), command("file.save"), command("file.save_as"), command("file.revert"), None,
             command("map.properties"), None, *self._recent_actions,
@@ -314,7 +305,7 @@ class ClassicMenus(QObject):
             self.layer_actions["bloom_visible"], self.heat_menu, self.anti_aliasing_action]
         original_tools: list[QAction | QMenu | None] = [command("tool.texture"), command("tool.height"),
             command("tool.environment"), command("tool.objects"), None, command("map.compute_shadows"),
-            self.remove_teams_action, None, command("file.export_preview"), command("map.rotate"), None,
+            self.remove_teams_action, None, command("file.export_map_preview"), command("map.rotate"), None,
             command("file.test_in_game"), None, self.object_overview_action]
         # LF-D4 keeps the original popup intact and all additions in one trailing submenu.
         layout: dict[QMenu, list[QAction | QMenu | None]] = {}
@@ -409,7 +400,7 @@ class ClassicMenus(QObject):
         window.removeAction(self.status_bar_action)
         # Legacy's own menus leave with their entries: one open across the swap
         # would stay up in Modern, unthemed and no longer reachable.
-        for menu in self._own_menus():
+        for menu in (*self._own_menus(), *self.render_menus):
             menu.hide()
         for menu, actions in self._snapshot.items():
             if not shiboken6.isValid(menu):
@@ -437,7 +428,8 @@ class ClassicMenus(QObject):
             menu.deleteLater()
 
     def _own_menus(self) -> list[QMenu]:
-        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.pages_menu, self.additional_menu, self.heat_menu, *self.render_menus, *self.ted_edit_menus.values())
+        # Graphics popups belong to MainWindow and survive failed shell candidates.
+        return [menu for menu in (self.more_recent_menu, self.panels_menu, self.pages_menu, self.additional_menu, self.heat_menu, *self.ted_edit_menus.values())
                 if shiboken6.isValid(menu)]
 
     # -- dynamic parts ------------------------------------------------------

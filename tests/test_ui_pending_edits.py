@@ -87,6 +87,7 @@ def test_one_settings_edit_stages_once_and_commits_once(make_window, large_map, 
     window = make_window()
     assert window.open_map(large_map)
     doc = window.document
+    window.controllers.environment.set("force_fill", False)
     editor = window.settings_dock.editors["env.sun_z"].spins[0]
     target = dict(window.settings_dock.target(window.settings_dock.editors["env.sun_z"].spec))
     calls = []

@@ -19,6 +19,11 @@
 namespace {
 constexpr int ERROR_NATIVE = -1, UNKNOWN_KEY = -2, INVALID_ARGUMENT = -3;
 constexpr int NOT_READY = -4, WINDOW_LOST = -5, FRAME_SKIPPED = 1;
+constexpr int kShaderLevelMax = 3, kWaterLevelMax = 2;
+constexpr int kShaderFixedFunctionLevel = 0, kShaderDx8Level = 1, kShaderDx8AtiLevel = 2;
+constexpr int kWaterLowLevel = 0, kWaterMediumLevel = 1;
+int requested_shader_level = kShaderLevelMax, requested_water_level = kWaterLevelMax;
+int current_shader_level = kShaderLevelMax, current_water_level = kWaterLevelMax;
 char last_error[4096] = {};
 // Set when the process is terminating: other DLLs (d3d9, d3dx9) may already be
 // gone, so global COM pointers must be abandoned rather than released.
@@ -636,39 +641,6 @@ TR_API tr_get_sizes(int* view_w, int* view_h, int* buffer_w, int* buffer_h) try 
     return 0;
 } TR_CATCH
 
-TR_API tr_load_effect(const void* bytes, int size, char* err, int errlen) try {
-    if (err && errlen > 0) err[0] = '\0';
-    int status = ready();
-    if (!status && (!bytes || size <= 0)) status = fail("Empty effect binary", INVALID_ARGUMENT);
-    if (status) { copy_text(err, errlen, last_error); return status; }
-    Effect e;
-    Com<ID3DXBuffer> diagnostics;
-    HRESULT hr = D3DXCreateEffect(device.p, bytes, static_cast<UINT>(size), nullptr,
-                                 nullptr, 0, pool.p, &e.effect.p, &diagnostics.p);
-    if (FAILED(hr)) {
-        result(hr, "D3DXCreateEffect (.fxo)");
-        if (diagnostics.p) {
-            const size_t offset = std::strlen(last_error);
-            const size_t n = std::min(static_cast<size_t>(diagnostics->GetBufferSize()),
-                                      sizeof(last_error) - offset - 2);
-            last_error[offset] = '\n';
-            std::memcpy(last_error + offset + 1, diagnostics->GetBufferPointer(), n);
-            last_error[offset + 1 + n] = '\0';
-        }
-    } else {
-        D3DXHANDLE first = nullptr;
-        hr = e.effect->FindNextValidTechnique(nullptr, &first);
-        if (SUCCEEDED(hr) && first) hr = use_technique(e, first);
-        else hr = D3DERR_NOTAVAILABLE;
-        result(hr, "Find/set first valid technique");
-    }
-    if (FAILED(hr)) { copy_text(err, errlen, last_error); return ERROR_NATIVE; }
-    return store_resource(std::move(e), effects);
-} catch (const std::exception& e) {
-    fail(e.what()); copy_text(err, errlen, last_error); return ERROR_NATIVE;
-} catch (...) {
-    fail("Unexpected effect exception"); copy_text(err, errlen, last_error); return ERROR_NATIVE;
-}
 
 TR_API tr_effect_technique(int id, char* name, int len) try {
     if (!valid_id(id, effects) || !name || len < 1) return fail("Invalid technique query", INVALID_ARGUMENT);
@@ -715,11 +687,16 @@ namespace {
 int technique_lod(ID3DXEffect* e, D3DXHANDLE technique) {
     D3DXHANDLE a = e->GetAnnotationByName(technique, "LOD");
     LPCSTR value = nullptr;
-    if (!a || FAILED(e->GetString(a, &value)) || !value) return 3;
-    if (!_stricmp(value, "FIXEDFUNCTION")) return 0;
-    if (!_stricmp(value, "DX8")) return 1;
-    if (!_stricmp(value, "DX8ATI")) return 2;
-    return 3;
+    if (!a || FAILED(e->GetString(a, &value)) || !value) return kShaderLevelMax;
+    if (!_stricmp(value, "FIXEDFUNCTION")) return kShaderFixedFunctionLevel;
+    if (!_stricmp(value, "DX8")) return kShaderDx8Level;
+    if (!_stricmp(value, "DX8ATI")) return kShaderDx8AtiLevel;
+    return kShaderLevelMax;
+}
+bool exceeds_water_quality(ID3DXEffect* effect, D3DXHANDLE technique) {
+    D3DXHANDLE annotation = effect->GetAnnotationByName(technique, "WaterLOD");
+    int level = kWaterLowLevel;
+    return annotation && SUCCEEDED(effect->GetInt(annotation, &level)) && level > current_water_level;
 }
 // FUN_140127800: a technique annotated VENDOR_FILTER_n (n = 0..9) with the
 // adapter's VendorId is skipped (SceneHeat's t0 is filtered on AMD, 0x1002,
@@ -750,12 +727,81 @@ TR_API tr_select_engine_technique(int id, int max_lod) try {
         D3DXTECHNIQUE_DESC td = {};
         if (!t || FAILED(e.effect->GetTechniqueDesc(t, &td))) continue;
         if (td.Name && !_stricmp(td.Name, "max_viewport")) continue;
-        if (technique_lod(e.effect.p, t) > max_lod) continue;
+        if (technique_lod(e.effect.p, t) > std::min(max_lod, current_shader_level)) continue;
+        if (exceeds_water_quality(e.effect.p, t)) continue;
         if (vendor_filtered(e.effect.p, t)) continue;
         if (FAILED(e.effect->ValidateTechnique(t))) continue;
         return result(use_technique(e, t), "SetTechnique");
     }
     return fail("No technique passes the engine selection", UNKNOWN_KEY);
+} TR_CATCH
+
+TR_API tr_load_effect(const void* bytes, int size, char* err, int errlen) try {
+    if (err && errlen > 0) err[0] = '\0';
+    int status = ready();
+    if (!status && (!bytes || size <= 0)) status = fail("Empty effect binary", INVALID_ARGUMENT);
+    if (status) { copy_text(err, errlen, last_error); return status; }
+    Effect e;
+    Com<ID3DXBuffer> diagnostics;
+    HRESULT hr = D3DXCreateEffect(device.p, bytes, static_cast<UINT>(size), nullptr,
+                                 nullptr, 0, pool.p, &e.effect.p, &diagnostics.p);
+    if (FAILED(hr)) {
+        result(hr, "D3DXCreateEffect (.fxo)");
+        if (diagnostics.p) {
+            const size_t offset = std::strlen(last_error);
+            const size_t n = std::min(static_cast<size_t>(diagnostics->GetBufferSize()),
+                                      sizeof(last_error) - offset - 2);
+            last_error[offset] = '\n';
+            std::memcpy(last_error + offset + 1, diagnostics->GetBufferPointer(), n);
+            last_error[offset + 1 + n] = '\0';
+        }
+    } else {
+        // Select at the shared load boundary: prims, particles and overlays do
+        // not all request a technique again after loading their material.
+        const int id = store_resource(std::move(e), effects);
+        status = tr_select_engine_technique(id, current_shader_level);
+        if (status) {
+            effects[id] = Effect{};
+            copy_text(err, errlen, last_error);
+            return status;
+        }
+        return id;
+    }
+    copy_text(err, errlen, last_error);
+    return ERROR_NATIVE;
+} catch (const std::exception& e) {
+    fail(e.what()); copy_text(err, errlen, last_error); return ERROR_NATIVE;
+} catch (...) {
+    fail("Unexpected effect exception"); copy_text(err, errlen, last_error); return ERROR_NATIVE;
+}
+
+
+// Requested levels are retained separately from the device/preset-limited levels.
+TR_API tr_set_quality(int shader_level, int water_level, int shader_limit) try {
+    if (ready()) return NOT_READY;
+    if (shader_level < 0 || shader_level > kShaderLevelMax || water_level < 0 || water_level > kWaterLevelMax ||
+        shader_limit < 0 || shader_limit > kShaderLevelMax) return fail("Invalid graphics quality", INVALID_ARGUMENT);
+    D3DCAPS9 capabilities = {};
+    if (result(device->GetDeviceCaps(&capabilities), "Get graphics capabilities")) return ERROR_NATIVE;
+    const DWORD kPixelShaderDx9 = D3DPS_VERSION(2, 0), kPixelShaderDx8Ati = D3DPS_VERSION(1, 4);
+    const DWORD kPixelShaderDx8 = D3DPS_VERSION(1, 1);
+    const int supported = capabilities.PixelShaderVersion >= kPixelShaderDx9 ? kShaderLevelMax :
+        (capabilities.PixelShaderVersion >= kPixelShaderDx8Ati ? kShaderDx8AtiLevel :
+         capabilities.PixelShaderVersion >= kPixelShaderDx8 ? kShaderDx8Level : kShaderFixedFunctionLevel);
+    requested_shader_level = shader_level;
+    requested_water_level = water_level;
+    current_shader_level = std::min(std::min(shader_level, shader_limit), supported);
+    const int supported_water = current_shader_level == kShaderLevelMax ? kWaterLevelMax : (current_shader_level > kShaderFixedFunctionLevel ? kWaterMediumLevel : kWaterLowLevel);
+    current_water_level = std::min(water_level, supported_water);
+    return 0;
+} TR_CATCH
+
+TR_API tr_get_quality(int* levels) try {
+    if (ready()) return NOT_READY;
+    if (!levels) return fail("Missing graphics quality output", INVALID_ARGUMENT);
+    levels[0] = requested_shader_level; levels[1] = requested_water_level;
+    levels[2] = current_shader_level; levels[3] = current_water_level;
+    return 0;
 } TR_CATCH
 
 TR_API tr_load_texture(const void* bytes, int size) try {
@@ -784,6 +830,9 @@ TR_API tr_set_technique(int id, const char* name) try {
     auto& e = effects[id];
     D3DXHANDLE h = e.effect->GetTechniqueByName(name);
     if (!h) return fail("Unknown effect technique", UNKNOWN_KEY);
+    const bool water_too_high = exceeds_water_quality(e.effect.p, h);
+    const bool shader_too_high = e.effect->GetAnnotationByName(h, "LOD") && technique_lod(e.effect.p, h) > current_shader_level;
+    if (water_too_high || shader_too_high) return tr_select_engine_technique(id, current_shader_level);
     if (result(e.effect->ValidateTechnique(h), "ValidateTechnique")) return ERROR_NATIVE;
     return result(use_technique(e, h), "SetTechnique");
 } TR_CATCH

@@ -15,6 +15,7 @@ from test_ui_shells import app  # noqa: F401
 
 from tededit.ui.classic.pages import PAGES
 from tededit.ui.classic.toolbars import (
+    ANIMATION_ICON,
     ICON_DIRECTORY,
     ICON_SIZE_PX,
     MODES,
@@ -25,6 +26,7 @@ from tededit.ui.classic.toolbars import (
 SCALE_RATIOS = (1.0, 1.25, 1.5, 2.0)
 ICON_NAMES: tuple[str, ...] = (
     *STANDARD_ICONS,
+    ANIMATION_ICON,
     *(name.lower() for name in MODES),
     *(page.id for page in PAGES),
 )

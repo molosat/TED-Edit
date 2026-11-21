@@ -7,14 +7,16 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from PySide6.QtCore import QSignalBlocker
 from PySide6.QtGui import QColor, QIcon, QPixmap, QValidator
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFileDialog,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDockWidget, QFileDialog,
                               QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                               QLineEdit, QPushButton, QScrollArea, QSpinBox,
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
-from .bindings import (THUMBNAIL_ICON, ForwardingDock, Links, PendingIdentity, _swatch, decoration_generation,
+from ..controllers.environment import EnvironmentController, FILL_ANGLE_FIELDS, FILL_ALIGNMENT_REASON
+from .bindings import (THUMBNAIL_ICON, ForwardingDock, Links, PendingEdit, PendingIdentity, _swatch, decoration_generation,
                        dock_context, document_edit, read_pending, display_matches, values_equal, prepare_record_edit)
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
 from .timers import call_later
@@ -22,9 +24,44 @@ from .command_dispatch import CommandDispatcher
 
 if TYPE_CHECKING:
     from ..document import MapDocument
+    from ..controllers import Controllers
+    from .main_window import MainWindow
 
 
 MODERN_FLOAT_DECIMAL_PLACES = 3
+RESOURCE_CHOICE_FIELDS = frozenset(("env.skydome_primary", "env.skydome_secondary", "env.weather_scenario"))
+
+
+class CurrentEnvironmentCombo(QComboBox):
+    """Current selects by record index and renames through user text edits in either shell."""
+
+    def __init__(self, controller: EnvironmentController, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.controller: EnvironmentController = controller
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.lineEdit().setMaxLength(kernel.ENVIRONMENT_NAME_MAX_PAYLOAD_BYTES - 1)
+        self.lineEdit().textEdited.connect(self._on_name_edited)
+
+    def binding_value(self) -> int | None:
+        return self.currentData()
+
+    def set_binding_value(self, value: int | None) -> None:
+        choices: tuple[tuple[int, str], ...] = self.controller.environment_choices()
+        cursor_position: int = self.lineEdit().cursorPosition()
+        previous_text: str = self.currentText()
+        with QSignalBlocker(self):
+            if choices != tuple((self.itemData(index), self.itemText(index)) for index in range(self.count())):
+                self.clear()
+                for index, name in choices:
+                    self.addItem(name, index)
+            self.setCurrentIndex(self.findData(value))
+            if self.currentText() == previous_text:
+                self.lineEdit().setCursorPosition(cursor_position)
+
+    def _on_name_edited(self, name: str) -> None:
+        if not self.controller.rename_current(name):
+            self.set_binding_value(self.controller.get("environment"))
 
 
 class FloatSpin(QDoubleSpinBox):
@@ -82,11 +119,12 @@ def is_field_writable(spec: fields.Field, read: Any, document: MapDocument) -> b
 
 
 class FieldEditor(QWidget):
-    def __init__(self, dock, spec, read):
+    def __init__(self, dock: Any, spec: fields.Field, read: Any) -> None:
         super().__init__()
         self.dock, self.spec = dock, spec
         self.spins = []
         self.line = self.combo = self.unset = self.colour = None
+        self.is_resource_choice: bool = spec.name in RESOURCE_CHOICE_FIELDS
         self.scalar = isinstance(read.value, dict) and read.value.get("form") == "scalar"
         # Compact (Modern Tool Details): spins may narrow, and Colour... takes
         # its own row, so a vector field fits the panel.
@@ -142,12 +180,29 @@ class FieldEditor(QWidget):
                 self.combo.addItem(f"{number}: {label}", label)
             self.combo.activated.connect(self.commit)
             layout.addWidget(self.combo)
+        elif self.is_resource_choice:
+            self.combo = QComboBox()
+            self.combo.setEditable(True)
+            self.combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            self.line = self.combo.lineEdit()
+            self.line.setMaxLength(kernel.ENVIRONMENT_NAME_MAX_PAYLOAD_BYTES - 1)
+            self.line.editingFinished.connect(self.commit)
+            self.line.textEdited.connect(self._on_resource_text_edited)
+            self.combo.activated.connect(self._on_resource_activated)
+            layout.addWidget(self.combo)
+            self.unset = QCheckBox("Unset")
+            self.unset.clicked.connect(self.commit)
+            layout.addWidget(self.unset)
         elif codec in ("asciiz", "asciiz_or_unset", "asciiz_latin1_or_unset", "latin1", "utf16z"):
             self.line = QLineEdit()
             limit = spec.constraints.get("max_payload", 255)
             self.line.setMaxLength((limit - 2) // 2 if codec == "utf16z" else limit - 1)
             self.line.editingFinished.connect(self.commit)
             layout.addWidget(self.line)
+            if spec.name in ("terrain.layer_color", "terrain.layer_normal", "env.cloud_texture"):
+                self.resource: QPushButton = QPushButton("Browse...", self)
+                self.resource.clicked.connect(self._on_resource_clicked)
+                layout.addWidget(self.resource)
             if "unset_sentinel" in spec.constraints:
                 self.unset = QCheckBox("Unset")
                 self.unset.clicked.connect(self.commit)
@@ -164,22 +219,37 @@ class FieldEditor(QWidget):
             control.setToolTip(tip)
         self.setObjectName(spec.name)
 
-    def load(self, read):
+    def load(self, read: Any) -> None:
         self.displayed_document = self.dock.document
         target = self.dock.target(self.spec)
         self.displayed_target = dict(target) if target is not None else None
         available = read.state in ("value", "unset")
         writable: bool = is_field_writable(self.spec, read, self.dock.document)
+        is_aligned_fill: bool = self.spec.name in FILL_ANGLE_FIELDS and self.dock.controller.get("force_fill")
+        if is_aligned_fill:
+            writable = False
+        self.setStatusTip(FILL_ALIGNMENT_REASON if is_aligned_fill else "")
         self.setEnabled(writable)
         self.state.setText("" if available else read.state + (
             f" ({read.ambiguous_kind})" if read.ambiguous_kind else ""))
         if self.line:
             self.line.setReadOnly(not writable)
             self.line.setText("" if read.value is None else str(read.value))
-            self.line.setEnabled(read.state != "unset")
+            self.line.setEnabled(self.is_resource_choice or read.state != "unset")
         if self.unset:
             self.unset.setChecked(read.state == "unset")
         if self.combo:
+            if self.is_resource_choice:
+                names: set[str] = set(self.dock.controller.resource_choices(self.spec.name))
+                for target in self.spec.targets:
+                    name: object = fields.read_value(self.dock.document, self.spec.name, target)
+                    if isinstance(name, str):
+                        names.add(name)
+                with QSignalBlocker(self.combo):
+                    self.combo.clear()
+                    self.combo.addItem("", None)
+                    for name in sorted(names):
+                        self.combo.addItem(name, name)
             self.combo.setCurrentIndex(self.combo.findData(read.value))
         if self.spins and read.state == "value":
             value = read.value["value"] if self.scalar else read.value
@@ -190,7 +260,7 @@ class FieldEditor(QWidget):
             colour = QColor.fromRgbF(*read.value)
             self.colour.setStyleSheet(f"background-color: {colour.name()}")
 
-    def value(self, *, pending=False):
+    def value(self, *, pending: bool = False) -> object:
         current = fields.read_value(self.displayed_document, self.spec.name, self.displayed_target)
         if self.spins:
             previous = current["value"] if self.scalar else current
@@ -207,11 +277,20 @@ class FieldEditor(QWidget):
             if self.spec.codec_name in ("u8", "u32"):
                 return int(values[0])
             return values if len(values) == 3 else values[0]
-        if self.combo:
-            return self.combo.currentData()
         if self.unset and self.unset.isChecked():
             return None
+        if self.is_resource_choice:
+            return self.combo.currentText() or None
+        if self.combo:
+            return self.combo.currentData()
         return self.line.text()
+
+    def _on_resource_activated(self, _index: int) -> None:
+        self.unset.setChecked(not self.combo.currentText())
+        self.commit()
+
+    def _on_resource_text_edited(self, name: str) -> None:
+        self.unset.setChecked(not name)
 
     def commit(self, *_):
         if self.isEnabled() and not self.dock._loading:
@@ -219,6 +298,22 @@ class FieldEditor(QWidget):
                 self.water_adapter.commit()
             else:
                 self.dock.commit(self.spec, self.value())
+
+    def _on_resource_clicked(self, _checked: bool = False) -> None:
+        from .resource_dialog import AvailableResourcesDialog, ResourceChoice
+        document: MapDocument = self.displayed_document
+        hub: Controllers = self.dock.controller.hub
+        host: MainWindow = hub.host
+        names: set[str] = set(host.texture_catalog or ())
+        names.update(filter(None, document.layer_names))
+        dialog: AvailableResourcesDialog = AvailableResourcesDialog(
+            names, self.line.text(), colour=self.spec.name == "terrain.layer_color", parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and document is hub.environment.map_document:
+            choice: ResourceChoice = dialog.choice()
+            hub.environment.commit_resource(self.spec.name, self.displayed_target, choice.name,
+                                                 choice.initialize_matching_bump)
+            self.dock.refresh()
+        dialog.deleteLater()
 
     def choose_colour(self):
         """Open the live-preview colour dialog (I11): the view follows the
@@ -293,7 +388,7 @@ class WaterFieldAdapter:
         self.refresh()
         return accepted
 
-    def prepare_pending(self):
+    def prepare_pending(self) -> list[PendingEdit]:
         editor = self.editor
         if not editor.isEnabled():
             return []
@@ -429,7 +524,7 @@ class EnvironmentEditor(QWidget):
         if kind == "map" and document is not self.document:
             self.configure(document, defer=not self.isVisible())
 
-    def _configure(self, document):
+    def _configure(self, document: MapDocument | None) -> bool | None:
         if self.document is not None and self.refresh in self.document.callbacks:
             self.document.callbacks.remove(self.refresh)
         self.document = document
@@ -503,7 +598,7 @@ class EnvironmentEditor(QWidget):
             form = QFormLayout(page)
             if self._compact:
                 form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-            if any(s.name.startswith("env.") for s in specs) or group == "Layer materials":
+            if (not self._compact and any(s.name.startswith("env.") for s in specs)) or group == "Layer materials":
                 selector = QComboBox()
                 self.selectors[group] = selector
                 caption = "Layer slot" if group == "Layer materials" else "Environment index"
@@ -567,7 +662,7 @@ class EnvironmentEditor(QWidget):
         usage.bind_commands(self._page_binder)
         self.slot_usage = usage
 
-    def _build_environments(self):
+    def _build_environments(self) -> None:
         page: QWidget = QGroupBox("Environment") if self._compact else QWidget()
         self.groups["Environment"] = page
         form = QFormLayout(page)
@@ -576,10 +671,14 @@ class EnvironmentEditor(QWidget):
         self.environment_available = QLabel()
         self.environment_available.setObjectName("environmentAvailable")
         form.addRow("Available", self.environment_available)
-        self.environment_current = QComboBox()
+        self.environment_current = CurrentEnvironmentCombo(self.controller)
         self.environment_current.setObjectName("currentEnvironment")
         form.addRow("Current environment", self.environment_current)
-        self._page_binder.bind(self.environment_current, "environment.environment")
+        self._page_binder.bind(self.environment_current, "environment.environment",
+                               signal=self.environment_current.currentIndexChanged)
+        self.force_fill: QCheckBox = QCheckBox("Force Fill Light Alignment")
+        form.addRow(self.force_fill)
+        self._page_binder.bind(self.force_fill, "environment.force_fill")
         for key, caption in (("add", "Add"), ("remove", "Remove"), ("mirror_sun", "Mirror Sun"),
                              ("save", "Save..."), ("load", "Load..."), ("merge", "Merge...")):
             button = QPushButton(caption)
@@ -604,7 +703,15 @@ class EnvironmentEditor(QWidget):
 
 
 
-    def target(self, spec):
+    def target(self, spec: fields.Field) -> dict[str, int] | None:
+        if self._compact and spec.name.startswith("env."):
+            index: int | None = self.controller.get("environment")
+            if index is not None:
+                return {"env": index}
+            # A map without one readable current marker has no Current; edit the first environment, as the
+            # compact page's environment selector did before Nature fields followed Current.
+            first_target: dict[str, int] | None = spec.targets[0] if spec.targets else None
+            return dict(first_target) if first_target is not None else None
         selector = self.selectors.get(spec.group)
         return selector.currentData() if selector is not None else None
 
@@ -697,9 +804,9 @@ class EnvironmentEditor(QWidget):
         if getattr(self, "_links", None) is not None:
             self._links.release()
 
-    def _controller_changed(self, name):
-        if name == "targets":
-            self.refresh()
+    def _controller_changed(self, name: str) -> None:
+        if name in ("targets", "environment", "force_fill", "resource_choices"):
+            self.refresh(force=True)
 
     def _redecorate_slots(self):
         """Re-draw the Layer slot icons when the slot thumbnails changed (they
@@ -776,7 +883,7 @@ class EnvironmentEditor(QWidget):
                 self.controller.commit_field(spec.name, target, value)
             self.refresh()
 
-    def prepare_pending(self):
+    def prepare_pending(self) -> list[PendingEdit]:
         # A stale hidden page would report its old values as pending edits.
         self._refresh_stale()
         doc, edits = self.document, []
@@ -797,11 +904,12 @@ class EnvironmentEditor(QWidget):
                 continue
             focus = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
 
-            def operation(d, _, n=name, t=target, v=value):
+            def operation(d: MapDocument, _: int | None, n: str = name,
+                          t: dict[str, int] | None = target, v: object = value) -> bool | None:
                 # A previous pending commit can refresh the model. Do not
                 # stage an equal value (which could repair unrelated mirrors).
                 if not values_equal(v, fields.read_value(d, n, t)):
-                    return d.set_field(n, t, v)
+                    return self.controller.apply_field(d, n, t, v)
 
             edits.append(document_edit(focus, "environment.fields", self.controller, doc, "map",
                                        operation, identity=PendingIdentity(doc, name, tuple(sorted((target or {}).items()))),

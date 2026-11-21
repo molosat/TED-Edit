@@ -41,27 +41,25 @@ def statuses(controller):
 
 def test_ctrl_m_shows_map_settings_in_both_shells(
         make_window: Callable[[], MainWindow], app: QApplication) -> None:
-    window = make_window()
+    from tededit.ui.map_properties_dialog import MapPropertiesDialog
+    from PySide6.QtWidgets import QDialog
+    window: MainWindow = make_window()
     window.show_document(object_map())
-    registry = window.controllers.registry
-    _, command = registry.command("map.properties")
-    assert command.shortcut == ("Ctrl+M",) and command.legacy_alias == "Map Properties"
-    assert window.command_actions["map.properties"].shortcut().toString() == "Ctrl+M"
-    dock = window.settings_dock
-    dock.hide()
-    assert registry.run("map.properties")
-    app.processEvents()
-    assert dock.isVisible() and dock.tabs.tabText(dock.tabs.currentIndex()) == "Map"
-    assert switch(window, app, "modern") == (True, "")
-    assert registry.run("map.properties")
-    app.processEvents()
-    assert window.controllers.tool() == "Environment"
-    panel = window.shell.right_panel
-    assert panel.controller_id == "environment" and panel.tabs.currentWidget() is panel.details
-    editor: EnvironmentEditor = panel.controls["environment.fields"]
-    assert editor.isVisibleTo(panel) and editor.tabs is None
-    map_group: QWidget = editor.groups["Map"]
-    assert not map_group.visibleRegion().isEmpty()
+    dialogs: list[MapPropertiesDialog] = []
+
+    def reject(dialog: MapPropertiesDialog) -> QDialog.DialogCode:
+        dialogs.append(dialog)
+        return QDialog.DialogCode.Rejected
+
+    patcher: pytest.MonkeyPatch = pytest.MonkeyPatch()
+    patcher.setattr(MapPropertiesDialog, "exec", reject)
+    for shell in ("legacy", "modern"):
+        assert switch(window, app, shell) == (True, "")
+        assert window.command_actions["map.properties"].shortcut().toString() == "Ctrl+M"
+        assert not window.controllers.registry.run("map.properties")
+        assert dialogs[-1].document is window.document
+        assert dialogs[-1].windowTitle() == "Map Properties"
+    patcher.undo()
 
 
 def test_map_properties_refuses_inverted_bounds(settings_map):

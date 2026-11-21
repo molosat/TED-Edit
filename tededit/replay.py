@@ -3,6 +3,12 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
 import math
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .gamedata import GameData
+    from eaw_formats.xmlsrc import Node
 from pathlib import Path
 import struct
 import zlib
@@ -20,6 +26,46 @@ def codec():
 
 def hard_point_crc(name):
     return zlib.crc32(name.upper().encode("ascii"))
+
+
+def targetable_hardpoints(game_data: "GameData", type_name: str) -> tuple[str, ...]:
+    from .definitions import definitions
+
+    synth: ModuleType = import_kernel_module("ted_object_synth")
+    unit_definitions: dict[str, "Node"] = definitions(game_data)
+    try:
+        chain: list["Node"] = synth._type_chain(unit_definitions, type_name)
+    except KeyError:
+        return ()  # Unknown map types retain numeric CRC entry.
+    hardpoints: "Node | None" = synth._nearest(chain, "HARDPOINTS")
+    if hardpoints is None:
+        return ()
+    names: list[str] = list(synth.token_list(hardpoints.text or ""))
+    parser: ModuleType = import_kernel_module("xml_tolerant")
+    try:
+        manifest, _warnings = parser.parse_bytes(game_data.read("DATA/XML/HARDPOINTDATAFILES.XML"))
+    except FileNotFoundError:
+        return ()  # A partial install cannot establish which hardpoints are targetable.
+    hardpoint_definitions: dict[str, "Node"] = {}
+    for entry in manifest.children:
+        if entry.tag.upper() != "FILE" or not entry.text.strip():
+            continue
+        path: str = "DATA/XML/" + entry.text.strip().replace("\\", "/")
+        root, _warnings = parser.parse_bytes(game_data.read(path))
+        for definition in root.children:
+            name: str = next((value for key, value in definition.attrib.items() if key.upper() == "NAME"), "")
+            if name:
+                hardpoint_definitions.setdefault(name.upper(), definition)
+    targetable: list[str] = []
+    for name in names:
+        if name not in hardpoint_definitions:
+            continue
+        chain = synth._type_chain(hardpoint_definitions, name)
+        flag: "Node | None" = synth._nearest(chain, "IS_TARGETABLE")
+        # Absent Is_Targetable is assumed targetable; explicit false always excludes it.
+        if flag is None or flag.text.strip().casefold() in ("yes", "true", "1"):
+            targetable.append(name)
+    return tuple(dict.fromkeys(targetable))
 
 
 @dataclass
@@ -282,12 +328,20 @@ class ReplayDocument:
             for i, entry in zip(slots, ordered):
                 self.entries[i] = entry
 
-    def add_entry(self, type, frame, player, object_ids):
+    def add_entry(self, type: str, frame: int, player: int, object_ids: list[int], *,
+                  position: tuple[float, ...] | None = None) -> int:
         frame = self._integer(frame, 0, (1 << 26) - 1, "Frame")
         player = self._integer(player, 0, 11, "Player")
         ids = [self._integer(i, 0, 0xffffffff, "Object ID") for i in object_ids]
         event = _typed_event(type, player, frame, self.is_space)
-        def operation():
+        if position is not None:
+            if type != "Move" or len(position) != 3 or not all(map(math.isfinite, position)):
+                raise ValueError("An initial destination requires a Move and three finite coordinates")
+            if self.is_space:
+                event.second = tuple(position)
+            else:
+                event.position = tuple(position)
+        def operation() -> int:
             ci = next((i for i, c in enumerate(self.rec.chunks) if isinstance(c, codec().EventsChunk)), None)
             if ci is None:
                 ci = len(self.rec.chunks)

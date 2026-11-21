@@ -591,7 +591,7 @@ XFAIL = DEMO.format(behaviour='pytest.xfail("known broken")', timing="pass", pre
 @pytest.mark.parametrize("addopts, expected", [
     ("--runxfail", "option runxfail is True, not False"),
     ("--import-mode=importlib", "option importmode is 'importlib', not 'prepend'"),
-    ("-p no:skipping", "option plugins is ['no:skipping', 'no:cacheprovider']"),
+    ("-p no:skipping", "option plugins is ['no:skipping', 'no:cacheprovider', 'no:anyio']"),
     ("--continue-on-collection-errors", "option continue_on_collection_errors is True"),
 ], ids=["runxfail", "import-mode", "no-skipping", "continue-on-collection-errors"])
 def test_an_outcome_option_in_the_configuration_file_is_not_green(project, addopts, expected):
@@ -614,6 +614,8 @@ def test_option_problems_require_the_defaults_but_for_the_runners_own():
     assert run_natives.option_problems({"effective": {"options": options}}, "behaviour")       # the tier's -m
     for name, value in (("runxfail", True), ("setuponly", True), ("noconftest", True), ("rootdir", "x"),
                         ("override_ini", run_natives.runner_overrides() + ["usefixtures=skipper"]),
+                        ("plugins", ["no:cacheprovider"]),
+                        ("plugins", ["no:anyio", "no:cacheprovider"]),
                         ("stepwise", True), ("lf", True), ("maxfail", 1)):
         assert run_natives.option_problems({"effective": {"options": dict(options, **{name: value})}}, "timing"), name
     del options["runxfail"]
@@ -815,6 +817,7 @@ def test_plugin_problems_allow_only_listed_plugins_and_hooks():
         return {"plugins": [{"id": ident, "hooks": list(hooks)} for ident, hooks in plugins]}
     assert run_natives.plugin_problems(record(("pytest-xdist:xdist.plugin", ()),
                                               ("tests/conftest.py", ("pytest_collection_modifyitems",)))) == []
+    assert run_natives.plugin_problems(record(("anyio:anyio.pytest_plugin", ())))
     assert run_natives.plugin_problems(record(("pytest-randomly:pytest_randomly", ())))   # not installed today
     assert run_natives.plugin_problems(record(("pytest-xdist:xdist.plugin", ("pytest_collection_modifyitems",))))
     assert run_natives.plugin_problems(record(("tests/conftest.py", ("pytest_generate_tests",))))
@@ -997,6 +1000,7 @@ def _child(**extra):
     {"outcomes": {DPI: "passed", "x::y": "failed"}},
     {"calls": {DPI: 2}},
     {"plugins": [{"id": "conftest.py", "hooks": []}]},
+    {"plugins": [{"id": "anyio:anyio.pytest_plugin", "hooks": []}]},
     {"effective": {"options": dict(run_natives.REQUIRED_OPTIONS, markexpr="", override_ini=None, runxfail=True)}},
     {"effective": {"options": dict(run_natives.REQUIRED_OPTIONS, markexpr="", override_ini=None,
                                    plugins=["no:cacheprovider", "no:skipping"])}},
@@ -1033,7 +1037,7 @@ import pytest
 
 def test_parent():
     env = dict(os.environ, TEDEDIT_NATIVE_CHILD="1")
-    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",   # CHILD_ARGS
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-p", "no:anyio",   # CHILD_ARGS
                            __file__ + "::test_child"], env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout
 

@@ -7,13 +7,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
     QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ..cinematic import TRACK_NAMES, codec
+from ..cinematic import FOG_TRACK_ID, TRACK_NAMES, codec
 from ..cinematic_eval import evaluate_position
 from ..controllers import Controllers
 from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending, widget_row,
                        pending_value, display_matches, values_equal, PendingEdit)
 from .key_strip import EVENT_COLOUR, TRACK_COLOURS, KeyStrip
 from .prompts import QtPrompts
+from .classic.swatch_button import SwatchButton, RGB
 
 # K36 / O11: the preview reproduces the engine's reading of a Cut roll key
 # (cinematic_eval.evaluate_scalar), so the dock says so where the key is.
@@ -175,6 +176,11 @@ class CinematicsEditor(QWidget):
         layout.addWidget(self.capture_progress)
         self._links.connect(self.controller.capture_progress, self._show_capture_progress)
         self._links.connect(self.controller.capture_finished, self.capture_progress.setText)
+        self._fog_identity: tuple[int, int] | None = None
+        self.fog_colour: SwatchButton = SwatchButton(self.controller, "env.fog_color", self,
+            commit=self._commit_fog_colour, numeric=self._focus_fog_rgb)
+        self.fog_colour.setAccessibleName("Fog Color")
+        layout.addWidget(self.fog_colour)
         self.add_button, self.delete_button = QPushButton("Add Key"), QPushButton("Delete Key")
         self.undo_button, self.redo_button = QPushButton("Undo"), QPushButton("Redo")
         layout.addLayout(widget_row((self.add_button, self.delete_button, self.undo_button, self.redo_button),
@@ -651,9 +657,33 @@ class CinematicsEditor(QWidget):
     def _edit_field(self, row, field, value, axis=None):
         return self.controller.edit_field(row, field, value, axis)
 
-    def update_buttons(self):
+    def _focus_fog_rgb(self) -> None:
+        dock: QDockWidget | None = self.window().findChild(QDockWidget, "cinematicsDock")
+        if dock is not None and getattr(dock, "editor", None) is self:
+            dock.show()
+        column: int = self.columns.index(("position", 0))
+        self.table.setCurrentCell(self.table.currentRow(), column)
+        self.table.cellWidget(self.table.currentRow(), column).setFocus()
+
+    def _commit_fog_colour(self, rgb: RGB) -> None:
+        self.controller.edit_field(self.table.currentRow(), "position", rgb)
+
+    def update_buttons(self) -> None:
         if not self._refreshing:
             self.session.set_record("cinematic.row", self.table.currentRow())
+        try:
+            key = self.document.key(self.slot_id, self.table.currentRow()) if self.document is not None else None
+        except (IndexError, ValueError):
+            key = None  # Opaque or unselected rows have no editable colour.
+        identity: tuple[int, int] = (id(self.document), id(key))
+        if identity != self._fog_identity:
+            self.controller.cancel_colour_preview()
+            self._fog_identity = identity
+        is_fog: bool = self.slot_id == FOG_TRACK_ID and key is not None
+        self.fog_colour.setVisible(self.slot_id == FOG_TRACK_ID)
+        self.fog_colour.setEnabled(is_fog)
+        if self.fog_colour.dialog is None:
+            self.fog_colour.set_binding_value(key.position if is_fog else None)
         self.controller.request_refresh()
 
     def _commit_prepared_frame(self, document, frame):

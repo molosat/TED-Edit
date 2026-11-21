@@ -7,7 +7,7 @@ name = "tededit"
 version = "0.1.0"
 description = "Read-only EaW/FoC map viewer"
 requires-python = ">=3.11"
-dependencies = ["numpy", "PySide6", "PyOpenGL"]
+dependencies = ["numpy", "PySide6", "PyOpenGL", "mcp>=2.3,<3"]
 
 [project.optional-dependencies]
 test = ["pytest"]
@@ -17,6 +17,7 @@ tededit = "tededit.__main__:main"
 
 [project.scripts]
 tededit-cli = "tededit.cli:main"
+tededit-mcp = "tededit.agent.server:main"
 
 [tool.setuptools.packages.find]
 include = ["tededit*"]
@@ -26,4 +27,5 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.setuptools.package-data]
+"tededit" = ["structure_fronts.json"]
 "tededit.ui.classic" = ["icons/*.svg"]

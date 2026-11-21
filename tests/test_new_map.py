@@ -91,7 +91,7 @@ def test_edited_untitled_save_and_source_changed_check(tmp_path):
 
 
 @pytest.mark.parametrize("kind,options,category", [
-    ("land", {"patches": "13x5"}, "dims-out-of-range"),
+    ("land", {"patches": "21x5"}, "dims-out-of-range"),
     ("land", {"patches": "0x5"}, "invalid-arguments"),
     ("space", {"extent": "badx10000"}, "extent-invalid"),
     ("space", {"extent": "-1x10000"}, "extent-invalid"),
