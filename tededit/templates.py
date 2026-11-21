@@ -20,7 +20,7 @@ from . import kernel
 from .object_categories import browser_chip, editor_category
 
 if TYPE_CHECKING:
-    # The kernel's XML node type; the kernel is loaded from TEDEDIT_FORMAT_DIR at run time (kernel.import_kernel_module).
+    # The kernel's XML node type; the kernel is loaded from kernel/ at run time (kernel.import_kernel_module).
     from eaw_formats.xmlsrc import Node
 
 

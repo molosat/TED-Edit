@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "kernel"))
 from eaw_formats.ted_edit import (
     ConstraintViolation, FieldAbsent, PostconditionFailed, SetField,
     _derive_script_and_after, apply_edits, plan_ops, verify_readback,

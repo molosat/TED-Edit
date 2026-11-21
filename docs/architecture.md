@@ -1,5 +1,6 @@
 # Architecture map
 
+- **Format kernel** (`kernel/eaw_formats/`, tests in `kernel/tests/`) owns parsing, editing and byte-exact writing of `.ted`/`.tec` maps and the other game file formats (MEG, DAT, MTD, LUP, REC, ALA, XML). `tededit/kernel.py` is the only seam: `locate_kernel()` takes the frozen bundle's copy, and modules load lazily through `import_kernel_module()`. `packaging/build.py` stages `kernel/eaw_formats` into the bundle with `KERNEL_VERSION` (the last commit that changed `kernel/`). No events.
 - **Available Resources** (`tededit/ui/resource_dialog.py`) owns filtered texture selection and the optional matching-bump choice in both shells. Acceptance passes that choice through EnvironmentController to MapDocument; Cancel does not mutate the document.
 - **Map Properties** (`tededit/ui/map_properties_dialog.py`) owns local metadata/player-mode/edge-inset drafts. OK calls `MapDocument.apply_map_properties` for a single rollback-capable history group; the existing raw Settings editors remain available.
 - **Original map preview** (`tededit/map_preview.py`) writes a separate 256 x 256 TGA beneath `Data/Art/Textures/MapPreview`; it reuses the terrain-only software renderer and TGA writer. The DDS lobby exporter remains independent. Full original scene and space preview rendering remain pending.

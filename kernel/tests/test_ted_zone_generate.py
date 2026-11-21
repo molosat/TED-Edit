@@ -324,6 +324,9 @@ def test_small_map_zero_vertical_region_count_refusal_and_guard():
 def test_oracle_replay_when_capture_folder_exists():
     root = Path(__file__).resolve().parents[2]
     path = root / "ted_zone_generate_check.py"
+    if not path.is_file():
+        # The oracle script is optional local evidence.
+        pytest.skip("the zone-generate oracle script is not in this checkout")
     spec = importlib.util.spec_from_file_location("ted_zone_generate_check", path)
     evidence = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evidence)

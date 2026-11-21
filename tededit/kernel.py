@@ -1,4 +1,4 @@
-"""Lazy adapter to the the format kernel; the sole kernel import seam."""
+"""Lazy adapter to the format kernel (kernel/ in this repo); the sole kernel import seam."""
 
 import os
 import sys
@@ -28,23 +28,24 @@ SPACE_MAX_EXTENT_WORLD_UNITS = 100000
 
 
 class KernelNotFound(RuntimeError):
-    """The configured tools directory does not contain the format kernel."""
+    """The kernel folder (kernel/ or TEDEDIT_FORMAT_DIR) does not contain the format kernel."""
 
 
 def locate_kernel() -> Path:
+    """The kernel folder: the frozen bundle's, else TEDEDIT_FORMAT_DIR (an override), else <repo>/kernel."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         bundled = Path(sys._MEIPASS) / "kernel"
         if (bundled / "eaw_formats" / "ted_format.py").is_file():
             return bundled.resolve()
-    configured = os.environ.get("TEDEDIT_FORMAT_DIR")
-    root = Path(__file__).resolve().parents[1]
-    tools = Path(configured).expanduser() if configured else root / "kernel"
-    if not (tools / "eaw_formats" / "ted_format.py").is_file():
-        raise KernelNotFound(
-            f"Format kernel not found at {tools}. Set TEDEDIT_FORMAT_DIR to the "
-            "kernel folder."
-        )
-    return tools.resolve()
+    configured: str | None = os.environ.get("TEDEDIT_FORMAT_DIR")
+    repo_root: Path = Path(__file__).resolve().parents[1]
+    kernel_folder: Path = Path(configured).expanduser() if configured else repo_root / "kernel"
+    if not (kernel_folder / "eaw_formats" / "ted_format.py").is_file():
+        hint: str = ("Unset TEDEDIT_FORMAT_DIR to use the kernel/ folder in this checkout, or point it at "
+                     "another folder that holds eaw_formats." if configured
+                     else "The checkout is missing its kernel/ folder.")
+        raise KernelNotFound(f"Format kernel not found at {kernel_folder}. {hint}")
+    return kernel_folder.resolve()
 
 
 def import_kernel_module(name):

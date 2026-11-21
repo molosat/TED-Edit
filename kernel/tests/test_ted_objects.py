@@ -1,8 +1,8 @@
 import struct
 
-from tools.eaw_formats.ted_format import parse
-from tools.eaw_formats import ted_objects as O
-from tools.tests import ted_fixtures as fx
+from eaw_formats.ted_format import parse
+from eaw_formats import ted_objects as O
+import ted_fixtures as fx
 
 
 def _map():

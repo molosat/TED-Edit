@@ -17,7 +17,6 @@ pytest.importorskip("PySide6")
 import shiboken6
 from PySide6.QtWidgets import QApplication
 
-from conftest import dispose_windows
 from tededit.ui import main_window
 from tededit.ui.main_window import MainWindow
 
@@ -52,7 +51,7 @@ def test_each_reset_holds_for_the_next_test_in_one_process(tmp_path, monkeypatch
     assert child.returncode == 0 and "6 passed" in child.stdout, child.stdout + child.stderr
 
 
-def test_a_window_whose_build_failed_part_way_is_deleted(quiet_window, monkeypatch):
+def test_a_window_whose_build_failed_part_way_is_deleted(quiet_window, monkeypatch, tests_conftest):
     """The build raised after _closed was set and before _autosave_running
     (which _detach_tasks reads): disposal skips the detach steps it never
     reached and still deletes it, and the next window too."""
@@ -68,18 +67,18 @@ def test_a_window_whose_build_failed_part_way_is_deleted(quiet_window, monkeypat
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
     assert partial._closed is False and not hasattr(partial, "_autosave_running")
     other = quiet_window()
-    dispose_windows([partial, other])
+    tests_conftest.dispose_windows([partial, other])
     assert not shiboken6.isValid(partial) and not shiboken6.isValid(other)
 
 
-def test_a_failing_release_still_deletes_every_window_and_is_raised(quiet_window, monkeypatch):
+def test_a_failing_release_still_deletes_every_window_and_is_raised(quiet_window, monkeypatch, tests_conftest):
     first, second = quiet_window(), quiet_window()
 
     def broken():
         raise ValueError("synthetic detach failure")
     monkeypatch.setattr(first, "_detach_document", broken)
     with pytest.raises(RuntimeError, match="synthetic detach failure"):
-        dispose_windows([first, second])
+        tests_conftest.dispose_windows([first, second])
     assert not shiboken6.isValid(first) and not shiboken6.isValid(second)
 
 

@@ -37,7 +37,7 @@ Python installation (sys.base_prefix, sys.prefix), every site-packages
 folder (the user site included; numpy.libs and Qt's DLLs with them), the
 real map (TEDEDIT_REAL_MAP), the game data (TEDEDIT_GAME, Steam's
 libraryfolders.vdf and each library's game folder, as tededit/gamedata.py
-finds them), the renderer DLL folder, and the kernel when it is not in git.
+finds them), the renderer DLL folder, and the kernel folder.
 A root's manifest holds every file under it (relative path, size,
 mtime_ns, SHA-256; bytecode skipped) and every folder, by logical path:
 linked folders (junctions, mount points, directory symlinks) are followed
@@ -80,6 +80,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -441,20 +442,21 @@ def table_changes(recorded, current, base, limit=None):
 
 # --- the trees and the roots ----------------------------------------------------------------
 
-def kernel_tools(root, env=None):
-    """The format kernel source as tededit/kernel.py finds it."""
+def kernel_folder(root: str | Path, env: Mapping[str, str] | None = None) -> Path:
+    """The kernel folder as tededit/kernel.py finds it: TEDEDIT_FORMAT_DIR, else <root>/kernel."""
     env = os.environ if env is None else env
     configured = env.get("TEDEDIT_FORMAT_DIR")
-    return Path(configured).expanduser() if configured else Path(root).parent / "kernel" / "tools"
+    return Path(configured).expanduser() if configured else Path(root) / "kernel"
 
 
 def kernel_tree(root, env=None):
-    """The git work tree holding the kernel, or None (missing, or not in git)."""
-    tools = kernel_tools(root, env)
-    if not tools.is_dir():
+    """The the configured source folder holding the kernel, or None (missing, not in
+    git, or in the TED-Edit tree, whose own selection then covers it)."""
+    folder: Path = kernel_folder(root, env)
+    if not folder.is_dir():
         return None
     try:
-        top = Path(_git(tools, "rev-parse", "--show-toplevel").strip())
+        top = Path(_git(folder, "rev-parse", "--show-toplevel").strip())
     except (OSError, subprocess.CalledProcessError, ValueError):
         return None
     if _real(top) == _real(root):
@@ -489,8 +491,10 @@ def declared_roots(root, env=None):
         roots[f"game {library.as_posix()}"] = (library if library.is_absolute() else Path(root) / library) \
             / GAME_FOLDER
     roots["renderer DLL"] = Path(root) / "tededit" / "native"
-    if kernel_tree(root, env) is None:
-        roots["kernel"] = kernel_tools(root, env)
+    kernel_location: Path = kernel_folder(root, env)
+    is_kernel_in_root: bool = _under(_real(kernel_location), {_real(root)})
+    if kernel_tree(root, env) is None and not is_kernel_in_root:
+        roots["kernel"] = kernel_location
     kept, forms = {}, {}
     for name, path in roots.items():
         form = _real(path)                              # exact: folding may not merge or prune roots

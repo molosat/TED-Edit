@@ -261,7 +261,7 @@ The selection is fine-grained only inside the two git trees. Outside them,
 completeness does not depend on tracing: every declared external root is
 fingerprinted whole, and any difference in one selects everything.
 
-**The trees.** The TED-Edit checkout contains `kernel/`. Its files are its tracked, untracked
+**The trees.** The TED-Edit checkout, which holds the kernel in `kernel/`. A tree's files are its tracked, untracked
 and ignored files, except scratch (`EPHEMERAL` in the selector, each with
 its reason: `__pycache__` and `.pyc`, `.pytest_cache`, the test base temps
 `.pytest_tmp*`, `.test-tmp`, `.test-temp*` and `tmp_pytest`, and the agent
@@ -524,5 +524,5 @@ moved.
 py -3.12 tools/run_natives.py --write-evidence --log %TEMP%\tededit-natives\nightly.log
 ```
 
-Run it with the real map configured, with the display
+Run it with `TEDEDIT_REAL_MAP` set, with the display
 awake and nothing else running. No scheduled task is set up for this.

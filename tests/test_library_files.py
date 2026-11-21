@@ -226,13 +226,12 @@ def test_a_change_returning_a_read_only_library_writes_nothing(tmp_path, kind):
     assert _sha(path) == before
 
 
-def test_tests_never_see_the_real_profile():
+def test_tests_never_see_the_real_profile(tests_conftest):
     """conftest redirects the user library and APPDATA: the default path is
     under the test's own profile folder, never the user's."""
-    import conftest
     default = user_library.library_dir()
     assert default == Path(os.environ[user_library.ENV])
     assert Path(os.environ["APPDATA"]).parent == default.parent
-    if conftest._PROFILE:
-        roaming = Path(conftest._PROFILE).parent / "Roaming"     # the user's APPDATA
+    if tests_conftest._PROFILE:
+        roaming = Path(tests_conftest._PROFILE).parent / "Roaming"     # the user's APPDATA
         assert roaming not in default.parents and default != roaming / "tededit", default

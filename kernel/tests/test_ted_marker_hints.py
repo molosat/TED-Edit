@@ -4,9 +4,9 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from tools.eaw_formats import ted_marker_hints as hints
-from tools.eaw_formats.ted_format import ChunkBody, RawBody, parse
-from tools.tests import ted_fixtures as fx
+from eaw_formats import ted_marker_hints as hints
+from eaw_formats.ted_format import ChunkBody, RawBody, parse
+import ted_fixtures as fx
 
 
 PAYLOAD = bytes.fromhex("000000000a000000010850313648494e5400")
@@ -76,7 +76,7 @@ def test_append_exact_chunk_last_and_attach_behaviour():
     record = ted.find_all(RECORD_PATH)[1]
     carrier = record.body.children[1]
     # The new behaviour must follow optional opaque siblings too.
-    from tools.eaw_formats.ted_format import ChunkNode, SrcSpan
+    from eaw_formats.ted_format import ChunkNode, SrcSpan
     carrier.body.children.extend([
         ChunkNode(0x4B9, 1, RawBody(b"a"), SrcSpan(0, 0)),
         ChunkNode(0x4BA, 1, RawBody(b"b"), SrcSpan(0, 0)),

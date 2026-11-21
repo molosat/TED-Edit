@@ -910,6 +910,13 @@ def test_a_root_the_kernel_is_when_it_is_not_in_git(tmp_path):
     assert roots["kernel"] == loose
 
 
+def test_the_in_repo_kernel_is_covered_by_the_ted_edit_tree() -> None:
+    no_override: dict[str, str] = {}
+    assert select_natives.kernel_folder(TOOLS.parent, no_override) == TOOLS.parent / "kernel"
+    assert select_natives.kernel_tree(TOOLS.parent, no_override) is None
+    assert "kernel" not in REAL_DECLARED_ROOTS(TOOLS.parent, no_override)
+
+
 def test_the_real_map_and_game_variable_are_roots(tmp_path):
     roots = REAL_DECLARED_ROOTS(TOOLS.parent, {"TEDEDIT_REAL_MAP": str(tmp_path / "m.ted"),
                                                "TEDEDIT_GAME": str(tmp_path / "game")})

@@ -1,4 +1,3 @@
-import json
 import struct
 import sys
 from pathlib import Path
@@ -7,7 +6,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import tedmap  # noqa: E402
 from eaw_formats import ted_edit, ted_skirmish  # noqa: E402
 from eaw_formats.crc import eaw_crc32  # noqa: E402
 from eaw_formats.ted_format import RawBody, parse  # noqa: E402
@@ -288,96 +286,3 @@ def test_donor_families_census_ignores_unknown_kinds_unless_named():
         "Team_00_Spawn_Point_Marker", "Team_00_Spawn_Point_Marker"]
     named = ted_skirmish.donor_families(donor, extra_names=("Team_00_Cantina",))
     assert [n for n, _ in named["Team_00"]][-1] == "Team_00_Cantina"
-
-
-# --- the CLI ---------------------------------------------------------------
-
-def _argv(map_path, donor_path, *extra):
-    return ["skirmish-enable", str(map_path), "--donor", str(donor_path),
-            "--site", "40,20", "--site", "60,60", *extra]
-
-
-def test_cli_promotes_atomically_with_receipt_and_backup(tmp_path, capsys):
-    map_path = tmp_path / "campaign.ted"
-    donor_path = tmp_path / "donor.ted"
-    original = _land(TARGET_RECORDS)
-    map_path.write_bytes(original)
-    donor_path.write_bytes(_donor())
-    report = tmp_path / "receipt.json"
-    code = tedmap.main(_argv(map_path, donor_path, "--scale", "0.5",
-                             "--name", "TEXT_MAP_X", "--backup",
-                             "--report", str(report)))
-    assert code == 0
-    out = capsys.readouterr().out
-    assert "skirmish-enabled" in out and "2 team(s), 6 record(s)" in out
-    written = map_path.read_bytes()
-    assert written == ted_skirmish.stage(
-        original, _donor(), [(40.0, 20.0), (60.0, 60.0)], scale=0.5,
-        name="TEXT_MAP_X").staged_bytes
-    backups = list(tmp_path.glob("campaign.ted.*"))
-    assert len(backups) == 1 and backups[0].read_bytes() == original
-    receipt = json.loads(report.read_text(encoding="utf-8"))
-    assert receipt["operation"] == "skirmish-enable"
-    assert receipt["promoted"] is True and receipt["error_class"] is None
-    assert receipt["sites"] == [[40.0, 20.0], [60.0, 60.0]]
-    assert receipt["start_positions"] == {"count": 2, "action": "inserted"}
-    assert receipt["skirmish_flag"] == {"before": 0, "after": 1}
-    assert [t["team"] for t in receipt["teams"]] == ["Team_00", "Team_01"]
-    assert receipt["teams"][0]["objectids"] == [13, 14, 15, 16]
-    assert receipt["team_table"] == "unchanged"
-    assert receipt["metadata"][3] == {
-        "field": "map.name", "value": "TEXT_MAP_X", "status": "applied"}
-    assert receipt["sha256_after"] != receipt["sha256_before"]
-
-
-def test_cli_refusal_exits_one_with_receipt_and_no_write(tmp_path, capsys):
-    map_path = tmp_path / "campaign.ted"
-    donor_path = tmp_path / "donor.ted"
-    original = _land(TARGET_RECORDS)
-    map_path.write_bytes(original)
-    donor_path.write_bytes(_donor({"Team_00": DONOR_FAMILIES["Team_00"]}))
-    report = tmp_path / "receipt.json"
-    code = tedmap.main(_argv(map_path, donor_path, "--report", str(report)))
-    assert code == 1
-    assert "refused(donor-team-missing)" in capsys.readouterr().err
-    assert map_path.read_bytes() == original
-    receipt = json.loads(report.read_text(encoding="utf-8"))
-    assert receipt["promoted"] is False
-    assert receipt["error_class"] == "donor-team-missing"
-    assert "teams" not in receipt
-
-
-def test_cli_extra_names_file_extends_the_census(tmp_path):
-    map_path = tmp_path / "campaign.ted"
-    donor_path = tmp_path / "donor.ted"
-    map_path.write_bytes(_land(TARGET_RECORDS))
-    donor_path.write_bytes(_donor(extra=[("Team_00_Cantina", 1005.0, 1005.0)]))
-    names = tmp_path / "names.txt"
-    names.write_text("Team_00_Cantina\n\n", encoding="utf-8")
-    report = tmp_path / "receipt.json"
-    assert tedmap.main(_argv(map_path, donor_path, "--names", str(names),
-                             "--report", str(report))) == 0
-    receipt = json.loads(report.read_text(encoding="utf-8"))
-    assert receipt["teams"][0]["kinds"]["Cantina"] == 1
-
-
-@pytest.mark.parametrize("bad", ["40", "a,b", "1,2,3"])
-def test_cli_site_argument_shape_is_a_usage_error(tmp_path, bad):
-    with pytest.raises(SystemExit) as excinfo:
-        tedmap.main(["skirmish-enable", str(tmp_path / "m.ted"),
-                     "--donor", str(tmp_path / "d.ted"), "--site", bad])
-    assert excinfo.value.code == 2
-
-
-def test_cli_unreadable_inputs_and_report_alias_exit_two(tmp_path, capsys):
-    map_path = tmp_path / "campaign.ted"
-    donor_path = tmp_path / "donor.ted"
-    map_path.write_bytes(_land(TARGET_RECORDS))
-    assert tedmap.main(_argv(map_path, donor_path)) == 2
-    assert "cannot read input" in capsys.readouterr().err
-    donor_path.write_bytes(_donor())
-    assert tedmap.main(_argv(map_path, donor_path, "--report", str(map_path))) == 2
-    assert "invalid-report-path" in capsys.readouterr().err
-    assert not list(tmp_path.glob("*.backup*"))
-    map_path.write_bytes(b"not a ted")
-    assert tedmap.main(_argv(map_path, donor_path)) == 2

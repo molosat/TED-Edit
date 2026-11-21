@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sys
+from types import ModuleType
 
 import pytest
 
@@ -24,6 +25,17 @@ _PROFILE = os.environ.get("LOCALAPPDATA")
 # out after 15 s. So the suite defaults to the fake backend, as
 # tools/run_natives.py does; tests of the real backend name it explicitly.
 os.environ.setdefault("TEDEDIT_THUMBNAIL_BACKEND", "fake")
+
+# Held because "import conftest" is unreliable: conftest files outside packages share that
+# module name, and pytest replaces sys.modules["conftest"] with kernel/tests/conftest.py
+# whenever both suites are collected.
+_THIS_CONFTEST = sys.modules[__name__]
+
+
+@pytest.fixture
+def tests_conftest() -> ModuleType:
+    """This module (tests/conftest.py), for tests that read its state or helpers."""
+    return _THIS_CONFTEST
 
 
 @pytest.fixture

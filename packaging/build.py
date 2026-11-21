@@ -16,9 +16,12 @@ from tededit.kernel import locate_kernel
 # CLI evidence pins live outside the package and are not used by TED-Edit.
 RUNTIME_DATA = ()
 
+GIT_TIMEOUT_SECONDS = 10
+KERNEL_VERSION_UNKNOWN = "unknown"
 
-def stage_kernel(tools: Path, destination: Path) -> None:
-    source = tools / "eaw_formats"
+
+def stage_kernel(kernel_folder: Path, destination: Path) -> None:
+    source = kernel_folder / "eaw_formats"
     destination = destination.resolve()
     staging = (ROOT / "packaging" / "staging").resolve()
     if not destination.is_relative_to(staging):
@@ -39,16 +42,22 @@ def stage_kernel(tools: Path, destination: Path) -> None:
         target = package / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / relative, target)
-    commit = "unknown"
+    (destination / "KERNEL_VERSION").write_text(kernel_version(kernel_folder) + "\n", encoding="utf-8")
+
+
+def kernel_version(kernel_folder: Path) -> str:
+    """The last commit that changed the kernel folder, not the checkout's HEAD, so
+    TED-Edit-only commits leave the bundled kernel's version unchanged."""
     # Restricted automation can forbid all git subprocesses.
-    if os.environ.get("TEDEDIT_SKIP_KERNEL_GIT") != "1":
-        try:
-            result = subprocess.run(["git", "-C", str(tools), "rev-parse", "HEAD"],
-                                    capture_output=True, text=True, timeout=10, check=True)
-            commit = result.stdout.strip() or "unknown"
-        except (OSError, subprocess.SubprocessError):
-            pass
-    (destination / "KERNEL_VERSION").write_text(commit + "\n", encoding="utf-8")
+    if os.environ.get("TEDEDIT_SKIP_KERNEL_GIT") == "1":
+        return KERNEL_VERSION_UNKNOWN
+    try:
+        result = subprocess.run(["git", "-C", str(kernel_folder), "log", "-1", "--format=%H", "--", "."],
+                                capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS, check=True)
+    except (OSError, subprocess.SubprocessError):
+        # Record unknown when format source version metadata is unavailable.
+        return KERNEL_VERSION_UNKNOWN
+    return result.stdout.strip() or KERNEL_VERSION_UNKNOWN
 
 
 def require_renderer(root: Path) -> Path:

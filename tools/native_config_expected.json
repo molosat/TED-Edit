@@ -38,6 +38,7 @@
     "log_level": null,
     "looponfailroots": [],
     "markers": [
+     "timing: kernel tests that assert on wall-clock costs and can flake under parallel CPU load",
      "hang_timeout(seconds): this test's hang guard limit; 0 turns the guard off",
      "native_windows: needs Qt's windows platform with real D3D9/OpenGL presentation; run without QT_QPA_PLATFORM and collect only the native test files",
      "native_timing: a native test that asserts a timing gate (thread CPU, a wall budget or a rate); tools/run_natives.py runs these serially on a quiet machine, after the behaviour tier",
@@ -75,7 +76,8 @@
      "test"
     ],
     "pythonpath": [
-     "<root>"
+     "<root>",
+     "<root>/kernel"
     ],
     "required_plugins": [],
     "rsyncdirs": [],
@@ -86,7 +88,8 @@
     "strict_parametrization_ids": null,
     "strict_xfail": null,
     "testpaths": [
-     "tests"
+     "tests",
+     "kernel/tests"
     ],
     "tmp_path_retention_count": "3",
     "tmp_path_retention_policy": "all",
@@ -270,6 +273,7 @@
     "log_level": null,
     "looponfailroots": [],
     "markers": [
+     "timing: kernel tests that assert on wall-clock costs and can flake under parallel CPU load",
      "hang_timeout(seconds): this test's hang guard limit; 0 turns the guard off",
      "native_windows: needs Qt's windows platform with real D3D9/OpenGL presentation; run without QT_QPA_PLATFORM and collect only the native test files",
      "native_timing: a native test that asserts a timing gate (thread CPU, a wall budget or a rate); tools/run_natives.py runs these serially on a quiet machine, after the behaviour tier",
@@ -307,7 +311,8 @@
      "test"
     ],
     "pythonpath": [
-     "<root>"
+     "<root>",
+     "<root>/kernel"
     ],
     "required_plugins": [],
     "rsyncdirs": [],
@@ -318,7 +323,8 @@
     "strict_parametrization_ids": null,
     "strict_xfail": null,
     "testpaths": [
-     "tests"
+     "tests",
+     "kernel/tests"
     ],
     "tmp_path_retention_count": "3",
     "tmp_path_retention_policy": "all",
@@ -497,6 +503,7 @@
     "log_level": null,
     "looponfailroots": [],
     "markers": [
+     "timing: kernel tests that assert on wall-clock costs and can flake under parallel CPU load",
      "hang_timeout(seconds): this test's hang guard limit; 0 turns the guard off",
      "native_windows: needs Qt's windows platform with real D3D9/OpenGL presentation; run without QT_QPA_PLATFORM and collect only the native test files",
      "native_timing: a native test that asserts a timing gate (thread CPU, a wall budget or a rate); tools/run_natives.py runs these serially on a quiet machine, after the behaviour tier",
@@ -534,7 +541,8 @@
      "test"
     ],
     "pythonpath": [
-     "<root>"
+     "<root>",
+     "<root>/kernel"
     ],
     "required_plugins": [],
     "rsyncdirs": [],
@@ -545,7 +553,8 @@
     "strict_parametrization_ids": null,
     "strict_xfail": null,
     "testpaths": [
-     "tests"
+     "tests",
+     "kernel/tests"
     ],
     "tmp_path_retention_count": "3",
     "tmp_path_retention_policy": "all",
@@ -729,6 +738,7 @@
     "log_level": null,
     "looponfailroots": [],
     "markers": [
+     "timing: kernel tests that assert on wall-clock costs and can flake under parallel CPU load",
      "hang_timeout(seconds): this test's hang guard limit; 0 turns the guard off",
      "native_windows: needs Qt's windows platform with real D3D9/OpenGL presentation; run without QT_QPA_PLATFORM and collect only the native test files",
      "native_timing: a native test that asserts a timing gate (thread CPU, a wall budget or a rate); tools/run_natives.py runs these serially on a quiet machine, after the behaviour tier",
@@ -766,7 +776,8 @@
      "test"
     ],
     "pythonpath": [
-     "<root>"
+     "<root>",
+     "<root>/kernel"
     ],
     "required_plugins": [],
     "rsyncdirs": [],
@@ -777,7 +788,8 @@
     "strict_parametrization_ids": null,
     "strict_xfail": null,
     "testpaths": [
-     "tests"
+     "tests",
+     "kernel/tests"
     ],
     "tmp_path_retention_count": "3",
     "tmp_path_retention_policy": "all",

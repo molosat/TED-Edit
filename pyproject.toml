@@ -23,8 +23,11 @@ tededit-mcp = "tededit.agent.server:main"
 include = ["tededit*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["."]
+testpaths = ["tests", "kernel/tests"]
+pythonpath = [".", "kernel"]
+markers = [
+    "timing: kernel tests that assert on wall-clock costs and can flake under parallel CPU load",
+]
 
 [tool.setuptools.package-data]
 "tededit" = ["structure_fronts.json"]

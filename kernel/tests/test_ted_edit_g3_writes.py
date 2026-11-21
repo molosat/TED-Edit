@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "tools"))
+sys.path.insert(0, str(REPO / "kernel"))
 from eaw_formats.ted_edit import (      # noqa: E402
     CodecMismatch, ConstraintViolation, FieldInapplicable, FieldReadOnly,
     SetField, apply_edits)

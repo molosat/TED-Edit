@@ -1,4 +1,5 @@
 import importlib.util
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,30 @@ def test_stage_only_package_sources_and_declared_runtime_data(monkeypatch, tmp_p
         "eaw_formats/runtime.json", "KERNEL_VERSION",
     }
     assert (destination / "KERNEL_VERSION").read_text().strip() == "unknown"
+
+
+def _git(repository: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repository), *args], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def test_kernel_version_is_the_last_commit_that_changed_the_kernel(monkeypatch: pytest.MonkeyPatch,
+                                                                   tmp_path: Path) -> None:
+    build = build_module()
+    monkeypatch.delenv("TEDEDIT_SKIP_KERNEL_GIT", raising=False)
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "t@example.com")
+    _git(tmp_path, "config", "user.name", "t")
+    kernel_folder: Path = tmp_path / "kernel"
+    kernel_folder.mkdir()
+    (kernel_folder / "ted_format.py").write_text("MARKER = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "kernel")
+    kernel_commit: str = _git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "app.py").write_text("APP = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "app only")
+    assert build.kernel_version(kernel_folder) == kernel_commit
 
 
 def test_staging_rejects_destination_outside_staging(monkeypatch, tmp_path):

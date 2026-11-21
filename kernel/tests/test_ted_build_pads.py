@@ -2,9 +2,9 @@ import struct
 
 import pytest
 
-from tools.eaw_formats import ted_build_pads as pads
-from tools.eaw_formats.ted_format import RawBody, parse
-from tools.tests import ted_fixtures as fx
+from eaw_formats import ted_build_pads as pads
+from eaw_formats.ted_format import RawBody, parse
+import ted_fixtures as fx
 
 
 NAME = "UC_Rebel_Buildable_Anti_Vehicle_Turret"

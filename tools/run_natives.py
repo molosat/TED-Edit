@@ -137,7 +137,8 @@ directory (a new tempfile.mkdtemp folder beside the log, never reused).
 The environment is the caller's, with QT_QPA_PLATFORM and
 TEDEDIT_NATIVE_RENDERER removed (native windows on both renderers),
 PYTHONPATH starting with "." and tools/, and TEDEDIT_THUMBNAIL_BACKEND=fake
-unless set. TEDEDIT_FORMAT_DIR and TEDEDIT_REAL_MAP are the caller's to set.
+unless set. TEDEDIT_REAL_MAP is the caller's to set, and so is TEDEDIT_FORMAT_DIR,
+which only overrides the in-repo kernel (kernel/).
 """
 
 import argparse
@@ -1037,8 +1038,10 @@ def main(argv=None):
     files = selection.files if selection is not None else (args.files or every)
     log.unlink(missing_ok=True)
     run = Run(log, args.timeout, extra, args.partial, evidence=args.write_evidence)
-    kernel = os.environ.get("TEDEDIT_FORMAT_DIR")
-    run.write(f"head {git_head(ROOT)} kernel {git_head(kernel) if kernel else 'unset'} "
+    kernel_override: str | None = os.environ.get("TEDEDIT_FORMAT_DIR")
+    # Without the override the kernel is kernel/ in this checkout, so the head already names it.
+    kernel_label: str = git_head(kernel_override) if kernel_override else "in-repo"
+    run.write(f"head {git_head(ROOT)} kernel {kernel_label} "
               f"files {len(files)} start {time.strftime('%H:%M:%S')}" + (" PARTIAL" if args.partial else "")
               + (" SELECTED" if selection is not None else "") + (" EVIDENCE" if args.write_evidence else ""))
     run.write(f"results {run.run_dir}")

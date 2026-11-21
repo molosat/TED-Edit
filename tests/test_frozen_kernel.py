@@ -1,3 +1,6 @@
+"""Where tededit.kernel finds the format kernel: the frozen bundle, then TEDEDIT_FORMAT_DIR, then
+<repo>/kernel. Each case builds a stand-in kernel; none imports the real one."""
+
 import sys
 from pathlib import Path
 
@@ -58,12 +61,36 @@ def test_non_frozen_ignores_meipass(monkeypatch, tmp_path):
         locate_kernel()
 
 
-def test_frozen_missing_bundle_uses_sibling_rule(monkeypatch, tmp_path):
+def test_frozen_missing_bundle_uses_the_repo_kernel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from tededit import kernel
 
-    sibling = make_kernel(tmp_path / "kernel" / "tools")
+    in_repo: Path = make_kernel(tmp_path / "TED-Edit" / "kernel")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "missing-bundle"), raising=False)
     monkeypatch.delenv("TEDEDIT_FORMAT_DIR", raising=False)
     monkeypatch.setattr(kernel, "__file__", str(tmp_path / "TED-Edit" / "tededit" / "kernel.py"))
-    assert locate_kernel() == sibling
+    assert locate_kernel() == in_repo
+
+
+def test_the_default_kernel_is_this_checkouts_kernel_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delenv("TEDEDIT_FORMAT_DIR", raising=False)
+    repo_root: Path = Path(__file__).resolve().parents[1]
+    assert locate_kernel() == (repo_root / "kernel").resolve()
+
+
+def test_the_environment_overrides_the_repo_kernel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    override: Path = make_kernel(tmp_path / "override")
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setenv("TEDEDIT_FORMAT_DIR", str(override))
+    assert locate_kernel() == override
+
+
+def test_a_checkout_without_its_kernel_folder_says_so(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from tededit import kernel
+
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delenv("TEDEDIT_FORMAT_DIR", raising=False)
+    monkeypatch.setattr(kernel, "__file__", str(tmp_path / "TED-Edit" / "tededit" / "kernel.py"))
+    with pytest.raises(KernelNotFound, match="missing its kernel/ folder"):
+        locate_kernel()
