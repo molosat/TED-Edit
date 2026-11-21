@@ -1,11 +1,12 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tededit"
 version = "0.1.0"
-description = "Read-only EaW/FoC map viewer"
+description = "Map editor for Star Wars: Empire at War and Forces of Corruption"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["numpy", "PySide6", "PyOpenGL", "mcp>=2.3,<3"]
 

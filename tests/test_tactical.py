@@ -187,8 +187,11 @@ def test_import_loads_no_qt():
 def _prediction():
     """the design notes, loaded by path."""
     import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "m11_footprint", ROOT / "docs" / "audit" / "phase8-m11-camera-facts" / "footprint.py")
+    oracle = ROOT / "docs" / "audit" / "phase8-m11-camera-facts" / "footprint.py"
+    # The audit evidence is not part of every checkout.
+    if not oracle.is_file():
+        pytest.skip(f"footprint oracle {oracle} is not in this checkout")
+    spec = importlib.util.spec_from_file_location("m11_footprint", oracle)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.footprint

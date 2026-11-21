@@ -3,6 +3,7 @@
 stale results dropped, drawn in 2D, D3D and GL."""
 
 import os
+from types import ModuleType
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -499,11 +500,16 @@ def test_unsupported_kind_shows_layers_unknown(make_window, app, tmp_path):
         assert not state.enabled and "frame" in state.reason, (key, state.reason)
 
 
+def import_runtime_objects_or_skip() -> ModuleType:
+    """test_runtime_objects' catalogue helpers; that module needs optional local tooling, so the footprint tests skip there."""
+    return pytest.importorskip("test_runtime_objects", reason="test_runtime_objects is not in this checkout")
+
+
 @pytest.fixture
 def land_map(tmp_path):
     """One Crate obstacle (test_runtime_objects' catalogue) mid-map."""
     from editing_helpers import fx
-    from test_runtime_objects import crc
+    crc = import_runtime_objects_or_skip().crc
     return make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16),
                              objects=(fx.modern_object_record(11, crc("Crate"), (320, 320, 0), (0, 0, 0)),))
 
@@ -516,7 +522,8 @@ def test_a_footprint_that_failed_counts_as_unresolved(shape_window, land_map, jo
     the document keeps the failed state, so a Cell Snap placement over it
     refuses rather than taking it as empty."""
     from test_d3d_sky import FakeGameData
-    from test_runtime_objects import catalogue, crc, game
+    runtime_objects = import_runtime_objects_or_skip()
+    catalogue, crc, game = runtime_objects.catalogue, runtime_objects.crc, runtime_objects.game
     window = shape_window
     xml, _names = catalogue()
     files = dict(game().files)
@@ -609,7 +616,8 @@ def test_every_footprint_delivery_moves_the_revision(shape_window, land_map, job
     moves the document's footprint revision and tells the tools, whose
     preview caches are read again; the edits read the current state."""
     from test_d3d_sky import FakeGameData
-    from test_runtime_objects import catalogue, crc, game
+    runtime_objects = import_runtime_objects_or_skip()
+    catalogue, crc, game = runtime_objects.catalogue, runtime_objects.crc, runtime_objects.game
     window = shape_window
     xml, _names = catalogue()
     data = FakeGameData(dict(game().files))
