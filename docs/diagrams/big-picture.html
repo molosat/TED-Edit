@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- "The big picture" figure for docs/HOW-IT-WORKS.md: the layers from the front doors down to
+     the format kernel. Rendered to docs/images/big-picture-{dark,light}.png by
+     tools/render_doc_figures.py; it reads no FIGURE_DATA. -->
+<html><head><meta charset="utf-8"><title>The big picture</title>
+<link rel="stylesheet" href="figures.css">
+<style>
+.layers { display: grid; grid-template-columns: 72px 1.6fr 1fr 1fr 1fr; column-gap: 10px; }
+.layer { align-self: center; color: var(--text-muted); font-size: 11px; }
+.wide { grid-column: 2 / -1; }
+/* The window is one way in; its shells and its console panel sit in the two lanes under it. */
+.window { grid-column: 2 / 4; }
+</style></head>
+<body><div class="figure">
+<h1>The big picture</h1>
+<p class="caption">There are three ways in, and each ends at a <span class="mono">MapDocument</span>, which holds the map, its edits and its undo history. The format kernel under it reads and writes the files.</p>
+<div class="layers">
+ <div class="layer">front doors</div>
+ <div class="box window"><div class="name">Editor window</div><div class="path">py -m tededit</div></div>
+ <div class="box"><div class="name">Command line</div><div class="path">py -m tededit lint</div></div>
+ <div class="box"><div class="name">MCP server</div><div class="path">py -m tededit mcp</div></div>
+
+ <div></div><div class="drop"></div><div class="drop"></div><div class="pass"></div><div class="pass"></div>
+
+ <div class="layer">inside the window</div>
+ <div class="box"><div class="lbl">two layouts over the same tools</div><div class="path">ui/shells/</div>
+  <div class="chips"><div class="chip"><div class="name">Modern</div><div class="path">modern.py</div></div><div class="chip"><div class="name">Legacy</div><div class="path">legacy.py</div></div></div></div>
+ <div class="box"><div class="name">Console panel</div><div class="lbl">Macros menu, batch runs</div><div class="path">console_panel.py</div></div>
+ <div class="pass"></div><div class="pass"></div>
+
+ <div></div><div class="drop"></div><div class="pass"></div><div class="pass"></div><div class="pass"></div>
+
+ <div class="layer">views</div>
+ <div class="box"><div class="lbl">the 3D view, drawn by OpenGL or by Direct3D 9 with the game's own shaders</div>
+  <div class="chips"><div class="chip"><div class="name">OpenGL</div><div class="path">terrain3d.py</div></div><div class="chip"><div class="name">Direct3D 9</div><div class="path">d3d_view.py</div></div></div></div>
+ <div class="pass"></div><div class="pass"></div><div class="pass"></div>
+
+ <div></div><div class="drop"></div><div class="drop"></div><div class="drop"></div><div class="drop"></div>
+
+ <div class="layer">edit paths</div>
+ <div class="box"><div class="name">Controllers</div><div class="lbl">one per tool</div><div class="path">controllers/</div></div>
+ <div class="box"><div class="name mono">scripting.py</div><div class="lbl">the one script runner</div></div>
+ <div class="box"><div class="name mono">cli.py</div><div class="lbl">lint and preview</div></div>
+ <div class="box"><div class="name mono">agent/</div><div class="lbl">tool registry</div></div>
+
+ <div></div><div class="drop"></div><div class="drop"></div><div class="drop"></div><div class="drop"></div>
+
+ <div class="layer">editor core</div>
+ <div class="box key wide"><div class="name mono">MapDocument</div><div class="lbl">edits, undo history and the guarded save</div><div class="path">document.py &middot; history.py &middot; session.py</div></div>
+
+ <div></div><div class="drop wide"></div>
+
+ <div class="layer">formats</div>
+ <div class="box formats wide"><div class="name mono">kernel/eaw_formats</div><div class="lbl">reads <span class="mono">.ted</span> chunks into typed records and writes untouched chunks back byte for byte</div></div>
+</div>
+</div></body></html>

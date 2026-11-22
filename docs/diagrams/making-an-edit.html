@@ -1,0 +1,70 @@
+<!doctype html>
+<!-- "Making an edit" figure for docs/HOW-IT-WORKS.md: a height brush stroke from the mouse press
+     to the redraw, then undo. Rendered by tools/render_doc_figures.py; it reads no FIGURE_DATA. -->
+<html><head><meta charset="utf-8"><title>Making an edit</title>
+<link rel="stylesheet" href="figures.css">
+<style>
+/* Six lifelines in equal columns; a message spans from one column's centre to another's. */
+.sequence { position: relative; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); column-gap: 0; row-gap: 4px; }
+.lifeline { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--border); }
+.actor { position: relative; z-index: 1; margin: 0 5px 8px; padding: 8px 6px; text-align: center; }
+.actor .name { font-size: 13px; }
+.phase { grid-column: 1 / -1; position: relative; z-index: 1; margin: 10px 0 2px; color: var(--text-muted); font-size: 11px; }
+.phase span { padding-right: 6px; background: var(--window); }
+.message { position: relative; z-index: 1; height: 26px; }
+.message .text { position: absolute; left: 0; right: 0; top: 0; text-align: center; font-size: 11px; white-space: nowrap; }
+/* Labels sit on the card colour so the lifelines pass behind them. */
+.message .text span { padding: 0 4px; background: var(--window); }
+.message .link { position: absolute; bottom: 4px; left: calc(50% / var(--span)); right: calc(50% / var(--span)); }
+/* Undo comes from the Edit menu, not from a view, so its arrow starts at the left margin. */
+.message.from-menu .link { left: 0; }
+.message.back .link::after { right: auto; left: -1px; border-left: 4px solid transparent; border-right: 6px solid var(--track); }
+</style></head>
+<body><div class="figure">
+<h1>Making an edit</h1>
+<p class="caption">A height brush stroke. Every stamp changes the arrays and redraws at once; the stroke becomes one undo entry when the mouse is released. Undo restores the saved windows and sends the same kind of notification.</p>
+<div class="sequence" id="sequence">
+ <div class="box actor"><div class="name">View</div><div class="path">map_view.py</div></div>
+ <div class="box actor"><div class="name">Controllers</div><div class="path">StrokeEngine</div></div>
+ <div class="box actor"><div class="name">Brushes</div><div class="path">brushes.py</div></div>
+ <div class="box actor key"><div class="name mono">MapDocument</div><div class="path">document.py</div></div>
+ <div class="box actor"><div class="name">History</div><div class="path">history.py</div></div>
+ <div class="box actor"><div class="name">Listeners</div><div class="path">MainWindow</div></div>
+
+ <div class="phase"><span>mouse press</span></div>
+ <div class="message" style="grid-column: 1 / 3; --span: 2"><div class="text"><span>stroke_started</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 2 / 5; --span: 3"><div class="text"><span>begin_stroke(label)</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 4 / 6; --span: 2"><div class="text"><span>open a Stroke</span></div><div class="link"></div></div>
+
+ <div class="phase"><span>every stamp while the mouse moves</span></div>
+ <div class="message" style="grid-column: 2 / 4; --span: 2"><div class="text"><span>raise_height(doc, brush, centre)</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 3 / 5; --span: 2"><div class="text"><span>_apply_plane(window)</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 4 / 6; --span: 2"><div class="text"><span>capture the window before</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 4 / 7; --span: 3"><div class="text"><span>_notify(change, stroke open)</span></div><div class="link"></div></div>
+ <div class="message back" style="grid-column: 1 / 7; --span: 6"><div class="text"><span>redraw the changed window in 2D and 3D</span></div><div class="link"></div></div>
+
+ <div class="phase"><span>mouse release</span></div>
+ <div class="message" style="grid-column: 1 / 3; --span: 2"><div class="text"><span>stroke_finished</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 2 / 5; --span: 3"><div class="text"><span>end_stroke()</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 4 / 6; --span: 2"><div class="text"><span>push one undo entry</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 4 / 7; --span: 3"><div class="text"><span>_notify(merged change, stroke end)</span></div><div class="link"></div></div>
+
+ <div class="phase"><span>undo</span></div>
+ <div class="message from-menu" style="grid-column: 1 / 5; --span: 4"><div class="text"><span>Edit &gt; Undo calls Session.undo()</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 4 / 6; --span: 2"><div class="text"><span>copy the before windows back</span></div><div class="link"></div></div>
+ <div class="message" style="grid-column: 4 / 7; --span: 3"><div class="text"><span>_notify(change)</span></div><div class="link"></div></div>
+ <div class="message back" style="grid-column: 1 / 7; --span: 6"><div class="text"><span>redraw</span></div><div class="link"></div></div>
+</div>
+</div>
+<script>
+// One lifeline down the centre of each column, behind the messages.
+const COLUMN_COUNT = 6;
+const sequence = document.getElementById("sequence");
+for (let column = 0; column < COLUMN_COUNT; column++) {
+  const lifeline = document.createElement("div");
+  lifeline.className = "lifeline";
+  lifeline.style.left = ((column + 0.5) * 100 / COLUMN_COUNT) + "%";
+  sequence.prepend(lifeline);
+}
+</script>
+</body></html>

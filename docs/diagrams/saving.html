@@ -1,0 +1,83 @@
+<!doctype html>
+<!-- "Saving without damage" figure for docs/HOW-IT-WORKS.md: a land map's chunks as read, edited
+     and written, then the save's four steps. Rendered by tools/render_doc_figures.py; it reads
+     no FIGURE_DATA. -->
+<html><head><meta charset="utf-8"><title>Saving without damage</title>
+<link rel="stylesheet" href="figures.css">
+<style>
+.stages { display: grid; grid-template-columns: 1fr 28px 1fr 28px 1fr; align-items: start; }
+.stage-title { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+.stage-note { margin: 0 0 8px; color: var(--text-muted); font-size: 11px; }
+.arrow { margin-top: 140px; }
+.chunks { display: grid; row-gap: 4px; }
+.chunk { display: flex; justify-content: space-between; column-gap: 8px; padding: 4px 8px; background: var(--surface);
+         border: 1px solid var(--border); border-radius: 6px; font: 11px "Cascadia Mono", Consolas, monospace; }
+.chunk .role { color: var(--text-muted); font-family: "Segoe UI", system-ui, sans-serif; }
+.chunk.edited { border-color: var(--accent); }
+.chunk.edited .role { color: var(--accent); }
+.chunk.kept .role { color: var(--success); }
+.chunk.raw { border-style: dashed; }
+.chunk .prose { font-family: "Segoe UI", system-ui, sans-serif; }
+.steps { display: grid; grid-template-columns: 1fr 24px 1fr 24px 1fr 24px 1fr; align-items: center; margin-top: 22px; }
+.steps .box { align-self: stretch; }
+.steps .name { font-size: 13px; }
+</style></head>
+<body><div class="figure">
+<h1>Saving without damage</h1>
+<p class="caption">A land map, simplified, after one height stroke. Only the edited chunk is encoded again; the rest is copied from the bytes that were read. Gates prove that before the file is replaced.</p>
+<div class="stages">
+ <div>
+  <p class="stage-title">Read</p>
+  <p class="stage-note">the chunk tree from the open</p>
+  <div class="chunks">
+   <div class="chunk"><span>0x00</span><span class="role">map properties</span></div>
+   <div class="chunk"><span>0x01/0x100</span><span class="role">environments</span></div>
+   <div class="chunk"><span>0x01/0x101/0x05</span><span class="role">terrain cells</span></div>
+   <div class="chunk"><span>0x01/0x10A</span><span class="role">passability</span></div>
+   <div class="chunk"><span>0x01/0x102</span><span class="role">objects</span></div>
+   <div class="chunk"><span>0x01/0x10C</span><span class="role">editor camera</span></div>
+   <div class="chunk"><span>0x02/0x0B</span><span class="role">team entries</span></div>
+   <div class="chunk raw"><span class="prose">not in the grammar</span><span class="role">raw bytes</span></div>
+  </div>
+ </div>
+ <div class="link arrow"></div>
+ <div>
+  <p class="stage-title">Edit</p>
+  <p class="stage-note">the stroke changed one window of heights</p>
+  <div class="chunks">
+   <div class="chunk"><span>0x00</span><span class="role">untouched</span></div>
+   <div class="chunk"><span>0x01/0x100</span><span class="role">untouched</span></div>
+   <div class="chunk edited"><span>0x01/0x101/0x05</span><span class="role">heights changed</span></div>
+   <div class="chunk"><span>0x01/0x10A</span><span class="role">untouched</span></div>
+   <div class="chunk"><span>0x01/0x102</span><span class="role">untouched</span></div>
+   <div class="chunk"><span>0x01/0x10C</span><span class="role">untouched</span></div>
+   <div class="chunk"><span>0x02/0x0B</span><span class="role">untouched</span></div>
+   <div class="chunk raw"><span class="prose">not in the grammar</span><span class="role">untouched</span></div>
+  </div>
+ </div>
+ <div class="link arrow"></div>
+ <div>
+  <p class="stage-title">Write</p>
+  <p class="stage-note">the staged bytes, after the gates</p>
+  <div class="chunks">
+   <div class="chunk kept"><span>0x00</span><span class="role">same bytes</span></div>
+   <div class="chunk kept"><span>0x01/0x100</span><span class="role">same bytes</span></div>
+   <div class="chunk edited"><span>0x01/0x101/0x05</span><span class="role">encoded again</span></div>
+   <div class="chunk kept"><span>0x01/0x10A</span><span class="role">same bytes</span></div>
+   <div class="chunk kept"><span>0x01/0x102</span><span class="role">same bytes</span></div>
+   <div class="chunk kept"><span>0x01/0x10C</span><span class="role">same bytes</span></div>
+   <div class="chunk kept"><span>0x02/0x0B</span><span class="role">same bytes</span></div>
+   <div class="chunk raw kept"><span class="prose">not in the grammar</span><span class="role">same bytes</span></div>
+  </div>
+ </div>
+</div>
+<div class="steps">
+ <div class="box"><div class="lbl">1</div><div class="name">Refuse early</div><div class="lbl">the map has no path yet, a stroke is still open, or the file changed on disk</div></div>
+ <div class="link"></div>
+ <div class="box"><div class="lbl">2</div><div class="name">Stage</div><div class="lbl">the kernel's writers apply the edited planes to the saved bytes</div></div>
+ <div class="link"></div>
+ <div class="box key"><div class="lbl">3</div><div class="name">Prove</div><div class="lbl">only the edited cells' bytes differ, and the result parses again</div></div>
+ <div class="link"></div>
+ <div class="box"><div class="lbl">4</div><div class="name">Install</div><div class="lbl">back up the old file, then swap in a new copy written beside it</div></div>
+</div>
+</div></body></html>

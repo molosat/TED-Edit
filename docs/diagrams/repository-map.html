@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- "Repository map" figure for docs/HOW-IT-WORKS.md: the top-level folders, the main packages
+     inside tededit/, and a chart of code lines per area. Rendered by tools/render_doc_figures.py,
+     which injects FIGURE_DATA.code_lines; no number is typed here. -->
+<html><head><meta charset="utf-8"><title>Repository map</title>
+<meta name="figure-data" content="code_lines">
+<link rel="stylesheet" href="figures.css">
+<style>
+.columns { display: grid; grid-template-columns: 1fr 1fr; column-gap: 24px; }
+.column-title { margin: 0 0 8px; color: var(--text-muted); font-size: 11px; }
+.folders { display: grid; row-gap: 8px; }
+.folders .box { display: grid; grid-template-columns: 112px 1fr; column-gap: 12px; align-items: baseline; padding: 8px 12px; }
+.folders .name { margin: 0; font-size: 13px; }
+.chart-title { margin: 22px 0 4px; font-size: 13px; font-weight: 600; }
+.chart-note { margin: 0 0 12px; color: var(--text-muted); font-size: 12px; }
+.bars { grid-template-columns: 210px 1fr 56px; gap: 6px 12px; }
+</style></head>
+<body><div class="figure">
+<h1>Repository map</h1>
+<p class="caption">What each folder owns. The editor is the <span class="mono">tededit</span> package; the file formats live apart from it in <span class="mono">kernel</span>.</p>
+<div class="columns">
+ <div>
+  <p class="column-title">top-level folders</p>
+  <div class="folders">
+   <div class="box key"><div class="name mono">tededit/</div><div class="lbl">the editor: documents, tools, windows and views</div></div>
+   <div class="box formats"><div class="name mono">kernel/</div><div class="lbl">eaw_formats: reads and writes the game files</div></div>
+   <div class="box"><div class="name mono">native/</div><div class="lbl">tedrender: the C++ Direct3D 9 renderer</div></div>
+   <div class="box"><div class="name mono">tests/</div><div class="lbl">the offscreen suite and the native window tests</div></div>
+   <div class="box"><div class="name mono">tools/</div><div class="lbl">the native test runner and helper scripts</div></div>
+   <div class="box"><div class="name mono">packaging/</div><div class="lbl">the PyInstaller build of the Windows folder</div></div>
+  </div>
+ </div>
+ <div>
+  <p class="column-title">inside tededit/</p>
+  <div class="folders">
+   <div class="box"><div class="name mono">document.py</div><div class="lbl">MapDocument: the map, its edits, saving</div></div>
+   <div class="box"><div class="name mono">kernel.py</div><div class="lbl">the one place the editor imports the kernel</div></div>
+   <div class="box"><div class="name mono">controllers/</div><div class="lbl">one per tool: its settings and commands</div></div>
+   <div class="box"><div class="name mono">ui/</div><div class="lbl">main window, docks, views and both shells</div></div>
+   <div class="box"><div class="name mono">d3d/</div><div class="lbl">the Direct3D 9 scenes: terrain, water, sky, objects</div></div>
+   <div class="box"><div class="name mono">agent/</div><div class="lbl">the MCP server and the map tools it offers</div></div>
+  </div>
+ </div>
+</div>
+<p class="chart-title">Lines of code per area</p>
+<p class="chart-note">Python, C++ and shader sources; tests are not counted. Bars in plain words group the top-level modules of <span class="mono">tededit/</span> by job.</p>
+<div class="bars" id="bars"></div>
+<div class="legend"><span class="swatch" style="background:var(--warning)"></span>file formats &nbsp;&nbsp;<span class="swatch" style="background:var(--accent)"></span>editor, renderer and tools</div>
+</div>
+<script>
+// Folder areas are shown as paths in mono type; the named groups of tededit modules as words.
+const FOLDER_AREAS = ["kernel", "native", "tools"];
+const FORMAT_AREAS = ["kernel"];
+const codeLines = window.FIGURE_DATA.code_lines;
+const largestLineCount = Math.max(...Object.values(codeLines));
+const bars = document.getElementById("bars");
+for (const [area, lineCount] of Object.entries(codeLines)) {
+  const isPath = area.includes("/") || FOLDER_AREAS.includes(area);
+  const label = document.createElement("span");
+  label.className = isPath ? "n mono" : "n";
+  label.textContent = isPath ? area + "/" : area;
+  const track = document.createElement("span");
+  track.className = "t";
+  const fill = document.createElement("span");
+  fill.className = FORMAT_AREAS.includes(area) ? "f formats" : "f";
+  fill.style.width = (100 * lineCount / largestLineCount) + "%";
+  track.appendChild(fill);
+  const value = document.createElement("span");
+  value.className = "v";
+  value.textContent = lineCount.toLocaleString("en-US");
+  bars.append(label, track, value);
+}
+</script>
+</body></html>

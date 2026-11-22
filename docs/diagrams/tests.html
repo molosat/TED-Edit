@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- "Tests" figure for docs/HOW-IT-WORKS.md: the three test suites, what each covers and how many
+     tests each collects. Rendered by tools/render_doc_figures.py, which injects FIGURE_DATA.tests;
+     no number is typed here. -->
+<html><head><meta charset="utf-8"><title>Tests</title>
+<meta name="figure-data" content="tests">
+<link rel="stylesheet" href="figures.css">
+<style>
+.suites { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; margin-bottom: 20px; }
+.suites .box .name { font-size: 13px; }
+.suites .lbl + .lbl { margin-top: 6px; }
+.chart-title { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+.bars { grid-template-columns: 160px 1fr 64px; }
+</style></head>
+<body><div class="figure">
+<h1>Tests</h1>
+<p class="caption">Three suites. The first two need no display and no game; the native tests need Windows, a display and the game.</p>
+<div class="suites">
+ <div class="box"><div class="name">Offscreen suite</div><div class="path">tests/ without test_native_*</div>
+  <div class="lbl">The editor without a screen: documents, history, saving, controllers, both shells, the agent tools and the command line.</div>
+  <div class="lbl">Run with pytest under <span class="mono">QT_QPA_PLATFORM=offscreen</span>.</div></div>
+ <div class="box"><div class="name">Kernel tests</div><div class="path">kernel/tests/</div>
+  <div class="lbl">Parsing, editing and writing each format. With a game install they also parse every stock map and check that it writes back byte for byte.</div>
+  <div class="lbl">Run in the same pytest call as the offscreen suite.</div></div>
+ <div class="box"><div class="name">Native tests</div><div class="path">tests/test_native_*.py</div>
+  <div class="lbl">Real Direct3D 9 and OpenGL windows: pixels, input and timing budgets on a real map.</div>
+  <div class="lbl">Run on Windows with <span class="mono">tools/run_natives.py</span>, one file per process.</div></div>
+</div>
+<p class="chart-title">Tests collected per suite</p>
+<div class="bars" id="bars"></div>
+<div class="legend"><span class="swatch" style="background:var(--warning)"></span>file formats &nbsp;&nbsp;<span class="swatch" style="background:var(--accent)"></span>editor</div>
+</div>
+<script>
+const SUITE_LABELS = {offscreen: "offscreen suite", kernel: "kernel tests", native: "native tests"};
+const FORMAT_SUITES = ["kernel"];
+const testCounts = window.FIGURE_DATA.tests;
+const largestTestCount = Math.max(...Object.values(testCounts));
+const bars = document.getElementById("bars");
+for (const [suite, testCount] of Object.entries(testCounts)) {
+  const label = document.createElement("span");
+  label.className = "n";
+  label.textContent = SUITE_LABELS[suite];
+  const track = document.createElement("span");
+  track.className = "t";
+  const fill = document.createElement("span");
+  fill.className = FORMAT_SUITES.includes(suite) ? "f formats" : "f";
+  fill.style.width = (100 * testCount / largestTestCount) + "%";
+  track.appendChild(fill);
+  const value = document.createElement("span");
+  value.className = "v";
+  value.textContent = testCount.toLocaleString("en-US");
+  bars.append(label, track, value);
+}
+</script>
+</body></html>

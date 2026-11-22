@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- "Opening a map" figure for docs/HOW-IT-WORKS.md: the steps from a .ted file on disk to the
+     views on screen. Rendered by tools/render_doc_figures.py; it reads no FIGURE_DATA. -->
+<html><head><meta charset="utf-8"><title>Opening a map</title>
+<link rel="stylesheet" href="figures.css">
+<style>
+.steps { display: grid; grid-template-columns: 72px 250px 1fr; column-gap: 16px; align-items: center; }
+.layer { color: var(--text-muted); font-size: 11px; }
+.note { color: var(--text-muted); font-size: 12px; }
+.box .name { font-size: 13px; }
+</style></head>
+<body><div class="figure">
+<h1>Opening a map</h1>
+<p class="caption">What happens between choosing a <span class="mono">.ted</span> file and seeing its terrain. The kernel parses the file; the editor works with what it returns.</p>
+<div class="steps">
+ <div class="layer">on disk</div>
+ <div class="box"><div class="name mono">MAP.ted</div><div class="path">MainWindow.open_map</div></div>
+ <div class="note">The bytes are read once. The document keeps them as <span class="mono">original_bytes</span>, the base the next save starts from.</div>
+
+ <div></div><div class="drop"></div><div></div>
+
+ <div class="layer">kernel</div>
+ <div class="box formats"><div class="name mono">ted_format.parse</div><div class="lbl">bytes to a tree of chunks</div></div>
+ <div class="note">Each chunk is an 8-byte header (type id and size) and a body of child chunks, short records with a one-byte id and length, or raw bytes. A body is decoded only when the grammar lists its path and its records fill it exactly. Anything else stays raw.</div>
+
+ <div></div><div class="drop"></div><div></div>
+
+ <div class="layer">kernel</div>
+ <div class="box formats"><div class="name">Record readers</div><div class="path">ted_terrain &middot; ted_paint<br>ted_passability &middot; ted_objects</div></div>
+ <div class="note">Typed records come out of the tree: the height grid, the texture layer table, the passability codes and the object roster. Decals, tracks and AI zones are read the same way.</div>
+
+ <div></div><div class="drop"></div><div></div>
+
+ <div class="layer">editor core</div>
+ <div class="box key"><div class="name mono">MapDocument</div><div class="lbl">numpy planes and object records</div></div>
+ <div class="note">Heights, texture layers and passability become numpy arrays. A layer that fails to read is noted in <span class="mono">errors</span> and the rest of the map still opens.</div>
+
+ <div></div><div class="drop"></div><div></div>
+
+ <div class="layer">on screen</div>
+ <div class="box"><div class="name">2D map and 3D view</div><div class="path">map_view.py<br>terrain3d.py &middot; d3d_view.py</div></div>
+ <div class="note">The window builds both views from <span class="mono">to_model()</span> and adds itself to the document's callbacks, so later edits reach it.</div>
+</div>
+</div></body></html>

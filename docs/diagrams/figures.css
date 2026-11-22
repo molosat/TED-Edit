@@ -1,0 +1,50 @@
+/* Shared layout and type for the docs figures (rendered by tools/render_doc_figures.py).
+   Colours appear only as var(--token): the renderer injects the editor's Modern theme
+   tokens (tededit/ui/theme/tokens.py), dark or light. Each figure's own layout stays in its file. */
+
+html, body { margin: 0; background: transparent; }
+/* The renderer measures the page in a short view first; a scrollbar there would narrow the layout,
+   wrap more text and leave the measured height taller than the final figure. */
+html { overflow: hidden; }
+body { color: var(--text); font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
+
+/* The editor draws no shadows, so the card is flat: one fill, one 1 px border.
+   The outer frame's 10 px radius matches the approved mockup's .fig; boxes inside use 6 px. */
+.figure { box-sizing: border-box; width: 100%; padding: 24px 24px 20px; background: var(--window);
+          border: 1px solid var(--border); border-radius: 10px; }
+.figure h1 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+.figure .caption { margin: 0 0 18px; color: var(--text-muted); }
+.mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+
+.box { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; }
+.box .lbl { font-size: 11px; color: var(--text-muted); }
+.box .name { margin: 2px 0; font-size: 14px; font-weight: 600; }
+/* File paths and commands inside a box. */
+.box .path { margin-top: 2px; color: var(--text-muted); font: 11px "Cascadia Mono", Consolas, monospace; }
+.box.key { border-color: var(--accent); }
+.box.key .lbl { color: var(--accent); }
+/* Warning amber marks the format kernel and file formats, in diagrams and charts alike. */
+.box.formats { border-color: var(--warning); }
+.box.formats .lbl { color: var(--warning); }
+/* Parts inside a box, one step up in fill (the editor's raised surface). */
+.chips { display: flex; gap: 8px; margin-top: 6px; }
+.chip { flex: 1; background: var(--surface-raised); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
+
+/* Connectors: 1 px lines in the track colour, with a small arrowhead where they end. */
+.link { position: relative; height: 1px; background: var(--track); }
+.link::after { content: ""; position: absolute; right: -1px; top: -4px;
+               border: 4px solid transparent; border-left: 6px solid var(--track); }
+.pass, .drop { position: relative; min-height: 20px; }
+.pass::before, .drop::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0;
+                               width: 1px; background: var(--track); }
+.drop::after { content: ""; position: absolute; left: calc(50% - 4px); bottom: -1px;
+               border: 4px solid transparent; border-top: 6px solid var(--track); border-bottom: 0; }
+
+/* Charts: horizontal bars, exact values right-aligned in tabular numerals, a one-line key. */
+.bars { display: grid; grid-template-columns: 140px 1fr 56px; gap: 8px 12px; align-items: center; }
+.bars .v { text-align: right; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.bars .t { height: 10px; background: var(--surface-raised); border-radius: 2px; }
+.bars .f { display: block; height: 10px; border-radius: 2px; background: var(--accent); }
+.bars .f.formats { background: var(--warning); }
+.legend { margin-top: 14px; color: var(--text-muted); font-size: 12px; }
+.swatch { display: inline-block; width: 9px; height: 9px; margin: 0 5px 0 0; border-radius: 2px; vertical-align: -1px; }

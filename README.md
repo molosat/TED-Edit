@@ -1,35 +1,74 @@
 # TED-Edit
 
-TED-Edit is a map editor for Star Wars: Empire at War and its expansion, Forces of
-Corruption. It opens, edits and saves the games' `.ted` land and space maps, `.tec`
-cinematic camera files and `.rec` game recordings. When you save, untouched data is
-written back byte for byte as it was read.
+TED-Edit is a map editor for Star Wars: Empire at War and its expansion, Forces of Corruption.
 
-The full manual is the [user guide](docs/USER-GUIDE.md).
+![The Modern interface with a land map open in the 3D view, showing terrain, water and placed objects](docs/images/screens/hero-modern-3d.png)
+
+TED-Edit opens, edits and saves the games' `.ted` land and space maps, `.tec` cinematic
+camera files and `.rec` game recordings. Saving preserves untouched data byte for byte.
+TED-Edit reads textures, models and shipped maps from your own game installation. It does not
+include any game data.
+
+See the [user guide](docs/USER-GUIDE.md) for the full manual.
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="docs/images/screens/legacy-shell.png" width="280" alt="The same land map in the Legacy interface">
+      <br>
+      The Legacy interface keeps the layout of Petroglyph's original editor.
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/images/screens/space-map.png" width="280" alt="A space map open in the editor">
+      <br>
+      Space maps support object tools, asteroid fields, backdrops and planets.
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/images/screens/gameplay-checks.png" width="280" alt="The gameplay checks panel listing findings for a map">
+      <br>
+      Check map lists errors first, then warnings. Click a finding to jump to it.
+    </td>
+  </tr>
+</table>
 
 ## Features
 
-- Terrain sculpting with the original editor's brushes, plus terracing, ramps,
-  plateaus, masks and protected regions. Texture and passability painting, water,
-  and 16-bit height map import and export.
-- Object placement, moving, rotating, replacing and arranging, with scatter tools,
-  cut, copy and paste, and previews read from your own game install.
-- Decals, tracks, AI zones, and map settings for environment, lighting, weather,
-  fog and skydomes.
-- Space maps: objects, asteroid fields, backdrops and planets.
-- Two interfaces. Modern is the default; Legacy copies the layout of the original
-  Petroglyph editor.
-- 3D views in OpenGL or Direct3D 9. The Direct3D 9 view draws the map with the
-  game's own shaders.
-- Gameplay checks for start markers, captures, reachability and balance, and a
-  "test in game" loop.
-- `.tec` camera and `.rec` recording editing next to the map.
-- A Python console, macros, and batch runs over many maps.
-- An MCP server (`tededit-mcp`) so Claude Desktop or Claude Code can inspect and
-  edit an open map with the same commands the editor uses.
+### Terrain
 
-TED-Edit reads textures, models and shipped maps from your own game installation. It
-does not include any game data.
+- Sculpting with the original editor's brushes, plus terracing, ramps, plateaus and paths for
+  roads, rivers and cliffs.
+- Texture and passability painting, water, erosion and auto-paint.
+- A live mirror for symmetric maps, and 16-bit height map import and export.
+
+### Objects
+
+- Placement, moving, rotating and arranging, with previews read from your own game install.
+- Scatter and density fills, prefabs, decals, tracks and AI zones.
+
+### Space
+
+- Asteroid fields as ring or polygon fills, with built-in palettes.
+- Backdrops and planets, previewed from the game's space camera.
+
+### Views
+
+- Two interfaces. Modern is the default; Legacy copies the layout of the original Petroglyph
+  editor.
+- 3D views in OpenGL or Direct3D 9. The Direct3D 9 view draws the map with the game's own
+  shaders.
+
+### Checks
+
+- Check map (F7) finds out-of-bounds objects, unknown types, unreachable targets and other
+  problems, and a balance report compares the starts.
+- Test in game (Ctrl+G) installs the map into a mod skirmish slot and launches Forces of
+  Corruption.
+
+### Automation
+
+- A Python console, macros and batch runs over many maps.
+- An MCP server (`tededit-mcp`) so Claude Desktop or Claude Code can inspect and edit maps,
+  in the background or live in an open editor window.
 
 ## Install and run from source
 
@@ -49,17 +88,19 @@ first time it runs. The Direct3D 9 renderer needs the DirectX End-User Runtime
 `packaging/build.py` builds a standalone Windows folder (`dist\TED-Edit`) with
 PyInstaller. The user guide's "Installing and running" section covers that build.
 
-## The format kernel
+## How it works
 
-Code for the game file formats lives under `kernel/`.
+The format kernel in `kernel/eaw_formats` reads and writes the game files, and a `MapDocument`
+above it holds one open map with its undo history for the editor, command line and MCP server.
+[How TED-Edit works](docs/HOW-IT-WORKS.md) follows a map from opening through an edit to saving,
+with the files to read first. The [architecture map](docs/architecture.md) lists every system.
 
-- `kernel/eaw_formats/` parses, edits and writes `.ted`, `.tec` and `.rec` maps and
-  recordings, and the other game formats: MEG archives, DAT string tables, MTD, LUP,
-  ALA and XML.
-- `kernel/tests/` holds the kernel's own tests.
-
-The editor accesses the kernel only through `tededit/kernel.py`. It loads `kernel/`. [docs/architecture.md](docs/architecture.md)
-maps the rest of the code.
+<a href="docs/HOW-IT-WORKS.md">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/big-picture-dark.png">
+    <img src="docs/images/big-picture-light.png" width="480" alt="Layer diagram: the editor window, the command line and the MCP server at the top, each leading down to MapDocument, with the format kernel under it">
+  </picture>
+</a>
 
 ## Tests
 
