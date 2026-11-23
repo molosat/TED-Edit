@@ -1,6 +1,7 @@
 """Document editor, asynchronous game data, and two terrain views."""
 
 import html
+import logging
 import math
 import os
 from contextlib import nullcontext
@@ -41,6 +42,7 @@ from ..feature_preview import composite_features, decal_image, feature_previews
 from ..model import MapModel
 from ..preview import export_preview, preview_path, render_preview
 from ..map_preview import export_map_preview, map_preview_path, render_map_preview
+from ..rendered_preview import RenderedPreviewUnavailable, render_rendered_preview
 from ..session import Session
 from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
@@ -104,6 +106,9 @@ IMPORT_MENU = ("transfer.import_heights", "transfer.import_mask", "height.load_t
                "transfer.import_region")
 EXPORT_MENU = ("transfer.export_heights_png", "transfer.export_heights_r16", "transfer.export_selected_objects",
                "transfer.export_all_objects")
+FLAT_NEEDS_HEIGHTFIELD_REASON = "Flat needs a terrain heightfield"
+
+_LOG: logging.Logger = logging.getLogger(__name__)
 
 
 def create_terrain_view(parent):
@@ -4061,7 +4066,7 @@ class MainWindow(QMainWindow):
         preview TED-Edit did not write is kept as .bak first; a failure leaves
         the old file and is reported, and the test still runs."""
         if getattr(doc, "heights", None) is None:
-            return "no lobby preview (a space map has no terrain to draw)"
+            return "no map preview (a space map has no terrain to draw)"
         key = f"testGame/previewHash/{slot}"
         try:
             path = testgame.slot_preview_path(mod, slot, game_root=root)
@@ -4069,10 +4074,10 @@ class MainWindow(QMainWindow):
             image = render_preview(doc, self.game_data)
             written, digest = testgame.write_slot_preview(path, image)
         except Exception as exc:
-            return f"the lobby preview was not written: {error_message(exc)}"
+            return f"the map preview was not written: {error_message(exc)}"
         self.settings.setValue(key, digest)
         self.controllers.gameplay.inputs_changed()     # C10 reads whether a preview exists
-        note = f"lobby preview {written.name}"
+        note = f"map preview {written.name}"
         if backup is not None:
             note += f" (the preview TED-Edit had not written was kept as {backup.name})"
         return note
@@ -4105,9 +4110,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Map preview written: {written}")
         return True
 
-    def export_lobby_preview(self):
+    def export_lobby_preview(self) -> bool:
         self._end_stroke()
-        if self.model is None or self.model.heights is None:
+        if self.model is None:
+            return False
+        # A space map has no heightfield and exports Rendered only.
+        is_space: bool = self.document is not None and self.document.kind == "space"
+        if self.model.heights is None and not is_space:
             return False
         # Choosing a destination can start a mod reindex. Keep the currently
         # loaded data snapshot for this preview while that worker completes.
@@ -4118,17 +4127,46 @@ class MainWindow(QMainWindow):
         try:
             source = self.document if self.document is not None else self.model
             path = preview_path(source, folder)
-            image = render_preview(source, self.game_data or game_data)
-            dialog = PreviewDialog(image, path, self)
+            flat, rendered, rendered_unavailable = self._render_lobby_sources(source, self.game_data or game_data)
+            if flat is None and rendered is None:
+                QMessageBox.information(self, "Export map preview", rendered_unavailable)
+                return False
+            flat_unavailable: str = "" if flat is not None else FLAT_NEEDS_HEIGHTFIELD_REASON
+            dialog = PreviewDialog(flat, path, self, rendered_rgba=rendered,
+                                   rendered_unavailable=rendered_unavailable, flat_unavailable=flat_unavailable)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return False
-            written = export_preview(source, path=path, rgba=image, overwrite=dialog.overwrite)
+            written = export_preview(source, path=path, rgba=dialog.image, overwrite=dialog.overwrite)
         except Exception as exc:
-            QMessageBox.critical(self, "Lobby preview export failed", error_message(exc))
+            QMessageBox.critical(self, "Map preview export failed", error_message(exc))
             return False
-        self.statusBar().showMessage(f"Lobby preview written: {written}")
+        self.statusBar().showMessage(f"Map preview written: {written}")
         self.controllers.gameplay.inputs_changed()   # C10 reads whether the preview exists
         return True
+
+    def _render_lobby_sources(self, source: "MapDocument | MapModel", game_data: "GameData | None"
+                              ) -> tuple[np.ndarray | None, np.ndarray | None, str]:
+        """The Flat image (None without a heightfield), the Rendered image (None
+        when it cannot be made) and the reason Rendered is unavailable."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            flat: np.ndarray | None = None if self.model.heights is None else render_preview(source, game_data)
+            rendered, rendered_unavailable = self._try_rendered_preview(source)
+        finally:
+            QApplication.restoreOverrideCursor()
+        return flat, rendered, rendered_unavailable
+
+    def _try_rendered_preview(self, source: "MapDocument | MapModel") -> tuple[np.ndarray | None, str]:
+        """The Rendered image and "", or None and why it is unavailable."""
+        # Flat export worked before Rendered existed; an optional source failing
+        # must not take it away, so any Rendered error becomes a greyed-out reason.
+        try:
+            return render_rendered_preview(self.terrain_view, source), ""
+        except RenderedPreviewUnavailable as reason:
+            return None, str(reason)
+        except Exception as error:
+            _LOG.exception("Rendered map preview failed")
+            return None, f"Rendered failed: {error}"
 
     def _detach_tasks(self):
         """Cancel queued workers and cut running ones off from the closing window.

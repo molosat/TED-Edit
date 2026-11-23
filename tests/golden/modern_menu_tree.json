@@ -82,12 +82,12 @@
     "visible": true
    },
    {
-    "text": "Export lobby preview\u2026",
+    "text": "Export map preview\u2026",
     "data": "file.export_preview",
     "shortcuts": [],
     "checkable": false,
     "icon_null": true,
-    "status_tip": "Export lobby preview\u2026",
+    "status_tip": "Export map preview\u2026",
     "visible": true
    },
    {
@@ -200,7 +200,7 @@
     ],
     "checkable": false,
     "icon_null": true,
-    "status_tip": "Test again: save, install to the remembered slot, export the lobby preview, close the running game if allowed and launch (F5)",
+    "status_tip": "Test again: save, install to the remembered slot, export the map preview, close the running game if allowed and launch (F5)",
     "visible": true
    },
    {

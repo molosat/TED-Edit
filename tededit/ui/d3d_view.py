@@ -1,6 +1,8 @@
 """Native child HWND hosting the optional D3D9 renderer."""
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from time import monotonic, perf_counter
 
@@ -11,7 +13,7 @@ from PySide6.QtGui import QPlatformSurfaceEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .. import terrain_surface
-from ..d3d.camera import EditorCamera, LookThroughCamera, for_document, map_camera
+from ..d3d.camera import EditorCamera, LookThroughCamera, TopDownCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
@@ -34,6 +36,9 @@ from .viewport_input import CameraSurface, CinematicOverlays, FeatureOverlays, V
 
 
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
+# A capture without the sky clears to black, the empty space of a space map.
+# RGB only: Renderer.capture takes three floats, and the capture forces alpha opaque.
+PREVIEW_CLEAR_COLOUR: tuple[float, float, float] = (0.0, 0.0, 0.0)
 OPAQUE_ALPHA_VALUE = 255
 DRAW_TOPOLOGY_INDEX = 8
 
@@ -70,6 +75,53 @@ def frame_gap(cost, interactive):
     if interactive:
         return max(0., INTERACTIVE_PERIOD - cost)
     return max(IDLE_PERIOD - cost, min(cost * IDLE_COST_SHARE, MAX_IDLE_GAP))
+
+
+@contextmanager
+def _agent_capture_state(view: "D3DView", camera: EditorCamera | TopDownCamera, size_px: int, *,
+                         game_view: bool, fog: bool, sky: bool, particles: bool) -> Iterator[None]:
+    """Point ``view`` at an agent capture's camera, size and options, then put
+    the editor's back and re-sync its scene, even when the capture fails.
+    A module function, not a method, so tests can drive it on a stand-in view."""
+    saved_strict: bool = getattr(view, "_agent_capture", False)
+    saved_game_view: bool = getattr(view, "_agent_game_capture", False)
+    saved_leaves_out_sky: bool = getattr(view, "_capture_leaves_out_sky", False)
+    saved_leaves_out_particles: bool = getattr(view, "_capture_leaves_out_particles", False)
+    saved_camera: object = view.look_through
+    saved_size: tuple[int, int] | None = getattr(view, "_capture_size", None)
+    objects: ObjectScene | None = getattr(view, "_objects", None)
+    saved_hidden: frozenset[int] = objects._hidden_objects if objects is not None else frozenset()
+    # The try starts before any state is set, so a failing setup step still
+    # hands the live view back with the editor's camera and flags.
+    try:
+        view._agent_capture = True
+        view._agent_game_capture = game_view
+        view._capture_leaves_out_sky = not sky
+        view._capture_leaves_out_particles = not particles
+        view.look_through = camera
+        view._capture_size = (size_px, size_px)
+        if game_view and objects is not None:
+            markers: frozenset[int] = editor_marker_ids(view._model, view._object_assets)
+            objects.set_hidden_objects(saved_hidden | markers)
+        if not fog and view._scene is not None:
+            view._scene.set_fog_off(True)
+        yield
+    finally:
+        view.look_through = saved_camera
+        view._capture_size = saved_size
+        view._agent_game_capture = saved_game_view
+        view._capture_leaves_out_sky = saved_leaves_out_sky
+        view._capture_leaves_out_particles = saved_leaves_out_particles
+        if game_view and objects is not None:
+            objects.set_hidden_objects(saved_hidden)
+        if not fog and view._scene is not None:
+            view._scene.set_fog_off(view._is_editor_fog_off())
+        # Restore scene camera bindings before the next ordinary frame, without
+        # requesting a frame or touching the viewport's pacing timestamps.
+        try:
+            view._sync_scene(view.renderer, advance_particles=False)
+        finally:
+            view._agent_capture = saved_strict
 
 
 class _SurfaceWatch(QObject):
@@ -193,47 +245,22 @@ class D3DView(CameraSurface, QWidget):
         self.request_frame()
         return rgba
 
-    def capture_agent_frame(self, camera: EditorCamera, size_px: int, *, game_view: bool = False,
-                            fog: bool = True) -> np.ndarray:
-        """Capture an agent camera without presenting it or changing controller state."""
+    def capture_agent_frame(self, camera: EditorCamera | TopDownCamera, size_px: int, *, game_view: bool = False,
+                            fog: bool = True, sky: bool = True, particles: bool = True) -> np.ndarray:
+        """Capture an agent camera without presenting it or changing controller state.
+        ``sky`` False leaves out every sky draw and clears to PREVIEW_CLEAR_COLOUR;
+        ``particles`` False leaves out the particle draws and their rebind."""
         if self.renderer is None or self._failed:
             from tededit.agent.render_host import DeviceUnavailable
             raise DeviceUnavailable("The 3D view is not rendering")
-        saved_strict: bool = getattr(self, "_agent_capture", False)
-        saved_game_view: bool = getattr(self, "_agent_game_capture", False)
-        self._agent_capture = True
-        self._agent_game_capture = game_view
-        saved_camera: object = self.look_through
-        saved_size: object = getattr(self, "_capture_size", None)
-        self.look_through = camera
-        self._capture_size = (size_px, size_px)
-        objects: ObjectScene | None = getattr(self, "_objects", None)
-        saved_hidden: frozenset[int] = objects._hidden_objects if objects is not None else frozenset()
-        if game_view and objects is not None:
-            markers: frozenset[int] = editor_marker_ids(self._model, self._object_assets)
-            objects.set_hidden_objects(saved_hidden | markers)
-        if not fog and self._scene is not None:
-            self._scene.set_fog_off(True)
-        try:
+        with _agent_capture_state(self, camera, size_px, game_view=game_view, fog=fog, sky=sky,
+                                  particles=particles):
             self._sync_scene(self.renderer, advance_particles=False)
+            clear_colour: tuple[float, ...] = self.clear_colour if sky else PREVIEW_CLEAR_COLOUR
             image: np.ndarray = self.renderer.capture(
-                size_px, size_px, self._scene_draws(editing=False), self.clear_colour)
-            image[..., -1] = OPAQUE_ALPHA_VALUE
-            return image
-        finally:
-            self.look_through = saved_camera
-            self._capture_size = saved_size
-            self._agent_game_capture = saved_game_view
-            if game_view and objects is not None:
-                objects.set_hidden_objects(saved_hidden)
-            if not fog and self._scene is not None:
-                self._scene.set_fog_off(self._is_editor_fog_off())
-            # Restore scene camera bindings before the next ordinary frame, without
-            # requesting a frame or touching the viewport's pacing timestamps.
-            try:
-                self._sync_scene(self.renderer, advance_particles=False)
-            finally:
-                self._agent_capture = saved_strict
+                size_px, size_px, self._scene_draws(editing=False), clear_colour)
+        image[..., -1] = OPAQUE_ALPHA_VALUE
+        return image
 
     def camera_matrices(self):
         camera = self.effective_camera
@@ -1452,6 +1479,8 @@ class D3DTerrainView(D3DView):
         """Bind the sky domes and the map's clear colour; failures never stop the terrain."""
         if self._sky is None:
             return []
+        if getattr(self, "_capture_leaves_out_sky", False):
+            return []  # nothing of the sky is drawn, and the capture's clear colour is fixed
         camera, size = self._frame_inputs(camera, size)
         try:
             # Land shares the terrain's lighting; space (no terrain) reads its own,
@@ -1594,6 +1623,10 @@ class D3DTerrainView(D3DView):
         draws (pass53); failures leave the frame without them."""
         if self._particles is None:
             return []
+        if getattr(self, "_capture_leaves_out_particles", False):
+            # The particle code assumes a perspective camera (forward/right/up), which
+            # the preview's TopDownCamera lacks; its draws are left out anyway.
+            return []
         camera, size = self._frame_inputs(camera, size)
         elapsed_seconds = 0.0
         if advance:
@@ -1669,6 +1702,10 @@ class D3DTerrainView(D3DView):
         # passes; the brush blob follows the prims, the selection highlight the
         # transparent objects, and the boundary lines close the frame.
         sky, objects, particles = self._sky, self._objects, self._particles
+        if getattr(self, "_capture_leaves_out_sky", False):
+            sky = None
+        if getattr(self, "_capture_leaves_out_particles", False):
+            particles = None
         overlays = self._overlays if editing else None
         background = ((objects.background_draws if objects is not None else [])
                       + (particles.background_draws if particles is not None else []))

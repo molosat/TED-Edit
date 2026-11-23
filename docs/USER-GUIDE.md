@@ -1140,7 +1140,7 @@ stay as they were.
     toggle.
   - **Tools** starts with **Texture View**, **Height View**, **Scene View**
     and **Object View** (`Ctrl+F1` to `Ctrl+F4`), **Compute Terrain
-    Shadows**, **Export lobby preview...**, **Rotate Map...**, **Test in
+    Shadows**, **Export map preview…**, **Rotate Map...**, **Test in
     game...** and **Test again**, and **Object Overview** (the Objects dock).
 - **Status bar.** Eleven panes, left to right: the 3D view's draw calls and
   frame time with the decal, zone, track and light counts (the budget
@@ -3951,10 +3951,17 @@ Using the Utapau slot without replacing its preview shows Utapau's picture
 with the edited map's start markers.
 
 Use **Settings > Mod folder…** to choose a mod folder.
-**File > Export lobby preview…** asks for the destination mod folder and
+**File > Export map preview…** asks for the destination mod folder and
 renders a top-down preview to `Data\Art\Textures\<map filename stem>.DDS`.
+The preview dialog offers **Rendered**, the map drawn through the game's
+shaders from straight above, and **Flat**, the previous image; Rendered is
+greyed out, with the reason as its tooltip, when there is no Direct3D view
+or the 3D view is still loading the map.
+Rendered uses the 3D view's current layer settings (hidden objects, water,
+lighting), so show what the preview should include before exporting.
+Space maps have no heightfield, so they export Rendered only.
 Use **Export** in the preview dialog. If replacing a preview, enable
-**Replace the existing lobby preview** first.
+**Replace the existing map preview** first.
 The exporter refuses the game's own Data folder.
 
 ### Test again (F5)
@@ -3965,7 +3972,7 @@ remembered:
 
 1. It saves the map when it has unsaved changes (no prompt).
 2. It installs the map into the slot, as Test in game does.
-3. When **Export the lobby preview with the test** is on (the default), it
+3. When **Export the map preview with the test** is on (the default), it
    writes the lobby preview as `<mod>\Data\Art\Textures\<SLOT>.DDS`. The
    game reads a map's lobby picture by its file name, and the installed
    map is named after the slot, so this is the picture the skirmish list

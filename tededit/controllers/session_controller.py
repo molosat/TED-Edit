@@ -15,8 +15,10 @@ from .schema import Applicability, Command, Setting, StateSource
 
 if TYPE_CHECKING:
     from ..document import MapDocument
+    from ..model import MapModel
 
 NO_UNSAVED_MAP_CHANGES_REASON = "No unsaved map changes"
+EXPORT_LOBBY_PREVIEW_REASON = "Open a land or space map saved on disk"
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 RENDERERS = (("OpenGL", "OpenGL (approximate)"),
@@ -56,6 +58,18 @@ def _export(controller):
     doc, model = _doc(controller), getattr(controller.host, "model", None)
     return Applicability.when(model is not None and model.heights is not None
                               and (doc is None or doc.path is not None), "Open a land map saved on disk")
+
+
+def _export_lobby_preview(controller: "SessionController") -> Applicability:
+    """Land maps need a heightfield for Flat; a space map exports Rendered only,
+    which frames its extent from the saved document."""
+    document: MapDocument | None = _doc(controller)
+    if document is not None and document.kind == "space":
+        return Applicability.when(document.path is not None, EXPORT_LOBBY_PREVIEW_REASON)
+    model: MapModel | None = getattr(controller.host, "model", None)
+    has_heightfield: bool = model is not None and model.heights is not None
+    return Applicability.when(has_heightfield and (document is None or document.path is not None),
+                              EXPORT_LOBBY_PREVIEW_REASON)
 
 
 def _count(n, one, many):
@@ -265,7 +279,7 @@ class SessionController(ToolController):
                 transaction_boundary="file"),
         Command("file.export_map_preview", "Generate Map Preview Image...", "export_map_preview",
                 availability=_export, transaction_boundary="file", legacy_alias="Generate Map Preview"),
-        Command("file.export_preview", "Export lobby preview…", "export_preview", availability=_export,
+        Command("file.export_preview", "Export map preview…", "export_preview", availability=_export_lobby_preview,
                 transaction_boundary="file"),
         Command("file.test_in_game", "Test in game…", "test_in_game", shortcut=("Ctrl+G",),
                 availability=_test_game, transaction_boundary="file"),
@@ -273,7 +287,7 @@ class SessionController(ToolController):
         # allowed, relaunch; the Test in Game dialog when nothing is remembered.
         Command("file.test_again", "Test again", "test_again", shortcut=("F5",),
                 availability=_test_game, transaction_boundary="file",
-                tooltip="Test again: save, install to the remembered slot, export the lobby preview, "
+                tooltip="Test again: save, install to the remembered slot, export the map preview, "
                         "close the running game if allowed and launch (F5)"),
         Command("app.quit", "&Quit", "quit", target_document="none", shortcut=("std:Quit",),
                 transaction_boundary="none"),

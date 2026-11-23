@@ -407,7 +407,7 @@ def test_preview_exported_under_slot_name(loop_window, system, monkeypatch, app)
     monkeypatch.setattr(testgame, "write_slot_preview", fail)
     assert window.test_again()
     assert path.read_bytes() == before
-    assert "lobby preview was not written" in window.statusBar().currentMessage()
+    assert "map preview was not written" in window.statusBar().currentMessage()
     run_until(lambda: window.test_loop.state == "running")
     assert len(system.launches) == 3
 

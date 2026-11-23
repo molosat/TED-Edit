@@ -150,7 +150,7 @@ ADDITION_ROWS: dict[str, list[str]] = {
         "Tracks",
         "AI Zones",
         "Cinematics",
-        "Export lobby preview…",
+        "Export map preview…",
         "Shift Map...",
         "Resize Map...",
         "Mirror Map Half...",

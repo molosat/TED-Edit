@@ -217,12 +217,12 @@ def saved_check_window(make_window, app, shell, tmp_path, monkeypatch):
         assert switch(window, app, "modern")[0]
     folder = {"path": tmp_path / "ModA"}
     monkeypatch.setattr(window, "mod_folder", lambda: folder["path"])
-    # Export lobby preview writes C10's file into the current folder, unasked.
+    # Export map preview writes C10's file into the current folder, unasked.
     from tededit.ui import main_window
     monkeypatch.setattr(window, "choose_mod_folder", lambda: str(folder["path"]))
     monkeypatch.setattr(main_window, "render_preview", lambda *args: np.zeros((512, 512, 4), np.uint8))
-    monkeypatch.setattr(main_window, "PreviewDialog", lambda *args: SimpleNamespace(
-        exec=lambda: QDialog.DialogCode.Accepted, overwrite=True))
+    monkeypatch.setattr(main_window, "PreviewDialog", lambda *args, **switch: SimpleNamespace(
+        exec=lambda: QDialog.DialogCode.Accepted, overwrite=True, image=args[0]))
     return window, folder, tmp_path
 
 

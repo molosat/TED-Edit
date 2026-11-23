@@ -70,7 +70,7 @@ class TestGameDialog(QDialog):
         form.addRow(self.windowed)
         again = QGroupBox("Test again (F5)")
         again_form = QFormLayout(again)
-        self.export_preview = QCheckBox("Export the lobby preview with the test")
+        self.export_preview = QCheckBox("Export the map preview with the test")
         self.export_preview.setToolTip("Write <mod>/Data/Art/Textures/<SLOT>.DDS on each run; a preview "
                                        "TED-Edit did not write is first kept as <SLOT>.DDS.bak")
         self.export_preview.setChecked(export_preview_setting(settings))

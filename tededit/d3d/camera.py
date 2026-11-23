@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .water import ortho_off_center_rh
+
 
 def _xyz(value, name):
     result = np.asarray(value, dtype=np.float64)
@@ -258,6 +260,77 @@ class LookThroughCamera:
         from ..cinematic_eval import camera_basis
         _, _, up = camera_basis(tuple(self.eye), tuple(self.target), self.roll_deg)
         return np.eye(4, dtype=np.float32), look_at_rh(self.eye, self.target, up), self.projection(width, height)
+
+
+# The water bake's values (water.bake_camera, DECOMPILED FUN_14012ebc0): the
+# eye sits this far above the highest point, and the near plane is this close.
+# Both are world units; the highest point is terrain only, so an object reaching
+# more than TOP_DOWN_CLEARANCE above the highest terrain would clip.
+TOP_DOWN_CLEARANCE = 1000.0
+TOP_DOWN_NEAR = 10.0
+
+
+@dataclass(frozen=True)
+class TopDownCamera:
+    """An orthographic camera looking straight down at a world rectangle.
+
+    The rectangle always fills the frame, whatever the frame's shape, and the
+    image is north-up: the top row is the largest world y, the left column the
+    smallest world x. Point transforms are [x,y,z,1] @ world @ view @
+    projection; depth is 0..1 and covers lowest_z..highest_z with margin.
+    """
+
+    left: float
+    right: float
+    bottom: float
+    top: float
+    lowest_z: float
+    highest_z: float
+
+    def __post_init__(self) -> None:
+        values: tuple[float, ...] = (self.left, self.right, self.bottom, self.top, self.lowest_z, self.highest_z)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("Top-down camera bounds must be finite")
+        if self.right <= self.left or self.top <= self.bottom:
+            raise ValueError("Top-down camera rectangle must have a positive width and height")
+        if self.highest_z < self.lowest_z:
+            raise ValueError("Top-down camera highest_z must not be below lowest_z")
+
+    @property
+    def _centre(self) -> np.ndarray:
+        return np.array(((self.left + self.right) / 2, (self.bottom + self.top) / 2,
+                         (self.lowest_z + self.highest_z) / 2), dtype=np.float64)
+
+    @property
+    def eye(self) -> np.ndarray:
+        centre: np.ndarray = self._centre
+        return np.array((centre[0], centre[1], self.highest_z + TOP_DOWN_CLEARANCE), dtype=np.float64)
+
+    @property
+    def near(self) -> float:
+        return TOP_DOWN_NEAR
+
+    @property
+    def far(self) -> float:
+        # The far plane sits as far below the lowest point as the eye sits above the highest.
+        return self.highest_z - self.lowest_z + 2 * TOP_DOWN_CLEARANCE
+
+    def projection(self, width: float, height: float, near: float | None = None,
+                   far: float | None = None) -> np.ndarray:
+        """The rectangle in view space; width and height are only validated."""
+        if not all(math.isfinite(value) and value > 0 for value in (width, height)):
+            raise ValueError("Camera dimensions must be finite and positive")
+        half_width: float = (self.right - self.left) / 2
+        half_height: float = (self.top - self.bottom) / 2
+        return ortho_off_center_rh(-half_width, half_width, -half_height, half_height,
+                                   self.near if near is None else near, self.far if far is None else far)
+
+    def matrices(self, width: float, height: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(world, view, projection) as fresh float32 arrays."""
+        projection: np.ndarray = self.projection(width, height)
+        # Up is world +y so the image is north-up.
+        view: np.ndarray = look_at_rh(self.eye, self._centre, up=(0, 1, 0))
+        return np.eye(4, dtype=np.float32), view, projection
 
 
 def map_camera(document) -> EditorCamera | None:

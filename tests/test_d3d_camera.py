@@ -5,7 +5,8 @@ import math
 import numpy as np
 import pytest
 
-from tededit.d3d.camera import EditorCamera, editor_camera_eye, look_at_rh, orbit_eye, perspective_fov_rh
+from tededit.d3d.camera import (EditorCamera, TopDownCamera, editor_camera_eye, look_at_rh, orbit_eye,
+                                perspective_fov_rh)
 
 
 def test_editor_camera_pose_and_clip_centre():
@@ -229,3 +230,45 @@ def test_hor_plus_is_part_of_the_pose():
     # Positional construction is unchanged: the eighth field is still editor_aspect.
     positional = EditorCamera((120, 230, 34), 42, 63, 777, 61, 2, 45000, True)
     assert positional.editor_aspect is True and positional.hor_plus is False
+
+
+# The map preview's square frame; TopDownCamera ignores the frame's shape.
+PREVIEW_FRAME_PX = 512
+
+
+def _top_down_ndc(camera: TopDownCamera, point_xyz: tuple[float, float, float],
+                  width_px: float = PREVIEW_FRAME_PX, height_px: float = PREVIEW_FRAME_PX) -> np.ndarray:
+    """The point's (x, y, depth) after the w divide."""
+    world, view, projection = camera.matrices(width_px, height_px)
+    clip = np.append(np.asarray(point_xyz, dtype=float), 1) @ world @ view @ projection
+    return clip[:3] / clip[3]
+
+
+def test_top_down_camera_puts_the_corners_on_the_frame_corners():
+    camera = TopDownCamera(0, 2540, 0, 1260, -50, 300)
+    for z in (-50, 300):
+        for corner_xy, expected_xy in (((0, 0), (-1, -1)), ((2540, 1260), (1, 1)), ((2540, 0), (1, -1))):
+            ndc = _top_down_ndc(camera, (*corner_xy, z))
+            np.testing.assert_allclose(ndc[:2], expected_xy, atol=1e-5)
+            assert 0 <= ndc[2] <= 1
+
+
+def test_top_down_camera_maps_a_wide_rectangle_to_the_full_frame():
+    # A 2:1 rectangle in a square frame is stretched, not letterboxed.
+    camera = TopDownCamera(-1000, 1000, 200, 1200, 0, 100)
+    for corner_xy, expected_xy in (((-1000, 200), (-1, -1)), ((1000, 1200), (1, 1)), ((1000, 200), (1, -1))):
+        np.testing.assert_allclose(_top_down_ndc(camera, (*corner_xy, 50))[:2], expected_xy, atol=1e-5)
+
+
+def test_top_down_camera_depth_range_covers_the_heights():
+    camera = TopDownCamera(0, 2540, 0, 1260, -50, 300)
+    high_depth = _top_down_ndc(camera, (100, 100, 300))[2]
+    low_depth = _top_down_ndc(camera, (100, 100, -50))[2]
+    assert 0 < high_depth < low_depth < 1
+
+
+def test_top_down_camera_rejects_an_empty_rectangle():
+    with pytest.raises(ValueError):
+        TopDownCamera(10, 10, 0, 100, 0, 1)
+    with pytest.raises(ValueError):
+        TopDownCamera(0, 100, 0, math.nan, 0, 1)

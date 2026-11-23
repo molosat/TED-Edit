@@ -63,7 +63,7 @@ def test_height_commands_in_both_shells(shape_window: MainWindow) -> None:
         assert actions.index(window.export_menu.menuAction()) > actions.index(window.import_menu.menuAction())
     else:
         titles: list[str] = [action.text() for action in actions]
-        assert titles.index("Import") == titles.index("Export lobby preview\u2026") + 1
+        assert titles.index("Import") == titles.index("Export map preview\u2026") + 1
         assert titles.index("Export") == titles.index("Import") + 1
     assert menu_ids(window.import_menu) == IMPORT_ORDER
     assert menu_ids(window.export_menu) == EXPORT_ORDER
