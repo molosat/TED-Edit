@@ -180,7 +180,7 @@ def _overlay_like(width=294, height=35):
 
 
 def _modified(image, change):
-    pixels = golden._pixels(image).copy()
+    pixels = golden.rgba_pixels(image).copy()
     change(pixels)
     out = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.shape[1]*4, QImage.Format.Format_RGBA8888)
     return out.copy()

@@ -94,7 +94,8 @@ def capture(widget: QWidget) -> QImage:
     return image
 
 
-def _pixels(image: QImage) -> np.ndarray:
+def rgba_pixels(image: QImage) -> np.ndarray:
+    """A height x width x 4 uint8 copy of the image's RGBA pixels; the image is not changed."""
     converted = image.convertToFormat(QImage.Format.Format_RGBA8888)
     return np.frombuffer(converted.constBits(), np.uint8).reshape(
         converted.height(), converted.bytesPerLine())[:, :converted.width()*4].reshape(
@@ -108,7 +109,7 @@ def compare(image: QImage, reference: QImage, *, channel_tolerance: int = 8,
         raise ValueError("Invalid image comparison tolerance")
     if image.isNull() or reference.isNull() or image.size() != reference.size():
         return False, 1.
-    difference = np.abs(_pixels(image).astype(np.int16)-_pixels(reference).astype(np.int16))
+    difference = np.abs(rgba_pixels(image).astype(np.int16)-rgba_pixels(reference).astype(np.int16))
     fraction = float(np.mean(np.any(difference > channel_tolerance, axis=2)))
     return fraction <= max_fraction, fraction
 
@@ -148,7 +149,7 @@ def overlay_compare(actual: QImage, expected: QImage, *, block: int = 4, toleran
     if actual.isNull() or expected.isNull() or actual.size() != expected.size():
         return False, 1.
     def luminance(image):
-        return _pixels(image).astype(float)[..., :3] @ np.array((.299, .587, .114))
+        return rgba_pixels(image).astype(float)[..., :3] @ np.array((.299, .587, .114))
     values, reference = luminance(actual), luminance(expected)
     height, width = values.shape
     if height <= 2*shift or width <= 2*shift:
@@ -673,7 +674,7 @@ def _main(argv=None) -> int:
             actual = capture(window)
         if actual.size() != reference.size():
             raise ValueError("Cannot diff images with different sizes")
-        pixels = np.abs(_pixels(actual).astype(np.int16)-_pixels(reference).astype(np.int16)).astype(np.uint8)
+        pixels = np.abs(rgba_pixels(actual).astype(np.int16)-rgba_pixels(reference).astype(np.int16)).astype(np.uint8)
         pixels[:, :, 3] = 255
         diff = QImage(pixels.data, actual.width(), actual.height(), pixels.strides[0],
                       QImage.Format.Format_RGBA8888).copy()
