@@ -224,9 +224,9 @@ def test_every_rail_entry_is_live_and_settings_switches(map_window):
     shell.rail_buttons["Cinematics"].click()
     assert window.controllers.tool() == "Cinematics" and shell.entry == "Cinematics"
     assert not shell.context_message.isVisibleTo(shell.context_bar)
-    assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
+    assert shell.interface_toggle.isVisibleTo(shell.context_bar)
     shell.rail_buttons["Settings"].click()
-    assert shell.legacy_button.isVisibleTo(shell.context_bar)
+    assert shell.interface_toggle.isVisibleTo(shell.context_bar)
     assert shell.renderer_combo.isVisibleTo(shell.context_bar)
     assert shell.retry_button in shell.binder.triggers["renderer.retry_3d"]
 
@@ -271,7 +271,6 @@ def test_schema_coverage_in_both_shells(make_window):
     every = {key for key, (c, _) in registry.settings() if c.id in tools}
     every |= {key for key, (c, _) in registry.commands() if c.id in tools}
     assert every <= shell.reachable(), sorted(every - shell.reachable())
-    assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
 
 
 def test_legacy_rebuilt_after_modern_keeps_controller_state(map_window):

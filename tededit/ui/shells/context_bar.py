@@ -264,15 +264,29 @@ class ContextBar(QFrame):
         super().resizeEvent(event)
         self._schedule_overflow()
 
+    def _shell_widgets_width_px(self) -> int:
+        """The width of the shell's shown widgets after the row's stretch, other
+        than the hints and More (the interface toggle, which shows on every page)."""
+        # The same stretch lookup as ModernShell's bar setup (modern.py), which
+        # inserts its right-hand widgets after this row's one stretch.
+        stretch: int = next(i for i in range(self.row.count()) if self.row.itemAt(i).spacerItem() is not None)
+        trailing: list[QWidget] = [self.row.itemAt(i).widget() for i in range(stretch + 1, self.row.count())]
+        return sum(widget.sizeHint().width() + self.row.spacing() for widget in trailing
+                   if widget not in (self.hints, self.more) and not widget.isHidden())
+
     def _overflow(self):
         self._overflow_timer.stop()
         if self.controller_id not in self.pages:
             return
         self.more_menu.clear()
+        shell_widgets_width_px: int = self._shell_widgets_width_px()
         # The hints give way before the settings do: they reserve at most
-        # HINT_RESERVE and elide in the rest.
-        available = max(0, self.width()-self.more.sizeHint().width()
-                        - min(HINT_RESERVE, self.hints.sizeHint().width())-44)
+        # HINT_RESERVE and elide in the rest. The shell's own widgets after the
+        # stretch (the interface toggle, on every page) take the hints' room first,
+        # down to the hints' minimum.
+        hints_room_px: int = max(min(HINT_RESERVE, self.hints.sizeHint().width()),
+                                 self.hints.minimumSizeHint().width() + shell_widgets_width_px)
+        available = max(0, self.width()-self.more.sizeHint().width() - hints_room_px - 44)
         commands = self.command_rows.get(self.controller_id)
         if commands is not None and not commands[0].isHidden():
             available = max(0, available - commands[0].sizeHint().width() - 6)
@@ -304,5 +318,9 @@ class ContextBar(QFrame):
                 action.triggered.connect(self._overflow_selected)
             else:
                 used += width+6
+        # The hints elide into only the room left, so the row never squeezes a
+        # shown setting; a revealed setting can take even that, down to their minimum.
+        self.hints.setMaximumWidth(max(self.hints.minimumSizeHint().width(),
+                                       available - used + hints_room_px - shell_widgets_width_px))
         # The same menu also supports keyboard access through the More button.
         self.more.setToolTip("Open Tool Details; Down opens the overflowing settings")

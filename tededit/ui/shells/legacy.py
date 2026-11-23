@@ -31,6 +31,7 @@ from ..events_dock import EventsDock
 from ..features_dock import FeaturesDock
 from ..game_log import GameLogDock
 from ..gameplay_panel import GameplayDock
+from ..interface_toggle import InterfaceToggle
 from ..settings_dock import SettingsDock
 from . import Shell
 
@@ -58,6 +59,7 @@ DOCK_SCHEMA_CONTROLLERS: frozenset[str] = frozenset({"view", "profiles", "gamepl
 # The footprint excludes the separator; windowsvista reserves the viewport frame itself.
 DEFAULT_PANE_DOCK_WIDTH_PX = PANE_WIDTH_PX
 LEGACY_TITLE_SEPARATOR = " - "     # LC-D9: a plain hyphen while Legacy is mounted
+CORNER_TOGGLE_RIGHT_MARGIN_PX = 6   # the interface toggle's gap from the menu bar's right end
 
 
 def top_levels(window: QMainWindow) -> TopLevels:
@@ -165,6 +167,10 @@ class LegacyShell(Shell):
         self.profile_combo.hide()
         mark_legacy_owned(self.profile_combo)
         apply_classic(self.profile_combo)
+        # The one-click way to Modern, at the menu bar's right end while Legacy is up.
+        self.interface_toggle = self.create_widget(InterfaceToggle, window, is_classic=True, parent=window)
+        self.interface_toggle.setContentsMargins(0, 0, CORNER_TOGGLE_RIGHT_MARGIN_PX, 0)    # off the window's edge
+        self.interface_toggle.hide()
         # The retained tab bar stays hidden; styling it once avoids repolish on swaps.
         workspace_tabs = window.view_host.tabs.tabBar()
         mark_legacy_owned(workspace_tabs)
@@ -304,6 +310,7 @@ class LegacyShell(Shell):
 
     def reclaim_chrome(self) -> None:
         self._hide_profile_corner()
+        self._show_interface_corner()
         # A rollback that remounts Legacy rebuilt the bar (style, corner, menu
         # order), which drops its active menu: give the open menu its place
         # back so the arrow keys still move along the bar.
@@ -329,6 +336,30 @@ class LegacyShell(Shell):
         if bar.cornerWidget(Qt.TopRightCorner) is self.profile_combo:
             bar.setCornerWidget(None, Qt.TopRightCorner)
         self.profile_combo.hide()
+
+    def _show_interface_corner(self) -> None:
+        """The toggle shows off (Legacy) in the menu bar's top-right corner, in the
+        bar's own Windows UI font rather than the classic caption font."""
+        bar = self.window.menuBar()
+        self.interface_toggle.setFont(bar.font())
+        self.interface_toggle.set_checked(False)
+        if bar.cornerWidget(Qt.TopRightCorner) is not self.interface_toggle:
+            bar.setCornerWidget(self.interface_toggle, Qt.TopRightCorner)
+        self.interface_toggle.show()
+
+    def _hide_interface_corner(self) -> None:
+        """The bar's corner goes back to the next shell (Modern's progress pill)."""
+        self._clear_interface_corner()
+        self.interface_toggle.hide()
+        self.interface_toggle.setParent(self.window)
+
+    def _clear_interface_corner(self) -> None:
+        """Takes the toggle out of the menu bar's corner. Retire also calls this:
+        a build that failed early has no toggle, and a retiring one may be deleted."""
+        toggle: InterfaceToggle | None = getattr(self, "interface_toggle", None)
+        bar = self.window.menuBar()
+        if toggle is not None and shiboken6.isValid(toggle) and bar.cornerWidget(Qt.TopRightCorner) is toggle:
+            bar.setCornerWidget(None, Qt.TopRightCorner)
 
     def sync(self) -> None:
         """Bespoke views missed notifications while parked; controllers stayed live."""
@@ -394,6 +425,7 @@ class LegacyShell(Shell):
         for root in self._shared_chrome():
             apply_classic(root, skip_hidden_windows=True)    # menus are styled as they open (TopLevels)
         self._hide_profile_corner()
+        self._show_interface_corner()
         # Only the tab widget draws anything under Legacy (its pane frame): the
         # shell frame, its hidden regions and the splitter do not, and restyling
         # them cost a swap about 6 ms. Never the views.
@@ -559,6 +591,7 @@ class LegacyShell(Shell):
             window.menuBar().setCornerWidget(None, Qt.TopRightCorner)
         self.profile_combo.hide()
         self.profile_combo.setParent(window)
+        self._hide_interface_corner()
         for name, _area in DOCKS:
             # Retain QMainWindow's dock geometry, tab groups and floating state.
             self.docks[name].hide()
@@ -607,6 +640,7 @@ class LegacyShell(Shell):
         combo, bar = getattr(self, "profile_combo", None), self.window.menuBar()
         if combo is not None and shiboken6.isValid(combo) and bar.cornerWidget(Qt.TopRightCorner) is combo:
             bar.setCornerWidget(None, Qt.TopRightCorner)
+        self._clear_interface_corner()
         toolbars: ClassicToolbars | None = getattr(self, "toolbars", None)
         if toolbars is not None:
             toolbars.unmount()

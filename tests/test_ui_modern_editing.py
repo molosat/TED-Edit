@@ -296,7 +296,7 @@ def test_more_focuses_tool_details_and_bar_never_scrolls(modern_window, land_map
 def test_deferred_rail_entries_still_offer_switch_to_legacy(modern_window):
     click_rail(modern_window, "Decals")
     assert "not in the Modern interface yet" in modern_window.shell.message_text()
-    assert modern_window.shell.legacy_button in modern_window.binder.triggers["interface.legacy"]
+    assert modern_window.shell.interface_toggle.isVisibleTo(modern_window.shell.context_bar)
 
 
 def test_round_trip_preserves_bar_edits_and_tool(modern_window, app):

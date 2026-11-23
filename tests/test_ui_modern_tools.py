@@ -33,7 +33,7 @@ def test_feature_rail_entries_live(modern_features, app):
         app.processEvents()
         assert window.controllers.tool() == entry and shell.entry == entry
         assert not shell.context_message.isVisibleTo(shell.context_bar)
-        assert not shell.legacy_button.isVisibleTo(shell.context_bar)
+        assert shell.interface_toggle.isVisibleTo(shell.context_bar)      # one click to Legacy on every page
         bar, panel = shell.context_bar, shell.right_panel
         assert bar.controller_id == controller_id and bar.pages[controller_id][0].isVisibleTo(bar)
         assert panel.controller_id == controller_id
@@ -129,7 +129,7 @@ def test_space_map_feature_entries_show_reason(make_window, app):
         assert not shell.activate_entry(entry)
         assert shell.context_message.text() == LAND_ONLY
         assert shell.context_message.isVisibleTo(shell.context_bar)
-        assert not shell.legacy_button.isVisibleTo(shell.context_bar)   # Legacy has no space features either
+        assert shell.interface_toggle.isVisibleTo(shell.context_bar)
         assert shell.rail_buttons[entry].isChecked() and window.controllers.tool() == before
     assert shell.activate_entry("Objects")
     assert not shell.context_message.isVisibleTo(shell.context_bar)

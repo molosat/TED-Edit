@@ -1109,7 +1109,12 @@ Install the runtime from Microsoft's DirectX End-User Runtime web installer.
 
 **View > Interface > Legacy** (or `Ctrl+Shift+L`) shows the classic layout of
 Petroglyph's original editor, in a light classic Windows look. Modern is not
-changed by it.
+changed by it. The **Modern** switch does the same in one click: in Modern it
+sits at the right end of the top bar, just left of **More**, on every page, a
+tool's page included, and shows on; in Legacy it sits at the right end of the
+menu bar and shows off. Click it (or focus it and press `Space`) to change
+interface. Either way the open map, unsaved edits, undo history and selection
+stay as they were.
 
 - **Startup.** Legacy opens on the **3D View** tab, the first tab; **2D Map**
   is the second. If the 3D view cannot start, Legacy opens on the 2D Map and

@@ -135,7 +135,7 @@ def test_parked_modern_chrome_cannot_show_or_act(map_window, app):
         widget.show()
         assert widget.isHidden() and not widget.isEnabled()
     modern.renderer_combo.setCurrentIndex(1 - modern.renderer_combo.currentIndex())
-    modern.legacy_button.clicked.emit()
+    QTest.mouseClick(modern.interface_toggle, Qt.MouseButton.LeftButton)    # parked: disabled, ignored
     modern.rail_buttons["Height"].clicked.emit()
     assert window.shell.name == "legacy" and modern.entry == "Settings"
     assert window.controllers.session_controller.get("renderer") == renderer

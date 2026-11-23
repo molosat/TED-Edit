@@ -306,7 +306,7 @@ def test_switcher_places(window_for, folders, app):
     corner = window.menuBar().cornerWidget(Qt.TopRightCorner)
     legacy = window.findChild(QComboBox, "legacyProfile")
     if window.shell.name == "legacy":
-        assert corner is None and not legacy.isVisible()
+        assert corner is window.shell.interface_toggle and not legacy.isVisible()
     else:
         assert corner is window.shell.thumbnail_pill
         assert legacy is None or not legacy.isVisible()
@@ -353,11 +353,12 @@ def test_no_library_read_inside_a_combo_change(window_for, folders, monkeypatch)
 
 def test_legacy_corner_cleared_on_unbind(make_window, app):
     window = make_window()
-    assert window.menuBar().cornerWidget(Qt.TopRightCorner) is None
+    legacy_toggle = window.shell.interface_toggle      # the corner holds the interface toggle, never the profile combo
+    assert window.menuBar().cornerWidget(Qt.TopRightCorner) is legacy_toggle
     assert switch(window, app, "modern")[0]
     assert window.menuBar().cornerWidget(Qt.TopRightCorner) is window.shell.thumbnail_pill
     assert switch(window, app, "legacy")[0]
-    assert window.menuBar().cornerWidget(Qt.TopRightCorner) is None
+    assert window.menuBar().cornerWidget(Qt.TopRightCorner) is legacy_toggle
 
 
 def test_legacy_corner_keeps_the_menu_bar_height(make_window, app):

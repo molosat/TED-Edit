@@ -153,7 +153,7 @@ def test_deferred_masks_and_thumbnails(make_window, land_map, app):
     assert "objects.properties" in shell.reachable()
     shell.activate_entry("Objects")
     assert shell.context_bar.controller_id == "objects"
-    assert not shell.legacy_button.isVisibleTo(shell.context_bar)
+    assert shell.interface_toggle.isVisibleTo(shell.context_bar)
 
 
 @pytest.mark.parametrize("scale", SCALES)

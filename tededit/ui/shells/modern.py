@@ -26,6 +26,7 @@ from ..console_panel import CONSOLE_TAB
 from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
 from ..idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP
+from ..interface_toggle import InterfaceToggle
 from ..agent_indicator import AgentIndicator
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
@@ -161,8 +162,7 @@ class ModernShell(Shell):
         self.theme_combo.setAccessibleName("Theme")
         self.theme_combo.setToolTip("Theme of the Modern interface: dark or light; Legacy is never themed")
         self.retry_button = QPushButton("Retry 3D", self.context_bar)
-        self.legacy_button = QPushButton("Switch to Legacy", self.context_bar)
-        self.legacy_button.setProperty("role", "primary")
+        self.interface_toggle = InterfaceToggle(self.window, is_classic=False, parent=self.context_bar)
         # The persistent "map failed its whole-file check" indicator (RT3):
         # Modern hides the status bar that carries Legacy's.
         self.verification_button = QPushButton(VERIFICATION_INDICATOR, self.context_bar)
@@ -173,14 +173,15 @@ class ModernShell(Shell):
         self.reset_hints_button = QPushButton("Reset hints", self.context_bar)
         # The bar's one stretch sits before its right-hand group, so More is
         # always at the right end: [pages][title, message] stretch
-        # [Settings and Legacy buttons][hints][More]; hidden widgets take no room.
+        # [Settings buttons][hints][interface toggle][More]; hidden widgets take no room.
         stretch = next(i for i in range(bar.count()) if bar.itemAt(i).spacerItem() is not None)
         for widget in (self.context_title, self.context_message, self.verification_button):
             bar.insertWidget(stretch, widget)
             stretch += 1
         for offset, widget in enumerate((self.profile_combo, self.renderer_combo, self.theme_combo,
-                                         self.retry_button, self.legacy_button, self.reset_hints_button)):
+                                         self.retry_button, self.reset_hints_button)):
             bar.insertWidget(stretch + 1 + offset, widget)
+        bar.insertWidget(bar.indexOf(self.context_bar.more), self.interface_toggle)
         self.right_panel = self.create_widget(RightPanel, self.window, self.binder, regions.get("right", self.root))
         self._allocations.append(self.right_panel.parked)   # a window child outside the panel's tree; retired with it
         self.context_bar.details_requested.connect(self._details_requested)
@@ -444,7 +445,7 @@ class ModernShell(Shell):
         self.retry_button.setVisible(settings)
         self.reset_hints_button.setVisible(settings)
         delivered = name in self.RAIL_TOOLS
-        for widget in (self.context_title, self.context_message, self.legacy_button):
+        for widget in (self.context_title, self.context_message):
             widget.setVisible(not delivered)
         self.context_bar.more.setVisible(delivered)
         self.context_bar.hints.setVisible(delivered)
@@ -593,7 +594,6 @@ class ModernShell(Shell):
         self.entry = name
         self.context_title.setText(name)
         self.context_message.setText(reason)
-        self.legacy_button.hide()
         button = self.rail_buttons.get(name)
         if button is not None:
             button.setChecked(True)
@@ -648,7 +648,6 @@ class ModernShell(Shell):
         binder.bind(self.profile_combo, "profiles.active")
         binder.bind(self.theme_combo, "session.theme")
         binder.register_editor("session.modifiers", self.status)   # the strip's modifiers segment (D16)
-        binder.bind_command(self.legacy_button, "interface.legacy")
         binder.bind_command(self.retry_button, "renderer.retry_3d")
         binder.bind_command(self.reset_hints_button, "hints.reset")
         for menu in (action.menu() for action in window.menuBar().actions()):
@@ -758,6 +757,7 @@ class ModernShell(Shell):
 
     def mount(self):
         self.apply_variant(self.session_variant())   # the theme may have changed while parked (Decision 14)
+        self.interface_toggle.set_checked(True)      # it showed off when it asked for Legacy
         for holder in (self.right_panel, self.context_bar):
             # Pages parked by a switch made just before a swap to Legacy come
             # back now, not on their next show (a no-op when none are parked).

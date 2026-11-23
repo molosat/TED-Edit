@@ -7,8 +7,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-from PySide6.QtCore import QByteArray, QEvent, QPointF, Qt, QTimer
+from PySide6.QtCore import QByteArray, QEvent, QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDockWidget, QMessageBox, QWidget
 
 from tededit import brushes
@@ -21,7 +22,10 @@ from tededit.session import SessionSnapshot
 from tededit.ui import main_window
 from tededit.ui.main_window import MainWindow
 from tededit.ui.d3d_view import D3DView
+from tededit.ui.interface_toggle import ACCESSIBLE_NAME, TOOLTIP, InterfaceToggle
+from tededit.ui.shells.context_bar import ContextBar
 from tededit.ui.shells.legacy import LegacyShell
+from tededit.ui.shells.modern import ModernShell
 from test_ui_shells import (DOCK_NAMES, FakeTerrainView, app, fake_3d, make_map, make_window,  # noqa: F401
                             map_window, run_until, object_map, settings_map, legacy_editor_case,
                             document_bytes, type_pending, set_nondefault_panel_state, panel_state)
@@ -1863,3 +1867,124 @@ def test_a_commit_failure_rolls_back_the_prefabs_placed_flag(make_window, app, m
     assert window.shell.name == "legacy" and window.prefabs_placed
     assert switch(window, app, "modern") == (True, "")
     assert window.split_layout(window.settings.value("windowState"))[0] is True
+
+
+# The one-click interface toggle (2026-11-22 design, revised): Modern shows it
+# on every context bar page, Legacy at the menu bar's right end.
+# The narrowest window the Modern bars are held to (test_feature_bars_fit_at_1024).
+NARROW_WINDOW_WIDTH_PX = 1024
+NARROW_WINDOW_HEIGHT_PX = 768
+# The one raise make_one_raise_edit applies (the brush of test_switch_to_modern_and_back_commits_and_persists).
+EDIT_BRUSH: Brush = Brush(radius=55, strength=25)
+EDIT_POINT: tuple[int, int] = (60, 40)
+
+
+def make_one_raise_edit(window: MainWindow) -> list[str]:
+    """Raises the map once; returns the undo labels the swap must keep."""
+    brushes.raise_height(window.document, EDIT_BRUSH, EDIT_POINT)
+    window._document_changed(window.document)
+    return list(window.document.history.labels)
+
+
+def wait_for_shell(window: MainWindow, app: QApplication, name: str) -> None:
+    run_until(app, lambda: window.shell.name == name and window.interface_switcher.pending is None)
+
+
+def test_interface_toggle_visible_on_every_modern_page(map_window: MainWindow, app: QApplication) -> None:
+    window: MainWindow = map_window
+    assert switch(window, app, "modern") == (True, "")
+    shell: ModernShell = window.shell
+    toggle: InterfaceToggle = shell.interface_toggle
+    assert toggle.accessibleName() == ACCESSIBLE_NAME and toggle.toolTip() == TOOLTIP
+    assert toggle.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    shell.show_entry("")
+    assert toggle.isVisibleTo(shell.context_bar) and toggle.is_checked()
+    for name in (*shell.RAIL_TOOLS, "Settings"):
+        shell.activate_entry(name)      # a refused entry shows its reason page: the toggle stays there too
+        app.processEvents()
+        assert toggle.isVisibleTo(shell.context_bar) and toggle.is_checked(), name
+
+
+def test_interface_toggle_visible_on_space_map(make_window: Callable[[], MainWindow], app: QApplication) -> None:
+    from editing_helpers import fx
+    window: MainWindow = make_window()
+    window.show_document(MapDocument.from_bytes(fx.space_map(), "space.ted"))
+    assert switch(window, app, "modern") == (True, "")
+    shell: ModernShell = window.shell
+    assert not shell.activate_entry("Decals")      # land only: the bar shows the reason
+    assert shell.interface_toggle.isVisibleTo(shell.context_bar)
+    shell.interface_toggle.request_interface_swap()
+    wait_for_shell(window, app, "legacy")
+
+
+def test_interface_toggle_click_keeps_map_and_edits(map_window: MainWindow, app: QApplication) -> None:
+    window: MainWindow = map_window
+    document: MapDocument = window.document
+    labels: list[str] = make_one_raise_edit(window)
+    assert switch(window, app, "modern") == (True, "")
+    shell: ModernShell = window.shell
+    assert shell.activate_entry("Height")
+    app.processEvents()
+    caption_point: QPoint = QPoint(1, shell.interface_toggle.height() // 2)     # the caption, not the track
+    QTest.mouseClick(shell.interface_toggle, Qt.MouseButton.LeftButton, pos=caption_point)
+    wait_for_shell(window, app, "legacy")
+    assert window.document is document and document.dirty
+    assert list(document.history.labels) == labels
+
+
+def test_legacy_corner_toggle_space_swaps_to_modern(map_window: MainWindow, app: QApplication) -> None:
+    window: MainWindow = map_window
+    document: MapDocument = window.document
+    labels: list[str] = make_one_raise_edit(window)
+    window.show()
+    app.processEvents()
+    toggle: InterfaceToggle = window.shell.interface_toggle
+    assert window.menuBar().cornerWidget(Qt.Corner.TopRightCorner) is toggle
+    assert toggle.isVisible() and not toggle.is_checked()
+    assert toggle.height() <= window.menuBar().height()
+    toggle.setFocus()
+    QTest.keyClick(toggle, Qt.Key.Key_Space)
+    wait_for_shell(window, app, "modern")
+    assert window.document is document and document.dirty
+    assert list(document.history.labels) == labels
+    assert window.shell.interface_toggle.is_checked()
+
+
+def test_interface_toggle_follows_ctrl_shift_l(map_window: MainWindow, app: QApplication) -> None:
+    window: MainWindow = map_window
+    legacy_toggle: InterfaceToggle = window.shell.interface_toggle
+    window.command_actions["interface.toggle"].trigger()       # Ctrl+Shift+L
+    wait_for_shell(window, app, "modern")
+    assert window.shell.interface_toggle.is_checked()
+    assert window.menuBar().cornerWidget(Qt.Corner.TopRightCorner) is not legacy_toggle
+    window.command_actions["interface.toggle"].trigger()
+    wait_for_shell(window, app, "legacy")
+    assert window.menuBar().cornerWidget(Qt.Corner.TopRightCorner) is legacy_toggle
+    assert not legacy_toggle.is_checked()
+
+
+def test_refused_toggle_shows_the_current_interface_again(map_window: MainWindow, app: QApplication,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    window: MainWindow = map_window
+    monkeypatch.setattr(window.interface_switcher, "request", lambda *_args, **_kwargs: False)
+    window.shell.interface_toggle.request_interface_swap()
+    assert window.shell.name == "legacy" and not window.shell.interface_toggle.is_checked()
+
+
+def test_interface_toggle_fits_beside_more_in_narrow_window(map_window: MainWindow, app: QApplication) -> None:
+    window: MainWindow = map_window
+    assert switch(window, app, "modern") == (True, "")
+    window.resize(NARROW_WINDOW_WIDTH_PX, NARROW_WINDOW_HEIGHT_PX)
+    shell: ModernShell = window.shell
+    bar: ContextBar = shell.context_bar
+    for name in shell.RAIL_TOOLS:
+        if not shell.activate_entry(name):      # a refused entry shows its reason, not a settings bar
+            continue
+        app.processEvents()
+        bar._overflow()
+        app.processEvents()
+        page: QWidget = bar.pages[bar.controller_id][0]
+        toggle_geometry: QRect = shell.interface_toggle.geometry()
+        assert toggle_geometry.right() < bar.more.geometry().left(), name
+        assert bar.more.geometry().right() < bar.width(), name
+        assert page.geometry().left() + page.sizeHint().width() <= toggle_geometry.left(), name
