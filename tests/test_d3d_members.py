@@ -20,6 +20,7 @@ from test_d3d_objects import ObjectRenderer, assets_for, camera, crc, game, libr
 # Col_Main of EI_TROOPER.ALO, RI_INFANTRY.ALO and NI_BOTHAN.ALO (pass54 §1.2).
 INFANTRY_BOX = (np.array((-3.44, -2.96, -0.02)), np.array((3.41, 2.96, 10.08)))
 STEP = 1.2 * 6.85
+PASSABILITY_BLOCKED = 2   # any code with a bit besides Clear (1) refuses a member
 
 
 def otype(name="SQUAD", units=("TROOPER", "TROOPER"), model="EI_TROOPER.ALO", scale=5., override=""):
@@ -233,6 +234,18 @@ def test_company_members_spawn_in_ascending_objectid_order_and_skip_decorations(
     house = obj(9, "HOUSE", position=(150., 200., 0.), rotation=(0., 0., 0.))
     members, _ = module.company_members((first, house), assets, heights, clear)
     assert members[30][0].position[:2] != (150., 200.)          # the house's Collide mesh blocks the centre
+
+
+def test_memberless_team_ids_lists_only_companies_that_spawn_no_member():
+    """Remove All Teams' set (button_parity 32883): a company with no Clear
+    cell within reach spawns no member; a non-company object is never listed."""
+    assets = assets_for(names=("SQUAD", "HOUSE"))
+    heights = np.zeros((20, 30), dtype=np.float32)
+    all_clear = np.ones((20, 30), dtype=np.uint16)
+    none_clear = np.full((20, 30), PASSABILITY_BLOCKED, dtype=np.uint16)
+    placed = (obj(30, "SQUAD", position=(150., 200., 0.)), obj(9, "HOUSE", position=(400., 300., 0.)))
+    assert module.memberless_team_ids(placed, assets, heights, all_clear) == []
+    assert module.memberless_team_ids(placed, assets, heights, none_clear) == [30]
 
 
 # --- the type fields -----------------------------------------------------------

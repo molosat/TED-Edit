@@ -7,6 +7,7 @@ TEDEDIT_WRITE_MENU_GOLDEN=1 py -3.12 -m pytest tests/test_ui_classic_menus.py -k
 
 import json
 import os
+import sys
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -20,13 +21,28 @@ pytest.importorskip("PySide6")
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QApplication
 
+from tededit import kernel
+from tededit.document import MapDocument
+from tededit.model import ObjectInfo
 from tededit.ui.classic.menus import LABELS, STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT
 from tededit.ui.main_window import MainWindow
+from tededit.ui.view_host import WORKSPACE_3D
+from test_d3d_objects import assets_for, crc
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_window, make_map  # noqa: F401
 
+sys.path.insert(0, str(kernel.locate_kernel() / "tests"))
+import ted_fixtures as fx  # noqa: E402
+
 GOLDEN = Path(__file__).parent / "golden" / "modern_menu_tree.json"
 CLASSIC_BAR = ["&File", "&Edit", "&View", "&Tools", "&Help", "&Settings"]
+TEAM_MAP_CELLS = 8
+PASSABILITY_CLEAR = 1
+POPULATED_TEAM_ID = 11
+POPULATED_POSITION = (80, 80, 0)
+# Every member candidate of a company this far off the map lies outside it, so none spawns.
+STRANDED_TEAM_ID = 12
+STRANDED_POSITION = (-5000, -5000, 0)
 
 
 def entries(menu):
@@ -241,3 +257,53 @@ def test_ctrl_t_ctrl_b_legacy_only_no_conflicts(make_window, app):
     keys = {key.toString() for action in window.actions() for key in action.shortcuts()}
     assert QKeySequence(STATUS_BAR_SHORTCUT).toString() not in keys
     assert QKeySequence(TOOLBAR_SHORTCUT).toString() not in keys
+
+
+def team_map(tmp_path: Path, *, stranded: bool) -> Path:
+    """An all-Clear map with a company inside it and, when ``stranded``, one far off it."""
+    records: list[bytes] = [fx.modern_object_record(POPULATED_TEAM_ID, crc("SQUAD"), POPULATED_POSITION, (0, 0, 0))]
+    if stranded:
+        records.append(fx.modern_object_record(STRANDED_TEAM_ID, crc("SQUAD"), STRANDED_POSITION, (0, 0, 0)))
+    cell_count: int = TEAM_MAP_CELLS * TEAM_MAP_CELLS
+    raw: bytes = fx.land_map(*records, grid=fx.height_grid(TEAM_MAP_CELLS, TEAM_MAP_CELLS,
+                                                           layers=fx.layer_list(fx.retail_like_names())),
+                             extra_terrain=fx.passability_chunk([PASSABILITY_CLEAR] * cell_count))
+    path: Path = tmp_path / "teams.ted"
+    path.write_bytes(raw)
+    return path
+
+
+def open_team_map(make_window: Callable[[], MainWindow], path: Path) -> MainWindow:
+    window: MainWindow = make_window()
+    assert window.open_map(path)
+    window.view_host.show_workspace(WORKSPACE_3D)
+    window.terrain_view.object_assets = assets_for(names=("SQUAD",))
+    return window
+
+
+def object_ids(document: MapDocument) -> list[int]:
+    return sorted(placed.objectid for placed in document.objects)
+
+
+def test_remove_all_teams_reports_when_every_team_has_members(
+    make_window: Callable[[], MainWindow], app: QApplication, tmp_path: Path,
+) -> None:
+    window: MainWindow = open_team_map(make_window, team_map(tmp_path, stranded=False))
+    window.shell.classic_menus.remove_teams_action.trigger()
+    assert object_ids(window.document) == [POPULATED_TEAM_ID]
+    assert not window.document.dirty
+    assert window.statusBar().currentMessage() == "No memberless teams to remove"
+
+
+def test_remove_all_teams_deletes_memberless_teams_as_one_undo_step(
+    make_window: Callable[[], MainWindow], app: QApplication, tmp_path: Path,
+) -> None:
+    window: MainWindow = open_team_map(make_window, team_map(tmp_path, stranded=True))
+    document: MapDocument = window.document
+    before: tuple[ObjectInfo, ...] = document.objects
+    window.shell.classic_menus.remove_teams_action.trigger()
+    app.processEvents()
+    assert object_ids(document) == [POPULATED_TEAM_ID]
+    assert document.dirty
+    document.undo()
+    assert document.objects == before

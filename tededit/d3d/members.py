@@ -17,10 +17,16 @@ from __future__ import annotations
 
 import math
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from ..model import ObjectInfo
+    from .objects import ObjectAssets
 
 STEP_FACTOR = 1.2          # DAT_140c1d768
 ANGLE_STEP = 22.5          # DAT_140c1d76c, degrees
@@ -323,6 +329,16 @@ def company_members(objects, assets, heights, passability, *, hidden=frozenset()
             box = collision(member.model_file)
             blockers.add(*box_xy(box, object_matrix(member.position, (0., 0., member.heading), member.scale)))
     return members, reports
+
+
+def memberless_team_ids(objects: Iterable[ObjectInfo], assets: ObjectAssets, heights: np.ndarray | None,
+                        passability: np.ndarray | None) -> list[int]:
+    """The objectids of the placed companies that spawn no member, ascending:
+    the team containers the editor's Remove All Teams deletes (button_parity
+    32883, DECOMPILED FUN_140072200). Nothing counts as hidden, so the answer
+    never depends on what the view shows."""
+    members: dict[int, tuple[MemberInstance, ...]] = company_members(objects, assets, heights, passability)[0]
+    return [objectid for objectid, spawned in members.items() if not spawned]
 
 
 def occluded_mask(positions, eye, heights, boxes=None, own=None):

@@ -15,7 +15,7 @@ from ..d3d.camera import EditorCamera, LookThroughCamera, for_document, map_came
 from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
-from ..d3d.objects import editor_marker_ids, object_request
+from ..d3d.objects import ObjectAssets, editor_marker_ids, object_request
 from ..d3d.objects_scene import ObjectScene
 from ..d3d.overlay_scene import (TINT_KEYS, OverlayScene, is_overlay_texture_key, object_rings, overlay_texture_names,
                                  select_boxes)
@@ -1261,6 +1261,12 @@ class D3DTerrainView(D3DView):
         # OBSERVED (trace_space): the editor draws no shadow volumes on space
         # maps (THEORY: the engine's space mode has no shadow phase).
         return self._show_shadows and self._model is not None and self._model.heights is not None
+
+    @property
+    def object_assets(self) -> ObjectAssets | None:
+        """The object assets last delivered (None before any arrive): Legacy's
+        Remove All Teams spawns the members from them."""
+        return self._object_assets
 
     def set_object_assets(self, assets):
         """Object types, ALOs and texture bytes from the background loader."""

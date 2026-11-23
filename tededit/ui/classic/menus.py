@@ -6,7 +6,7 @@ File, Edit, View and Tools menus and the menu-bar order into the original
 editor's arrangement, overrides a few labels, and adds its own entries (the
 inline recent files, the layer toggles that have no command, Status Bar,
 Object Overview, Panels and the trailing TED-Edit submenus). remove() puts back the exact tree,
-labels and check states it found. It never edits a document.
+labels and check states it found. Its one document edit is Tools > Remove All Teams.
 """
 
 from __future__ import annotations
@@ -20,18 +20,23 @@ from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import QDockWidget, QMenu, QWidget
 
 from .template_layout import UNAVAILABLE_REASON
+from ...d3d.members import memberless_team_ids
 from ..bindings import Links
 from ..view_host import WORKSPACE_3D, WORKSPACE_2D
 
 if TYPE_CHECKING:
     from ...controllers.schema import Applicability, Command
     from ...controllers.view import ViewController
+    from ...d3d.objects import ObjectAssets
+    from ...document import MapDocument
+    from ...model import MapModel
     from ..shells.legacy import LegacyShell
 
 INLINE_RECENT = 4                # the original's MRU list in File; the rest go to More recent files
 STATUS_BAR_SHORTCUT = "Ctrl+B"   # View > Status Bar; Legacy only, no registry binding uses it
 TOOLBAR_SHORTCUT = "Ctrl+T"      # View > Toolbar; Legacy only
 RAIL_TOOL_COUNT = 10
+REMOVE_TEAMS_LABEL = "Remove All Teams"   # the action's text and its undo entry
 # These menu entries retain the former Advanced buttons' schema gates rather
 # than the main window's additional live-viewport gate on letter shortcuts.
 LOCAL_CINEMATIC_COMMANDS: frozenset[str] = frozenset((
@@ -195,10 +200,9 @@ class ClassicMenus(QObject):
         self.anti_aliasing_action.setEnabled(False)
         self.anti_aliasing_action.setToolTip(UNAVAILABLE_TOOLTIP)
         self.anti_aliasing_action.setStatusTip(UNAVAILABLE_TOOLTIP)
-        self.remove_teams_action = QAction("Remove All Teams", self)
-        # static-surfaces section 5: always enabled; button_parity 32883 establishes
-        # that loaded TED maps have no memberless runtime teams to remove.
-        self.remove_teams_action.setStatusTip("No memberless runtime teams in a loaded map")
+        self.remove_teams_action = QAction(REMOVE_TEAMS_LABEL, self)
+        # static-surfaces section 5: always enabled, as in the original.
+        self.remove_teams_action.setStatusTip("Delete the teams that have no members")
         self.workspace_actions: dict[str, QAction] = {}
         group: QActionGroup = QActionGroup(self)
         for workspace, label in ((WORKSPACE_3D, "3D View"), (WORKSPACE_2D, "2D Map")):
@@ -461,6 +465,7 @@ class ClassicMenus(QObject):
         if lifetime == "construction":
             self.status_bar_action.toggled.connect(self._on_status_bar_action_toggled)
             self.object_overview_action.triggered.connect(self._on_object_overview_action_triggered)
+            self.remove_teams_action.triggered.connect(self._on_remove_teams_action_triggered)
             for action in self.layer_actions.values():
                 action.triggered.connect(self._on_layer_action_triggered)
             for action in self.workspace_actions.values():
@@ -519,6 +524,27 @@ class ClassicMenus(QObject):
         objects: QDockWidget | None = self.shell.docks.get("objects")
         if objects is not None:
             objects.toggleViewAction().trigger()
+
+    def _on_remove_teams_action_triggered(self, _checked: bool = False) -> None:
+        """Delete the companies that spawn no member (button_parity 32883). Unlike
+        the original (ui-inventory README section 19), the delete is one undo entry
+        and dirties the map, and Save never runs it (ui_parity K3)."""
+        window = self.window
+        document: MapDocument | None = window.session.map_document
+        # Only the Direct3D view loads object assets; members cannot be spawned without them.
+        assets: ObjectAssets | None = getattr(window.terrain_view, "object_assets", None)
+        if document is None or assets is None:
+            window.statusBar().showMessage("Remove All Teams needs the map's objects loaded")
+            return
+        model: MapModel = window.model
+        team_ids: list[int] = memberless_team_ids(model.objects, assets, model.heights, model.passability)
+        if not team_ids:
+            window.statusBar().showMessage("No memberless teams to remove")
+            return
+        removed: bool | None = window.controllers.objects.guarded(
+            "Remove All Teams refused", lambda: document.delete_objects(team_ids, label=REMOVE_TEAMS_LABEL))
+        if removed:
+            window.statusBar().showMessage(f"Removed {len(team_ids)} memberless teams")
 
     def _on_layer_action_triggered(self, checked: bool) -> None:
         action: QAction = self.sender()
