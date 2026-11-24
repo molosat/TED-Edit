@@ -148,8 +148,11 @@ def load_or_build(gamedata, names, builder=None):
         records, _stats = (build if builder is None else builder)(gamedata, names)
         if cache is not None:
             _write_cache(cache, records)
+    # A harvested team flag is one shipped instance's (the first map read); a team-assignable class
+    # always gets a team entry when placed, or the save check refuses it (capture points, 2026-11-24).
+    team_assignable: frozenset[str] = frozenset(kernel.import_kernel_module("ted_populate").TEAM_ASSIGNABLE_CLASSES)
     return {kind: templates.TemplateIndex(editor_build, {
-        name: templates.Template(name, kind, raw, team)
+        name: templates.Template(name, kind, raw, team or name in team_assignable)
         for name, (raw, team) in entries.items()}) for kind, entries in records.items()}
 
 

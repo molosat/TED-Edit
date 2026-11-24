@@ -187,6 +187,8 @@ ALLOWED_PLUGINS = {
                               "and is inert outside xdist workers and their controller (every runner process)",
     "pytest-xdist:xdist.plugin": "installed for the offscreen suite's -n; implements no shaping hook",
     "pytest-xdist:xdist.looponfail": "loaded with pytest-xdist; implements no shaping hook",
+    "platformdirs:platformdirs.pytest_plugin": "registered by platformdirs 4.14.8+ (a dependency, not ours); adds the "
+                                               "platformdirs_isolated fixture only and implements no hook",
 }
 # (plugin id, hook): why an allowed plugin may implement one of native_results'
 # SHAPING_HOOKS (hooks that can change what is collected, run or reported). Any

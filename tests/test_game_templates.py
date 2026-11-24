@@ -154,6 +154,21 @@ def test_provider_kind_duplicates_crc_and_placement(data, object_map):
     assert provider.choices() == []
 
 
+def test_a_capture_point_harvested_without_its_team_entry_places_with_one(tmp_path, monkeypatch):
+    # Shipped maps disagree on whether a capture point carries a team entry; the first one read
+    # must not decide it for every map the editor places it on (the save check refuses that).
+    monkeypatch.setattr(gamedata, "_cache_dir", lambda: tmp_path / "cache")
+    names: dict[int, str] = {crc("REINFORCEMENT_POINT"): "REINFORCEMENT_POINT"}
+    entry_less = FakeGameData({"DATA/ART/MAPS/R.TED": fx.land_map(fx.modern_object_record(
+        41, crc("REINFORCEMENT_POINT"), (30, 30, 0), (0, 0, 0)))})
+    document: MapDocument = MapDocument.from_bytes(fx.land_map(fx.modern_object_record(
+        1, crc("SEED"), (10, 10, 0), (0, 0, 0))))
+    provider = TemplateProvider(document, names)
+    provider.game = game_templates.load_or_build(entry_less, names)
+    objectid: int = document.place_object(provider, TemplateChoice("REINFORCEMENT_POINT", "game"), 20, 20)
+    assert document.object(objectid).has_team_entry
+
+
 def test_background_job_owns_gamedata(monkeypatch):
     pytest.importorskip("PySide6")
     from tededit.ui import background
