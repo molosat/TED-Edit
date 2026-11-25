@@ -9,6 +9,7 @@ import ctypes
 import math
 from ctypes import wintypes
 from itertools import pairwise
+from time import perf_counter
 
 from PySide6.QtCore import QEasingCurve, QEventLoop, QPoint, QPointF, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QScreen
@@ -23,6 +24,7 @@ CLICK_HOLD_MS = 60
 CLICK_SETTLE_MS = 120
 KEY_INTERVAL_MS = 30
 FOREGROUND_SETTLE_MS = 200
+MILLISECONDS_PER_SECOND = 1000.0
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -156,20 +158,25 @@ def click(target: QPoint) -> None:
     run_events_for(CLICK_SETTLE_MS)
 
 
-def drag(points: list[QPoint], duration_ms: int) -> None:
+def drag(points: list[QPoint], duration_ms: int) -> float:
     """Press at the first point, pass through the rest over ``duration_ms`` at an even
-    speed along the polyline, release at the last."""
+    speed along the polyline, release at the last. Returns how long the cursor steps
+    took (ms): ``duration_ms`` when the GUI thread keeps up, more when handling a step
+    delays the next one, since each step waits on a timer the same event loop serves."""
     if len(points) < 2:
         raise ValueError("a drag needs at least two points")
     move_cursor(points[0], CURSOR_MOVE_MS)
     _send([_mouse_button(MOUSEEVENTF_LEFTDOWN)])
     run_events_for(CLICK_HOLD_MS)
     step_count: int = max(1, duration_ms // CURSOR_STEP_MS)
+    started_seconds: float = perf_counter()
     for step in range(1, step_count + 1):
         place_cursor(_point_along(points, step / step_count))
         run_events_for(CURSOR_STEP_MS)
+    steps_ms: float = (perf_counter() - started_seconds) * MILLISECONDS_PER_SECOND
     _send([_mouse_button(MOUSEEVENTF_LEFTUP)])
     run_events_for(CLICK_SETTLE_MS)
+    return steps_ms
 
 
 def _point_along(points: list[QPoint], fraction: float) -> QPoint:

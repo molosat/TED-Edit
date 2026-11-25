@@ -9,7 +9,8 @@ import pytest
 from tededit.model import MapModel, ObjectInfo
 from tededit.raster import slot_palette
 from tededit.terrain import (TEXTURE_REPEAT_CELLS, build_mesh, corner_slots,
-                             compact_slot_remap, object_markers, resize_rgba, sample_height, texture_array)
+                             compact_slot_remap, mesh_bounds, object_markers, resize_rgba, sample_height,
+                             texture_array)
 
 
 def model(heights=None, layers=None, light=None, objects=()):
@@ -66,6 +67,16 @@ def test_flat_canvas_covers_negative_and_positive_object_bounds():
     np.testing.assert_array_equal(markers[:, 2], [1000, 1020, -998, -978])
     assert markers.shape == (4, 6)
     assert np.any(markers[0, 3:] != markers[2, 3:])
+
+
+def test_mesh_bounds_equal_the_built_mesh_bounds():
+    rng = np.random.default_rng(7)
+    objects = (ObjectInfo(1, 1, (-400, 800, 999), (0, 0, 0), False),)
+    for snapshot in (model(rng.normal(0, 300, (17, 23)).astype(np.float32)), model(np.zeros((1, 5), np.float32)),
+                     model(np.full((4, 4), -12.5, np.float32)), model(objects=objects), model()):
+        np.testing.assert_array_equal(mesh_bounds(snapshot), build_mesh(snapshot).bounds)
+    with pytest.raises(ValueError):
+        mesh_bounds(model(np.array([[np.nan, 0.0]], np.float32)))
 
 
 def test_empty_space_still_has_a_plane():

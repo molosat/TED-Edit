@@ -87,6 +87,10 @@ DEFAULT_AUTOSAVE_MINUTES = 10
 AUTOSAVE_STRIKES = 3           # deferred autosave cycles in a row before the persistent warning
 RENDER_STATS_MS = 250          # the 3D view's draw-call and frame-time readout, polled at 4 Hz (D11)
 BLOCKER_IDLE_MS = 150          # the cursor at rest this long builds the "blocked by" index (X2)
+# While a mouse button is held the cursor readout refreshes at most this often
+# (update_readout). Its status-bar repaint made each OpenGL frame's window
+# composition cost about 17 ms instead of 7 on a maximized window.
+READOUT_DRAG_INTERVAL_MS = 100
 # Work parked behind a map load (the thumbnails, the held tasks) starts by
 # then even if the 3D view stopped presenting (its uploads end only while
 # it presents).
@@ -541,6 +545,12 @@ class MainWindow(QMainWindow):
         self._blocker_timer.setSingleShot(True)
         self._blocker_timer.setInterval(BLOCKER_IDLE_MS)
         self._blocker_timer.timeout.connect(self._build_blocker_index)
+        # The latest cursor position of a drag whose readout is not shown yet.
+        self._pending_readout_point: tuple[float, float] | None = None
+        self._readout_timer = QTimer(self)
+        self._readout_timer.setSingleShot(True)
+        self._readout_timer.setInterval(READOUT_DRAG_INTERVAL_MS)
+        self._readout_timer.timeout.connect(self._show_pending_readout)
         # Freezes the heap once edits go quiet (collector.settle).
         self._settle_timer = QTimer(self)
         self._settle_timer.setSingleShot(True)
@@ -2388,7 +2398,9 @@ class MainWindow(QMainWindow):
         self.shell.tool_pane.sync()
 
     def _end_stroke(self):
-        return self.controllers.end_stroke()
+        ended = self.controllers.end_stroke()
+        self._show_pending_readout()
+        return ended
 
     def _clear_stroke_gestures(self):
         self.view.stroke_gestures_closed()
@@ -5128,14 +5140,34 @@ class MainWindow(QMainWindow):
                                         xml_gamedata=GameData(root, patches=False, **options))
         self._start_task(key, load)
 
-    def update_readout(self, gx, gy):
-        model = self.model
-        if model is None:
+    def update_readout(self, gx: float, gy: float) -> None:
+        if self.model is None:
             return
+        # The brush preview's masked and protected vertices (X1) follow every move.
+        self.controllers.protect.hover(*grid_to_world(gx, gy))
+        # During a drag the text waits for the readout timer, so a stroke
+        # repaints the status bar at most every READOUT_DRAG_INTERVAL_MS.
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._pending_readout_point = (gx, gy)
+            if not self._readout_timer.isActive():
+                self._readout_timer.start()
+            return
+        self._readout_timer.stop()
+        self._pending_readout_point = None
+        self._show_readout_at(gx, gy)
+
+    def _show_pending_readout(self) -> None:
+        """The drag's latest readout, from the readout timer or a stroke's release."""
+        point: tuple[float, float] | None = self._pending_readout_point
+        self._readout_timer.stop()
+        self._pending_readout_point = None
+        if point is not None and self.model is not None:
+            self._show_readout_at(*point)
+
+    def _show_readout_at(self, gx: float, gy: float) -> None:
+        model = self.model
         ix, iy = math.floor(gx + 0.5), math.floor(gy + 0.5)
         x, y = grid_to_world(gx, gy)
-        # The brush preview's masked and protected vertices (X1).
-        self.controllers.protect.hover(x, y)
         parts = [f"grid {ix} {iy}", f"world {x:.1f} {y:.1f}"]
         if 0 <= ix < model.width and 0 <= iy < model.height:
             if model.heights is not None:

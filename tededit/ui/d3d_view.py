@@ -30,7 +30,7 @@ from ..d3d.shadows import ShadowScene
 from ..d3d.sky import SKY_ASSETS_KEY, sky_settings
 from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
-from ..terrain import build_mesh
+from ..terrain import mesh_bounds
 from .timers import call_later
 from .viewport_input import CameraSurface, CinematicOverlays, FeatureOverlays, ViewportInput, ObjectOverlays
 
@@ -714,8 +714,8 @@ class D3DTerrainView(D3DView):
             self._model = None
             self._push_brush()
             return
-        mesh = build_mesh(model)
-        self._radius = max(float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0])) / 2, 20.0)
+        bounds = mesh_bounds(model)
+        self._radius = max(float(np.linalg.norm(bounds[1] - bounds[0])) / 2, 20.0)
         if self._scene is not None:
             self._scene.set_model(model)
         if self._prims is not None:
@@ -737,7 +737,7 @@ class D3DTerrainView(D3DView):
     def reset_camera(self):
         pose = for_document(EditorCamera((0, 0, 0), 55, -90, 500), self._document)
         if self._model is not None:
-            bounds = build_mesh(self._model).bounds
+            bounds = mesh_bounds(self._model)
             self._radius = max(float(np.linalg.norm(bounds[1]-bounds[0]))/2, 20.)
             pose = replace(pose, target=bounds.mean(axis=0),
                 distance=self._radius/math.sin(math.radians(55)/2)*1.2)

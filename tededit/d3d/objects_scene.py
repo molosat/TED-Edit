@@ -38,11 +38,13 @@ import time
 import numpy as np
 
 from ..alo import AloError, declaration_vertices
-from .members import company_members, occluded_mask
+from ..model import ObjectInfo
+from .members import BlockerBox, company_members, occluded_mask, placed_blocker_boxes
 from .objects import (DRAW_KEYS, HEAT_PHASE, OCCLUDED_PHASE, OCCLUDED_SHADERS, OPAQUE_PHASES, SHADOW_STEMS, SKIN,
                       SKIPPED_PHASES, TRANSPARENT_PHASE, TREE, draw_constant_rows, frame_constants, hysteresis_lods,
                       idle_pose, lod_factors, member_company, member_draws, member_id, object_draws, scene_time, shadow_bounds,
-                      shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend, wind_vector)
+                      shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend, wind_vector,
+                      ObjectAssets)
 from .prims import RS, d3d_material, prim_lights
 from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_RENDER, STATE_SAMPLER, STATE_TRANSFORM,
                        TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError)
@@ -97,6 +99,25 @@ def _float_bits(value):
 
 def _recoverable(exc):
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
+
+
+@dataclass(frozen=True)
+class PlacedBoxesMemo:
+    """members.placed_blocker_boxes for one set of placed objects. A brush stamp
+    changes only the terrain, which the boxes do not depend on, so a stamp that
+    re-spawns the companies in reach reuses them (rebuilding them from about
+    900 placed objects cost about 20 ms per stamp on a 1971-object map)."""
+    objects: tuple[ObjectInfo, ...]
+    assets: ObjectAssets
+    hidden: frozenset[int]
+    boxes: list[BlockerBox]
+
+    def is_for(self, objects: list[ObjectInfo], assets: ObjectAssets, hidden: frozenset[int]) -> bool:
+        """Whether these are the boxes of ``objects``: the same instances (an
+        ObjectInfo is frozen, so a changed object is a new instance), the same
+        asset set and the same hidden objects."""
+        return (self.assets is assets and self.hidden == hidden and len(self.objects) == len(objects)
+                and all(kept is placed for kept, placed in zip(self.objects, objects)))
 
 
 @dataclass
@@ -294,6 +315,7 @@ class ObjectScene:
         self._members_on = True
         self._pose_cache = {}
         self._terrain_seen = (None, None)
+        self._placed_boxes_memo: PlacedBoxesMemo | None = None
         self._materials = {}       # (model, mesh, sub, background) -> Material, or None (failed)
         self._pending = []         # material keys awaiting upload
         self._material_failures = {}
@@ -544,12 +566,16 @@ class ObjectScene:
         for oid in company_ids:
             self.members.pop(oid, None)
             self._member_reports.pop(oid, None)
-        if self._assets is None or self._model is None or not self._members_on:
+        # A height edit with no company in reach (most brush stamps) spawns nothing.
+        can_spawn: bool = (bool(company_ids) and self._assets is not None and self._model is not None
+                           and self._members_on)
+        if not can_spawn:
             return
         objects = [self._objects[oid] for oid in self._objects if oid >= 0]
         members, reports = company_members(objects, self._assets, self._model.heights,
                                            getattr(self._model, "passability", None),
-                                           hidden=self._hidden_objects, only=company_ids)
+                                           hidden=self._hidden_objects, only=company_ids,
+                                           placed_boxes=self._placed_blocker_boxes(objects))
         placed = []
         for oid, spawned in members.items():
             if reports.get(oid):
@@ -567,6 +593,16 @@ class ObjectScene:
                 self._invalidate(key)
                 placed.append(key)
         self._queue_missing(placed)
+
+    def _placed_blocker_boxes(self, objects: list[ObjectInfo]) -> list[BlockerBox]:
+        """The placed objects' blocker boxes, rebuilt only when the objects,
+        the assets or the hidden set changed since the last call."""
+        memo: PlacedBoxesMemo | None = self._placed_boxes_memo
+        if memo is not None and memo.is_for(objects, self._assets, self._hidden_objects):
+            return memo.boxes
+        boxes: list[BlockerBox] = placed_blocker_boxes(objects, self._assets, self._hidden_objects)
+        self._placed_boxes_memo = PlacedBoxesMemo(tuple(objects), self._assets, self._hidden_objects, boxes)
+        return boxes
 
     def _pose(self, member_type, member):
         """The member's idle pose (objects.idle_pose), cached per model,

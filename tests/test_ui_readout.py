@@ -98,6 +98,33 @@ def test_no_readout_during_camera_drag(shape_window, flat_map):
         assert len(moved) == 1, tool
 
 
+def test_drag_readout_refreshes_on_the_interval_and_at_release(shape_window, flat_map, monkeypatch):
+    """While a mouse button is held the readout text waits up to
+    READOUT_DRAG_INTERVAL_MS and then shows the drag's latest point; a
+    stroke's release shows the last point at once; a hover shows at once.
+    The brush preview's protected vertices follow every move."""
+    from PySide6.QtWidgets import QApplication
+    from tededit.ui import main_window
+    window = shape_window
+    assert window.controllers.session_controller.set("tool", "Raise")
+    hovered: list[tuple[float, float]] = []
+    monkeypatch.setattr(window.controllers.protect, "hover", lambda x, y: hovered.append((x, y)))
+    window.statusBar().showMessage("")
+    monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.LeftButton))
+    window.update_readout(5.0, 5.0)
+    window.update_readout(7.0, 6.0)
+    assert context(window) == "" and len(hovered) == 2
+    QTest.qWait(2 * main_window.READOUT_DRAG_INTERVAL_MS)
+    assert context(window).startswith("grid 7 6 | ")
+    window.update_readout(9.0, 6.0)
+    assert context(window).startswith("grid 7 6 | ")
+    window._end_stroke()
+    assert context(window).startswith("grid 9 6 | ")
+    monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.NoButton))
+    window.update_readout(3.0, 4.0)
+    assert context(window).startswith("grid 3 4 | ") and len(hovered) == 4
+
+
 def send_2d(view, kind, x, y, button, buttons, mods=Qt.NoModifier):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QMouseEvent

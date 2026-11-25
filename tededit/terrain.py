@@ -127,6 +127,21 @@ def build_mesh(model: MapModel) -> TerrainMesh:
                        not flat and model.light is not None, flat, remap)
 
 
+def mesh_bounds(model: MapModel) -> np.ndarray:
+    """build_mesh(model).bounds, [minimum xyz, maximum xyz], without building the
+    mesh: a Direct3D 9 stamp needs only the bounds (the camera radius), and building
+    the whole mesh cost about 9.5 ms per stamp on a 249 x 249 map. A map without
+    heights builds its small flat mesh."""
+    if model.heights is None:
+        return build_mesh(model).bounds
+    heights = np.asarray(model.heights, dtype=np.float32)
+    if heights.ndim != 2 or 0 in heights.shape or not np.isfinite(heights).all():
+        raise ValueError("Expected a finite nonempty 2D heightfield")
+    rows, cols = heights.shape
+    return np.array(((0.0, 0.0, float(heights.min())),
+                     ((cols - 1) * CELL_SIZE, (rows - 1) * CELL_SIZE, float(heights.max()))))
+
+
 def sample_height(heights: np.ndarray | None, x: float, y: float) -> float:
     """Bilinear terrain height; out-of-bounds markers use the closest edge."""
     if heights is None:

@@ -26,7 +26,7 @@ import numpy as np
 
 if TYPE_CHECKING:
     from ..model import ObjectInfo
-    from .objects import ObjectAssets
+    from .objects import ObjectAssets, ObjectType
 
 STEP_FACTOR = 1.2          # DAT_140c1d768
 ANGLE_STEP = 22.5          # DAT_140c1d76c, degrees
@@ -263,35 +263,25 @@ class Blockers:
         return False
 
 
-def company_members(objects, assets, heights, passability, *, hidden=frozenset(), only=None):
-    """({company objectid: members}, {company objectid: report lines}) for
-    the placed companies (types with Company_Units) of ``objects`` (the
-    ObjectInfos as placed, previews applied), in object order, as the editor
-    spawns them (pass54 §1): the blockers are the non-Clear cells and the
-    world collision boxes (through the placement matrix: rotation,
-    Scale_Factor and the engine's Rz(90); the unit box without a collision
-    mesh) of the placed objects that are not hidden, not In_Background, not
-    Is_Decoration (DECOMPILED pass54 §1.2 (5); OBSERVED trace_land: the
-    bushes, weeds and ground cover among the companies are decorations), not
-    companies and have a model, plus the members spawned before. ``only`` limits the companies rebuilt (the
-    others' members still block). The member's z is the bilinear terrain
-    height; its type, model, collision box and idle animation come from
-    ``assets`` (ObjectAssets with names and animations)."""
-    from ..alo import collision_box
-    from ..terrain import sample_height
+BlockerBox = tuple[np.ndarray, np.ndarray]     # a world box's (centre, extents) on x and y
+
+
+def placed_blocker_boxes(objects: Iterable[ObjectInfo], assets: ObjectAssets | None,
+                         hidden: frozenset[int] = frozenset()) -> list[BlockerBox]:
+    """The world collision boxes that block every formation (pass54 §1.2 (5)):
+    through the placement matrix (rotation, Scale_Factor and the engine's
+    Rz(90); the unit box without a collision mesh), of the placed objects that
+    are not hidden, not In_Background, not Is_Decoration (DECOMPILED; OBSERVED
+    trace_land: the bushes, weeds and ground cover among the companies are
+    decorations), not companies and have a model. They depend on the objects
+    alone, never on the terrain, so a caller may keep them across height edits."""
     from .objects import UNIT_BOX, model_key, model_shape, object_box, object_matrix
 
     types = assets.types if assets is not None else {}
-    clear = _clear_cells(passability)
-    boxes = []
-    companies = []
+    boxes: list[BlockerBox] = []
     for obj in objects:
         otype = types.get(int(obj.type_crc))
-        if otype is None:
-            continue
-        if otype.company_units:
-            if obj.objectid not in hidden:
-                companies.append((obj, otype))
+        if otype is None or otype.company_units:
             continue
         if obj.objectid in hidden or otype.in_background or otype.decoration:
             continue
@@ -302,7 +292,36 @@ def company_members(objects, assets, heights, passability, *, hidden=frozenset()
         world = object_box(shape.collision if shape.collision is not None else UNIT_BOX,
                            object_matrix(obj.position, obj.rotation, otype.scale))
         boxes.append((world[0][:2], world[1][:2]))
-    blockers = Blockers(clear, boxes)
+    return boxes
+
+
+def company_members(objects: Iterable[ObjectInfo], assets: ObjectAssets | None, heights: np.ndarray | None,
+                    passability: np.ndarray | None, *, hidden: frozenset[int] = frozenset(),
+                    only: set[int] | None = None, placed_boxes: list[BlockerBox] | None = None,
+                    ) -> tuple[dict[int, tuple[MemberInstance, ...]], dict[int, tuple[str, ...]]]:
+    """({company objectid: members}, {company objectid: report lines}) for
+    the placed companies (types with Company_Units) of ``objects`` (the
+    ObjectInfos as placed, previews applied), in object order, as the editor
+    spawns them (pass54 §1): the blockers are the non-Clear cells, the
+    placed objects' boxes (placed_blocker_boxes, or ``placed_boxes`` when the
+    caller kept them for the same objects, assets and hidden set) and the
+    members spawned before. ``only`` limits the companies rebuilt (the
+    others' members still block). The member's z is the bilinear terrain
+    height; its type, model, collision box and idle animation come from
+    ``assets`` (ObjectAssets with names and animations)."""
+    from ..alo import collision_box
+    from ..terrain import sample_height
+    from .objects import UNIT_BOX, object_matrix
+
+    types = assets.types if assets is not None else {}
+    companies: list[tuple[ObjectInfo, ObjectType]] = []
+    for obj in objects:
+        otype = types.get(int(obj.type_crc))
+        if otype is not None and otype.company_units and obj.objectid not in hidden:
+            companies.append((obj, otype))
+    if placed_boxes is None:
+        placed_boxes = placed_blocker_boxes(objects, assets, hidden)
+    blockers = Blockers(_clear_cells(passability), placed_boxes)
 
     def collision(model_file):
         model = assets.models.get(model_file)

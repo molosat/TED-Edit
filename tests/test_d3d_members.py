@@ -350,6 +350,42 @@ def test_scene_spawns_members_for_companies_and_rebuilds_on_triggers():
     assert "2 members of 1 companies" in scene.status
 
 
+def test_stamps_respawn_members_as_a_full_rebuild_does_reusing_the_placed_boxes(monkeypatch):
+    """Height stamps re-spawn only the companies in reach and reuse the placed
+    objects' blocker boxes (members.placed_blocker_boxes, built once per set
+    of placed objects); the members after every stamp equal those a scene
+    built from scratch on the same terrain and objects spawns. Moving the
+    house builds the boxes again."""
+    squad_far = obj(31, "SQUAD", position=(520., 340., 0.), rotation=(0., 0., 30.), owner=2)
+    scene, _ = scene_for((SQUAD, squad_far, HOUSE))
+    builds: list[int] = []
+    original = scene_module.placed_blocker_boxes
+    monkeypatch.setattr(scene_module, "placed_blocker_boxes", lambda *args: builds.append(1) or original(*args))
+    model = scene._model
+    heights = model.heights.copy()
+    # (rows, columns, raise): near SQUAD, near squad_far, then a corner out of both companies' reach.
+    stamps = ((slice(9, 12), slice(6, 10), 7.), (slice(16, 19), slice(25, 28), 4.), (slice(0, 3), slice(0, 3), 9.))
+    for rows, columns, rise in stamps:
+        heights = heights.copy()
+        heights[rows, columns] += rise
+        model = replace(model, heights=heights)
+        scene.set_model(model)
+        assert builds == []
+        fresh, _ = scene_for((SQUAD, squad_far, HOUSE), heights=heights)
+        builds.clear()
+        assert scene.members == fresh.members
+        assert member_ids(scene) == member_ids(fresh)
+    moved_house = replace(HOUSE, position=(170., 230., 0.))
+    model = replace(model, objects=(SQUAD, squad_far, moved_house))
+    scene.set_model(model)
+    heights = heights.copy()
+    heights[9:12, 6:10] += 3.
+    scene.set_model(replace(model, heights=heights))
+    assert builds == [1]
+    fresh, _ = scene_for((SQUAD, squad_far, moved_house), heights=heights)
+    assert scene.members == fresh.members
+
+
 def test_members_draw_through_rskin_with_their_palettes_and_colour():
     scene, renderer = scene_for()
     scene.sync(camera(), 640, 480, budget=None)
