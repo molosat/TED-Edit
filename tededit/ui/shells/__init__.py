@@ -3,7 +3,7 @@ controllers; they own nothing that must survive a swap (§2.3)."""
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt
 from PySide6.QtGui import QAction, QCursor, QShortcut
-from PySide6.QtWidgets import QTabBar, QWidget
+from PySide6.QtWidgets import QWidget
 import shiboken6
 
 from ..bindings import Binder, Links
@@ -171,13 +171,12 @@ class Shell(QObject):
                 widget.setEnabled(False)
         for dock in self.docks.values():
             dock.toggleViewAction().setVisible(False)
+        # QMainWindow's dock tab strips are left to QMainWindow: with every
+        # parked dock hidden they hold no tabs and sit off-screen. Hiding them
+        # posted a relayout that showed them again, a loop costing the GUI
+        # thread about 15 ms of every 15 ms while Modern was active.
         for widget in self._owned_widgets():
             widget.hide()
-        if self.docks:
-            # QMainWindow owns the tab strips separately from the docks.
-            self.window.installEventFilter(self)
-            self._parked_tabs = set()
-            self._hide_dock_tabs()
 
     def prepare_park(self):
         """Create the Python wrappers park() walks, while idle. PySide wraps
@@ -187,17 +186,7 @@ class Shell(QObject):
             if shiboken6.isValid(root):
                 root.findChildren(QObject)
 
-    def _hide_dock_tabs(self):
-        for bar in self.window.findChildren(QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly):
-            bar.installEventFilter(self)
-            self._parked_tabs.add(bar)
-            bar.hide()
-
     def eventFilter(self, widget, event):
-        if self._parked and widget is self.window:
-            if event.type() == QEvent.Type.ChildPolished:
-                self._hide_dock_tabs()
-            return False
         if self._parked and event.type() in (QEvent.Type.Show, QEvent.Type.ShowToParent):
             # show(), restoreState(), floating windows and tab activation all
             # come through here. A parked ownership root must stay hidden.
@@ -247,11 +236,6 @@ class Shell(QObject):
         self._document_callbacks.clear()
 
     def _release_parked_filters(self):
-        self.window.removeEventFilter(self)
-        for bar in getattr(self, "_parked_tabs", ()):
-            if shiboken6.isValid(bar):
-                bar.removeEventFilter(self)
-        self._parked_tabs = set()
         for widget in self._owned_widgets():
             if shiboken6.isValid(widget):
                 widget.removeEventFilter(self)

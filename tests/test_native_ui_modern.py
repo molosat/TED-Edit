@@ -16,8 +16,14 @@ if sys.platform != "win32":
 
 from test_document_save import make_map  # noqa: F401,E402  (synthetic kernel fixture, temp dir)
 
+from collections.abc import Callable
 from time import perf_counter
 
+from PySide6.QtCore import QEventLoop, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QTabBar, QWidget
+
+from parked_churn import IdleTurns, ParkedChurnCounter
+from tededit.ui.main_window import MainWindow
 from tededit.tools.hotswap_spike import (FRAME_MS, TARGET_MS, Probe, continuity_errors, interruption_frames,
                                          percentile, swap_record)
 SIZES = {"small": (33, 33), "large": (257, 257)}
@@ -30,6 +36,14 @@ RESULTS = {}
 # a user would see. Steady swaps measured at most 316 ms in 60 runs. The
 # ceiling covers the untimed warm-up swaps too (first Modern bind 206-297 ms).
 SWAP_HITCH_CEILING_MS = 400.0
+# The parked-shell idle gate (test_parked_shell_leaves_an_idle_window_idle).
+# An idle Modern window measured 0.21-0.31 ms of GUI-thread CPU per turn; a
+# parked Legacy that re-hid QMainWindow's dock tab strip on every Show kept
+# the window relaying out forever, at 14-15.6 ms per turn.
+IDLE_TURN_MS = 15                    # one single-shot timer per turn, as the real-input stroke driver steps
+IDLE_TURNS = 200
+IDLE_TURN_CPU_BUDGET_MS = 1.0
+BACKGROUND_TASKS_TIMEOUT_MS = 60000  # the catalogue's thumbnail sources took about 11 s
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -448,3 +462,62 @@ def test_opengl_swaps_with_a_real_context(make_window, make_map):
     RESULTS["opengl_round_trips"] = summary
     assert_swap_gate(summary)
     assert max(warm_up_ms) < SWAP_HITCH_CEILING_MS, summary
+
+
+def parked_widgets(window: MainWindow) -> set[QWidget]:
+    """Every widget of the parked shells, with the window's dock tab strips
+    (QMainWindow owns them, but they show only Legacy's docks)."""
+    roots: list[QWidget] = [widget for shell in window.interface_switcher.parked.values()
+                            for widget in shell._owned_widgets()]
+    roots += window.findChildren(QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly)
+    return {*roots, *(child for root in roots for child in root.findChildren(QWidget))}
+
+
+def measure_idle_turns(window: MainWindow) -> IdleTurns:
+    """GUI-thread CPU per turn of an IDLE_TURN_MS single-shot timer, over
+    IDLE_TURNS turns, and the churn events the parked widgets got meanwhile."""
+    from test_native_phase7 import cpu_ms, quiet     # late: test_native_phase7 imports this module
+    # Catalogue thumbnails render for minutes and repaint the progress pill
+    # a few times a second; that is background work, not an idle window's.
+    assert wait_for(lambda: not window._tasks, BACKGROUND_TASKS_TIMEOUT_MS), sorted(window._tasks)
+    window.thumbnail_manager.stop()
+    quiet(window)
+    clock: Callable[[], float] = cpu_ms()
+    counter = ParkedChurnCounter(parked_widgets(window))
+    application: QApplication = QApplication.instance()
+    application.installEventFilter(counter)
+    try:
+        cpu_before_ms, started = clock(), perf_counter()
+        for _ in range(IDLE_TURNS):
+            turn = QEventLoop()
+            QTimer.singleShot(IDLE_TURN_MS, turn.quit)
+            turn.exec()
+        cpu_per_turn_ms: float = (clock() - cpu_before_ms) / IDLE_TURNS
+        wall_per_turn_ms: float = (perf_counter() - started) * 1000 / IDLE_TURNS
+    finally:
+        application.removeEventFilter(counter)
+    return IdleTurns(cpu_per_turn_ms=round(cpu_per_turn_ms, 2), wall_per_turn_ms=round(wall_per_turn_ms, 2),
+                     parked_churn_events=counter.counts)
+
+
+@pytest.mark.native_timing
+def test_parked_shell_leaves_an_idle_window_idle(make_window: Callable[..., MainWindow]) -> None:
+    """Modern entered as startup enters it (Legacy built, then parked), and
+    again after a Legacy round trip: an idle turn costs at most
+    IDLE_TURN_CPU_BUDGET_MS of GUI-thread CPU, and nothing of the parked
+    shell is shown, hidden or laid out. No map is open, as at startup: a 3D
+    view's own frames would cost more than the budget, and the parked shell
+    needs no map to churn."""
+    window: MainWindow = make_window("OpenGL")
+    window.settings.setValue("interface", "modern")
+    assert window.apply_saved_interface()
+    assert wait_for(lambda: window.shell.name == "modern" and window.interface_switcher.pending is None)
+    assert "legacy" in window.interface_switcher.parked
+    at_startup: IdleTurns = measure_idle_turns(window)
+    assert switch(window, "legacy") == (True, "")
+    assert switch(window, "modern") == (True, "")
+    after_round_trip: IdleTurns = measure_idle_turns(window)
+    RESULTS["parked_shell_idle"] = dict(at_startup=at_startup, after_round_trip=after_round_trip)
+    for measured in (at_startup, after_round_trip):
+        assert measured["parked_churn_events"] == {}, measured
+        assert measured["cpu_per_turn_ms"] <= IDLE_TURN_CPU_BUDGET_MS, measured
