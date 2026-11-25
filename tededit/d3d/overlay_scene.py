@@ -128,6 +128,7 @@ class OverlayScene:
         self._rings_for = None                 # (model, document) the rings were built for
         self._ring_failures = []
         self._blob = self._blob_key = None
+        self._blob_heights_changed: bool = False   # set_model replaced the heights the blob drapes
         self._blob_failures = []
         self._selection_mesh = self._selection_key = None
         self._selection_failures = []
@@ -658,7 +659,7 @@ class OverlayScene:
         if key != self._heights_key:
             # Chunks stay: the next build re-uploads only those whose vertices changed.
             self._heights_key, self._normals = key, None
-            self._blob_key = None
+            self._blob_heights_changed = True
             self._terrain_dirty = True
         if model is not self._model:
             self._model = model
@@ -914,7 +915,9 @@ class OverlayScene:
         key = None
         if self._brush is not None and model is not None and model.heights is not None:
             key = self._brush
-        if key == self._blob_key:
+        # New heights rebuild the blob under an unchanged brush, and release it when the
+        # brush went away: kept, an outline's lines mesh drew as a blob (brush_draws).
+        if key == self._blob_key and not self._blob_heights_changed:
             return
         if self._blob is not None:
             self.renderer.release_mesh(self._blob[0])
@@ -942,7 +945,7 @@ class OverlayScene:
                     if not _recoverable(exc):
                         raise
                     self._blob_failures = [f"Brush outline not drawn: {exc}"]
-        self._blob_key = key
+        self._blob_key, self._blob_heights_changed = key, False
 
     def _sync_selection(self):
         if self._selection == self._selection_key:
@@ -1085,7 +1088,8 @@ class OverlayScene:
 
     @property
     def brush_draws(self):
-        if self._brush is not None and self._brush[0] == "outline":
+        # The key the blob was built for, not the brush set since: its mesh is lines or triangles.
+        if self._blob_key is not None and self._blob_key[0] == "outline":
             effect = self._effects.get((OPAQUE_EFFECT, -1)) if self._blob is not None else None
             if effect is None:
                 return []

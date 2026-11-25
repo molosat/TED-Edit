@@ -534,6 +534,26 @@ def test_a_pending_reset_retries_the_blob_and_the_highlight(monkeypatch):
     assert len(scene.brush_draws) == 1 and len(scene.selection_draws) == 2
 
 
+def test_a_height_edit_then_a_hidden_brush_releases_the_outline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stroke's release replaces the heights and can hide the brush before the next
+    frame. Kept past that sync, the outline's lines mesh was drawn by brush_draws as a
+    blob (triangles, no indices) and tedrender refused the frame: "Invalid draw index
+    range", the Direct3D 9 view lost about once in 16 real-input drags."""
+    scene, renderer, _ = overlay_scene(monkeypatch)
+    outline_path: np.ndarray = np.array([(60., 60., 1.), (100., 60., 1.), (100., 100., 1.), (60., 60., 1.)])
+    scene.set_brush_outline([outline_path])
+    scene.sync(CAMERA, 640, 480)
+    (outline_draw,) = scene.brush_draws
+    assert outline_draw[8] == TOPOLOGY_LINES
+    edited_heights: np.ndarray = scene._model.heights.copy()
+    edited_heights[5, 5] += 10.
+    scene.set_model(replace(scene._model, heights=edited_heights))
+    scene.set_brush_outline(())
+    scene.sync(CAMERA, 640, 480)
+    assert scene.brush_draws == []
+    assert ("mesh", outline_draw[1]) in renderer.released
+
+
 # --- the predicted surface's colours (M10 Decision 4) ---------------------------
 
 # shape_surface_mesh(seeded_surface()) recorded on base c596f7a, as the raw
