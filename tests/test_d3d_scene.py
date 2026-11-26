@@ -5,9 +5,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tededit.d3d.camera import EditorCamera
+from tededit.d3d.camera import EditorCamera, TopDownCamera
 from tededit.d3d.renderer import RendererError, UnknownParameterError
 from tededit.d3d.scene import TerrainScene
+from tededit.terrain import CELL_SIZE
 from test_ui_smoke import synthetic_model
 
 
@@ -255,3 +256,106 @@ def test_cloud_planes_follow_the_scene_clock():
     np.testing.assert_allclose(renderer.values[scene.effect, "m_cloudTexV"], (0, .001, 0, .05))
     scene.reload_effect()  # a reloaded effect gets the same clock
     np.testing.assert_allclose(renderer.values[scene.effect, "m_cloudTexU"], (.001, 0, 0, -.1))
+
+
+# A 311 x 311 grid is 10 x 10 chunks of 31 cells.
+CULL_GRID_VERTICES = 311
+CULL_MAP_SIZE = (CULL_GRID_VERTICES - 1) * CELL_SIZE
+CULL_CHUNK_COUNT = 100
+VIEW_SIZE_PX = (640, 480)
+# A corner camera sees under this share of the map's passes.
+MAX_CORNER_VISIBLE_PASS_RATIO = 0.25
+RANDOM_CAMERA_COUNT = 40
+# Random cameras: targets up to this far off the map, and their pose ranges.
+RANDOM_TARGET_MARGIN = 500.0
+RANDOM_PITCH_DEG_RANGE = (10.0, 89.0)
+RANDOM_YAW_DEG_RANGE = (0.0, 360.0)
+RANDOM_DISTANCE_RANGE = (100.0, 4000.0)
+CORNER_CAMERA = EditorCamera((150, 150, 0), 62, 30, 600)
+
+
+def large_scene(seed: int = 3) -> TerrainScene:
+    """A 10 x 10-chunk scene with rolling heights and three slots in patches,
+    so every chunk has several passes and a real height range."""
+    from dataclasses import replace
+    rows, cols = np.mgrid[:CULL_GRID_VERTICES, :CULL_GRID_VERTICES]
+    heights = (40 * np.sin(rows / 17) * np.cos(cols / 23)).astype(np.float32)
+    slots = np.random.default_rng(seed).integers(0, 3, (CULL_GRID_VERTICES, CULL_GRID_VERTICES)).astype(np.uint8)
+    library = SimpleNamespace(data=b"effect")
+    library.resolve = lambda name: SimpleNamespace(data=library.data)
+    scene = TerrainScene(FakeRenderer(), library)
+    scene.set_model(replace(synthetic_model(), heights=heights, layers=slots))
+    scene.set_texture_bytes({slot: b"raw texture" for slot in range(3)})
+    return scene
+
+
+def meshes_with_a_vertex_in_view(scene: TerrainScene, camera: EditorCamera | TopDownCamera) -> set[int]:
+    """The chunk meshes with at least one vertex inside the frustum: the
+    chunks a conservative cull must keep."""
+    world, view, projection = camera.matrices(*VIEW_SIZE_PX)
+    matrix = np.asarray(world, dtype=np.float64) @ view @ projection
+    kept: set[int] = set()
+    for mesh, *_ in scene.chunk_meshes.values():
+        positions = scene.renderer.mesh_data[mesh][0].astype(np.float64)
+        x, y, z, w = (np.c_[positions, np.ones(len(positions))] @ matrix).T
+        if ((-w <= x) & (x <= w) & (-w <= y) & (y <= w) & (0 <= z) & (z <= w)).any():
+            kept.add(mesh)
+    return kept
+
+
+def is_in_order_subset(part: list[tuple], whole: list[tuple]) -> bool:
+    remaining = iter(whole)
+    return all(any(item is candidate for candidate in remaining) for item in part)
+
+
+def test_corner_camera_draws_only_the_chunks_it_sees() -> None:
+    scene = large_scene()
+    scene.sync(CORNER_CAMERA, *VIEW_SIZE_PX)
+    every_pass = scene._draws
+    assert len(scene.pass_inputs) == len(every_pass)
+    assert len(scene.chunk_meshes) == len(scene.chunk_serials) == CULL_CHUNK_COUNT
+    assert 0 < len(scene.draws) < len(every_pass) * MAX_CORNER_VISIBLE_PASS_RATIO
+    assert is_in_order_subset(scene.draws, every_pass)
+    assert meshes_with_a_vertex_in_view(scene, CORNER_CAMERA) <= {draw[1] for draw in scene.draws}
+
+
+def test_whole_map_camera_draws_every_pass_in_chunk_order() -> None:
+    scene = large_scene()
+    scene.sync(TopDownCamera(0., CULL_MAP_SIZE, 0., CULL_MAP_SIZE, -60., 60.), *VIEW_SIZE_PX)
+    assert [draw[1:3] for draw in scene.draws] == [entry[:2] for entry in scene.pass_inputs]
+    assert scene.draws == scene._draws
+
+
+def test_cull_keeps_every_chunk_with_a_vertex_in_view() -> None:
+    scene = large_scene()
+    rng = np.random.default_rng(11)
+    for _ in range(RANDOM_CAMERA_COUNT):
+        target = (*rng.uniform(-RANDOM_TARGET_MARGIN, CULL_MAP_SIZE + RANDOM_TARGET_MARGIN, 2), 0.)
+        camera = EditorCamera(target, rng.uniform(*RANDOM_PITCH_DEG_RANGE), rng.uniform(*RANDOM_YAW_DEG_RANGE),
+                              rng.uniform(*RANDOM_DISTANCE_RANGE))
+        scene.sync(camera, *VIEW_SIZE_PX)
+        assert meshes_with_a_vertex_in_view(scene, camera) <= {draw[1] for draw in scene.draws}
+
+
+def test_camera_moving_within_the_visible_set_keeps_the_list() -> None:
+    scene = large_scene()
+    scene.sync(CORNER_CAMERA, *VIEW_SIZE_PX)
+    # The same list object: the frame's draw list cache then hits at once.
+    visible = scene._visible_draws
+    scene.sync(EditorCamera((150.5, 150, 0), 62, 30, 600), *VIEW_SIZE_PX)
+    assert scene._visible_draws is visible
+
+
+def test_rebuilt_chunk_is_drawn_with_its_new_mesh() -> None:
+    from dataclasses import replace
+    scene = large_scene()
+    scene.sync(CORNER_CAMERA, *VIEW_SIZE_PX)
+    old_mesh = scene.chunk_meshes[0, 0][0]
+    assert old_mesh in {draw[1] for draw in scene.draws}
+    heights = scene._model.heights.copy()
+    heights[5, 5] += 10
+    scene.set_model(replace(scene._model, heights=heights))
+    scene.sync(CORNER_CAMERA, *VIEW_SIZE_PX)
+    new_mesh = scene.chunk_meshes[0, 0][0]
+    drawn = {draw[1] for draw in scene.draws}
+    assert new_mesh != old_mesh and new_mesh in drawn and old_mesh not in drawn

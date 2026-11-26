@@ -1,7 +1,12 @@
-"""Phase 1 land terrain shared by the native viewport and offscreen capture."""
+"""Phase 1 land terrain shared by the native viewport and offscreen capture.
+
+TerrainScene builds every chunk's passes and draws only the chunks the camera
+can see; it does not cull water, overlay or object draws (their scenes own them).
+"""
 
 import struct
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -11,6 +16,9 @@ from .terrain_lighting import cloud_planes, same_lighting, settings_revision, te
 from .terrain_passes import (baked_chunk_indices, changed_box, chunk_counts, chunk_geometry, chunk_pass_table,
                              chunk_passes, chunks_touching, editor_normals, present_slots)
 
+if TYPE_CHECKING:
+    from .camera import EditorCamera, LookThroughCamera, TopDownCamera
+
 TERRAIN_EFFECT = "TerrainRenderBump.fx"
 TERRAIN_PRESET = 0
 # Every cell of a 32x32 chunk, row-major, (a, a+1, b+1), (a, b+1, b): the
@@ -19,6 +27,8 @@ _r, _c = np.divmod(np.arange(31 * 31), 31)
 _a = _r * 32 + _c
 WHOLE_CHUNK = np.stack((_a, _a + 1, _a + 33, _a, _a + 33, _a + 32), axis=-1).ravel().astype(np.uint32)
 del _r, _c, _a
+# A box's eight corners as (min = 0, max = 1) picks per axis x, y, z.
+BOX_CORNER_PICKS: np.ndarray = np.array([(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)])
 
 
 def terrain_texture_names(model, document=None):
@@ -67,6 +77,27 @@ def prepare_terrain(model, document):
     chunk_pass_table(slots, *TerrainScene._hole_and_hard(lighting), grid_shape=model.heights.shape)
 
 
+def box_corners(bounds: np.ndarray) -> np.ndarray:
+    """(n, 8, 4) homogeneous corners of n boxes given as (n, 2, 3) min and max."""
+    corners: np.ndarray = bounds[:, BOX_CORNER_PICKS, [0, 1, 2]]
+    return np.concatenate((corners, np.ones((*corners.shape[:2], 1))), axis=-1)
+
+
+def boxes_in_view(corners: np.ndarray, world_view_projection: np.ndarray) -> np.ndarray:
+    """Per box, False only when all eight corners lie outside one clip plane.
+
+    Conservative: a box that straddles two planes but misses the frustum is
+    kept, so a dropped box can never have held a visible pixel. Clip space is
+    Direct3D's (-w <= x, y <= w, 0 <= z <= w).
+    """
+    clip: np.ndarray = corners @ world_view_projection
+    x, y, z, w = np.moveaxis(clip, -1, 0)
+    is_outside_one_plane: np.ndarray = ((x < -w).all(axis=1) | (x > w).all(axis=1)
+                                        | (y < -w).all(axis=1) | (y > w).all(axis=1)
+                                        | (z < 0).all(axis=1) | (z > w).all(axis=1))
+    return ~is_outside_one_plane
+
+
 def solid_texture(r, g, b, a=255):
     """One-pixel uncompressed top-origin BGRA TGA, decoded by D3DX."""
     return struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, 1, 1, 32, 0x28) + bytes((b, g, r, a))
@@ -75,13 +106,15 @@ def solid_texture(r, g, b, a=255):
 @dataclass
 class _Chunk:
     """A chunk's device resources: its mesh, its passes' blend textures,
-    inputs, parameter blocks and draws, and its whole-chunk triangle list
-    (first index, triangle count)."""
+    inputs, parameter blocks and draws, its whole-chunk triangle list
+    (first index, triangle count), and the (2, 3) min and max corner of its
+    vertices, which view culling tests."""
     mesh: int
     blends: list
     inputs: list
     whole: tuple
     serial: int
+    bounds: np.ndarray
     blocks: list = field(default_factory=list)
     draws: list = field(default_factory=list)
 
@@ -98,6 +131,13 @@ class TerrainScene:
         self._missing = set()
         self._meshes, self._textures, self._blocks, self._draws = [], [], [], []
         self._pass_inputs = []
+        # Per built chunk, row-major: its draws and its bounding box corners
+        # (n, 8, 4); the draws of the chunks in view, and which those were
+        # (None until a camera has culled the current chunks).
+        self._chunk_draws: list[list[tuple]] = []
+        self._chunk_corners: np.ndarray = np.zeros((0, 8, 4))
+        self._visible_draws: list[tuple] = []
+        self._visible_chunks: np.ndarray | None = None
         # Per chunk, row-major, and the cloud and per-slot textures they share.
         self._chunks, self._shared, self._per_slot, self._cloud = {}, [], {}, None
         # The heights, slots and normals the chunks were built from; _full
@@ -126,8 +166,10 @@ class TerrainScene:
         self.failures = []
 
     @property
-    def draws(self):
-        return list(self._draws)
+    def draws(self) -> list[tuple]:
+        """The passes of the chunks the last sync's camera can see, in
+        row-major chunk order; pass_inputs and chunk_meshes stay complete."""
+        return list(self._visible_draws)
 
     @property
     def mesh(self):
@@ -295,6 +337,11 @@ class TerrainScene:
         self._blocks = [block for chunk in chunks for block in chunk.blocks]
         self._pass_inputs = [entry for chunk in chunks for entry in chunk.inputs]
         self._draws = [draw for chunk in chunks for draw in chunk.draws]
+        self._chunk_draws = [chunk.draws for chunk in chunks]
+        bounds: np.ndarray = np.array([chunk.bounds for chunk in chunks], dtype=np.float64).reshape(-1, 2, 3)
+        self._chunk_corners = box_corners(bounds)
+        # Every pass until the next sync culls the new chunks to its camera.
+        self._visible_draws, self._visible_chunks = self._draws, None
         self.chunk_meshes = {key: (chunk.mesh, *chunk.whole) for key, chunk in self._chunks.items()}
         self.chunk_serials = {key: chunk.serial for key, chunk in self._chunks.items()}
 
@@ -342,8 +389,9 @@ class TerrainScene:
             mesh = self.renderer.set_mesh(positions, n, np.full(1024, 0xFFFFFFFF, dtype=np.uint32), indices)
             created[1].append(mesh)
             self._serial += 1
+            bounds: np.ndarray = np.stack((positions.min(axis=0), positions.max(axis=0)))
             chunk = chunks[cx, cy] = _Chunk(mesh, [], [], (indices.size - whole.size, whole.size // 3),
-                                            self._serial)
+                                            self._serial, bounds)
             start = 0
             for p in passes:
                 blend = self.renderer.create_alpha_texture(p.alpha)
@@ -488,6 +536,20 @@ class TerrainScene:
         self._built, self._full, self.rebuilt_chunks = None, True, ()
         self._assemble()
 
+    def _cull_to_view(self, camera: "EditorCamera | LookThroughCamera | TopDownCamera", width: float,
+                      height: float) -> None:
+        """Keep the draws of the chunks ``camera`` can see. The list is rebuilt
+        only when that set changes, so the frame's DrawListCache keeps hitting
+        while the camera moves within it."""
+        world, view, projection = camera.matrices(width, height)
+        world_view_projection: np.ndarray = np.asarray(world, dtype=np.float64) @ view @ projection
+        visible: np.ndarray = boxes_in_view(self._chunk_corners, world_view_projection)
+        if self._visible_chunks is not None and np.array_equal(visible, self._visible_chunks):
+            return
+        self._visible_chunks = visible
+        self._visible_draws = [draw for chunk_draws, is_visible in zip(self._chunk_draws, visible) if is_visible
+                               for draw in chunk_draws]
+
     def sync(self, camera, width, height, seconds=0.):
         """``seconds`` is the scene clock since the map opened (cloud scroll)."""
         self._camera_args, self._seconds = (camera, width, height), float(seconds)
@@ -512,6 +574,7 @@ class TerrainScene:
         if self.effect is None:
             self.reload_effect()
         self._bind_globals(self.effect)
+        self._cull_to_view(camera, width, height)
         r, g, b = (int(np.clip(c, 0, 1)*255) for c in self.lighting.fog_colour)
         fog_colour = 0xFF000000 | (r << 16) | (g << 8) | b
         # D3DRS_*: alpha blend SRCALPHA/INVSRCALPHA, CW, env fog, RGB only.
