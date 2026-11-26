@@ -45,11 +45,19 @@ DRAW_TOPOLOGY_INDEX = 8
 # Frame pacing. The scene always animates (terrain clouds, water, sky and
 # particles follow the scene clock), so frames never stop while the view shows.
 # Input, camera moves and other frame requests keep the interactive rate for
-# INTERACTION_HOLD seconds: a frame every 16 ms, back to back when one costs
-# more. Otherwise the view caps at 30 fps and, after a frame, leaves the GUI
-# thread idle for half the frame's cost (at most MAX_IDLE_GAP), so background
-# Python threads (thumbnail indexing, the particle worker) get the GIL.
+# INTERACTION_HOLD seconds: a frame every 16 ms, or INPUT_GAP_MS after a frame
+# that leaves less than that before its next tick. Otherwise the view caps at
+# 30 fps and, after a frame, leaves the GUI thread idle for half the frame's
+# cost (at most MAX_IDLE_GAP), so background Python threads (thumbnail
+# indexing, the particle worker) get the GIL.
 INTERACTIVE_PERIOD = .016
+# Qt serves a frame timer tick that is already due before Windows hands out
+# mouse and key input, so frames back to back froze every gesture on maps
+# whose frame costs more than the period (the showcase map, 18-20 ms frames:
+# 5-6 moves per stroke reached the view). A 0 ms re-arm still starved; 2 ms
+# delivered every move.
+INPUT_GAP_MS = 2
+INPUT_GAP_S = INPUT_GAP_MS / 1000.
 # How long frames wait for a texture load under way before building the
 # terrain with placeholders (expect_textures).
 TEXTURES_WAIT_S = .75
@@ -69,11 +77,17 @@ _INPUT_EVENTS = frozenset((QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, 
                            QEvent.Type.TabletRelease, QEvent.Type.Leave))
 
 
+def needs_input_gap(cost: float) -> bool:
+    """Whether an interactive frame of ``cost`` seconds would leave the event
+    loop less than INPUT_GAP_MS before the repeating timer's next tick."""
+    return INTERACTIVE_PERIOD - cost < INPUT_GAP_S
+
+
 def frame_gap(cost, interactive):
     """Seconds between the end of a frame that took ``cost`` seconds and the
     start of the next."""
     if interactive:
-        return max(0., INTERACTIVE_PERIOD - cost)
+        return max(INPUT_GAP_S, INTERACTIVE_PERIOD - cost)
     return max(IDLE_PERIOD - cost, min(cost * IDLE_COST_SHARE, MAX_IDLE_GAP))
 
 
@@ -351,12 +365,13 @@ class D3DView(CameraSurface, QWidget):
             self._replace_native_window()
             return
         start = perf_counter()
-        if self.interactive and (self._timer.isSingleShot() or not self._timer.isActive()):
-            # Interactive frames repeat every 16 ms, phased from this frame's
-            # start as before pacing: when a frame costs more than the period,
-            # its next tick is already due as the frame ends. A single-shot
-            # re-armed after each frame fired 5-8 ms late on the real map
-            # while other GUI work was queued.
+        starts_repeating: bool = (self.interactive and not self._is_timer_repeating()
+                                  and not needs_input_gap(self._frame_cost))
+        if starts_repeating:
+            # Interactive frames that fit the period repeat every 16 ms, phased
+            # from this frame's start. A single-shot re-armed after each frame
+            # fired 5-8 ms late on the real map while other GUI work was queued.
+            # After a frame that did not fit, _schedule_frame arms the input gap.
             self._timer.setSingleShot(False)
             self._timer.start(round(INTERACTIVE_PERIOD * 1000.))
         self._present()
@@ -407,15 +422,22 @@ class D3DView(CameraSurface, QWidget):
         cost = min(self._frame_cost, MAX_FRAME_ESTIMATE)
         return start + cost + frame_gap(cost, self.interactive)
 
+    def _is_timer_repeating(self) -> bool:
+        return self._timer.isActive() and not self._timer.isSingleShot()
+
     def _schedule_frame(self):
         """Arm the next frame after this one; a repeating interactive timer
-        already has it (render() starts that timer)."""
+        already has it (render() starts that timer) unless this frame needs
+        the input gap."""
         if self.renderer is None or self._failed or self._suspended or not self.isVisible():
             return
         interactive = self.interactive
-        if interactive and self._timer.isActive() and not self._timer.isSingleShot():
+        keeps_repeating: bool = (interactive and self._is_timer_repeating()
+                                 and not needs_input_gap(self._frame_cost))
+        if keeps_repeating:
             return
-        # Idle, or the first interactive frame (which then starts the repeating timer).
+        # Idle, the first interactive frame (which then starts the repeating
+        # timer), or a frame that overran: its next frame waits the input gap.
         self._timer.setSingleShot(True)
         if self._frame_end is None:
             self._timer.start(0)

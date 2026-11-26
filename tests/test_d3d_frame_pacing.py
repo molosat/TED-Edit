@@ -3,12 +3,12 @@
 from time import perf_counter
 
 import pytest
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 
 from tededit.ui import d3d_view
-from tededit.ui.d3d_view import (IDLE_PERIOD, INTERACTION_HOLD, INTERACTIVE_PERIOD, MAX_FRAME_ESTIMATE, MAX_IDLE_GAP,
-                                 D3DTerrainView, frame_gap)
+from tededit.ui.d3d_view import (IDLE_PERIOD, INPUT_GAP_MS, INPUT_GAP_S, INTERACTION_HOLD, INTERACTIVE_PERIOD,
+                                 MAX_FRAME_ESTIMATE, MAX_IDLE_GAP, D3DTerrainView, frame_gap)
 from test_d3d_view_lifecycle import FakeRenderer, fake, view  # noqa: F401
 from test_ui_smoke import app  # noqa: F401  (sets QT_QPA_PLATFORM=offscreen)
 
@@ -36,9 +36,9 @@ def costly(view, clock, cost):
 
 
 def test_frame_gap_caps_idle_frames_and_leaves_idle_time():
-    # Interactive: a frame every 16 ms, back to back when a frame costs more.
+    # Interactive: a frame every 16 ms, and the input gap after a frame that costs more.
     assert frame_gap(.005, True) == pytest.approx(INTERACTIVE_PERIOD - .005)
-    assert frame_gap(.028, True) == 0.
+    assert frame_gap(.028, True) == pytest.approx(INPUT_GAP_S)
     # Idle: at most 30 fps, and half a costly frame's cost stays idle.
     assert frame_gap(.005, False) == pytest.approx(IDLE_PERIOD - .005)
     assert frame_gap(.028, False) == pytest.approx(.014)
@@ -59,20 +59,26 @@ def repeating_16_ms(timer):
     return timer.isActive() and not timer.isSingleShot() and timer.interval() == 16
 
 
+def waiting_out_the_input_gap(timer: QTimer) -> bool:
+    return timer.isActive() and timer.isSingleShot() and timer.interval() == INPUT_GAP_MS
+
+
 def test_frame_requests_and_input_run_at_the_interactive_rate(view, clock, app):
     costly(view, clock, .028)
     view._interactive_until = 0.
     view.render()
     assert not view.interactive and view._timer.isSingleShot() and view._timer.interval() == 14
-    view.request_frame()      # a camera move brings the pending idle frame forward
-    assert view.interactive and view._timer.isSingleShot() and view._timer.interval() == 0
-    view.render()             # the first interactive frame starts the 16 ms timer
-    assert repeating_16_ms(view._timer)
-    timer_id = view._timer.timerId()
-    view.request_frame()
+    view.request_frame()      # a camera move brings the pending idle frame forward to the input gap
+    assert view.interactive and waiting_out_the_input_gap(view._timer)
+    # A 28 ms frame overran the period: the next one waits the input gap, so a
+    # timer tick already due cannot keep mouse moves out of the event loop.
     view.render()
-    # The repeating timer keeps its phase: a 28 ms frame finds its next tick already due.
-    assert repeating_16_ms(view._timer) and view._timer.timerId() == timer_id
+    assert waiting_out_the_input_gap(view._timer)
+    view.request_frame()
+    assert waiting_out_the_input_gap(view._timer)
+    view.render()
+    assert waiting_out_the_input_gap(view._timer)
+    assert view.next_frame_due() == pytest.approx(view._frame_start + .028 + INPUT_GAP_S)
     clock.now += INTERACTION_HOLD
     view.render()
     assert not view.interactive and view._timer.isSingleShot() and view._timer.interval() == 14
@@ -80,10 +86,10 @@ def test_frame_requests_and_input_run_at_the_interactive_rate(view, clock, app):
     app.sendEvent(view, QMouseEvent(QEvent.Type.MouseMove, position, view.mapToGlobal(position),
                                     Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
                                     Qt.KeyboardModifier.NoModifier))
-    assert view.interactive and view._timer.isSingleShot() and view._timer.interval() == 0
+    assert view.interactive and waiting_out_the_input_gap(view._timer)
 
 
-def test_a_request_during_a_frame_runs_the_next_one_at_once(view, clock):
+def test_a_request_during_a_costly_frame_runs_the_next_one_after_the_input_gap(view, clock):
     view._interactive_until = 0.
     view._timer.stop()        # as inside the single-shot's timeout
 
@@ -92,9 +98,9 @@ def test_a_request_during_a_frame_runs_the_next_one_at_once(view, clock):
         view.request_frame()  # a signal handler moves the camera mid-frame
     view.before_render = before_render
     view.render()
-    assert view._timer.isSingleShot() and view._timer.interval() == 0
+    assert waiting_out_the_input_gap(view._timer)
     view.render()
-    assert repeating_16_ms(view._timer)
+    assert waiting_out_the_input_gap(view._timer)
 
 
 def test_a_held_gesture_stays_interactive(view, clock, monkeypatch):
@@ -102,11 +108,12 @@ def test_a_held_gesture_stays_interactive(view, clock, monkeypatch):
     view._interactive_until = 0.
     monkeypatch.setattr(view.input, "active", lambda: True)
     assert view.interactive
-    view.render()
-    view.render()
+    for _ in range(3):
+        view.render()
+        assert waiting_out_the_input_gap(view._timer)
     clock.now += 5.           # no input events while the button is held still
     view.render()
-    assert repeating_16_ms(view._timer)
+    assert waiting_out_the_input_gap(view._timer)
 
 
 def test_cheap_interactive_frames_keep_a_16_ms_period(view, clock):
@@ -115,6 +122,20 @@ def test_cheap_interactive_frames_keep_a_16_ms_period(view, clock):
     view.render()
     assert repeating_16_ms(view._timer)
     assert view.next_frame_due() == pytest.approx(view._frame_start + INTERACTIVE_PERIOD)
+
+
+def test_a_cheap_frame_after_costly_ones_returns_to_the_16_ms_period(view, clock):
+    costly(view, clock, .028)
+    view.request_frame()
+    view.render()
+    assert waiting_out_the_input_gap(view._timer)
+    costly(view, clock, .004)
+    view.render()             # the frame before it overran: no repeating timer yet
+    view.render()
+    assert repeating_16_ms(view._timer)
+    costly(view, clock, .028)
+    view.render()             # an overrun on the repeating timer drops it for the gap
+    assert waiting_out_the_input_gap(view._timer)
 
 
 def test_a_restarted_renderer_never_repeats_at_0_ms(view, clock):
@@ -133,7 +154,7 @@ def test_a_request_while_hidden_is_interactive_when_shown(view, clock):
     assert not view._timer.isActive()
     view.show()
     view.render()
-    assert repeating_16_ms(view._timer)
+    assert waiting_out_the_input_gap(view._timer)
 
 
 def test_frame_requests_wait_for_a_shown_unsuspended_view(view, clock):

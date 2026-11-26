@@ -1,5 +1,7 @@
 """Native brush-stroke gates: a real-input Raise drag on a maximized blank map in both
-renderers (its pace and each move's cost), and the Direct3D 9 stamp on the real map.
+renderers (its pace and each move's cost), the same drag in Direct3D 9 with frames made
+costlier than the frame period (input still delivered), and the Direct3D 9 stamp on the
+real map.
 Native only: run without QT_QPA_PLATFORM through tools/run_natives.py on a quiet
 machine with an awake display (docs/testing-natives.md). The drag moves the real cursor.
 
@@ -68,6 +70,18 @@ MOVE_AND_FRAME_BUDGETS_MS: dict[str, float] = {"OpenGL": OPENGL_MOVE_AND_FRAME_B
 IDLE_STEP_LIMIT_MS = 16.5
 IDLE_STEPS = 100
 P90_FRACTION = 0.9
+# Every drag gate: at least this share of the cursor steps reaches ViewportInput.move.
+# Windows coalesces moves, so not every step arrives as its own move. The steps include
+# the drag's approach: real_input.drag first eases the cursor to the press point.
+MIN_MOVE_SHARE_RATIO = 0.6
+DRAG_CURSOR_STEPS: int = (real_input.CURSOR_MOVE_MS + PLANNED_DRAG_MS) // real_input.CURSOR_STEP_MS
+# The costly-frame gate (test_real_input_raise_drag_with_costly_frames_gets_input). The
+# showcase's Direct3D 9 frame cost 18-20 ms, over the 16 ms frame period, and a timer
+# tick already due as each frame ended kept every mouse move out until the release: 5-6
+# moves of 197 cursor steps, 335 frames in a row with no move. With INPUT_GAP_MS after
+# such a frame, 141-148 moves and runs of at most 5 frames.
+PADDED_FRAME_MS = 20.0
+MAX_VIEW_FRAME_RUN_WITHOUT_MOVE = 10
 BLANK_MAP_PATCHES = "5x5"
 MAP_TASKS_TIMEOUT_MS = 180000
 MAXIMIZE_TIMEOUT_MS = 10000
@@ -156,7 +170,7 @@ def measure_idle_step_ms() -> float:
 
 def timed_drag(window: MainWindow, recorder: MoveFrameRecorder) -> StrokeRun:
     entries: int = len(window.document.history.labels)
-    recorder.move_costs_ms = []
+    recorder.reset()
     recorder.is_recording = True
     try:
         drag_ms: float = real_input.drag(zigzag_points(window), PLANNED_DRAG_MS)
@@ -164,8 +178,13 @@ def timed_drag(window: MainWindow, recorder: MoveFrameRecorder) -> StrokeRun:
         recorder.is_recording = False
     assert len(window.document.history.labels) == entries + 1, "the drag left no undo entry"
     costs: list[float] = recorder.move_costs_ms
-    assert costs, "the drag reached the 3D view with no mouse move"
+    move_share_ratio: float = len(costs) / DRAG_CURSOR_STEPS
+    assert move_share_ratio >= MIN_MOVE_SHARE_RATIO, (
+        f"{len(costs)} of {DRAG_CURSOR_STEPS} cursor steps reached the 3D view as mouse moves; "
+        f"longest frame run without a move {recorder.longest_view_frame_run_without_move}")
     return StrokeRun(drag_ms=round(drag_ms, 1), pace_ratio=round(drag_ms / PLANNED_DRAG_MS, 3), moves=len(costs),
+                     move_share_ratio=round(move_share_ratio, 3),
+                     longest_view_frame_run_without_move=recorder.longest_view_frame_run_without_move,
                      move_and_frame_median_ms=round(statistics.median(costs), 2),
                      move_and_frame_p90_ms=round(percentile(costs, P90_FRACTION), 2))
 
@@ -201,6 +220,48 @@ def test_real_input_raise_drag_keeps_pace(make_window: Callable[..., MainWindow]
     assert idle_step_ms <= IDLE_STEP_LIMIT_MS, f"the machine is busy, rerun on a quiet one: {result}"
     assert pace_ratio <= PACE_LIMIT_RATIOS[renderer], result
     assert move_and_frame_ms <= MOVE_AND_FRAME_BUDGETS_MS[renderer], result
+
+
+def pad_view_frames(window: MainWindow, frame_ms: float) -> None:
+    """Make each Direct3D 9 frame's scene sync last at least ``frame_ms`` by busy-waiting,
+    standing in for a big map's frame without needing one."""
+    view = window.terrain_view
+    sync_scene: Callable[[object], None] = view.before_render
+
+    def padded_sync_scene(renderer: object) -> None:
+        started: float = perf_counter()
+        sync_scene(renderer)
+        while (perf_counter() - started) * MILLISECONDS_PER_SECOND < frame_ms:
+            pass
+    view.before_render = padded_sync_scene
+
+
+@pytest.mark.native_timing
+def test_real_input_raise_drag_with_costly_frames_gets_input(make_window: Callable[..., MainWindow],
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real-input Raise zigzag in Direct3D 9 with every frame padded past the frame
+    period to PADDED_FRAME_MS: in every run at least MIN_MOVE_SHARE_RATIO of the cursor
+    steps reach the view as moves (timed_drag), and at the median of DRAG_RUNS runs no
+    more than MAX_VIEW_FRAME_RUN_WITHOUT_MOVE frames run between two moves. The drag's
+    pace is not gated: costly frames slow it by design."""
+    recorder = MoveFrameRecorder()
+    record_moves_and_frames(monkeypatch, recorder)
+    window: MainWindow = blank_map_window(make_window, "Direct3D9")
+    pad_view_frames(window, PADDED_FRAME_MS)
+    real_input.drag(zigzag_points(window), WARM_UP_DRAG_MS)
+    quiet(window)
+    assert window.terrain_view is not None, f"the 3D view went away: {window.renderer_failure}"
+    runs: list[StrokeRun] = []
+    for _ in range(DRAG_RUNS):
+        runs.append(timed_drag(window, recorder))
+        quiet(window)
+    longest_run: float = statistics.median(run["longest_view_frame_run_without_move"] for run in runs)
+    result: dict[str, object] = dict(padded_frame_ms=PADDED_FRAME_MS, cursor_steps=DRAG_CURSOR_STEPS,
+                                     move_share_ratio=statistics.median(run["move_share_ratio"] for run in runs),
+                                     longest_view_frame_run_without_move=longest_run, runs=runs)
+    RESULTS["real_input_raise_drag_costly_frames"] = result
+    print(f"STROKES real_input_raise_drag_costly_frames {result}", flush=True)
+    assert longest_run <= MAX_VIEW_FRAME_RUN_WITHOUT_MOVE, result
 
 
 @pytest.mark.native_timing
