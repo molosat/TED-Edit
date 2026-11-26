@@ -5,6 +5,7 @@
     py -3.12 tools/run_natives.py --partial tests/test_native_tools.py -- -k gestures
     py -3.12 tools/run_natives.py --select --changed-from origin/master --log natives.log
     py -3.12 tools/run_natives.py --write-evidence --log natives.log
+    py -3.12 tools/run_natives.py --stop-on-failure --log natives.log
 
 Only a run of every native file in both tiers can be GREEN; fewer files or
 one tier is PARTIAL, and so is anything ``--partial``. Runner options and
@@ -120,6 +121,26 @@ collection error or skip (a missing kernel), or a file that collects
 nothing. A tier with no nodes is green only when the file's other tier
 holds all of them. The exit status is 1 when anything is not green.
 
+Hung tests. Every process (the DPI children too) runs the per-test hang
+guard (tests/hang_guard.py) with TEDEDIT_TEST_TIMEOUT set to
+NATIVE_HANG_LIMIT_SECONDS: a test past it has its Python stacks dumped to a
+hang file beside the process's results folder. The runner, watching that
+folder, takes a native dump of the hung process (NATIVE_DUMPERS: py-spy,
+else procdump, within NATIVE_DUMP_TIMEOUT_SECONDS; none found is noted,
+never a failure), since a thread blocked in C++ holding the GIL shows
+nothing useful in the Python stacks, and kills it; the guard's own kill
+follows GUARD_KILL_GRACE_SECONDS later as the fallback. The runner logs
+``HANG <node id> after <s> s, stacks: <path>, native: <path or why none>``
+at once, fails that node ("hung", never a pass or an allowed skip), and resumes the
+file and tier in a new process with ``--deselect`` for the hung node and for
+every node the killed process finished (its journal, tools/native_results.py),
+whose outcomes count as they were. A resumed tier is NOT GREEN, so a resume
+is checked for its plugins, markers and interpreter only: the filter,
+selection and configuration checks would refuse the deselection it needs.
+After MAX_RESUMES_PER_FILE resumes the rest of the file and tier is not run.
+``--stop-on-failure`` ends the run after the first NOT GREEN process (an
+inventory or a run); by default every file and tier runs.
+
 Partial runs. Extra pytest arguments (after ``--``: -k, -m, -x, ...), node
 ids (tests/test_native_x.py::test_y) and a set PYTEST_ADDOPTS change what
 runs, so they need ``--partial``: the inventory is then collected with the
@@ -127,17 +148,21 @@ same arguments and the totals say PARTIAL; a partial run is never a full
 run's green result.
 
 The log: a head line with the run directory, then per file and tier
-"== <file> [<tier>] HH:MM:SS", the node accounting, every skip with its
-reason, any NOT GREEN reasons and pytest's own summary line (for reading
-only), then per-tier accounting and the totals. Each process's full output
-is written beside the log as <log stem>_<tier>_<file>.log, with pytest's
-durations of a second or more; its result records stay in the run
-directory (a new tempfile.mkdtemp folder beside the log, never reused).
+"== <file> [<tier>] HH:MM:SS", any HANG and resume lines, the node
+accounting, every skip with its reason, any NOT GREEN reasons and pytest's
+own summary line (for reading only), then per-tier accounting and the
+totals. Each process's full output is written beside the log as
+<log stem>_<tier>_<file>.log (a resume appends to its file's), with
+pytest's durations of a second or more; its result records, hang files and
+journal stay in the run directory (a new tempfile.mkdtemp folder beside the
+log, never reused).
 
 The environment is the caller's, with QT_QPA_PLATFORM and
 TEDEDIT_NATIVE_RENDERER removed (native windows on both renderers),
-PYTHONPATH starting with "." and tools/, and TEDEDIT_THUMBNAIL_BACKEND=fake
-unless set. TEDEDIT_REAL_MAP is the caller's to set, and so is TEDEDIT_FORMAT_DIR,
+PYTHONPATH starting with "." and tools/, TEDEDIT_TEST_TIMEOUT,
+TEDEDIT_TEST_KILL_GRACE_SECONDS, TEDEDIT_TEST_HANG_DIR and
+TEDEDIT_NATIVE_JOURNAL_DIR the runner's own, and
+TEDEDIT_THUMBNAIL_BACKEND=fake unless set. TEDEDIT_REAL_MAP is the caller's to set, and so is TEDEDIT_FORMAT_DIR,
 which only overrides the in-repo kernel (kernel/).
 """
 
@@ -145,13 +170,17 @@ import argparse
 import ctypes
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, Any, TypedDict
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -160,9 +189,33 @@ import select_natives  # noqa: E402  (tools/select_natives.py: --select and --wr
 
 TIERS = {"behaviour": "not native_timing", "timing": "native_timing"}
 # The pytest options of every run process and of the --collect-only that takes its inventory.
-# The mcp dependency brings anyio, whose plugin can shape collection and calls.
-RUNNER_OPTIONS = ("-q", "-s", "-rs", "-p", "no:cacheprovider", "-p", "no:anyio", "-o", "faulthandler_timeout=900",
+# The mcp dependency brings anyio, whose plugin can shape collection and calls. No
+# faulthandler_timeout: it would turn the per-test hang guard off (tests/hang_guard.py).
+RUNNER_OPTIONS = ("-q", "-s", "-rs", "-p", "no:cacheprovider", "-p", "no:anyio",
                   "--durations=0", "--durations-min=1.0")
+# Each native test's hang limit (tests/hang_guard.py, through TEDEDIT_TEST_TIMEOUT): about
+# three times the slowest test on record (test_native_object_edit_cost_on_real_map, 57 s),
+# so a loaded machine still passes and a hang costs three minutes, not the old 15. A test
+# that needs longer takes @pytest.mark.hang_timeout with a named constant.
+NATIVE_HANG_LIMIT_SECONDS = 180
+# How often one file and tier is restarted after a hang (without the nodes that already
+# ran and the hung one) before the rest of its nodes are reported not run.
+MAX_RESUMES_PER_FILE = 3
+# The first line of a hang file the guard's kill leaves behind (tests/hang_guard.py
+# writes it before each test), followed by the node id; "Timeout (" starts the stacks.
+HANG_FILE_HEADER = "hang guard: killed after "
+HANG_STACKS_START = "Timeout ("
+# How often the runner looks for a hang file with stacks while a process runs.
+HANG_POLL_SECONDS = 0.5
+# The longest a native dump of a hung process may take before the dumper is killed, so a
+# stuck dumper cannot bring back a long hang. A full procdump of a 5 GB editor fits.
+NATIVE_DUMP_TIMEOUT_SECONDS = 60
+# The guard's own kill waits this long after its stack dump (TEDEDIT_TEST_KILL_GRACE_SECONDS):
+# past the runner's native dump plus polling, so the runner dumps and kills first. The
+# guard's kill stays the fallback, e.g. a second file running beside the one waited on.
+# The margin covers the poll interval, starting the dumper and the runner's own kill.
+GUARD_KILL_MARGIN_SECONDS = 30
+GUARD_KILL_GRACE_SECONDS = NATIVE_DUMP_TIMEOUT_SECONDS + GUARD_KILL_MARGIN_SECONDS
 # The repository's collection settings (pyproject.toml sets none of these, so pytest's
 # defaults), passed explicitly on every command line: an ini file or addopts that set
 # them otherwise cannot narrow a run, and the records must show exactly these values.
@@ -197,8 +250,8 @@ ALLOWED_HOOKS = {
     ("tests/conftest.py", "pytest_collection_modifyitems"):
         "under an offscreen platform, marks native_windows tests skipped; removes nothing, and a skip is NOT GREEN",
     ("tests/hang_guard.py", "pytest_runtest_protocol"):
-        "a wrapper that only yields: inert when faulthandler_timeout is set (every runner process); in the DPI "
-        "child it arms a kill after 600 s, so a hang ends as a failure, never a pass",
+        "a wrapper that only yields: it arms a kill after NATIVE_HANG_LIMIT_SECONDS (every runner process and "
+        "the DPI child), so a hang ends as a failure the runner reports, never a pass",
 }
 # The values a full run's processes (parent and DPI child) must show for native_results'
 # OUTCOME_OPTIONS: pytest's defaults (None when the option is not registered, as lf,
@@ -229,6 +282,7 @@ ALLOWED_ITEM_MARKERS = {
     "native_windows": "the module gate every native file sets: the offscreen suite skips these",
     "native_timing": "chooses the timing tier; the tier partition is checked",
     "parametrize": "creates the cases the generated-items and source checks account for",
+    "hang_timeout": "moves only that test's hang-guard kill; a killed test is reported hung, never passed",
 }
 # (node id prefix, marker, reason): markers allowed on particular nodes.
 ITEM_MARKER_EXEMPT = (
@@ -273,6 +327,10 @@ def environment(tier, results, token, trace=None, label=None):
     env["PYTEST_PLUGINS"] = "native_results"
     env["TEDEDIT_NATIVE_RESULTS_DIR"] = str(Path(results).resolve())
     env["TEDEDIT_NATIVE_RUN_TOKEN"] = token
+    env["TEDEDIT_NATIVE_JOURNAL_DIR"] = str(journal_folder(Path(results)).resolve())
+    env["TEDEDIT_TEST_HANG_DIR"] = str(hang_folder(Path(results)).resolve())
+    env["TEDEDIT_TEST_TIMEOUT"] = str(NATIVE_HANG_LIMIT_SECONDS)    # the runner's limit, never inherited
+    env["TEDEDIT_TEST_KILL_GRACE_SECONDS"] = str(GUARD_KILL_GRACE_SECONDS)
     if tier == "timing":
         env["TEDEDIT_NATIVE_COLD_CACHE"] = "1"   # the gates' own conditions (module docstring), never inherited
     env.setdefault("TEDEDIT_THUMBNAIL_BACKEND", "fake")
@@ -451,6 +509,142 @@ def read_records(folder):
     return records
 
 
+def hang_folder(results: Path) -> Path:
+    """Where the hang guard of the process writing to ``results`` (and of its
+    DPI children) leaves hang files: beside that folder, which holds records only."""
+    return results.with_name(results.name + ".hangs")
+
+
+def journal_folder(results: Path) -> Path:
+    """Where the process writing to ``results`` journals each finished node
+    (tools/native_results.py), beside that folder."""
+    return results.with_name(results.name + ".journal")
+
+
+@dataclass(frozen=True)
+class Hang:
+    """One test the hang guard killed: its process died with it."""
+    node: str
+    limit_seconds: str                  # as the guard wrote it in the header
+    pid: int
+    stacks: Path
+
+
+class JournalEntry(TypedDict):
+    node: str
+    outcome: str
+    reason: str
+
+
+# A skip as judge() reports it: (node id, reason, the ALLOWED_SKIPS condition it met, or None).
+Skip = tuple[str, str, str | None]
+# A process's record as tools/native_results.py writes it (parsed JSON).
+Record = dict[str, Any]
+# accept()'s problem when the started process wrote no record: expected after a hang-guard kill.
+NO_PARENT_RECORD = "no record from the started process"
+# How many node ids a problem line shows as examples.
+EXAMPLE_NODES_SHOWN = 2
+
+
+def find_hangs(results: Path) -> list[Hang]:
+    """Every kill the hang guard recorded for the process writing to ``results``
+    and its DPI children. The guard deletes its file when a process ends
+    normally; a file without stacks belongs to a process killed some other way
+    (the runner's --timeout), which is reported as that, not as a hang."""
+    hangs: list[Hang] = []
+    for path in sorted(hang_folder(results).glob("*.log")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if not text.startswith(HANG_FILE_HEADER) or HANG_STACKS_START not in text:
+            continue
+        limit_seconds, node = text.splitlines()[0].removeprefix(HANG_FILE_HEADER).split(" s: ", 1)
+        pid = int(path.stem.rsplit("-", 1)[1])          # the guard names it <session>-<pid>.log
+        hangs.append(Hang(node, limit_seconds, pid, path))
+    return hangs
+
+
+@dataclass(frozen=True)
+class NativeDumper:
+    """A tool that dumps a live process's native stacks: Python's own dump
+    cannot show a thread blocked inside C++ while it holds the GIL (the
+    2026-11-25 hang sat in a QDoubleSpinBox constructor)."""
+    executable: str                     # looked up on PATH
+    arguments: tuple[str, ...]          # "{pid}" and "{file}" are filled in
+    prints_dump: bool                   # True: the dump is its stdout; False: it writes {file} itself
+    suffix: str                         # the dump file's, beside the hang file
+
+
+# In order of preference: py-spy's text is readable at once; procdump's full minidump
+# needs a debugger. procdump asks for its EULA once per machine; the dump times out
+# until someone has accepted it by hand.
+NATIVE_DUMPERS = (
+    NativeDumper("py-spy", ("dump", "--native", "--pid", "{pid}"), True, ".native.txt"),
+    NativeDumper("procdump", ("-ma", "{pid}", "{file}"), False, ".dmp"),
+)
+
+
+def find_native_dumper() -> tuple[str, NativeDumper] | None:
+    """(its path, the dumper) for the first NATIVE_DUMPERS tool on PATH, or None."""
+    for dumper in NATIVE_DUMPERS:
+        found: str | None = shutil.which(dumper.executable)
+        if found:
+            return found, dumper
+    return None
+
+
+def capture_native_dump(hang: Hang) -> str:
+    """Dump ``hang``'s still-running process with the first native dumper on
+    PATH, within NATIVE_DUMP_TIMEOUT_SECONDS; what the HANG line says about it.
+    Never raises over the dump: the hang is reported either way."""
+    found = find_native_dumper()
+    if found is None:
+        return f"none (no native dump tool found: {', '.join(d.executable for d in NATIVE_DUMPERS)} not on PATH)"
+    executable, dumper = found
+    target = hang.stacks.with_suffix(dumper.suffix)
+    line = [executable, *(part.format(pid=hang.pid, file=target) for part in dumper.arguments)]
+    try:
+        dumper_run = subprocess.run(line, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                    timeout=NATIVE_DUMP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return f"none ({dumper.executable} timed out after {NATIVE_DUMP_TIMEOUT_SECONDS} s and was killed)"
+    except OSError as error:
+        return f"none ({dumper.executable} could not start: {error})"
+    if dumper.prints_dump:
+        target.write_text(dumper_run.stdout + dumper_run.stderr, encoding="utf-8")
+    if dumper_run.returncode != 0 or not target.exists():
+        return f"{target if target.exists() else 'none'} ({dumper.executable} exit status {dumper_run.returncode})"
+    return str(target)
+
+
+def end_hung_process(process: subprocess.Popen, pid: int) -> None:
+    """Kill the hung process ``pid``: the started ``process`` or one of its DPI
+    children. The guard's fallback kill may have got there first."""
+    if pid == process.pid:
+        process.kill()
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass                                            # already gone: the guard's own kill ended it
+
+
+def read_journal(results: Path, pid: int) -> dict[str, JournalEntry]:
+    """{node id: entry} for every node process ``pid`` finished, from its journal."""
+    path = journal_folder(results) / f"{pid}.jsonl"
+    if not path.exists():
+        return {}                                       # it hung in its first node
+    entries: dict[str, JournalEntry] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        entry: JournalEntry = json.loads(line)
+        entries[entry["node"]] = entry
+    return entries
+
+
+def add_counts(totals: dict[str, int], counts: dict[str, int]) -> None:
+    """Add ``counts`` (an accounting) into ``totals`` in place."""
+    for key, value in counts.items():
+        totals[key] = totals.get(key, 0) + value
+
+
 def accept(records, token, pid):
     """(parent record, child records, problems): the record of process
     ``pid`` and those of its DPI children, all with ``token``; any other
@@ -471,7 +665,7 @@ def accept(records, token, pid):
             problems.append(f"a record from pid {record.get('pid')}, neither the started process {pid} "
                             f"nor its child")
     if parent is None:
-        problems.append(f"no record from the started process {pid} (the result plugin did not run)")
+        problems.append(f"{NO_PARENT_RECORD} {pid} (the result plugin did not run)")
     return parent, children, problems
 
 
@@ -758,8 +952,10 @@ def describe(accounting):
 
 
 class Run:
-    def __init__(self, log, timeout, extra, partial=False, evidence=False):
+    def __init__(self, log: str | Path, timeout: int, extra: list[str], partial: bool = False, evidence: bool = False,
+                 stop_on_failure: bool = False) -> None:
         self.log, self.timeout, self.extra, self.partial = Path(log), timeout, extra, partial
+        self.stop_on_failure = stop_on_failure
         # --write-evidence: every process is traced and counted (select_natives.Census)
         self.evidence, self.traced, self.censuses, self.seconds = evidence, [], {}, {}
         self.failed, self.started = False, time.monotonic()
@@ -894,47 +1090,25 @@ class Run:
         self.inventories[path] = found
         return found
 
-    def start(self, path, tier):
+    def start(self, path: str, tier: str,
+              deselected: list[str] | None = None) -> tuple[subprocess.Popen, IO[str], float, Path]:
+        """Start ``path``'s ``tier`` run. ``deselected``: a resume after a hang,
+        which leaves those nodes out and appends to the same output log."""
         nudge_mouse()
-        self.write(f"== {path} [{tier}] {time.strftime('%H:%M:%S')}")
-        folder = self.folder(tier, path)
-        out = self.output_path(tier, path).open("w", encoding="utf-8", newline="\n")
-        process = self.spawn(command(path, tier, self.extra), path, tier, folder, stdout=out,
+        is_resume = deselected is not None
+        if not is_resume:
+            self.write(f"== {path} [{tier}] {time.strftime('%H:%M:%S')}")
+        folder = self.folder(f"{tier}-resume" if is_resume else tier, path)
+        arguments = [*self.extra, *(part for node in deselected or () for part in ("--deselect", node))]
+        out = self.output_path(tier, path).open("a" if is_resume else "w", encoding="utf-8", newline="\n")
+        process = self.spawn(command(path, tier, arguments), path, tier, folder, stdout=out,
                              stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         return process, out, time.monotonic(), folder
 
-    def finish(self, path, tier, inventory, collected, process, out, began, folder):
-        problems = []
-        try:
-            status = process.wait(timeout=max(1, self.timeout - (time.monotonic() - began)))
-        except subprocess.TimeoutExpired:
-            process.kill()
-            status = process.wait()
-            out.write(f"\nrun_natives: killed after {self.timeout} s\n")
-            problems.append(f"timed out after {self.timeout} s and was killed")
-        out.close()
-        self.counted(process)
-        self.spent(path, tier, time.monotonic() - began)
-        parent, children, trouble = accept(read_records(folder), self.token, process.pid)
-        problems += trouble
-        if status != 0:
-            problems.append(f"pytest exit status {status}")
-        if parent is not None:
-            if parent.get("exitstatus") != status:
-                problems.append(f"the record's exit status {parent.get('exitstatus')} is not the process's {status}")
-            if self.partial:
-                problems += same_options(collected, parent)
-            else:
-                problems += filters(parent, path, tier)
-                problems += selection(parent, tier, self.generated.get(path, []))
-                problems += plugin_problems(parent)
-                problems += config_problems(parent, tier, collect=False)
-                problems += marker_problems(parent) + python_problems(parent)
-            accounting, skips, verdict = judge(inventory, parent, children)
-            problems += verdict
-        else:
-            accounting, skips = {"inventory": len(inventory), "passed": 0, "allowed skips": 0,
-                                 "not run": len(inventory)}, []
+    def finish(self, path: str, tier: str, inventory: list[str], collected: Record, process: subprocess.Popen,
+               out: IO[str], began: float, folder: Path) -> None:
+        accounting, skips, problems = self.run_to_the_end(path, tier, inventory, collected, process, out, began,
+                                                          folder)
         self.account(tier, accounting)
         self.write(f"   {describe(accounting)}")
         for node, reason, condition in skips:
@@ -944,14 +1118,141 @@ class Run:
         text = self.output_path(tier, path).read_text(encoding="utf-8", errors="replace")
         self.write(f"   pytest: {last_line(text)}")
 
+    def run_to_the_end(self, path: str, tier: str, inventory: list[str], collected: Record, process: subprocess.Popen,
+                       out: IO[str], began: float, folder: Path) -> tuple[dict[str, int], list[Skip], list[str]]:
+        """(accounting, skips, problems) for ``path``'s ``tier`` over its whole
+        ``inventory``. A test the hang guard kills is logged at once as a HANG
+        line and fails; the file is then resumed without it and without every
+        node that already finished, at most MAX_RESUMES_PER_FILE times."""
+        accounting: dict[str, int] = {"inventory": 0, "passed": 0, "allowed skips": 0}
+        skips: list[Skip] = []
+        problems: list[str] = []
+        nodes, resumes = list(inventory), 0
+        while True:
+            status, timeout_problems, reported = self.wait_for(path, tier, process, out, began, folder)
+            hangs = find_hangs(folder)
+            for hang in hangs:
+                if hang.stacks not in reported:
+                    self.report_hang(hang, "none (the process ended before the runner could dump it)")
+            own_hang = next((hang for hang in hangs if hang.pid == process.pid), None)
+            if own_hang is None:
+                part, part_skips, part_problems = self.judge_run(path, tier, nodes, collected, process, status,
+                                                                 folder, is_resume=resumes > 0)
+                nodes = []
+            else:
+                part, part_skips, part_problems, nodes = self.judge_hung(nodes, process, folder, own_hang)
+            add_counts(accounting, part)
+            skips += part_skips
+            problems += timeout_problems + part_problems
+            if not nodes:
+                return accounting, skips, problems
+            if resumes == MAX_RESUMES_PER_FILE:
+                add_counts(accounting, {"inventory": len(nodes), "not run": len(nodes)})
+                problems.append(f"{len(nodes)} nodes not run after {resumes} resumes (MAX_RESUMES_PER_FILE), "
+                                f"e.g. {nodes[:EXAMPLE_NODES_SHOWN]}")
+                return accounting, skips, problems
+            resumes += 1
+            self.write(f"   resume {resumes} of {MAX_RESUMES_PER_FILE}: {len(nodes)} nodes left")
+            process, out, began, folder = self.start(path, tier, [node for node in inventory if node not in nodes])
+
+    def wait_for(self, path: str, tier: str, process: subprocess.Popen, out: IO[str], began: float,
+                 folder: Path) -> tuple[int, list[str], set[Path]]:
+        """(exit status, problems, the hang files already reported): waits for
+        ``process`` up to the --timeout, killing it past that. Meanwhile every
+        hang the guard records is dumped, reported and killed at once."""
+        problems: list[str] = []
+        reported: set[Path] = set()
+        deadline = began + self.timeout
+        while process.poll() is None:
+            if time.monotonic() >= deadline:
+                process.kill()
+                process.wait()
+                out.write(f"\nrun_natives: killed after {self.timeout} s\n")
+                problems.append(f"timed out after {self.timeout} s and was killed")
+                break
+            self.end_new_hangs(process, folder, reported)
+            time.sleep(HANG_POLL_SECONDS)
+        out.close()
+        self.counted(process)
+        self.spent(path, tier, time.monotonic() - began)
+        return process.returncode, problems, reported
+
+    def end_new_hangs(self, process: subprocess.Popen, folder: Path, reported: set[Path]) -> None:
+        """For each hang file with stacks not yet in ``reported`` (added to it):
+        a native dump of the hung process (the started one or a DPI child),
+        the HANG line, then the kill the guard would otherwise make."""
+        for hang in find_hangs(folder):
+            if hang.stacks in reported:
+                continue
+            reported.add(hang.stacks)
+            self.report_hang(hang, capture_native_dump(hang))
+            end_hung_process(process, hang.pid)
+
+    def report_hang(self, hang: Hang, native_dump: str) -> None:
+        self.write(f"   HANG {hang.node} after {hang.limit_seconds} s, stacks: {hang.stacks}, native: {native_dump}")
+
+    def judge_run(self, path: str, tier: str, nodes: list[str], collected: Record, process: subprocess.Popen,
+                  status: int, folder: Path, is_resume: bool) -> tuple[dict[str, int], list[Skip], list[str]]:
+        """(accounting, skips, problems) for a process that ended on its own (or
+        by the --timeout) and had ``nodes`` to run."""
+        parent, children, problems = accept(read_records(folder), self.token, process.pid)
+        if status != 0:
+            problems.append(f"pytest exit status {status}")
+        if parent is None:
+            return ({"inventory": len(nodes), "passed": 0, "allowed skips": 0, "not run": len(nodes)}, [],
+                    problems)
+        if parent.get("exitstatus") != status:
+            problems.append(f"the record's exit status {parent.get('exitstatus')} is not the process's {status}")
+        if is_resume:
+            # A resume deselects what already ran, by design: the filter, selection and
+            # configuration checks would refuse exactly that, and the tier hung, so it
+            # is NOT GREEN whatever its resumes show.
+            problems += plugin_problems(parent) + marker_problems(parent) + python_problems(parent)
+        elif self.partial:
+            problems += same_options(collected, parent)
+        else:
+            problems += filters(parent, path, tier)
+            problems += selection(parent, tier, self.generated.get(path, []))
+            problems += plugin_problems(parent)
+            problems += config_problems(parent, tier, collect=False)
+            problems += marker_problems(parent) + python_problems(parent)
+        accounting, skips, verdict = judge(nodes, parent, children)
+        return accounting, skips, problems + verdict
+
+    def judge_hung(self, nodes: list[str], process: subprocess.Popen, folder: Path,
+                   hang: Hang) -> tuple[dict[str, int], list[Skip], list[str], list[str]]:
+        """(accounting, skips, problems, nodes still to run) for a process the
+        hang guard killed: the nodes its journal shows finished are judged as a
+        run's would be, and the hung node fails."""
+        _, children, trouble = accept(read_records(folder), self.token, process.pid)
+        # A killed process never writes its own record; its DPI children may have.
+        problems = [problem for problem in trouble if not problem.startswith(NO_PARENT_RECORD)]
+        finished = read_journal(folder, process.pid)
+        done = [node for node in nodes if node in finished]
+        # Stands in for the missing record: the keys judge() reads, from the journal.
+        record: Record = {"pid": process.pid, "collected": done,
+                  "outcomes": {node: finished[node]["outcome"] for node in done},
+                  "reasons": {node: finished[node]["reason"] for node in done if finished[node]["reason"]}}
+        accounting, skips, verdict = judge(done, record, children)
+        add_counts(accounting, {"inventory": 1, "hung": 1})
+        problems += verdict
+        problems.append(f"{hang.node} hung: killed by the hang guard after {hang.limit_seconds} s; "
+                        f"stacks: {hang.stacks}")
+        remaining = [node for node in nodes if node not in finished and node != hang.node]
+        return accounting, skips, problems, remaining
+
     def account(self, tier, accounting):
-        totals = self.tiers.setdefault(tier, {})
-        for key, value in accounting.items():
-            totals[key] = totals.get(key, 0) + value
+        add_counts(self.tiers.setdefault(tier, {}), accounting)
+
+    def is_stopping(self) -> bool:
+        """Whether --stop-on-failure ends the run: a process was NOT GREEN."""
+        return self.stop_on_failure and self.failed
 
     def tier(self, files, tier, jobs):
         running = []
         for path in files:
+            if self.is_stopping():
+                break
             found = self.inventory(path)
             if found is None:
                 continue
@@ -964,6 +1265,8 @@ class Run:
                 continue
             while len(running) >= jobs:
                 self.finish(*running.pop(0))
+            if self.is_stopping():
+                break
             running.append((path, tier, nodes, collected, *self.start(path, tier)))
         while running:
             self.finish(*running.pop(0))
@@ -977,6 +1280,8 @@ def parser():
     parser.add_argument("--jobs", type=int, default=1, help="behaviour-tier files at once (default 1)")
     parser.add_argument("--log", default=str(Path(tempfile.gettempdir()) / "tededit-natives" / "natives.log"))
     parser.add_argument("--timeout", type=int, default=3600, help="seconds per process")
+    parser.add_argument("--stop-on-failure", action="store_true",
+                        help="stop after the first NOT GREEN process (default: run everything)")
     parser.add_argument("--partial", action="store_true",
                         help="allow node ids, extra pytest arguments and PYTEST_ADDOPTS; the run is labelled PARTIAL")
     parser.add_argument("--write-config-snapshot", action="store_true",
@@ -1039,7 +1344,8 @@ def main(argv=None):
     selection = select_natives.select(args.evidence, args.changed_from, ROOT) if args.select else None
     files = selection.files if selection is not None else (args.files or every)
     log.unlink(missing_ok=True)
-    run = Run(log, args.timeout, extra, args.partial, evidence=args.write_evidence)
+    run = Run(log, args.timeout, extra, args.partial, evidence=args.write_evidence,
+              stop_on_failure=args.stop_on_failure)
     kernel_override: str | None = os.environ.get("TEDEDIT_FORMAT_DIR")
     # Without the override the kernel is kernel/ in this checkout, so the head already names it.
     kernel_label: str = git_head(kernel_override) if kernel_override else "in-repo"
@@ -1058,7 +1364,12 @@ def main(argv=None):
     if not files and selection is None:
         run.flag("no native files", ["no native file to run"])
     for tier in tiers:
+        if run.is_stopping():
+            break
         run.tier(files, tier, max(1, args.jobs) if tier == "behaviour" else 1)
+    if run.is_stopping():
+        run.write(f"stopped (--stop-on-failure) after the first NOT GREEN process ({run.not_green[0]}); "
+                  "later files and tiers did not run")
     elapsed = time.monotonic() - run.started
     run.write(f"done {time.strftime('%H:%M:%S')}")
     for tier in tiers:

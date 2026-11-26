@@ -18,8 +18,12 @@ normally, so only killed processes leave a file behind.
 TEDEDIT_TEST_TIMEOUT sets the limit in seconds (default 600; 0 turns the
 guard off), @pytest.mark.hang_timeout(seconds) overrides it for one test, and
 TEDEDIT_TEST_HANG_DIR names the folder (default tededit-test-hangs in the
-system temp folder). Runs that set faulthandler_timeout, as
-tools/run_natives.py does, keep their own guard."""
+system temp folder). Runs that set faulthandler_timeout keep their own
+guard. tools/run_natives.py sets the limit, the folder and a longer kill
+grace (TEDEDIT_TEST_KILL_GRACE_SECONDS) for every native process: it
+watches for the stacks, takes a native dump and kills the process itself,
+then reads the hang file's first line to resume the file without the hung
+test. The guard's own kill stays the fallback."""
 
 import faulthandler
 import os
@@ -52,6 +56,12 @@ def _limit(item):
     return float(os.environ.get("TEDEDIT_TEST_TIMEOUT", DEFAULT_LIMIT))
 
 
+def _kill_grace_seconds() -> float:
+    """GRACE, or TEDEDIT_TEST_KILL_GRACE_SECONDS: tools/run_natives.py sets a
+    longer one so it can take a native dump of the process and kill it first."""
+    return float(os.environ.get("TEDEDIT_TEST_KILL_GRACE_SECONDS", GRACE))
+
+
 def _hang_file():
     global _file
     if _file is None:
@@ -72,7 +82,7 @@ def pytest_configure(config):
 
 class _Watchdog:
     """Kills this process when an armed deadline passes. The deadline sits
-    GRACE seconds after faulthandler's dump, so the stacks are written first."""
+    the kill grace after faulthandler's dump, so the stacks are written first."""
 
     def __init__(self):
         self._condition = threading.Condition()
@@ -81,7 +91,7 @@ class _Watchdog:
 
     def arm(self, limit):
         with self._condition:
-            self._deadline = time.monotonic() + limit + GRACE
+            self._deadline = time.monotonic() + limit + _kill_grace_seconds()
             self._condition.notify()
 
     def disarm(self):

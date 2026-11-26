@@ -495,17 +495,38 @@ GUI thread for about 10 s per window.
 
 ## Hung tests
 
-Native runs keep the guard above: `faulthandler_timeout` dumps stacks and the
-runner kills a file past its limit. Every other pytest run is guarded per
-test by `tests/hang_guard.py`, which `tests/conftest.py` registers. A test
-whose setup, call and teardown together pass the limit is killed: its stacks
-go to `<temp>/tededit-test-hangs/<session>-<pid>.log`, xdist fails that test
-and starts a fresh worker, and the summary names it with its log. Under a
+Every pytest run is guarded per test by `tests/hang_guard.py`, which
+`tests/conftest.py` registers. A test whose setup, call and teardown
+together pass the limit is killed: its stacks go to
+`<temp>/tededit-test-hangs/<session>-<pid>.log`, xdist fails that test and
+starts a fresh worker, and the summary names it with its log. Under a
 single process the run ends at the kill, and the log is the record.
 
-- `TEDEDIT_TEST_TIMEOUT`: the limit in seconds (default 600; 0 turns it off).
+Native runs use the same guard with the runner's own limit,
+`NATIVE_HANG_LIMIT_SECONDS` in `tools/run_natives.py` (180 s, about three
+times the slowest native test), and its hang files in the run directory.
+When the guard writes the Python stacks, the runner first takes a native
+dump of the hung process, `py-spy dump --native` if `py-spy` is on PATH,
+else a `procdump -ma` minidump, within `NATIVE_DUMP_TIMEOUT_SECONDS`: a GUI
+thread blocked inside C++ while holding the GIL (the 2026-11-25 hang, in a
+`QDoubleSpinBox` constructor) shows nothing useful in the Python stacks.
+procdump asks for its EULA once per machine; accept it by hand first. With
+neither tool the HANG line says `native: none (no native dump tool found
+...)` and the run goes on. The runner then kills the process, logs
+`HANG <node id> after <s> s, stacks: <path>, native: <path>`, fails that
+test, and reruns the file without it
+and without the tests that already finished, so only the hung test is
+lost (at most `MAX_RESUMES_PER_FILE` times per file and tier). Grep the
+log for `HANG` to find it. `--stop-on-failure` ends the whole run at the
+first NOT GREEN file instead of finishing it. The runner's `--timeout`
+(default 3600 s per process) still covers a hang outside any test.
+
+- `TEDEDIT_TEST_TIMEOUT`: the limit in seconds (default 600; 0 turns it off;
+  the native runner sets it).
 - `@pytest.mark.hang_timeout(seconds)`: one test's own limit.
 - `TEDEDIT_TEST_HANG_DIR`: where the logs go.
+- `TEDEDIT_TEST_KILL_GRACE_SECONDS`: how long the kill waits after the stack
+  dump (default 0.25; the native runner sets a longer one to dump first).
 
 The usual cause is a modal `dialog.exec()` or message box that no timer
 answers; the stack shows the `exec` line. `tools/hang_watch.py` covers what

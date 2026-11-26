@@ -6,6 +6,7 @@ processes on small demo files (no native window)."""
 import json
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -1409,3 +1410,152 @@ def test_the_repository_inventory_passes_the_plugin_and_configuration_checks(tmp
     assert done.returncode == 0 and len(records) == 1, done.stdout[-2000:]
     assert run_natives.plugin_problems(records[0]) == []
     assert run_natives.config_problems(records[0], "file", True) == []
+
+
+# Hung tests: the hang guard's kill, the resume and --stop-on-failure -------------------
+
+# Short enough that a hang costs the suite seconds, long enough for a passing demo test.
+DEMO_HANG_LIMIT_SECONDS = 2
+# Registers the repository's hang guard the way tests/conftest.py does.
+GUARD_CONFTEST = '''import hang_guard
+
+
+def pytest_configure(config):
+    config.pluginmanager.register(hang_guard, "hang_guard")
+'''
+HANGS = '''import time
+
+import pytest
+
+
+def test_before():
+    pass
+
+
+def test_hangs():
+    time.sleep(60)
+
+
+def test_after():
+    pass
+
+
+@pytest.mark.native_timing
+def test_timing():
+    pass
+'''
+HANGS_AGAIN = '''import time
+
+
+def test_hangs_first():
+    time.sleep(60)
+
+
+def test_hangs_second():
+    time.sleep(60)
+
+
+def test_hangs_third():
+    time.sleep(60)
+
+
+def test_after():
+    pass
+'''
+
+
+def _guard(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The project runs the repository's own tests/hang_guard.py, registered as
+    tests/conftest.py registers it, under a limit of DEMO_HANG_LIMIT_SECONDS;
+    its snapshot is rewritten for the guard's marker. No native dump tool is
+    found unless a test fakes one (CI has neither py-spy nor procdump)."""
+    shutil.copy(ROOT / "tests" / "hang_guard.py", project / "tests" / "hang_guard.py")
+    (project / "tests" / "conftest.py").write_text(GUARD_CONFTEST, encoding="utf-8")
+    _rebaseline(project, "")
+    monkeypatch.setattr(run_natives, "NATIVE_HANG_LIMIT_SECONDS", DEMO_HANG_LIMIT_SECONDS)
+    monkeypatch.setattr(run_natives, "find_native_dumper", lambda: None)
+
+
+def _fake_dumper(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    """A native dumper that runs ``code`` with the hung pid as its argument and
+    whose stdout is the dump, found in place of py-spy."""
+    fake = run_natives.NativeDumper("fake-dumper", ("-c", code, "{pid}"), True, ".native.txt")
+    monkeypatch.setattr(run_natives, "find_native_dumper", lambda: (sys.executable, fake))
+
+
+def test_every_process_runs_under_the_native_hang_limit(monkeypatch, tmp_path):
+    env = _started_environment(monkeypatch, tmp_path, "behaviour")
+    assert env["TEDEDIT_TEST_TIMEOUT"] == str(run_natives.NATIVE_HANG_LIMIT_SECONDS)
+    # the guard's own kill waits past the runner's native dump
+    assert float(env["TEDEDIT_TEST_KILL_GRACE_SECONDS"]) > run_natives.NATIVE_DUMP_TIMEOUT_SECONDS
+    assert run_natives.NATIVE_HANG_LIMIT_SECONDS <= 180
+    # faulthandler_timeout would turn the hang guard off (tests/hang_guard.py)
+    assert not any("faulthandler_timeout" in part for part in run_natives.command("x", "behaviour", []))
+
+
+def test_a_run_under_the_hang_guard_stays_green(project, monkeypatch):
+    _guard(project, monkeypatch)
+    status, log = _run(project, _demo(project))
+    assert status == 0, log
+    assert "HANG" not in log
+
+
+def test_a_hung_test_costs_only_itself(project, monkeypatch):
+    _guard(project, monkeypatch)
+    status, log = _run(project, _demo(project, text=HANGS))
+    assert status == 1, log
+    hang = re.search(r"^   HANG tests/test_native_demo.py::test_hangs after 2 s, stacks: (.+?), native: (.+)$",
+                     log, re.M)
+    assert hang, log
+    assert "Timeout (" in Path(hang.group(1)).read_text(encoding="utf-8", errors="replace")
+    assert hang.group(2).startswith("none (no native dump tool found: py-spy, procdump not on PATH)"), log
+    assert "resume 1 of" in log, log
+    assert "behaviour: inventory 3: 2 passed, 0 allowed skips, 1 hung" in log, log
+    assert "NOT GREEN: tests/test_native_demo.py::test_hangs hung: killed by the hang guard after 2 s" in log, log
+    assert "timing: inventory 1: 1 passed, 0 allowed skips" in log, log
+    assert "test_hangs passed" not in log
+
+
+def test_resumes_stop_at_the_cap(project, monkeypatch):
+    _guard(project, monkeypatch)
+    monkeypatch.setattr(run_natives, "MAX_RESUMES_PER_FILE", 1)
+    status, log = _run(project, _demo(project, text=HANGS_AGAIN), "--tier", "behaviour")
+    assert status == 1, log
+    assert log.count("   HANG tests/test_native_demo.py::test_hangs_") == 2, log
+    assert "resume 2 of" not in log, log
+    assert "inventory 4: 0 passed, 0 allowed skips, 2 hung, 2 not run" in log, log
+    assert "2 nodes not run after 1 resumes (MAX_RESUMES_PER_FILE)" in log, log
+
+
+def test_stop_on_failure_stops_after_the_first_not_green_process(project):
+    failing = _demo(project, "test_native_a.py", behaviour="assert False")
+    passing = _demo(project, "test_native_b.py")
+    status, log = _run(project, failing, passing, "--stop-on-failure")
+    assert status == 1, log
+    assert "== tests/test_native_b.py [behaviour]" not in log and "[timing]" not in log, log
+    assert "stopped (--stop-on-failure)" in log, log
+    status, log = _run(project, failing, passing)
+    assert "== tests/test_native_b.py [behaviour]" in log and "== tests/test_native_b.py [timing]" in log, log
+
+
+def test_a_hung_process_is_dumped_natively_before_it_is_killed(project, monkeypatch):
+    _guard(project, monkeypatch)
+    _fake_dumper(monkeypatch, "import sys; print('native frames of pid', sys.argv[1])")
+    status, log = _run(project, _demo(project, text=HANGS), "--tier", "behaviour")
+    assert status == 1, log
+    hang = re.search(r"^   HANG tests/test_native_demo.py::test_hangs after 2 s, stacks: (.+?), native: (.+)$",
+                     log, re.M)
+    assert hang, log
+    pid = hang.group(1).rsplit("-", 1)[1].removesuffix(".log")
+    assert Path(hang.group(2)).read_text(encoding="utf-8").strip() == f"native frames of pid {pid}", log
+    assert "inventory 3: 2 passed, 0 allowed skips, 1 hung" in log, log
+
+
+def test_a_stuck_native_dumper_is_cut_off(project, monkeypatch):
+    _guard(project, monkeypatch)
+    monkeypatch.setattr(run_natives, "NATIVE_DUMP_TIMEOUT_SECONDS", 1)
+    _fake_dumper(monkeypatch, "import time; time.sleep(60)")
+    status, log = _run(project, _demo(project, text=HANGS), "--tier", "behaviour")
+    assert status == 1, log
+    assert "native: none (fake-dumper timed out after 1 s and was killed)" in log, log
+    assert "inventory 3: 2 passed, 0 allowed skips, 1 hung" in log, log

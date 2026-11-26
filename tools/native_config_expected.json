@@ -16,7 +16,7 @@
     "empty_parameter_set_mark": "",
     "enable_assertion_pass_hook": false,
     "faulthandler_exit_on_timeout": false,
-    "faulthandler_timeout": "900",
+    "faulthandler_timeout": 0.0,
     "filterwarnings": [],
     "junit_duration_report": "total",
     "junit_family": "xunit2",
@@ -161,7 +161,6 @@
     "noconftest": false,
     "numprocesses": null,
     "override_ini": [
-     "faulthandler_timeout=900",
      "python_files=test_*.py *_test.py",
      "python_classes=Test",
      "python_functions=test"
@@ -481,7 +480,7 @@
     "empty_parameter_set_mark": "",
     "enable_assertion_pass_hook": false,
     "faulthandler_exit_on_timeout": false,
-    "faulthandler_timeout": "900",
+    "faulthandler_timeout": 0.0,
     "filterwarnings": [],
     "junit_duration_report": "total",
     "junit_family": "xunit2",
@@ -626,7 +625,6 @@
     "noconftest": false,
     "numprocesses": null,
     "override_ini": [
-     "faulthandler_timeout=900",
      "python_files=test_*.py *_test.py",
      "python_classes=Test",
      "python_functions=test"
@@ -716,7 +714,7 @@
     "empty_parameter_set_mark": "",
     "enable_assertion_pass_hook": false,
     "faulthandler_exit_on_timeout": false,
-    "faulthandler_timeout": "900",
+    "faulthandler_timeout": 0.0,
     "filterwarnings": [],
     "junit_duration_report": "total",
     "junit_family": "xunit2",
@@ -861,7 +859,6 @@
     "noconftest": false,
     "numprocesses": null,
     "override_ini": [
-     "faulthandler_timeout=900",
      "python_files=test_*.py *_test.py",
      "python_classes=Test",
      "python_functions=test"

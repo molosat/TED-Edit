@@ -28,7 +28,8 @@ def test_a_young_run_is_not_listed():
 
 
 def test_a_natives_run_keeps_its_own_guard():
-    cmd = r"C:\Python312\python.exe -m pytest -q -s -o faulthandler_timeout=900 tests/test_native_tools.py"
+    # tools/run_natives.py's command line: one native file, killed by the runner's own --timeout
+    cmd = r"C:\Python312\python.exe -m pytest -q -s -p no:cacheprovider tests/test_native_tools.py"
     assert stale([Proc(10, 1, OLD, cmd)], NOW, 40) == []
 
 

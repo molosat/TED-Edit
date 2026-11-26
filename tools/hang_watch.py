@@ -5,7 +5,8 @@ returns; this catches what it cannot: a hang outside any test (collection, a
 session fixture, a wrapper script's own loop) or a run that is merely far
 slower than it should be. It lists every pytest process older than the limit,
 skipping xdist workers (their controller is the run) and runs that carry their
-own guard (tools/run_natives.py passes faulthandler_timeout).
+own guard (tools/run_natives.py runs one native file per process under its
+--timeout).
 
     py -3.12 tools/hang_watch.py --minutes 40            # wait; exit 1 at the first stale run
     py -3.12 tools/hang_watch.py --minutes 40 --once     # report now; exit 1 if any
@@ -28,7 +29,9 @@ QUERY = ("Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcess
 # the executable is python, the py launcher or pytest, and pytest is the module.
 EXECUTABLE = re.compile(r'^\s*"?(?:[^"]*[\\/])?(py|pythonw?[\d.]*|pytest)(?:\.exe)?"?(?:\s|$)', re.I)
 MODULE = re.compile(r"\s-m\s+pytest\b")
-GUARDED = "faulthandler_timeout"
+# A native file on the command line: tools/run_natives.py starts one pytest per native
+# file and kills it past its own --timeout.
+GUARDED = re.compile(r"tests[\\/]test_native_\w+\.py")
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,7 @@ def stale(procs, now, minutes, own_pid=None):
     only the outermost of a chain of matching processes is listed."""
     own = _ancestors(procs, own_pid) if own_pid else set()
     runs = {proc.pid: proc for proc in procs
-            if _is_pytest(proc.cmd) and GUARDED not in proc.cmd and proc.pid not in own}
+            if _is_pytest(proc.cmd) and not GUARDED.search(proc.cmd) and proc.pid not in own}
     found = [proc for proc in runs.values()
              if proc.ppid not in runs and now - proc.started > minutes * 60]
     return sorted(found, key=lambda proc: proc.started)

@@ -50,6 +50,13 @@ variables the plugin does nothing. Each process writes <dir>/<pid>.json:
   depend on where the checkout lives;
 - ``exitstatus``.
 
+A process the hang guard kills never reaches pytest_sessionfinish, so it
+writes no record. When TEDEDIT_NATIVE_JOURNAL_DIR is set too, each process
+also appends one JSON line per finished node to <journal dir>/<pid>.jsonl
+(``node``, its worst ``outcome``, its skip or xfail ``reason``) as that
+node's teardown is reported: the runner reads it to resume a killed file
+without the nodes that already ran.
+
 The runner judges a tier from these records and an inventory it collects
 with the same arguments in a separate --collect-only process, never from
 pytest's text summary.
@@ -60,6 +67,8 @@ import json
 import os
 import sys
 from pathlib import Path
+
+import pytest
 
 FORMAT = 8
 # config.option attributes left out of ``config``, each checked another way:
@@ -216,7 +225,13 @@ def pytest_collection_finish(session):
     _record_plugins(session.config)
 
 
-def pytest_runtest_logreport(report):
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    _record_outcome(report)
+    if report.when == "teardown":                  # pytest reports a teardown for every node it started
+        _append_journal(report.nodeid)
+
+
+def _record_outcome(report: pytest.TestReport) -> None:
     outcomes, reasons, calls, node = _state["outcomes"], _state["reasons"], _state["calls"], report.nodeid
     xfail = getattr(report, "wasxfail", None)
     if report.when == "call" or (report.when == "setup" and report.skipped):
@@ -236,6 +251,18 @@ def pytest_runtest_logreport(report):
     previous = outcomes.get(node)
     if previous is None or SEVERITY.index(outcome) > SEVERITY.index(previous):
         outcomes[node] = outcome
+
+
+def _append_journal(node: str) -> None:
+    """One line for a finished node (see the module docstring), written at once:
+    a killed process writes nothing after."""
+    folder: str | None = os.environ.get("TEDEDIT_NATIVE_JOURNAL_DIR")
+    if not folder or not _active():
+        return
+    entry = {"node": node, "outcome": _state["outcomes"].get(node), "reason": _state["reasons"].get(node, "")}
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    with open(Path(folder) / f"{os.getpid()}.jsonl", "a", encoding="utf-8") as journal:
+        journal.write(json.dumps(entry) + "\n")
 
 
 def _effective(config):
