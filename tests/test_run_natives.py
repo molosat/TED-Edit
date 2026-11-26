@@ -1559,3 +1559,20 @@ def test_a_stuck_native_dumper_is_cut_off(project, monkeypatch):
     assert status == 1, log
     assert "native: none (fake-dumper timed out after 1 s and was killed)" in log, log
     assert "inventory 3: 2 passed, 0 allowed skips, 1 hung" in log, log
+
+
+def test_a_hang_file_deleted_while_it_is_read_is_no_hang(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard deletes its file when its process ends normally, which can
+    fall between the runner listing the folder and reading the file."""
+    results = tmp_path / "results"
+    vanishing = run_natives.hang_folder(results) / "session-123.log"
+    vanishing.parent.mkdir()
+    vanishing.write_text(run_natives.HANG_FILE_HEADER, encoding="utf-8")
+    read_text = Path.read_text
+
+    def read_after_the_guard_deleted_it(path: Path, *args: object, **kwargs: object) -> str:
+        path.unlink()
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_after_the_guard_deleted_it)
+    assert run_natives.find_hangs(results) == []

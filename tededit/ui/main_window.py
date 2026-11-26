@@ -302,6 +302,16 @@ class MainWindow(QMainWindow):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # Python's cyclic collector runs only on this thread while the window
+        # is open, before any worker starts: a worker's collection could
+        # destroy a dropped Qt object off the GUI thread (collector module).
+        self._gui_collection_owner: int = collector.take_automatic_collection()
+        gui_collection_owner: int = self._gui_collection_owner   # a local: the lambda must not keep the window alive
+        self.destroyed.connect(lambda: collector.return_automatic_collection(gui_collection_owner))
+        self._gui_collection_timer = QTimer(self)
+        self._gui_collection_timer.setInterval(collector.GUI_COLLECTION_POLL_MS)
+        self._gui_collection_timer.timeout.connect(collector.collect_due_generation)
+        self._gui_collection_timer.start()
         self.resize(1100, 750)
         self.setAcceptDrops(True)
         self.settings = QSettings("tededit", "tededit")
@@ -3837,6 +3847,8 @@ class MainWindow(QMainWindow):
             self._overdue_sweep_timer.stop()
             self._release_timer.stop()
             collector.release()
+            self._gui_collection_timer.stop()
+            collector.return_automatic_collection(self._gui_collection_owner)
             kernel.forget_readonly_parses()
             self.test_loop.stop()       # follows no game further; closes or launches nothing
             self._close_generator_windows()

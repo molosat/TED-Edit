@@ -380,3 +380,55 @@ def test_opening_does_nothing_while_freezing_is_off(collector_state, monkeypatch
     startup = Node()
     collector.opening()
     assert tracked(startup) and gc.get_freeze_count() == 0
+
+
+# How long a test waits for a thread it holds or releases.
+THREAD_WAIT_SECONDS = 5
+# Allocations, in young-generation thresholds, that make a young collection due.
+YOUNG_THRESHOLDS_ALLOCATED = 2
+
+
+def test_a_window_takes_automatic_collection_and_the_last_one_hands_it_back(collector_state: None) -> None:
+    first: int = collector.take_automatic_collection()
+    second: int = collector.take_automatic_collection()
+    assert not gc.isenabled()
+    collector.return_automatic_collection(first)
+    collector.return_automatic_collection(first)   # its destruction after its close
+    assert not gc.isenabled()
+    collector.return_automatic_collection(second)
+    assert gc.isenabled()
+
+
+def test_a_paused_call_in_flight_keeps_automatic_collection_taken(collector_state: None) -> None:
+    inside, release = threading.Event(), threading.Event()
+
+    @collector.paused
+    def hold() -> None:
+        inside.set()
+        assert release.wait(THREAD_WAIT_SECONDS)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    assert inside.wait(THREAD_WAIT_SECONDS)
+    owner: int = collector.take_automatic_collection()
+    release.set()
+    worker.join(THREAD_WAIT_SECONDS)
+    assert not gc.isenabled()    # the pause ended after the window took collection
+    collector.return_automatic_collection(owner)
+    assert gc.isenabled()
+
+
+def test_due_collections_run_only_for_an_owner_and_outside_a_pause(collector_state: None) -> None:
+    young: list[weakref.ref] = []
+    owner: int = collector.take_automatic_collection()
+    try:
+        young.append(cycle())
+        allocations: list[list[int]] = [[] for _ in range(YOUNG_THRESHOLDS_ALLOCATED * gc.get_threshold()[0])]
+        assert allocations      # alive, so they count toward the young generation
+        assert collector.paused(collector.collect_due_generation)() is None
+        assert young[0]() is not None
+        assert collector.collect_due_generation() is not None
+        assert young[0]() is None
+    finally:
+        collector.return_automatic_collection(owner)
+    assert collector.collect_due_generation() is None

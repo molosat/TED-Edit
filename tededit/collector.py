@@ -45,11 +45,23 @@ objects. On the real map that was half of a zone stroke and of a save
   ``may_sweep=False`` to the settle that would sweep after an open, which
   then waits for a later settle or the overdue timer.
 
+- While an editor window is open, collection runs only on the GUI thread
+  (``take_automatic_collection``): automatic collection is off and the
+  window calls ``collect_due_generation`` every ``GUI_COLLECTION_POLL_MS``.
+  Automatic collection runs on whichever thread allocates, and a worker's
+  collection that reached a dropped Qt object destroyed it on that worker:
+  the destructor held Qt's signal-slot lock while it waited for the GIL,
+  and the GUI thread, holding the GIL, waited for that lock in a
+  QObject::connect (2026-11-25, half of the native editing runs hung at
+  startup). The live object found then, a viewport's parentless input
+  Session, is parented now, but any dropped QObject cycle can do it.
+
 Frozen objects are invisible to ``gc.get_objects()``, which leak-count
 tests read, so the offscreen test session turns ``freezing`` off.
 """
 import functools
 import gc
+import itertools
 import sys
 import threading
 import time
@@ -63,6 +75,13 @@ IDLE_SWEEP_MS = 10000
 # read-only cache keeps four, so live growth after a sweep stays near half
 # of this; about nine retained dead trees reach it.
 SWEEP_CAP_MS, SWEEP_GROWTH = 60000, 4_000_000
+# How often the GUI thread runs collect_due_generation: the longest a due
+# collection waits.
+GUI_COLLECTION_POLL_MS = 100
+# CPython's rule for a full collection: only once the objects promoted to the
+# oldest generation since the last one are this share of what it kept.
+FULL_COLLECTION_PENDING_RATIO = 0.25
+OLDEST_GENERATION = 2
 _clock = time.monotonic
 
 freezing = True
@@ -75,6 +94,11 @@ _settled = False   # a settle froze the heap and no release has thawed it
 _due_since = None  # _clock() when the pending sweep became due
 _freezes = 0       # settles and retains that froze since the last sweep
 _swept_blocks = 0  # sys.getallocatedblocks() just after the last sweep
+_gui_owners: set[int] = set()     # windows collecting on the GUI thread instead
+_owner_ids: itertools.count = itertools.count(1)
+_enabled_before_gui: bool = True  # automatic collection's state before the first owner
+_long_lived_total = 0             # objects the last full collection run here kept
+_long_lived_pending = 0           # objects promoted to the oldest generation since
 
 
 def paused(function):
@@ -95,6 +119,79 @@ def paused(function):
                 if _depth == 0 and _resume:
                     gc.enable()
     return call
+
+
+def _set_automatic(enabled: bool) -> None:
+    # Under _lock. A paused call in flight applies it when the outermost one returns.
+    global _resume
+    if _depth:
+        _resume = enabled
+    elif enabled:
+        gc.enable()
+    else:
+        gc.disable()
+
+
+def take_automatic_collection() -> int:
+    """Turn automatic collection off while the caller (an editor window) runs
+    ``collect_due_generation`` on the GUI thread instead; returns the owner
+    id to hand back. Ids are never reused, so a late return cannot release
+    a newer window's hold."""
+    global _enabled_before_gui
+    owner_id: int = next(_owner_ids)
+    with _lock:
+        if not _gui_owners:
+            _enabled_before_gui = _resume if _depth else gc.isenabled()
+            _set_automatic(False)
+        _gui_owners.add(owner_id)
+    return owner_id
+
+
+def return_automatic_collection(owner_id: int) -> None:
+    """Undo ``take_automatic_collection``; the last owner restores automatic
+    collection as the first one found it. A second return (the window's
+    close, then its destruction) does nothing."""
+    with _lock:
+        if owner_id not in _gui_owners:
+            return
+        _gui_owners.discard(owner_id)
+        if not _gui_owners:
+            _set_automatic(_enabled_before_gui)
+
+
+def collect_due_generation() -> int | None:
+    """Run the collection that automatic collection would have run by now, on
+    the calling (GUI) thread, and return its generation. None: no window took
+    collection over, a paused kernel call is building a tree, or none is due.
+
+    The rule is CPython's: the oldest generation whose count passed its
+    threshold, but a full collection only once the objects promoted since the
+    last one reach ``FULL_COLLECTION_PENDING_RATIO`` of what it kept."""
+    global _long_lived_total, _long_lived_pending
+    counts: tuple[int, int, int] = gc.get_count()
+    thresholds: tuple[int, int, int] = gc.get_threshold()
+    # A zero first threshold is CPython's own switch for "never collect automatically".
+    is_automatic_collection_off: bool = thresholds[0] == 0
+    if not _gui_owners or _depth or is_automatic_collection_off:
+        return None
+    for generation in range(OLDEST_GENERATION, -1, -1):
+        if counts[generation] <= thresholds[generation]:
+            continue
+        if generation == OLDEST_GENERATION:
+            if _long_lived_pending < _long_lived_total * FULL_COLLECTION_PENDING_RATIO:
+                continue
+            gc.collect(OLDEST_GENERATION)
+            _long_lived_total, _long_lived_pending = len(gc.get_objects(OLDEST_GENERATION)), 0
+            return generation
+        # Only the generation below the oldest promotes its survivors into it.
+        if generation != OLDEST_GENERATION - 1:
+            gc.collect(generation)
+            return generation
+        young_object_count: int = sum(len(gc.get_objects(younger)) for younger in range(generation + 1))
+        unreachable_count: int = gc.collect(generation)
+        _long_lived_pending += young_object_count - unreachable_count
+        return generation
+    return None
 
 
 def delay_ms():

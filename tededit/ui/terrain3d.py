@@ -474,7 +474,9 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._overlay_requested = (None, .5)
         from ..controllers import Controllers
         from ..session import Session
-        self._input_controllers = Controllers(Session())
+        # Parented, so Qt deletes it with the view: dropped parentless, it and
+        # its Qt children sat in a cycle the collector finalized later.
+        self._input_controllers = Controllers(Session(self))
         self.input = ViewportInput(self, self._input_controllers)
         self._radius = 100.0
         self._framed = True

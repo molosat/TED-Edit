@@ -179,7 +179,9 @@ class D3DView(CameraSurface, QWidget):
         self.look_through = None
         from ..controllers import Controllers
         from ..session import Session
-        self._input_controllers = Controllers(Session())
+        # Parented, so Qt deletes it with the view: dropped parentless, it and
+        # its Qt children sat in a cycle the collector finalized later.
+        self._input_controllers = Controllers(Session(self))
         self.input = ViewportInput(self, self._input_controllers)
         # TED-Edit's background until a map supplies its own (pass43 section 6).
         self.clear_colour = DEFAULT_CLEAR

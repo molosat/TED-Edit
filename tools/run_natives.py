@@ -553,7 +553,10 @@ def find_hangs(results: Path) -> list[Hang]:
     (the runner's --timeout), which is reported as that, not as a hang."""
     hangs: list[Hang] = []
     for path in sorted(hang_folder(results).glob("*.log")):
-        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            text: str = path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue    # its process ended normally after the listing: the guard deleted it
         if not text.startswith(HANG_FILE_HEADER) or HANG_STACKS_START not in text:
             continue
         limit_seconds, node = text.splitlines()[0].removeprefix(HANG_FILE_HEADER).split(" s: ", 1)
