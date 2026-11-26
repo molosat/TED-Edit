@@ -44,6 +44,7 @@ IDLE_TURN_MS = 15                    # one single-shot timer per turn, as the re
 IDLE_TURNS = 200
 IDLE_TURN_CPU_BUDGET_MS = 1.0
 BACKGROUND_TASKS_TIMEOUT_MS = 60000  # the catalogue's thumbnail sources took about 11 s
+SAVED_INTERFACE_TIMEOUT_MS = 20000   # make_window's startup switch into the saved interface
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -121,7 +122,11 @@ def make_window(app, monkeypatch, request, isolated_session_state):
     monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(f"Unexpected dialog: {args[2]}"))
     windows = []
 
-    def make(renderer="Direct3D9"):
+    def make(renderer: str = "Direct3D9", *, stay_in_legacy: bool = False) -> MainWindow:
+        """A window started as tededit/__main__.py starts one: built in Legacy,
+        shown, then entering the saved interface (unset: Modern, where a real
+        user starts). ``stay_in_legacy`` skips that last step, for tests about
+        the Legacy shell or a swap out of it."""
         settings = main_window.QSettings("tededit", "tededit")
         settings.setValue("terrainRenderer", renderer)
         if renderer == "Direct3D9":
@@ -131,6 +136,11 @@ def make_window(app, monkeypatch, request, isolated_session_state):
         window.show()
         windows.append(window)
         assert wait_for(lambda: window.isVisible(), 2000)
+        if not stay_in_legacy:
+            assert window.apply_saved_interface(), window.interface_switcher.last_failure_stage
+            assert wait_for(lambda: window.interface_switcher.pending is None, SAVED_INTERFACE_TIMEOUT_MS), \
+                "the saved interface never finished mounting"
+            assert window.shell.name == window.settings.value("interface", "modern"), window.renderer_failure
         # Keep the frame on screen (800 px is too tall at 150% on 1080p). The
         # D3D back buffer starts monitor-sized, so an on-screen view fits it.
         available = window.screen().availableGeometry()
@@ -290,7 +300,7 @@ def test_d3d_round_trips_meet_the_targets(make_window, make_map, size):
     growths = 0
     window.interface_switcher.timings.clear()
     for _ in range(10):
-        for name in ("modern", "legacy"):
+        for name in ("legacy", "modern"):   # round trips out of Modern, where the window starts
             probe.events.clear()
             buffer = renderer.back_buffer_size
             visible, size_before, start = view.isVisible(), view.size(), perf_counter()
@@ -324,7 +334,7 @@ def test_native_window_across_swaps(make_window, make_map):
     assert qualify_d3d_scene(window) is view
     hwnd, renderer = int(view.winId()), view.renderer
     for _ in range(5):
-        for name in ("modern", "legacy"):
+        for name in ("legacy", "modern"):   # out of Modern and back, where the window starts
             assert switch(window, name) == (True, "")
             assert int(view.winId()) == hwnd and view.renderer is renderer
             assert presents_again(view)
@@ -383,7 +393,7 @@ def test_hwnd_replacement_rebuilds_the_scene_in_modern(make_window, make_map):
 
 
 def test_rollback_resumes_rendering_with_unsaved_state(make_window, make_map):
-    window = make_window()
+    window: MainWindow = make_window(stay_in_legacy=True)   # a failed swap out of Legacy
     open_map(window, make_map, "small")
     labels = dirty(window)
     window.view_host.show_workspace("3d")
@@ -401,16 +411,17 @@ def test_recovery_and_retry_with_unsaved_state(make_window, make_map):
     window = make_window()
     open_map(window, make_map, "small")
     labels = dirty(window)
-    assert switch(window, "modern") == (True, "")
+    # Modern is the unset default (make_window): the recovery to Legacy and the
+    # retry must leave the saved choice unset (apply_saved_interface).
     window.terrain_view.failed.emit("simulated device loss")
     assert wait_for(lambda: window.shell.name == "legacy" and window.view_host.current_workspace() == "2d")
-    assert window.renderer_failure and window.settings.value("interface") == "modern"
+    assert window.renderer_failure and window.settings.value("interface") is None
     assert list(window.document.history.labels) == labels and window.document.dirty
     assert window.retry_3d()
     view = window.terrain_view
     assert presents_again(view) and window.renderer_failure == ""
     assert qualify_d3d_scene(window) is view and not window.renderer_recovery.retry_pending
-    assert window.settings.value("interface") == "modern"
+    assert window.settings.value("interface") is None
 
 
 @pytest.mark.native_timing
@@ -438,7 +449,9 @@ def test_modern_to_legacy_2d_with_and_without_a_renderer(make_window, make_map, 
 
 @pytest.mark.native_timing
 def test_opengl_swaps_with_a_real_context(make_window, make_map):
-    window = make_window("OpenGL")
+    # Legacy start: the warm-up gate below covers the first bind of the
+    # idle-prebuilt Modern shell, which only a Legacy user's first swap does.
+    window: MainWindow = make_window("OpenGL", stay_in_legacy=True)
     open_map(window, make_map, "small")
     window.view_host.show_workspace("3d")
     view = window.terrain_view
@@ -509,9 +522,6 @@ def test_parked_shell_leaves_an_idle_window_idle(make_window: Callable[..., Main
     view's own frames would cost more than the budget, and the parked shell
     needs no map to churn."""
     window: MainWindow = make_window("OpenGL")
-    window.settings.setValue("interface", "modern")
-    assert window.apply_saved_interface()
-    assert wait_for(lambda: window.shell.name == "modern" and window.interface_switcher.pending is None)
     assert "legacy" in window.interface_switcher.parked
     at_startup: IdleTurns = measure_idle_turns(window)
     assert switch(window, "legacy") == (True, "")

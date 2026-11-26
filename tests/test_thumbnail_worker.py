@@ -795,35 +795,6 @@ def test_main_window_fingerprints_via_start_task_after_xml(setup, monkeypatch):
         window.close()
 
 
-@pytest.mark.native_windows
-def test_d3d_twenty_real_types(tmp_path):
-    from tededit.gamedata import GameData, find_game_roots
-    from tededit.ui.background import build_xml_catalogue
-    roots = find_game_roots()
-    if not roots:
-        pytest.skip('No installed game')
-    app = QApplication.instance() or QApplication([])
-    catalogue = build_xml_catalogue(roots[0])
-    choices = [(n, 'land') for n in catalogue.offered['land'][:20]]
-    assert len(choices) == 20
-    manager = ThumbnailManager(ThumbnailCache(tmp_path / 'cards'), 'd3d')
-    record = Recorder()
-    manager.card_ready.connect(record.card_ready)
-    manager.card_failed.connect(record.card_failed)
-    try:
-        manager.start(GameData(roots[0], cache_root=tmp_path / 'hashes'),
-                      GameData(roots[0], patches=False, cache_root=tmp_path / 'hashes'), choices)
-        wait_until(lambda: len(record.ready) + len(record.failed) == 20, timeout=450000)
-        assert not record.failed
-        for _, _, path in record.ready:
-            image = QImage(str(path))
-            assert len({image.pixel(x, y) for y in range(image.height()) for x in range(image.width())}) > 1
-    finally:
-        manager.stop()
-        wait_until(lambda: not manager._retiring)
-        app.processEvents()
-
-
 def test_thumbnail_start_failure_never_breaks_game_load(monkeypatch):
     # A failing thumbnail start is reported in the status bar; the task
     # delivery that applies game-data results must not see the exception.

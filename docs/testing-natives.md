@@ -458,6 +458,28 @@ the GIL stretched its wall time. That stall also exists on master; this
 can be followed up as a finding of its own. Warm caches are what a user has
 from the second start on.
 
+## Windows start in the interface a user starts in
+
+`make_window` (tests/test_native_ui_modern.py, shared by every native file)
+starts a window as `tededit/__main__.py` does: built in Legacy, shown, then
+`apply_saved_interface()`. The test profile has no saved interface, so that
+is Modern, the default. Before, native windows stayed in the Legacy shell
+startup builds first, and a Modern-only cost (the parked Legacy shell's
+show/hide loop, #334) went unmeasured. `make_window(renderer,
+stay_in_legacy=True)` keeps the old start, only for tests about the Legacy
+shell or a swap out of it.
+
+## The real thumbnail backend
+
+Every other test runs the thumbnail worker on the fake backend (the runner
+and tests/conftest.py set `TEDEDIT_THUMBNAIL_BACKEND=fake`).
+tests/test_native_thumbnails.py names the Direct3D 9 backend itself: twenty
+real cards in the behaviour tier, and in the timing tier an editor's first
+start on a cold thumbnail cache, gated on the time to the first real card
+and on the GUI thread's longest stall while the cards render. A card counts
+as real when its corners hold render_capture's clear colour; the fake
+backend's gradient fails that check.
+
 ## Why each test opens its own window
 
 Sharing one window or one real map per module was tried and dropped. After

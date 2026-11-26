@@ -60,9 +60,7 @@ def legacy_window(make_window, tmp_path):
     from shutil import copyfile
     path = tmp_path/"real.ted"
     copyfile(real_map(), path)
-    window = make_window("OpenGL")   # the 3D tab is never opened: Legacy 2D only
-    if window.shell.name != "legacy":
-        assert switch(window, "legacy") == (True, "")
+    window: MainWindow = make_window("OpenGL", stay_in_legacy=True)   # the 3D tab is never opened: Legacy 2D only
     assert window.open_map(path)
     window.view_host.show_workspace("2d")
     assert wait_for(lambda: not [k for k in window._tasks if k[0] in ("names", "templates", "xml")], 180000)

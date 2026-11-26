@@ -72,7 +72,6 @@ BLANK_MAP_PATCHES = "5x5"
 MAP_TASKS_TIMEOUT_MS = 180000
 MAXIMIZE_TIMEOUT_MS = 10000
 VIEW_TIMEOUT_MS = 60000
-INTERFACE_TIMEOUT_MS = 20000
 # The real-map Direct3D 9 stamp gate (test_real_map_direct3d9_stamp_budget): a Raise
 # stamp at radius STAMP_RADIUS world units on TEDEDIT_REAL_MAP (myrkr: 249 x 249
 # samples, 1971 objects). It cost 36.8-38.5 ms at the median when every stamp rebuilt
@@ -94,14 +93,10 @@ def report() -> Iterator[None]:
 
 
 def blank_map_window(make_window: Callable[..., MainWindow], renderer: str) -> MainWindow:
-    """Modern entered as startup enters it (Legacy parked), a blank 5 x 5 patch land
+    """Modern as make_window starts it (Legacy parked), a blank 5 x 5 patch land
     map, maximized, the 3D workspace from overhead, the Raise tool, the window in the
     foreground for real input."""
     window: MainWindow = make_window(renderer)
-    window.settings.setValue("interface", "modern")
-    assert window.apply_saved_interface()
-    assert wait_for(lambda: window.shell.name == "modern" and window.interface_switcher.pending is None,
-                    INTERFACE_TIMEOUT_MS)
     window.show_document(MapDocument.new("land", patches=BLANK_MAP_PATCHES))
     window.showMaximized()
     assert wait_for(window.isMaximized, MAXIMIZE_TIMEOUT_MS)
