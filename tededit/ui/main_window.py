@@ -3806,6 +3806,10 @@ class MainWindow(QMainWindow):
         if not self.controllers.cinematics.confirm_unsaved():
             event.ignore()
             return
+        animation_dialog: Any = getattr(self, "animation_dialog", None)   # created on first open
+        if animation_dialog is not None and not animation_dialog.confirm_unsaved():
+            event.ignore()
+            return
         self._end_stroke()
         for panel in self.findChildren(ConsolePanel):
             panel.commit_limit()      # a time limit still being typed is saved, not lost

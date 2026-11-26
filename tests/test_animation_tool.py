@@ -12,13 +12,13 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QTreeWidgetItem
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QTreeWidgetItem
 
 from tededit.animation_assets import AnimationEffects, list_animation_models, list_animation_slots
 from tededit.animation_events import AnimationEventTable, FrameEvent, TABLE_VIRTUAL_PATH
 from tededit.gamedata import GameData, find_game_roots
 from tededit.kernel import import_kernel_module
-from tededit.ui.animation import AnimationDialog, TIMELINE_STEPS
+from tededit.ui.animation import AnimationDialog, TIMELINE_STEPS, UNSAVED_EVENTS_TITLE
 from tededit.ui.animation_preview import AnimationScene
 from tededit.ui.main_window import MainWindow
 from test_ui_shells import app, fake_3d, make_window  # noqa: F401
@@ -418,3 +418,37 @@ def test_animation_timer_crosses_loops_and_zero_events(make_window: Callable[[],
     QTest.mouseClick(dialog.controls[1125], Qt.MouseButton.LeftButton)
     assert not dialog.timer.isActive()
     dialog.close()
+
+
+@pytest.mark.parametrize('answer', [QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard,
+                                    QMessageBox.StandardButton.Cancel])
+def test_closing_window_asks_about_unsaved_frame_events(make_window: Callable[[], MainWindow], app: QApplication,
+    animation_game: GameData, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    answer: QMessageBox.StandardButton) -> None:
+    window: MainWindow = make_window()
+    window.game_data = animation_game
+    dialog: AnimationDialog = open_animation(window, app, 'legacy')
+    select_model(dialog, app)
+    QTest.mouseClick(dialog.show_all, Qt.MouseButton.LeftButton, pos=QPoint(5, dialog.show_all.height() // 2))
+    dialog.controls[1148].setCurrentIndex(0)
+    dialog.controls[1152].setCurrentText('Other')
+    edited: bytes = dialog.table.to_bytes()
+    assert edited != SYNTHETIC_TABLE
+    titles: list[str] = []
+
+    def question(*args: Any) -> QMessageBox.StandardButton:
+        titles.append(args[1])
+        return answer
+    monkeypatch.setattr(QMessageBox, 'question', question)
+    output: Path = tmp_path / 'saved.txt'
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args: (str(output), ''))
+    is_closed: bool = window.close()
+    assert titles == [UNSAVED_EVENTS_TITLE]
+    assert is_closed == (answer != QMessageBox.StandardButton.Cancel)
+    if answer == QMessageBox.StandardButton.Cancel:
+        assert window.isVisible() and dialog.table.to_bytes() == edited
+        dialog.close()
+    assert output.exists() == (answer == QMessageBox.StandardButton.Save)
+    if answer == QMessageBox.StandardButton.Save:
+        assert output.read_bytes() == edited
+    assert animation_game.read(TABLE_VIRTUAL_PATH) == SYNTHETIC_TABLE

@@ -14,7 +14,7 @@ import tempfile
 from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QUrl
 from PySide6.QtGui import QColor, QCloseEvent, QHideEvent, QMouseEvent, QPainter, QPaintEvent, QShowEvent
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSlider, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSlider, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..animation_assets import AnimationEffects, AnimationModel, list_animation_models, list_animation_slots
 from ..animation_events import AnimationEventTable, EventLine, FrameEvent, FRAME_UNITS_PER_FRAME, TABLE_VIRTUAL_PATH
@@ -32,6 +32,7 @@ FRAME_DECIMAL_PLACES = 2
 DIALOG_WIDTH_PX = 1040
 DIALOG_HEIGHT_PX = 760
 EVENT_TYPES = (("Sound Effect", "SOUND"), ("Surface Effect", "SURFACE"))
+UNSAVED_EVENTS_TITLE = "Unsaved frame events"
 
 # Original editor dialog 101 (Animation) control ids; `controls` keys and object names use them.
 MODEL_TREE_CONTROL_ID = 1049
@@ -212,7 +213,7 @@ class AnimationDialog(QDialog):
     def set_game(self, game: GameData | None) -> None:
         if self.game is game:
             return
-        has_unsaved_events: bool = self.table.to_bytes() != self.table.source_bytes
+        has_unsaved_events: bool = self.has_unsaved_events()
         self.stop()
         self.preview.release()
         self.loaded_assets = None
@@ -542,14 +543,33 @@ class AnimationDialog(QDialog):
             except OSError as error:
                 self.status.setText(f"Load failed: {error}")
 
-    def choose_save(self) -> None:
+    def has_unsaved_events(self) -> bool:
+        return self.table.to_bytes() != self.table.source_bytes
+
+    def confirm_unsaved(self) -> bool:
+        """Ask Save / Discard / Cancel like the Events and Cinematics prompts;
+        False (Cancel, or a save that did not happen) keeps the caller open."""
+        if not self.has_unsaved_events():
+            return True
+        buttons: QMessageBox.StandardButton = (QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+                                               | QMessageBox.StandardButton.Cancel)
+        answer: QMessageBox.StandardButton = QMessageBox.question(
+            self, UNSAVED_EVENTS_TITLE, "Save frame-event changes?", buttons, QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Save:
+            return self.choose_save()
+        return answer == QMessageBox.StandardButton.Discard
+
+    def choose_save(self) -> bool:
         default: Path = self.source_path or (self.game.root / "Data/XML/AnimationSFXMaps.txt" if self.game else Path("AnimationSFXMaps.txt"))
         path, _filter = QFileDialog.getSaveFileName(self, "Generate Frame Event File", str(default), "Text files (*.txt);;All files (*)")
-        if path:
-            try:
-                self.save_file(Path(path))
-            except (OSError, ValueError, UnicodeError) as error:
-                self.status.setText(f"Save failed: {error}")
+        if not path:
+            return False
+        try:
+            self.save_file(Path(path))
+        except (OSError, ValueError, UnicodeError) as error:
+            self.status.setText(f"Save failed: {error}")
+            return False
+        return True
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
