@@ -2,14 +2,18 @@
 fingerprinting and the collector's sweep wait until its assets are delivered
 and uploaded."""
 
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from PySide6.QtCore import Signal
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 from tededit import collector
 from tededit.ui import main_window
-from test_ui_shells import app, fake_3d, make_map, make_window  # noqa: F401
+from test_ui_shells import FakeTerrainView, app, fake_3d, make_map, make_window  # noqa: F401
 
 
 def loading_window(make_window, monkeypatch):
@@ -85,6 +89,39 @@ def test_a_stopped_manager_retires_the_parked_sources(make_window, monkeypatch):
     window._after_task(key)
     assert started == [] and window._thumbnails_parked is None
     assert not window._thumbnail_resume_timer.isActive()
+
+
+class StrokingView(FakeTerrainView):
+    stroke_started = Signal(float, float, str)
+    stroke_finished = Signal()
+
+
+# The stroke test's hold, long enough that its shorter waits stay inside it on a busy machine.
+TEST_GESTURE_HOLD_MS = 400
+INSIDE_THE_HOLD_MS = TEST_GESTURE_HOLD_MS // 4
+PAST_THE_HOLD_MS = TEST_GESTURE_HOLD_MS + 200
+
+
+def test_a_stroke_in_the_3d_view_pauses_the_thumbnails_until_the_hold_ends(
+        make_window: Callable[[], main_window.MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication) -> None:
+    monkeypatch.setattr(main_window, "create_terrain_view", StrokingView)
+    monkeypatch.setattr(main_window, "THUMBNAIL_RESUME_AFTER_GESTURE_MS", TEST_GESTURE_HOLD_MS)
+    window = make_window()
+    pauses: list[bool] = []
+    monkeypatch.setattr(window.thumbnail_manager, "set_paused", pauses.append)
+    window.view_host.show_workspace("3d")
+    view = window.terrain_view
+    view.stroke_started.emit(1.0, 1.0, "primary")
+    assert pauses == [True]
+    view.stroke_finished.emit()
+    QTest.qWait(INSIDE_THE_HOLD_MS)
+    # A second stroke inside the hold keeps the thumbnails paused.
+    view.stroke_started.emit(1.0, 1.0, "primary")
+    view.stroke_finished.emit()
+    QTest.qWait(INSIDE_THE_HOLD_MS)
+    assert pauses == [True, True]
+    QTest.qWait(PAST_THE_HOLD_MS)
+    assert pauses == [True, True, False]
 
 
 def test_a_native_map_open_prepares_the_terrain_at_once(make_window, make_map, monkeypatch):

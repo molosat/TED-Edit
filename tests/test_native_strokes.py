@@ -20,6 +20,7 @@ import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -98,6 +99,13 @@ STAMPS_PER_STROKE = 20
 STAMP_STROKES = 3
 STAMP_BUDGET_MS = 12.0
 WORLD_UNITS_PER_STAMP = STAMP_RADIUS / 4.0     # the brush stamps every quarter radius
+# The first-stroke gate (test_first_drag_after_a_real_map_load_keeps_its_moves). For 20-25
+# s after a map load ends, thumbnail fingerprinting runs on a pool thread and held the GIL
+# 41 % of the first stroke: that drag got 81-87 % of the mouse moves of the same drag
+# repeated once fingerprinting was done, and 95-100 % with fingerprinting paused for the
+# stroke (the recorded test results, problem 2).
+MIN_FIRST_DRAG_MOVES_RATIO = 0.92
+FINGERPRINTS_DONE_TIMEOUT_MS = 180000
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -304,3 +312,100 @@ def test_real_map_direct3d9_stamp_budget(make_window: Callable[..., MainWindow],
     RESULTS["real_map_direct3d9_stamp"] = result
     print(f"STROKES real_map_direct3d9_stamp {result}", flush=True)
     assert statistics.median(stamps_ms) <= STAMP_BUDGET_MS, result
+
+
+def install_gesture_and_batch_clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A record (perf_counter seconds) of when each press and release reached the 3D
+    view, and when each thumbnail fingerprint batch started on its pool thread with how
+    many types it fingerprinted. A namespace, not a class: the native runner's source
+    check reads module-level functions only."""
+    from tededit.thumbnails import manager as manager_module
+    from tededit.ui.viewport_input import ViewportInput
+    clock = SimpleNamespace(presses=[], releases=[], batch_starts=[], batch_types=[])
+    original_batch: Callable[..., tuple[object, list[object]]] = manager_module.fingerprint_batch
+    original_press: Callable[..., object] = ViewportInput.press
+    original_release: Callable[..., object] = ViewportInput.release
+
+    def timed_batch(*args: object) -> tuple[object, list[object]]:
+        clock.batch_starts.append(perf_counter())
+        batches, rows = original_batch(*args)
+        clock.batch_types.append(len(rows))
+        return batches, rows
+
+    def timed_press(viewport_input: ViewportInput, event: object) -> object:
+        clock.presses.append(perf_counter())
+        return original_press(viewport_input, event)
+
+    def timed_release(viewport_input: ViewportInput, event: object) -> object:
+        clock.releases.append(perf_counter())
+        return original_release(viewport_input, event)
+    monkeypatch.setattr(manager_module, "fingerprint_batch", timed_batch)
+    monkeypatch.setattr(ViewportInput, "press", timed_press)
+    monkeypatch.setattr(ViewportInput, "release", timed_release)
+    return clock
+
+
+def count_batches_started_in_last_drag(clock: SimpleNamespace) -> tuple[int, int]:
+    """(batches started between the last press and release, types they fingerprinted).
+    A batch the pool had queued before the press may start during the drag; it must
+    return at once without fingerprinting anything."""
+    pressed, released = clock.presses[-1], clock.releases[-1]
+    in_drag: list[int] = [types for started, types in zip(clock.batch_starts, clock.batch_types)
+                          if pressed <= started <= released]
+    return len(in_drag), sum(in_drag)
+
+
+def has_fingerprints_left(window: MainWindow) -> bool:
+    manager = window.thumbnail_manager
+    return bool(manager._unfingerprinted or manager._fingerprint_requests or manager._held_batches)
+
+
+def real_map_window_as_its_load_ends(make_window: Callable[..., MainWindow], game_root: Path,
+                                      tmp_path: Path) -> MainWindow:
+    """The real map in Direct3D 9, maximized from overhead with the Raise tool, returned
+    as soon as its load ends: the thumbnails it parked behind the load have just started."""
+    from tededit.ui import main_window
+    from test_native_objects import real_window
+    main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
+    window, view, _ = real_window(make_window, "Direct3D9", tmp_path)
+    window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
+    window.shell.browser.set_collapsed(True)
+    window.showMaximized()
+    assert wait_for(window.isMaximized, MAXIMIZE_TIMEOUT_MS)
+    assert wait_for(lambda: not window._map_loading(), MAP_TASKS_TIMEOUT_MS)
+    real_input.bring_window_to_foreground(window)
+    hub = window.controllers
+    assert hub.camera.set("mode", "Overhead")
+    window.shell.activate_entry("Height")
+    window.shell.hint.close_hint()
+    assert hub.session_controller.set("tool", "Raise") and hub.tool() == "Raise"
+    view.setFocus()
+    quiet(window)
+    return window
+
+
+@pytest.mark.native_timing
+def test_first_drag_after_a_real_map_load_keeps_its_moves(make_window: Callable[..., MainWindow], game_root: Path,
+                                                          tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real-input Raise zigzag on the real map in Direct3D 9 as soon as its load ends,
+    while thumbnail fingerprinting still has work, then again once fingerprinting is done:
+    no fingerprint batch fingerprints a type if it starts between the first drag's press
+    and release, and the first drag gets at least MIN_FIRST_DRAG_MOVES_RATIO of the second drag's mouse moves."""
+    recorder = MoveFrameRecorder()
+    record_moves_and_frames(monkeypatch, recorder)
+    clock: SimpleNamespace = install_gesture_and_batch_clock(monkeypatch)
+    window: MainWindow = real_map_window_as_its_load_ends(make_window, game_root, tmp_path)
+    assert has_fingerprints_left(window), "fingerprinting ended before the first drag: nothing to measure"
+    first: StrokeRun = timed_drag(window, recorder)
+    batches_during_first_drag, types_during_first_drag = count_batches_started_in_last_drag(clock)
+    assert wait_for(lambda: not has_fingerprints_left(window), FINGERPRINTS_DONE_TIMEOUT_MS)
+    quiet(window)
+    second: StrokeRun = timed_drag(window, recorder)
+    moves_ratio: float = first["moves"] / second["moves"]
+    result: dict[str, object] = dict(moves_ratio=round(moves_ratio, 3), batches_during_first_drag=batches_during_first_drag,
+                                     types_during_first_drag=types_during_first_drag,
+                                     batches=len(clock.batch_starts), first=first, second=second)
+    RESULTS["first_drag_after_real_map_load"] = result
+    print(f"STROKES first_drag_after_real_map_load {result}", flush=True)
+    assert types_during_first_drag == 0, result
+    assert moves_ratio >= MIN_FIRST_DRAG_MOVES_RATIO, result

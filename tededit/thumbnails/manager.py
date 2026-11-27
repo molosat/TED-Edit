@@ -81,6 +81,11 @@ class ThumbnailManager(QObject):
         self._fingerprint_requests = {}
         self._fingerprint_cancels = []
         self._batch_ids = 0
+        # set_paused: while set, running batches return early, no batch starts
+        # and no render job is sent. It outlives requests (start, stop, retry).
+        self._paused = threading.Event()
+        # The request's shared resolvers, kept while a pause holds its next batch.
+        self._held_batches: FingerprintBatches | None = None
         self._request = 0
         self._batch_count = 0
         self._unfingerprinted = []
@@ -146,7 +151,7 @@ class ThumbnailManager(QObject):
         cancel = threading.Event()
         self._fingerprint_cancels.append(cancel)
         batches = FingerprintBatches(self.asset_policy, self.xml_policy, renderer_version(self.backend),
-                                     self._hash_root, cancel.is_set)
+                                     self._hash_root, cancel.is_set, self._paused.is_set)
         self._unfingerprinted, self._batch_count = choices, 0
         self._known_failures = None
         self._done, self._total = 0, len(choices)
@@ -155,7 +160,23 @@ class ThumbnailManager(QObject):
             return
         self._next_batch(batches)
 
+    def set_paused(self, paused: bool) -> None:
+        """Hold fingerprinting and render jobs while the user works in a view
+        (MainWindow, around a stroke): both hold the GIL or the GUI thread.
+        The job already in the worker finishes."""
+        if paused:
+            self._paused.set()
+            return
+        self._paused.clear()
+        held, self._held_batches = self._held_batches, None
+        if held is not None:
+            self._next_batch(held)
+        self._next()
+
     def _next_batch(self, batches):
+        if self._paused.is_set():
+            self._held_batches = batches
+            return
         batch = tuple(self._unfingerprinted[:self.BATCH_LIMIT])
         if not batch:
             return
@@ -285,6 +306,7 @@ class ThumbnailManager(QObject):
         self.generation += 1
         self._request += 1
         self._fingerprint_requests.clear()
+        self._held_batches = None
         self._unfingerprinted = []
         self._queue.clear()
         self._pending_fingerprints.clear()
@@ -407,7 +429,7 @@ class ThumbnailManager(QObject):
         process.start(sys.executable, arguments)
 
     def _next(self):
-        if self._stopped or self._current is not None or not self._queue:
+        if self._paused.is_set() or self._stopped or self._current is not None or not self._queue:
             return
         if not self._queue_ranked:
             self._queue.sort(key=self._key_rank)

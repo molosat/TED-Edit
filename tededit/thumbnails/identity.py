@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from typing import Literal
+from typing import Callable, Literal
 
 from ..alo import parse_alo
 from ..d3d.objects import model_key, resolve_type, _model_textures, shield_meshes
@@ -95,17 +95,27 @@ class FingerprintBatches:
     batch at a time, so no two threads use it at once. ``cancelled`` is
     polled between setup steps and types: a stopped manager drops the result
     anyway, and the resolvers hold the game's archives in memory.
+    ``paused`` is polled between types: a paused batch returns the rows it
+    has, so it stops holding the GIL while the user strokes or drags.
     """
 
-    def __init__(self, asset_policy, xml_policy, renderer_version, cache_root, cancelled=None):
+    def __init__(self, asset_policy: dict, xml_policy: dict, renderer_version: str, cache_root: Path | None,
+                 cancelled: Callable[[], bool] | None = None,
+                 paused: Callable[[], bool] | None = None) -> None:
         self.asset_policy, self.xml_policy = asset_policy, xml_policy
         self.renderer_version, self.cache_root = renderer_version, cache_root
         self.cancelled = cancelled or (lambda: False)
+        self.paused: Callable[[], bool] = paused or (lambda: False)
         self._resolvers = None
 
     def run(self, choices, budget_s=None):
         """Rows for a prefix of ``choices``: all of them, or as many as fit in
-        ``budget_s`` seconds of fingerprinting (at least one)."""
+        ``budget_s`` seconds of fingerprinting (at least one), or those done
+        before a pause (possibly none)."""
+        # A batch queued before a pause may start during it: the resolvers'
+        # setup alone is seconds of Python.
+        if self.paused():
+            return []
         if self._resolvers is None:
             data = from_policy(self.asset_policy, cache_root=self.cache_root)
             if self.cancelled():
@@ -118,7 +128,7 @@ class FingerprintBatches:
         deadline = None if budget_s is None else time.perf_counter() + budget_s
         results = []
         for name, kind in choices:
-            if self.cancelled():
+            if self.cancelled() or self.paused():
                 return results
             try:
                 key = _fingerprint(data, xml, name, kind=kind, renderer_version=self.renderer_version,

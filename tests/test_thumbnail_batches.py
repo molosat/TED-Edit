@@ -1,4 +1,6 @@
 """Fingerprints arrive in batches: cards render while the rest still index."""
+from typing import Any, Callable
+
 import pytest
 from PySide6.QtCore import QObject
 
@@ -240,3 +242,82 @@ def test_retry_puts_retried_choices_ahead_of_the_browser_order(batches):
         manager.accept_fingerprints(batch_id, operation())
     assert sent == [('A', 'land'), ('B', 'land'), ('C', 'land')]
     wait_until(lambda: manager._done == manager._total == 3)
+
+
+def count_fingerprints(monkeypatch: pytest.MonkeyPatch,
+                       after_each: Callable[[int], object] = lambda count: None) -> list[str]:
+    """The fingerprinted type names, in order; ``after_each`` sees the running count."""
+    seen: list[str] = []
+    original = identity._fingerprint
+
+    def counted(*args: Any, **kwargs: Any) -> identity.ThumbnailKey | None:
+        key = original(*args, **kwargs)
+        seen.append(args[2])
+        after_each(len(seen))
+        return key
+    monkeypatch.setattr(identity, '_fingerprint', counted)
+    return seen
+
+
+def test_a_pause_mid_batch_returns_the_batch_prefix(batches: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch) -> None:
+    install, manager, record, requests = batches
+    monkeypatch.setattr(manager, 'BATCH_LIMIT', 3)
+    seen = count_fingerprints(monkeypatch, lambda count: count == 2 and manager.set_paused(True))
+    manager.start(*install.sources(), THREE)
+    batch_id, operation = requests.pop()
+    _, rows = operation()
+    assert [row[:2] for row in rows] == THREE[:2] and seen == ['A', 'B']
+    # The unfinished choice goes back; no batch starts while the pause holds.
+    manager.accept_fingerprints(batch_id, (operation.args[0], rows))
+    assert not requests and manager._unfingerprinted == THREE[2:]
+    manager.set_paused(False)
+    assert [batch_choices(op) for _, op in requests] == [tuple(THREE[2:])]
+
+
+def test_a_paused_manager_starts_no_batch_and_sends_no_job(batches: tuple[Any, ...],
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    install, manager, record, requests = batches
+    seen = count_fingerprints(monkeypatch)
+    manager.start(*install.sources(), THREE)
+    batch_id, operation = requests.pop()
+    finished_before_the_pause = operation()
+    manager.set_paused(True)
+    manager.accept_fingerprints(batch_id, finished_before_the_pause)
+    wait_until(lambda: len(manager._queue) == 1)
+    assert not requests and manager._current is None and manager.process is None
+    manager.set_paused(False)
+    assert manager._current.type_name == 'A'
+    sent = []
+    while requests:
+        sent.append(batch_choices(requests[0][1]))
+        deliver(manager, requests)
+    # Resumed in rank order, and nothing fingerprinted twice.
+    assert sent == [(('B', 'land'),), (('C', 'land'),)]
+    assert seen == ['A', 'B', 'C']
+    wait_until(lambda: manager._done == manager._total == 3)
+
+
+def test_a_batch_queued_before_a_pause_does_no_work_during_it(batches: tuple[Any, ...],
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    install, manager, record, requests = batches
+    built: list[object] = []
+    original = identity.from_policy
+    monkeypatch.setattr(identity, 'from_policy', lambda *a, **k: built.append(a) or original(*a, **k))
+    manager.start(*install.sources(), THREE)
+    manager.set_paused(True)
+    batch_id, operation = requests.pop()
+    _, rows = operation()
+    assert rows == [] and built == []
+    manager.accept_fingerprints(batch_id, (operation.args[0], rows))
+    assert not requests and manager._unfingerprinted == THREE
+    manager.set_paused(False)
+    assert [batch_choices(op) for _, op in requests] == [(('A', 'land'),)]
+
+
+def test_a_pause_holds_a_new_request_until_resumed(batches: tuple[Any, ...]) -> None:
+    install, manager, record, requests = batches
+    manager.set_paused(True)
+    manager.start(*install.sources(), THREE)
+    assert not requests
+    manager.set_paused(False)
+    assert [batch_choices(op) for _, op in requests] == [(('A', 'land'),)]

@@ -95,6 +95,10 @@ READOUT_DRAG_INTERVAL_MS = 100
 # then even if the 3D view stopped presenting (its uploads end only while
 # it presents).
 LOAD_RESUME_FALLBACK_MS = 10_000
+# Thumbnail fingerprinting holds the GIL: it pauses for a stroke in the 3D
+# view and resumes this long after the last one ends, so a run of strokes
+# does not restart it between each.
+THUMBNAIL_RESUME_AFTER_GESTURE_MS = 1500
 WINDOW_STATE_VERSION = 2
 # The window title's separator (A2): Modern keeps the em dash; Legacy sets a
 # plain hyphen while it is mounted (the recorded test results LC-D9, LC-D15).
@@ -370,6 +374,11 @@ class MainWindow(QMainWindow):
         self._thumbnail_resume_timer = QTimer(self)
         self._thumbnail_resume_timer.setSingleShot(True)
         self._thumbnail_resume_timer.timeout.connect(self._launch_parked_thumbnails)
+        # Its own timer: the load fallback above must neither launch nor be
+        # cancelled by a stroke's hold.
+        self._thumbnail_gesture_timer = QTimer(self)
+        self._thumbnail_gesture_timer.setSingleShot(True)
+        self._thumbnail_gesture_timer.timeout.connect(self._on_thumbnail_gesture_timer_timeout)
         # Set once the window accepts its close: no worker starts or reports after it.
         self._closed = False
         self._textures_requested = None
@@ -3235,6 +3244,8 @@ class MainWindow(QMainWindow):
         """Route the D3D view's editing input to the same handlers as the 2D view."""
         if hasattr(self, "_terrain_edit_links"):
             self._terrain_edit_links.release()
+            # A view retired mid-stroke never reports the stroke's end.
+            self._thumbnail_gesture_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
         self._terrain_edit_links = Links()
         self._bind_object_visibility(view)
         from .viewport_input import ViewportInput
@@ -3246,9 +3257,26 @@ class MainWindow(QMainWindow):
                              ("stroke_finished", self._end_stroke), ("objects_picked", self._terrain_objects_picked),
                              ("feature_picked", self._terrain_feature_picked), ("cursor_moved", self.update_readout),
                              ("cycle_placement", self.controllers.objects.cycle_placement),
-                             ("objects_uploaded", self._objects_uploaded)):
+                             ("objects_uploaded", self._objects_uploaded),
+                             # A stroke also holds the thumbnails (their fingerprinting holds the GIL).
+                             ("stroke_started", self._on_terrain_view_stroke_started),
+                             ("stroke_finished", self._on_terrain_view_stroke_finished)):
             if hasattr(view, signal):
                 self._terrain_edit_links.connect(getattr(view, signal), slot)
+
+    def _on_terrain_view_stroke_started(self, *_stroke: object) -> None:
+        self._thumbnail_gesture_timer.stop()
+        self.thumbnail_manager.set_paused(True)
+
+    def _on_terrain_view_stroke_finished(self) -> None:
+        self._thumbnail_gesture_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
+
+    def _on_thumbnail_gesture_timer_timeout(self) -> None:
+        # An orbit or pan held past the hold keeps the thumbnails paused too.
+        if self._user_gesture():
+            self._thumbnail_gesture_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
+            return
+        self.thumbnail_manager.set_paused(False)
 
     def _map_loading(self):
         """The open map's assets are still arriving, or the 3D view is still
