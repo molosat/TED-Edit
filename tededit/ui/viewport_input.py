@@ -14,7 +14,7 @@ from .. import camera_math, kernel
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from .. import terrain_surface
-from ..controllers.object_tools import FieldOverlay, SplineOverlay
+from ..controllers.object_tools import FieldOverlay, PlacedSplineOverlay, SplineOverlay
 from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
@@ -25,8 +25,10 @@ if TYPE_CHECKING:
     from ..brushes import Brush
     from ..controllers.density_tool import DensityTool, WorldPoint
     from ..controllers.objects import ObjectsController
+    from ..controllers.spline_tool import SplineTool
     from ..document import MapDocument
     from ..model import MapModel
+    from ..terrain import HeightfieldGeometry
     from ..cinematic_eval import CinematicSample
 
 
@@ -44,6 +46,7 @@ class ObjectOverlays:
     prefab_ghosts: tuple = ()                # the armed prefab's ghosts and their mirror images (X5)
     field: FieldOverlay | None = None        # the pending Ring or Polygon field's FieldOverlay (M9)
     backdrop_ghost: tuple = ()               # the backdrop helper's preview ghost (M9), view state only
+    placed_splines: tuple[PlacedSplineOverlay, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -560,12 +563,17 @@ class ViewportInput(QObject):
     def effective_tool(self):
         return self._effective_tool
 
-    def set_effective_tool(self, tool):
+    def set_effective_tool(self, tool: str) -> None:
         if tool != self._effective_tool:
             self.focus_out()
             self._effective_tool = tool
             self.surface.set_hover(None)
             self._push_decal_rings()
+            last: ObjectOverlays | None = getattr(self, "_pushed_objects", None)
+            if last is not None and self.controllers is not None:
+                has_spline_overlays: bool = bool(last.placed_splines) or self._spline_mode()
+                if has_spline_overlays:
+                    self._set_objects(last)
         self.refresh_cursor()
 
     def _session_changed(self, name):
@@ -592,12 +600,16 @@ class ViewportInput(QObject):
             [p[:2] for p in line] if line else [ghost[1][:2]], ghost[2], choice)
         return tuple((ghost[0], (x, y, float(self.surface.ground_height_at(x, y))), h) for x, y, h in found)
 
-    def _set_objects(self, overlays):
-        """Push the object overlays, retained for _push_mirror_ghosts. The
-        backdrop helper's ghost (M9) rides on every push, from its one owner."""
+    def _set_objects(self, overlays: ObjectOverlays) -> None:
+        """The backdrop ghost and the placed spline guides follow every overlay push."""
         ghost = self.controllers.backdrop.ghost if self.controllers is not None else ()
         if overlays.backdrop_ghost != ghost:
             overlays = replace(overlays, backdrop_ghost=ghost)
+        placed: tuple[PlacedSplineOverlay, ...] = ()
+        if self.controllers is not None and self._spline_mode():
+            placed = self.controllers.objects.spline.get_placed_overlays()
+        if overlays.placed_splines != placed:
+            overlays = replace(overlays, placed_splines=placed)
         self._pushed_objects = overlays
         self.surface.set_object_overlays(overlays)
 
@@ -1447,20 +1459,50 @@ class ViewportInput(QObject):
         spline.hover = None if best is None else best[1]
         return spline.hover
 
-    def _spline_press(self, event, operation):
-        c = self.controllers.objects
+    def _placed_spline_at(self, pos: QPointF) -> int | None:
+        from ..bounds_edit import edge_distance
+        from ..controllers.spline_tool import HANDLE_PIXELS
+
+        spline: SplineTool = self.controllers.objects.spline
+        if spline.pending():
+            return None
+        nearest: int | None = None
+        nearest_distance: float = HANDLE_PIXELS
+        heights: np.ndarray | None = None
+        if isinstance(self.surface, CameraSurface):
+            geometry: HeightfieldGeometry = self.surface._heightfield_geometry()
+            if geometry.valid:
+                heights = geometry.heights
+        for placed in spline.get_placed_overlays():
+            xy: np.ndarray = np.asarray(placed.curve, dtype=float)
+            if heights is None:
+                world_points: np.ndarray = np.c_[xy, np.full(len(xy), placed.lift)]
+            else:
+                world_points = terrain_surface.of(self.surface).polyline(heights, xy, placed.lift)
+            projected: np.ndarray = self.surface.project(world_points)
+            distance: float = edge_distance(projected, (pos.x(), pos.y()))
+            if distance < nearest_distance:
+                nearest, nearest_distance = placed.group_id, distance
+        return nearest
+
+    def _spline_press(self, event: QMouseEvent, operation: str) -> None:
+        objects: ObjectsController = self.controllers.objects
         if operation == "objects.spline_drag":
-            if c.spline.begin_drag(c.spline.hover):
+            if objects.spline.begin_drag(objects.spline.hover):
                 self._object_action = "spline_drag"
         elif operation == "objects.spline_remove":
-            if c.spline.remove_point(c.spline.hover):
-                c._spline_status()
+            if objects.spline.remove_point(objects.spline.hover):
+                objects._spline_status()
         elif operation == "objects.spline_point":
-            world = self._gesture_xy(event.position())
+            group_id: int | None = self._placed_spline_at(event.position())
+            if group_id is not None:
+                objects.spline_edit(group_id)
+                return
+            world: tuple[float, float] | None = self._gesture_xy(event.position())
             if world is None:
-                c.report("warning", "Point at the terrain")
+                objects.report("warning", "Point at the terrain")
             else:
-                c.spline_add_point(*world)
+                objects.spline_add_point(*world)
 
     # The Density fill's Ring and Polygon shapes (M9 Decision 6), as the
     # Spline mode: the density tool owns the pending field and its preview;

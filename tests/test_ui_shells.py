@@ -721,6 +721,7 @@ PHASE7_OBJECT_KEYS = {"objects.spline_types", "objects.spline_interval", "object
                       "objects.spline_skip_occupied", "objects.spline_seed", "objects.palette",
                       "objects.spline_fixed_height", "objects.spline_height",
                       "objects.spline_apply", "objects.spline_cancel", "objects.spline_reroll",
+                      "objects.spline_edit", "objects.spline_detach",
                       "objects.palette_add", "objects.palette_remove", "objects.palette_clear"}
 # Phase 7 M4's Density fill: its coverage decision is
 # test_ui_scatter_density.py::test_settings_and_commands_reachable_in_both_shells.

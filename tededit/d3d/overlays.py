@@ -8,12 +8,18 @@ DECOMPILED from the editor, or THEORY.
 """
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .. import drop_zones, space_guides, terrain_surface
 
+if TYPE_CHECKING:
+    from ..controllers.object_tools import PlacedSplineOverlay
+
 FIELD_MIDPOINT_HALF_WIDTH_WORLD = 5.0
+PLACED_SPLINE_COLOUR = 0x66FFFF00  # ARGB, shared by the 2D and 3D spline guides.
+PLACED_SPLINE_OPACITY = (PLACED_SPLINE_COLOUR >> 24) / 0xFF
 
 
 def marquee_quad(rect):
@@ -55,7 +61,7 @@ def ghost_list(state):
 
 def object_overlay_lines(state, geometry=None, *, ghost_marker=False, surface=terrain_surface.D3D):
     """World-space ruler, line-placement points, scatter outline and the
-    pending spline (its draped curve and control point crosses), CPU only.
+    spline guides and pending handles, CPU only.
     With heights, the spline and the scatter ring lie on ``surface``, the
     view's terrain triangles."""
     segments = []
@@ -112,6 +118,11 @@ def object_overlay_lines(state, geometry=None, *, ghost_marker=False, surface=te
             midpoint_height: float = float(_ground(heights, (midpoint_x, midpoint_y), FEATURE_LIFT, surface)[0])
             parts.append(_cross((midpoint_x, midpoint_y, midpoint_height), FIELD_MIDPOINT_HALF_WIDTH_WORLD, FIELD))
         vertices = np.concatenate(parts)
+    placed_splines: tuple["PlacedSplineOverlay", ...] = getattr(state, "placed_splines", ())
+    if placed_splines:
+        curves: list[np.ndarray] = [draped_polyline(placed.curve, heights, PLACED_SPLINE_COLOUR,
+                                                  placed.lift, surface) for placed in placed_splines]
+        vertices = np.concatenate([vertices, *curves])
     return vertices
 
 from .prims import LINE_VERTEX, PRIM_VERTEX, RS, STATE_RENDER, STATE_SAMPLER, STATE_STAGE, prim_render_states

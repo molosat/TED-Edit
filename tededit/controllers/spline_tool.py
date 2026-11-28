@@ -2,7 +2,8 @@
 
 Clicks add control points, a drag on a point moves it and Ctrl+click on a
 point removes it; Enter (or the Apply command) places every previewed
-object as one undo entry, "Place along spline", and Esc cancels.
+object as one undo entry, "Place along spline", and Esc cancels. Placed
+groups live in the sidecar and can be reopened as drafts.
 
 The preview is rebuilt when its inputs change (the points, the settings, the
 map), never per hover, and never calls the kernel. ``prepare`` reads what it
@@ -19,29 +20,38 @@ Random choices (jitter, random headings, palette types) come from
 first point is placed, so the preview is exactly what Enter places.
 """
 
-from typing import TypedDict
-
 import math
 import zlib
+from dataclasses import fields, replace
+from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
+from numpy.random import Generator
 
-from ..document import footprint_refusal
-from .. import kernel, seeded, splines, symmetry
-from ..gameplay import team_of
+from .. import kernel, seeded, spline_groups, splines
+from ..document import MapDocument, footprint_refusal
 from ..palette import Palette
-from ..splines import SplinePlan
 from ..placement_tools import footprint_cells
-from ..document import MapDocument
-from ..templates import TemplateChoice
-from .object_tools import SplineOverlay
+from ..spline_groups import MIN_CONTROL_POINTS, SplineGroup, SplineMember, SplineSettings, WorldPoint
+from ..splines import SplinePlan
+from ..templates import TemplateChoice, TemplateProvider
+from .object_tools import PlacedSplineOverlay, SplineOverlay
+from .schema import Setting
+
+if TYPE_CHECKING:
+    from eaw_formats.ted_templates import Template, TemplateIndex
+
+    from .objects import ObjectsController
 
 MODE = "Spline"
 LABEL = "Place along spline"
+DETACH_LABEL = "Detach spline"
+SPLINE_TYPES = ("Current type", "Palette")
 HEADING_MODES = {"Along tangent": "tangent", "Random": "random", "Fixed": "fixed"}
 CURVE_SAMPLES = 16
 LIFT = 2.0
 HANDLE_PIXELS = 12
+SPLINE_SETTING_NAMES = tuple(field.name for field in fields(SplineSettings))
 
 
 def type_crc(choice):
@@ -62,9 +72,9 @@ class SplineInputs(TypedDict):
 
 
 class SplineTool:
-    def __init__(self, controller):
+    def __init__(self, controller: "ObjectsController") -> None:
         self.c = controller
-        self.points = []           # world (x, y) control points
+        self.points: list[WorldPoint] = []
         self.hover = None          # the control point under the cursor (set by the routers)
         self.dragging = None       # the control point being dragged
         self.gesture = None        # the document gesture number, taken at the first point
@@ -75,12 +85,18 @@ class SplineTool:
         self._footprints = {}      # type crc -> raw footprint state (previews only)
         self._footprints_revision = None   # the document's footprint revision they were read at
         self._catalogue = None     # the game data and catalogue the footprints were read from
-        self._choices = None       # (key, {upper name: TemplateChoice})
+        self._choices: tuple[tuple[int, frozenset[int] | None], dict[str, TemplateChoice]] | None = None
+        self._palette_template_errors: dict[TemplateChoice, str] = {}
+        self._map_template_bytes: bytes | None = None
+        self._palette_error = ""
         self._editable = None      # (key, the map's objects are editable)
         self._edits = 0            # map edits and replacements seen (the retained inputs' epoch)
         self._idle = False         # an idle prepare is scheduled
         self._stale = False        # inputs changed under a drag; the preview is rebuilt when it ends
         self.applying = False
+        self._opened_group: SplineGroup | None = None
+        self._placed_overlays: tuple[PlacedSplineOverlay, ...] = ()
+        self._placed_key: tuple[MapDocument | None, tuple[tuple[str, str], ...], int | None] | None = None
 
     # -- state ---------------------------------------------------------------
 
@@ -93,6 +109,131 @@ class SplineTool:
     def plan(self):
         return self._plan
 
+    def find_group(self, group_id: int | None) -> SplineGroup | None:
+        doc: MapDocument | None = self.c.session.map_document
+        if doc is None or group_id is None:
+            return None
+        return next((group for group in spline_groups.read_groups(doc.sidecar) if group.group_id == group_id), None)
+
+    def selected_group(self) -> SplineGroup | None:
+        doc: MapDocument | None = self.c.session.map_document
+        selection: set[int] = set(self.c.selected_ids())
+        if doc is None or not selection:
+            return None
+        groups: tuple[SplineGroup, ...] = spline_groups.read_groups(doc.sidecar)
+        matches: list[SplineGroup] = [group for group in groups if selection.intersection(group.member_ids)]
+        return matches[0] if len(matches) == 1 else None
+
+    def editing_group(self) -> SplineGroup | None:
+        return self.find_group(self._opened_group.group_id) if self._opened_group is not None else None
+
+    def detach_target(self) -> SplineGroup | None:
+        if self.pending():
+            return self.editing_group()
+        return self.selected_group()
+
+    def reopen(self, group: SplineGroup) -> bool:
+        doc: MapDocument | None = self._active_document()
+        if doc is None or self.pending():
+            return False
+        settings: SplineSettings = group.settings
+        if settings.spline_types not in SPLINE_TYPES or settings.spline_heading not in tuple(HEADING_MODES):
+            self.c.report("warning", "Cannot edit spline: unknown type or heading mode")
+            return False
+        values: dict[str, object] = {}
+        for name in SPLINE_SETTING_NAMES:
+            setting: Setting = self.c.setting(name)
+            value: object = getattr(settings, name)
+            error: str = setting.check(self.c, value)
+            if error:
+                self.c.report("warning", f"Cannot edit spline: {setting.label}: {error}")
+                return False
+            values[name] = setting.coerce(value)
+        choice: TemplateChoice | None = settings.placement_type
+        template_error: str = ""
+        if settings.spline_types == "Palette":
+            if not self._catalogue_current():
+                self._drop_catalogue()
+            template_error = self._check_palette_templates(settings.palette, doc)
+        elif choice is not None:
+            template_error = self._check_template(choice, doc.kind)
+        if template_error:
+            self.c.report("warning", f"Cannot edit spline: {template_error}")
+            return False
+        if not self.c.set("mode", MODE) or self.c.hub.tool() != "Place":
+            return False
+        if not self.c.hub.session_controller.set("mirror", group.mirror):
+            return False
+        self.c.load_spline_settings(values)
+        self._document = doc
+        self._opened_group = group
+        self.gesture = group.gesture
+        self.points = list(group.points)
+        self.update()
+        return True
+
+    def _check_template(self, choice: TemplateChoice, map_kind: str) -> str:
+        provider: TemplateProvider | None = self.c.provider
+        description: str = f"{choice.name} ({choice.source})"
+        if provider is None or not provider.enabled(choice):
+            return f"{description}: template source is unavailable"
+        resolved: tuple[TemplateIndex, Template] | None = self.c.guarded(description, lambda: provider.resolve(choice))
+        if resolved is None:
+            return f"{description}: template could not be resolved"
+        template_kind: str = resolved[1].kind
+        if template_kind != map_kind:
+            return f"{description}: template is for {template_kind} maps"
+        return ""
+
+    def _check_palette_templates(self, palette: Palette, doc: MapDocument) -> str:
+        catalogue: dict[str, TemplateChoice] = self._palette_choices()
+        # A map choice can resolve to a different record even when the type list stays the same.
+        map_bytes: bytes = doc.preview_bytes
+        if self._map_template_bytes is not map_bytes:
+            self._map_template_bytes = map_bytes
+            self._palette_template_errors = {
+                choice: error for choice, error in self._palette_template_errors.items() if choice.source != "map"
+            }
+        errors: list[str] = []
+        for name in palette.names:
+            choice: TemplateChoice | None = catalogue.get(name.upper())
+            if choice is None:
+                errors.append(f"{name}: no available template")
+                continue
+            if choice not in self._palette_template_errors:
+                self._palette_template_errors[choice] = self._check_template(choice, doc.kind)
+            error: str = self._palette_template_errors[choice]
+            if error:
+                errors.append(error)
+        return "Unusable palette entries: " + "; ".join(errors) if errors else ""
+
+    def detach(self) -> bool:
+        group: SplineGroup | None = self.detach_target()
+        doc: MapDocument | None = self._active_document()
+        if group is None or doc is None or self.c.active():
+            return False
+        remaining: tuple[SplineGroup, ...] = tuple(
+            other for other in spline_groups.read_groups(doc.sidecar) if other.group_id != group.group_id
+        )
+        return bool(self.c._edit(lambda: doc.set_sidecar(spline_groups.write_groups(doc.sidecar, remaining),
+                                                        label=DETACH_LABEL)))
+
+    def get_placed_overlays(self) -> tuple[PlacedSplineOverlay, ...]:
+        """Reuse the sampled guides until group ownership or the open draft changes."""
+        doc: MapDocument | None = self.c.session.map_document
+        extra: tuple[tuple[str, str], ...] = doc.sidecar.extra if doc is not None else ()
+        editing_id: int | None = self._opened_group.group_id if self._opened_group is not None else None
+        key: tuple[MapDocument | None, tuple[tuple[str, str], ...], int | None] = (doc, extra, editing_id)
+        if self._placed_key != key:
+            groups: tuple[SplineGroup, ...] = spline_groups.read_groups(doc.sidecar) if doc is not None else ()
+            self._placed_overlays = tuple(
+                PlacedSplineOverlay(group.group_id, tuple(map(tuple, splines.catmull_rom(group.points, CURVE_SAMPLES))),
+                                    LIFT)
+                for group in groups if group.group_id != editing_id
+            )
+            self._placed_key = key
+        return self._placed_overlays
+
     def _active_document(self):
         """The map document when its objects can be edited; the answer is
         retained until the next map edit or replacement."""
@@ -104,23 +245,36 @@ class SplineTool:
             self._editable = (key, doc.objects_editable)
         return doc if self._editable[1] else None
 
-    def map_edited(self):
+    def map_edited(self) -> None:
         """Any map edit (undo and redo of other edits included): the preview
         follows the terrain and the objects as they now are."""
         self._edits += 1
+        opened: SplineGroup | None = self._opened_group
+        if opened is not None and not self.applying:
+            current: SplineGroup | None = self.editing_group()
+            # Membership-only changes still allow editing the same draft.
+            if current is None or replace(current, members=opened.members) != opened:
+                self.cancel(quiet=True)
         if self.points and not self.applying and self.dragging is None:
             self.update()
         else:
             if self.points and self.dragging is not None:
                 self._stale = True
             self.schedule_prepare()
+        previous_overlays: tuple[PlacedSplineOverlay, ...] = self._placed_overlays
+        if self.c.get("mode") == MODE and self.get_placed_overlays() != previous_overlays:
+            self.c.spline_changed.emit()
 
     def map_replaced(self):
         """Another document: nothing retained from the last one is reused."""
         self._edits += 1
         self._map = self._editable = self._choices = None
+        self._map_template_bytes = None
         self._footprints = {}
+        self._placed_key, self._placed_overlays = None, ()
         self.schedule_prepare()
+        if self.c.get("mode") == MODE:
+            self.c.spline_changed.emit()
 
     def types_changed(self):
         """The map's types changed: its map-source choices are read again
@@ -204,10 +358,12 @@ class SplineTool:
             candidates.append(choice)
             if self.c.provider is not None:
                 self.c.line_step(choice)      # the default interval (Interval 0)
-        pal = self.c.get("palette")
-        if pal:
-            catalogue = self._palette_choices()
-            candidates.extend(catalogue[name.upper()] for name in pal.names if name.upper() in catalogue)
+        palette: Palette = self.c.get("palette")
+        is_palette_mode: bool = self.c.get("spline_types") == "Palette"
+        self._palette_error = self._check_palette_templates(palette, doc) if is_palette_mode else ""
+        if palette:
+            catalogue: dict[str, TemplateChoice] = self._palette_choices()
+            candidates.extend(catalogue[name.upper()] for name in palette.names if name.upper() in catalogue)
         for candidate in candidates:
             self._footprint(doc, type_crc(candidate))
 
@@ -270,10 +426,12 @@ class SplineTool:
         if self._stale and self.points:
             self.update()
 
-    def cancel(self, quiet=False):
-        had = bool(self.points) or self._overlay is not None
+    def cancel(self, quiet: bool = False) -> bool:
+        had: bool = bool(self.points) or self._overlay is not None
         self.points = []
         self.hover = self.dragging = self.gesture = self._document = None
+        self._opened_group = None
+        self.c.restore_spline_palette()
         self._plan = SplinePlan()
         self._map = None
         if self._overlay is not None:
@@ -290,7 +448,9 @@ class SplineTool:
 
     def _inputs(self, doc):
         """The document reads the preview needs, once per map edit (prepare)."""
-        key = (id(doc), self._edits, id(doc.objects), doc.footprint_revision())
+        group: SplineGroup | None = self.editing_group()
+        excluded_ids: frozenset[int] = frozenset(group.member_ids) if group is not None else frozenset()
+        key = (id(doc), self._edits, id(doc.objects), doc.footprint_revision(), excluded_ids)
         if self._map is not None and self._map[0] == key:
             return self._map[1]
         land = doc.kind == "land" and doc.heights is not None
@@ -305,6 +465,8 @@ class SplineTool:
             blocked, refusal = set(), ""
             try:
                 for obj in doc.objects:
+                    if obj.objectid in excluded_ids:
+                        continue
                     dims = self._retained(doc, obj.type_crc) if obj.type_crc is not None else None
                     if dims:
                         blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
@@ -338,29 +500,34 @@ class SplineTool:
             raise refusal
         return state
 
-    def _palette_choices(self):
-        provider = self.c.provider
-        key = (id(provider), self.c._map_types)
+    def _palette_choices(self) -> dict[str, TemplateChoice]:
+        provider: TemplateProvider | None = self.c.provider
+        key: tuple[int, frozenset[int] | None] = (id(provider), self.c._map_types)
         if self._choices is None or self._choices[0] != key:
-            found = {}
+            found: dict[str, TemplateChoice] = {}
             if provider is not None:
                 for choice in provider.choices():
                     if provider.enabled(choice):
                         found.setdefault(choice.name.upper(), choice)
             self._choices = (key, found)
+            self._palette_template_errors.clear()
         return self._choices[1]
 
-    def _types(self, rng, count):
+    def _sample_types(self, rng: Generator, count: int) -> tuple[list[TemplateChoice | None], int]:
         """The type of each position (None where it has none) and the count missing."""
         if self.c.get("spline_types") == "Palette":
-            pal = self.c.get("palette") or Palette(())
-            if not pal:
+            palette: Palette = self.c.get("palette") or Palette(())
+            if not palette:
                 return [None] * count, count
-            catalogue = self._palette_choices()
-            names = pal.choose(rng, count)
-            choices = [catalogue.get(name.upper()) for name in names]
+            catalogue: dict[str, TemplateChoice] = self._palette_choices()
+            names: list[str] = palette.choose(rng, count)
+            sampled: list[TemplateChoice | None] = [catalogue.get(name.upper()) for name in names]
+            choices: list[TemplateChoice | None] = [
+                choice if choice is not None and not self._palette_template_errors[choice] else None
+                for choice in sampled
+            ]
             return choices, sum(choice is None for choice in choices)
-        choice = self.c.get("placement_type")
+        choice: TemplateChoice | None = self.c.get("placement_type")
         if choice is None or self.c.provider is None or not self.c.provider.enabled(choice):
             return [None] * count, count
         return [choice] * count, 0
@@ -370,6 +537,9 @@ class SplineTool:
         distinct = len({p for p in self.points})
         if distinct < 2:
             return SplinePlan()
+        # Replacing a group requires all of its templates. New drafts can skip individual samples.
+        if self._opened_group is not None and self._palette_error:
+            return SplinePlan(refusal=self._palette_error)
         interval = c.get("spline_interval")
         fallback = False
         if interval <= 0:
@@ -380,7 +550,9 @@ class SplineTool:
         raw = splines.spline_positions(self.points, interval, jitter_along=c.get("spline_jitter_along"),
                                        jitter_across=c.get("spline_jitter_across"), heading_mode=mode,
                                        heading_offset=offset, fixed_heading=offset, rng=rng)
-        choices, missing = self._types(rng, len(raw))
+        choices: list[TemplateChoice | None]
+        missing: int
+        choices, missing = self._sample_types(rng, len(raw))
         inputs = self._inputs(doc)
         skip = c.get("spline_skip_occupied") and inputs["land"] and inputs["passability"] is not None
         if skip and inputs["refusal"]:
@@ -419,12 +591,17 @@ class SplineTool:
     def update(self):
         doc = self._document if self._document is self.c.session.map_document else None
         overlay = None
+        previous_refusal: str = self._plan.refusal
         self._stale = False
         if self.points and doc is not None:
             self.prepare(doc)                 # a no-op unless an input changed
             overlay = self._preview(doc)
         else:
             self._plan = SplinePlan()
+        refusal: str = self._plan.refusal
+        is_palette_refusal: bool = bool(refusal) and refusal == self._palette_error
+        if is_palette_refusal and refusal != previous_refusal:
+            self.c.report("warning", refusal)
         if overlay != self._overlay:
             self._overlay = overlay
             self.c.spline_changed.emit()
@@ -466,6 +643,8 @@ class SplineTool:
             return ""
         if len(set(self.points)) < 2:
             return "Spline: click the next point (Enter places, Backspace removes the last, Esc cancels)"
+        if plan.refusal and plan.refusal == self._palette_error:
+            return f"Spline: {plan.refusal}"
         if plan.refusal:
             return f"Spline: Skip occupied cannot judge the cells: {plan.refusal}"
         text = f"Spline: {len(plan.positions)} objects"
@@ -478,7 +657,7 @@ class SplineTool:
         if plan.skipped:
             text += f"; {plan.skipped} on occupied cells skipped"
         if plan.missing:
-            text += ("; the palette is empty or has types the map cannot place"
+            text += (f"; {plan.missing} samples skipped because their templates are unusable"
                      if self.c.get("spline_types") == "Palette" else "; choose a type to place")
         if plan.mirrored:
             text += f" ({plan.mirrored} mirrored)"
@@ -496,7 +675,7 @@ class SplineTool:
             return False
         if self.dragging is not None:
             return False
-        if len(set(self.points)) < 2:
+        if len(set(self.points)) < MIN_CONTROL_POINTS:
             c.report("warning", "Spline not placed: a spline needs two distinct points")
             return False
         if c.active():
@@ -509,22 +688,35 @@ class SplineTool:
         if plan.refusal:
             c.report("error", f"Spline not placed: {plan.refusal}")
             return False
+        group: SplineGroup | None = self.editing_group()
+        member_ids: tuple[int, ...] = ()
+        if group is not None:
+            matched: frozenset[SplineMember] = spline_groups.matching_members(
+                group.members, doc.objects, doc.preview_bytes
+            )
+            member_ids = tuple(member.object_id for member in group.members if member in matched)
+            if member_ids and not c._validate_ids(member_ids):
+                return False
         if (c.get("spline_skip_occupied") and doc.kind == "land" and doc.heights is not None
                 and doc.passability is not None):
             # Staging: every footprint the plan consulted
             # (the map's objects' and the placed types'), as the document
             # now has it; never the preview's retained states.
             try:
-                for crc in ({obj.type_crc for obj in doc.objects if obj.type_crc is not None}
+                excluded_ids: frozenset[int] = frozenset(member_ids)
+                for crc in ({obj.type_crc for obj in doc.objects
+                             if obj.type_crc is not None and obj.objectid not in excluded_ids}
                             | {type_crc(choice) for choice in plan.choices}):
                     doc.known_footprint(crc)
             except kernel.WriteRefusal as exc:
                 c.report("error", f"Spline not placed: {kernel.error_message(exc)}")
                 return False
         if not plan.positions:
-            reason = ("choose a type to place" if plan.missing and c.get("spline_types") != "Palette"
-                      else "add types to the palette" if plan.missing
-                      else "every position is off the map or occupied")
+            reason: str = "every position is off the map or occupied"
+            if plan.missing and c.get("spline_types") == "Palette":
+                reason = self._palette_error or "add types to the palette"
+            elif plan.missing:
+                reason = "choose a type to place"
             c.report("warning", f"Spline not placed: {reason}")
             return False
         hub = c.hub
@@ -532,9 +724,7 @@ class SplineTool:
         token = begin() if callable(begin) else None
         self.applying = True
         try:
-            ids = c._edit(lambda: doc.place_objects(c.provider, plan.choices[0], plan.positions,
-                                                    headings=plan.headings, choices=plan.choices, label=LABEL,
-                                                    z=plan.z))
+            ids: list[int] | None = c._edit(lambda: self._commit_group(doc, plan, group, member_ids))
             if ids:
                 c.select(ids)
                 self.cancel(quiet=True)
@@ -551,8 +741,35 @@ class SplineTool:
             text += f"; {plan.dropped} off the map dropped"
         if plan.skipped:
             text += f"; {plan.skipped} on occupied cells skipped"
+        if plan.missing:
+            text += f"; {plan.missing} samples skipped. {self._palette_error}"
         c.report("info", text)
         return True
+
+    def _commit_group(
+        self, doc: MapDocument, plan: SplinePlan, previous: SplineGroup | None, member_ids: tuple[int, ...],
+    ) -> list[int]:
+        groups: tuple[SplineGroup, ...] = spline_groups.read_groups(doc.sidecar)
+        group_id: int = previous.group_id if previous is not None else max(
+            (group.group_id for group in groups), default=0
+        ) + 1
+        settings: SplineSettings = SplineSettings(**{name: self.c.get(name) for name in SPLINE_SETTING_NAMES})
+        with doc.held_notifications(), doc.grouped(LABEL):
+            # Place while old objects can still supply in-map templates. Both edits roll back on refusal.
+            ids: list[int] = doc.place_objects(self.c.provider, plan.choices[0], plan.positions,
+                                              headings=plan.headings, choices=plan.choices, label=LABEL, z=plan.z)
+            if member_ids:
+                doc.delete_objects(member_ids, label=LABEL)
+            recorded: dict[int, SplineMember] = spline_groups.calculate_member_proofs(
+                doc.preview_bytes, doc.objects, set(ids)
+            )
+            members: tuple[SplineMember, ...] = tuple(recorded[object_id] for object_id in ids)
+            group = SplineGroup(group_id, tuple(self.points), settings, self.gesture or 0, self.c.mirror_mode(), members)
+            updated: tuple[SplineGroup, ...] = (*groups, group)
+            if previous is not None:
+                updated = tuple(group if other.group_id == group_id else other for other in groups)
+            doc.set_sidecar(spline_groups.write_groups(doc.sidecar, updated), label=LABEL)
+        return ids
 
 
 def _space_extent(doc):

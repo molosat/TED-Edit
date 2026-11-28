@@ -1619,7 +1619,8 @@ class PlacementDock(QDockWidget):
             form.addWidget(widget)
             self.binder.bind(widget, "objects." + key)
             setattr(self, key, widget)
-        self._commands(group, form, ("objects.spline_reroll", "objects.spline_apply", "objects.spline_cancel"))
+        self._commands(group, form, ("objects.spline_edit", "objects.spline_reroll", "objects.spline_apply",
+                                     "objects.spline_cancel", "objects.spline_detach"))
         return group
 
     def _commands(self, group, form, ids):

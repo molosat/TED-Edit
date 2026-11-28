@@ -9,7 +9,8 @@ import random
 from time import monotonic
 from PySide6.QtCore import Signal
 from .object_tools import PlacementState, ScatterStroke, RulerState
-from .spline_tool import MODE as SPLINE, SplineTool, reroll
+from .spline_tool import MODE as SPLINE, SPLINE_SETTING_NAMES, SPLINE_TYPES, SplineTool, reroll
+from ..spline_groups import SplineGroup
 from .density_tool import (
     FIELD_DIMENSION_DECIMALS,
     FIELD_DIMENSION_RANGE_WORLD,
@@ -133,6 +134,23 @@ def _spline_height(c, value):
 def _spline_pending(c):
     return Applicability.when(c.get("mode") == SPLINE and c.spline.pending() and c.capabilities()[0],
                               "Click on the map to start a spline in the Spline mode")
+
+
+def _can_edit_spline(controller: "ObjectsController") -> Applicability:
+    if controller.spline.pending():
+        return Applicability.when(False, "Place or cancel the pending spline first")
+    return Applicability.when(controller.capabilities()[0] and controller.spline.selected_group() is not None,
+                              "Select objects from one spline group")
+
+
+def _can_reroll_spline(controller: "ObjectsController") -> Applicability:
+    mode_state: Applicability = _spline(controller)
+    return mode_state if mode_state.enabled else _can_edit_spline(controller)
+
+
+def _can_detach_spline(controller: "ObjectsController") -> Applicability:
+    return Applicability.when(controller.capabilities()[0] and controller.spline.detach_target() is not None,
+                              "Open a spline group or select one of its objects")
 
 
 def _palette_add(c):
@@ -388,6 +406,7 @@ class ObjectsController(ToolController):
     objects_changed = Signal(object)
     types_changed = Signal()
     readout_changed = Signal()
+    # SplineTool emits when the pending draft or placed guides change so both views redraw.
     spline_changed = Signal()
     # DensityTool emits after geometry or ghosts change so both views redraw.
     scatter_changed = Signal()
@@ -430,7 +449,7 @@ class ObjectsController(ToolController):
         Setting("properties", object, None, "Properties", "Properties", 4, state_source=StateSource.RECORDS,
                 editor_id="object_properties"),
         # The Spline mode (W3, Phase 7 verification criteria).
-        Setting("spline_types", str, "Current type", "Types", "Spline", 9, choices=("Current type", "Palette"),
+        Setting("spline_types", str, "Current type", "Types", "Spline", 9, choices=SPLINE_TYPES,
                 applicability=_spline, surface="bar",
                 tooltip="Place the current type, or types drawn from the weighted palette"),
         Setting("spline_interval", float, 0.0, "Interval", "Spline", 10, range=(0.0, 5000.0), decimals=1,
@@ -586,7 +605,12 @@ class ObjectsController(ToolController):
                 tooltip="Place the previewed objects along the spline (Enter)"),
         Command("objects.spline_cancel", "Cancel spline", "spline_cancel", availability=_spline_pending,
                 target_document="none", transaction_boundary="none", tooltip="Discard the pending spline (Esc)"),
-        Command("objects.spline_reroll", "Re-roll spline seed", "spline_reroll", availability=_spline,
+        Command("objects.spline_edit", "Edit spline", "spline_edit", availability=_can_edit_spline,
+                target_document="none", transaction_boundary="none",
+                tooltip="Reopen the spline that placed the selected objects"),
+        Command("objects.spline_detach", "Detach spline", "spline_detach", availability=_can_detach_spline,
+                tooltip="Forget the spline group and keep its objects"),
+        Command("objects.spline_reroll", "Re-roll spline", "spline_reroll", availability=_can_reroll_spline,
                 target_document="none", transaction_boundary="none",
                 tooltip="Pick a new seed for the jitter, random headings and palette types"),
         Command("objects.palette_add", "Add current type to palette", "palette_add", availability=_palette_add,
@@ -664,6 +688,7 @@ class ObjectsController(ToolController):
         self.density = DensityTool(self)
         self._field_seen = False        # the Density fill chosen once: the "Field" group is built
         self._palette_names = None      # the saved palette names, read at the refreshes only
+        self._palette_before_spline: Palette | None = None
         self._read_only_reported = set()  # built-in names whose read-only message was shown
         self._drag_origin = self._drag_positions = None
         self._drag_pending = None
@@ -821,12 +846,8 @@ class ObjectsController(ToolController):
         return result, off_grid_note(off)
 
     # The Spline mode (W3).
-    SPLINE_INPUTS = ("spline_types", "spline_interval", "spline_jitter_along", "spline_jitter_across",
-                     "spline_heading", "spline_heading_offset", "spline_skip_occupied", "spline_seed",
-                     "spline_fixed_height", "spline_height", "palette", "placement_type", "spacing")
-
     def _spline_setting_changed(self, name):
-        if name in self.SPLINE_INPUTS and self.spline.pending():
+        if name in SPLINE_SETTING_NAMES and self.spline.pending():
             self.spline.update()
             self._spline_status()
             return
@@ -838,10 +859,13 @@ class ObjectsController(ToolController):
     # The Density fill (W5).
     def _on_objects_setting_changed(self, name: str) -> None:
         self.density.setting_changed(name)
-        if name == "palette":
+        if name == "palette" and self._palette_before_spline is None:
             self._save_palette()
         elif name == "palette_name":
             self._palette_name_changed()
+            # An explicit preset choice becomes the active palette after the draft closes.
+            if self._palette_before_spline is not None:
+                self._palette_before_spline = self.get("palette")
         elif name in ("palette_load", "palette_preset", "palette_saved"):
             self._on_palette_chosen(name)
         if name == "scatter_fill":
@@ -850,6 +874,15 @@ class ObjectsController(ToolController):
             self.request_refresh()     # the Density settings and commands follow the fill
         elif name in ("scatter_depth", "scatter_shape"):
             self.request_refresh()     # the spread rows follow the depth; the ring row the shape
+
+    def load_spline_settings(self, values: dict[str, object]) -> None:
+        self._palette_before_spline = self.get("palette")
+        self.load(values)
+
+    def restore_spline_palette(self) -> None:
+        if self._palette_before_spline is not None:
+            self.set("palette", self._palette_before_spline)
+            self._palette_before_spline = None
 
     PALETTE_KEY = "objects/palettes/"
 
@@ -1002,6 +1035,19 @@ class ObjectsController(ToolController):
     def spline_apply(self):
         return self.spline.apply()
 
+    def spline_edit(self, group_id: int | None = None) -> bool:
+        group: SplineGroup | None = (self.spline.selected_group() if group_id is None
+                                     else self.spline.find_group(group_id))
+        if group is None or self.spline.pending() or self.active():
+            return False
+        if not self.spline.reopen(group):
+            return False
+        self._spline_status()
+        return True
+
+    def spline_detach(self) -> bool:
+        return self.spline.detach()
+
     def catalogue_changed(self):
         """The host's game data or template catalogue changed (the Spline
         mode's and the Density fill's retained footprints and types are read
@@ -1050,7 +1096,11 @@ class ObjectsController(ToolController):
     def field_cancel(self):
         return self.density.cancel_field()
 
-    def spline_reroll(self):
+    def spline_reroll(self) -> bool:
+        if not self.spline.pending():
+            group: SplineGroup | None = self.spline.selected_group()
+            if group is not None and not self.spline_edit(group.group_id):
+                return False
         return self.set("spline_seed", reroll(self.get("spline_seed")))
 
     def palette_add(self):

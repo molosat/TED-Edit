@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from . import kernel, object_layers, protection, reference_image, sidecar as sidecars, verify
+from . import kernel, object_layers, protection, reference_image, sidecar as sidecars, spline_groups, verify
 from . import paths as path_records
 from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids, plane_change
 from .collector import paused
@@ -1473,7 +1473,8 @@ class MapDocument:
                   if object_layers.has_members(value) else None)
         value, unproven, held = object_layers.check(value, self.objects, map_digest=digest)
         messages = (*messages, *(f"Sidecar: {text}" for text in object_layers.check_messages(unproven, held)))
-        return value, tuple(messages)
+        roster_bytes: bytes = self.original_bytes if data is None else data
+        return spline_groups.prune_members(value, self.objects, roster_bytes), tuple(messages)
 
     @property
     def protected(self):
@@ -1750,6 +1751,12 @@ class MapDocument:
             value, count = object_layers.prune(self.sidecar, {o.objectid for o in objects})
             if count:
                 self._own(sidecar=value)
+                pruned = True
+        # Behaviour edits can change record bytes without changing the decoded roster.
+        if removed or (changed | touched):
+            spline_sidecar: sidecars.Sidecar = spline_groups.prune_members(self.sidecar, objects, staged)
+            if spline_sidecar is not self.sidecar:
+                self._own(sidecar=spline_sidecar)
                 pruned = True
         if automatic:
             self.end_stroke()
@@ -2845,6 +2852,17 @@ class MapDocument:
                     # Declined: nothing changes, the in-session bake included.
                     self._lit_heights, self._file_lit_heights = lighting
                     return False, ()
+        if operation.kind == "shift" and spline_groups.read_groups(moved):
+            from . import fields
+
+            world_width: float | None = fields.read_value(self, "map.world_width")
+            cell_world: float = protection.CELL if world_width is None else world_width / self.width
+            moved = spline_groups.shift_groups(
+                moved, self.objects, self.preview_bytes, opened.model.objects, staged,
+                (operation.dx * cell_world, operation.dy * cell_world),
+            )
+        else:
+            moved = spline_groups.prune_members(moved, opened.model.objects, staged)
         settings = self._settings_snapshot(staged)
         initial = self._settings_snapshot(self.preview_bytes) if self._initial_settings_signature is None else None
         # All staging/readback must succeed before clearing redo or mutating state.

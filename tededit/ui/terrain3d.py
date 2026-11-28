@@ -6,8 +6,9 @@ mark it dirty, allowing callers to set a model before Qt creates the context.
 
 import ctypes
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic, perf_counter
+from typing import TYPE_CHECKING
 
 import numpy as np
 import shiboken6
@@ -22,6 +23,9 @@ from ..model import MapModel
 from ..feature_preview import track_mesh, _texture
 from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
                        build_mesh, object_markers, texture_array)
+
+if TYPE_CHECKING:
+    from ..terrain import HeightfieldGeometry
 
 
 @dataclass
@@ -725,9 +729,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         extents = np.maximum((lines.max(axis=1)-lines.min(axis=1))/2, 10.)
         return dict(zip(ids, zip(centres, extents)))
 
-    def object_overlay_vertices(self):
+    def object_overlay_vertices(self) -> np.ndarray:
         from ..d3d.overlays import ghost_list, object_overlay_lines
-        state = self._object_overlays
+        state: ObjectOverlays = self._object_overlays
+        if state.placed_splines:
+            state = replace(state, placed_splines=())
         parts = []
         if self._show_objects:
             for oid, (centre, extents) in self.object_pick_boxes(self._selection).items():
@@ -1677,7 +1683,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glBindVertexArray(0)
         GL.glUseProgram(0)
 
-    def _draw_object_lines(self, vertices, mvp):
+    def _draw_object_lines(self, vertices: np.ndarray, mvp: np.ndarray, *, opacity: float | None = None) -> None:
         if not len(vertices): return
         if not self._object_vao:
             self._object_vao = GL.glGenVertexArrays(1)
@@ -1689,7 +1695,20 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glUseProgram(self._marker_program)
         GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
                              np.ascontiguousarray(mvp, dtype=np.float32))
-        GL.glDrawArrays(GL.GL_LINES, 0, len(vertices))
+        if opacity is None:
+            GL.glDrawArrays(GL.GL_LINES, 0, len(vertices))
+        else:
+            opacity_uniform: int = GL.glGetUniformLocation(self._marker_program, "opacity")
+            GL.glUniform1f(opacity_uniform, opacity)
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+            GL.glDepthMask(GL.GL_FALSE)
+            try:
+                GL.glDrawArrays(GL.GL_LINES, 0, len(vertices))
+            finally:
+                GL.glDepthMask(GL.GL_TRUE)
+                GL.glDisable(GL.GL_BLEND)
+                GL.glUniform1f(opacity_uniform, 0.0)
         self._draw_calls += 1
 
     def _draw_slope(self, mvp):
@@ -1875,8 +1894,16 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glDepthMask(GL.GL_TRUE)
             GL.glDisable(GL.GL_BLEND)
 
-    def _draw_object_overlays(self, mvp):
+    def _draw_object_overlays(self, mvp: np.ndarray) -> None:
+        from ..d3d.overlays import PLACED_SPLINE_OPACITY, object_overlay_lines
+
         self._draw_object_lines(self.object_overlay_vertices(), mvp)
+        if self._object_overlays.placed_splines:
+            guides: ObjectOverlays = ObjectOverlays(placed_splines=self._object_overlays.placed_splines)
+            geometry: HeightfieldGeometry = self._heightfield_geometry()
+            lines: np.ndarray = object_overlay_lines(guides, geometry if geometry.valid else None,
+                                                     surface=self.TERRAIN_SURFACE)
+            self._draw_object_lines(rgb_rows(lines), mvp, opacity=PLACED_SPLINE_OPACITY)
         rect = self._object_overlays.marquee
         if rect is not None:
             width, height = self.view_size()

@@ -447,6 +447,8 @@
     "objects.snap_headings",
     "objects.spline_apply",
     "objects.spline_cancel",
+    "objects.spline_detach",
+    "objects.spline_edit",
     "objects.spline_reroll",
     "objects.ungroup",
     "objects.z_spread_50",

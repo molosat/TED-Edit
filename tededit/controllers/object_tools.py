@@ -1,6 +1,9 @@
 """Transient object tool state. No document or Qt ownership."""
 from dataclasses import dataclass, field
+from ..spline_groups import WorldPoint
 from ..templates import TemplateChoice
+
+SplineGhost = tuple[int, tuple[float, float, float], float]
 
 
 @dataclass
@@ -48,8 +51,15 @@ class SplineOverlay:
     3D views drape the curve on their own triangles at ``lift``."""
     points: tuple = ()
     curve: tuple = ()
-    ghosts: tuple = ()
+    ghosts: tuple[SplineGhost, ...] = ()
     lift: float = 0.0
+
+
+@dataclass(frozen=True)
+class PlacedSplineOverlay:
+    group_id: int
+    curve: tuple[WorldPoint, ...]
+    lift: float
 
 
 @dataclass(frozen=True)

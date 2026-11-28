@@ -55,6 +55,10 @@ ALLOWED = Counter({
     ("templates.py", "TemplateProvider.from_map", "attr:src_span",
      "span = pre.object_list.body.children[row].src_span"): 1,
     ("game_templates.py", "_scan", "attr:src_span", "span = child.src_span"): 1,
+    # an object record's bytes hashed as a spline group member proof
+    ("spline_groups.py", "calculate_member_proofs", "attr:src_span", "offset: int = record.src_span.offset"): 1,
+    ("spline_groups.py", "calculate_member_proofs", "attr:src_span",
+     "end: int = offset + record.src_span.length"): 1,
     # the environment list chunk of the settings signature
     ("fields.py", "signature", "attr:src_span", "span = node.src_span"): 1,
 })

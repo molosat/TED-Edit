@@ -1,6 +1,12 @@
 """The Objects Spline mode in both shells (W3, Phase 7 verification criteria)."""
 
+import json
 import os
+from collections.abc import Callable
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, TypedDict
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -11,27 +17,44 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtTest import QTest
 
-from tededit import kernel, seeded, splines
+from tededit import document as document_module
+from tededit import kernel, object_layers, seeded, sidecar, spline_groups, splines
 from tededit.controllers import Controllers
+from tededit.controllers.object_tools import PlacedSplineOverlay, SplineGhost
+from tededit.controllers.objects import ObjectsController
 from tededit.controllers.spline_tool import LABEL
 from tededit.d3d import overlays
 from tededit.d3d.camera import EditorCamera
 from tededit.document import MapDocument
+from tededit.model import ObjectInfo
 from tededit.palette import Palette
 from tededit.placement_tools import cell_free, footprint_cells, world_cell
 from tededit.session import Session
+from tededit.templates import TemplateChoice
 from tededit.ui.classic.float_spin import STORED_VALUE_LABEL
 from tededit.ui.classic.pane import ClassicPage, PageRow
 from tededit.ui.main_window import MainWindow
 from PySide6.QtWidgets import QApplication
-from editing_helpers import (app, fake_3d, make_window, object_map, fake_provider,  # noqa: F401
-                             settings_map, TerrainPickingD3DView)
+from editing_helpers import (app, fake_3d, make_window, object_map, fake_provider, fx,  # noqa: F401
+                             pad_map, selected_record, settings_map, TerrainPickingD3DView)
 from test_ui_interface_switch import switch
 from test_ui_shaping import shell, click, key, pixel  # noqa: F401
+
+if TYPE_CHECKING:
+    from eaw_formats.ted_format import TedFile
+    from eaw_formats.ted_templates import Template, TemplateIndex
+
+    from tededit.ui.terrain3d import Terrain3DView
 
 crc = kernel.import_kernel_module("crc").eaw_crc32
 NAMES = {crc("PROP_A"): "PROP_A", crc("PROP_B"): "PROP_B"}
 LINE = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
+
+
+class LegacySplineMember(TypedDict):
+    object_id: int
+    type_crc: int
+    position: tuple[float, float, float]
 
 
 @pytest.fixture
@@ -129,6 +152,558 @@ def test_commit_places_several_objects_with_one_notification(spline_window, monk
     assert len(staged) == 1 and len(notified) == 1 and len(changed) == 1
     assert window.undo_action.isEnabled() and LABEL in window.undo_action.text()
     assert not window.controllers.registry.state("objects.spline_apply").enabled
+
+
+def place_spline_group(window: MainWindow, interval: float = 50.0) -> spline_groups.SplineGroup:
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("spline_interval", interval)
+    for point in LINE:
+        assert objects.spline_add_point(*point)
+    assert objects.spline_apply()
+    group, = spline_groups.read_groups(window.document.sidecar)
+    assert group.points == LINE
+    assert group.member_ids == tuple(sorted(window.controllers.session.selection))
+    return group
+
+
+def test_spline_group_saved_and_reopened(spline_window: MainWindow, tmp_path: Path) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    palette: Palette = Palette((("PROP_A", 35), ("PROP_B", 65)))
+    settings: dict[str, object] = {
+        "spline_types": "Palette", "palette": palette, "spacing": 12.0,
+        "spline_jitter_along": 8.0, "spline_jitter_across": 14.0,
+        "spline_heading": "Random", "spline_heading_offset": 13.0, "spline_seed": 131,
+        "spline_skip_occupied": False, "spline_fixed_height": True, "spline_height": 63.5,
+    }
+    for name, value in settings.items():
+        assert objects.set(name, value)
+    assert objects.set("placement_type", choice(objects, "PROP_B"))
+    assert window.controllers.session_controller.set("mirror", "Y")
+    group: spline_groups.SplineGroup = place_spline_group(window, interval=0.0)
+    path: Path = tmp_path / "spline.ted"
+    assert window.document.save(path).sidecar_written
+    reopened: MapDocument = MapDocument.open(path)
+    assert spline_groups.read_groups(reopened.sidecar) == (group,)
+    window.show_document(reopened)
+    assert window.controllers.session_controller.set("mirror", "Off")
+    assert objects.set("spline_seed", 2)
+    assert objects.set("spline_interval", 90.0)
+    assert objects.set("spline_types", "Current type")
+    objects.select((group.member_ids[0],))
+    assert window.controllers.registry.run("objects.spline_edit")
+    assert tuple(objects.spline.points) == group.points
+    assert objects.spline.gesture == group.gesture
+    for name, value in settings.items():
+        assert objects.get(name) == value
+    assert objects.get("spline_interval") == 0.0
+    assert objects.get("placement_type") == choice(objects, "PROP_B")
+    assert objects.mirror_mode() == "Y"
+    ghosts: tuple[SplineGhost, ...] = objects.spline.overlay().ghosts
+    actual: tuple[SplineGhost, ...] = tuple((reopened.object(oid).type_crc, reopened.object(oid).position,
+                                            reopened.object(oid).rotation[-1]) for oid in group.member_ids)
+    assert ghosts == actual
+
+
+def test_click_spline_group_and_replace_in_one_undo(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    document: MapDocument = window.document
+    document.obstacle_footprint = lambda _type_crc: (18.0, 18.0, 0.0, 0.0)
+    objects.footprints_changed()
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    placed: tuple[PlacedSplineOverlay, ...] = window.terrain_view._object_overlays.placed_splines
+    assert [curve.group_id for curve in placed] == [group.group_id]
+    lines: np.ndarray = overlays.object_overlay_lines(window.terrain_view._object_overlays)
+    assert len(lines) > 0 and np.all(lines[:, 3].view(np.uint32) == overlays.PLACED_SPLINE_COLOUR)
+    assert window.controllers.session_controller.set("tool", "Raise")
+    assert window.terrain_view._object_overlays.placed_splines == ()
+    assert window.controllers.session_controller.set("tool", "Place")
+    assert window.terrain_view._object_overlays.placed_splines == placed
+    assert objects.set("mode", "Select")
+    assert window.terrain_view._object_overlays.placed_splines == ()
+    assert objects.set("mode", "Spline")
+    click(window, *LINE[1])
+    assert tuple(objects.spline.points) == group.points
+    assert window.terrain_view._object_overlays.placed_splines == ()
+    assert len(objects.spline.plan().positions) == len(group.members)
+    before: tuple[ObjectInfo, ...] = document.objects
+    replacement_interval = 110.0
+    assert objects.set("spline_interval", replacement_interval)
+    replacement_count: int = len(objects.spline.plan().positions)
+    key(window, Qt.Key_Return)
+    replacement, = spline_groups.read_groups(document.sidecar)
+    assert replacement.group_id == group.group_id
+    assert replacement.settings.spline_interval == replacement_interval
+    assert len(replacement.members) == replacement_count < len(group.members)
+    assert not set(group.member_ids).intersection(obj.objectid for obj in document.objects)
+    assert document.history.labels == (LABEL, LABEL)
+    after: tuple[ObjectInfo, ...] = document.objects
+    assert document.undo() and document.objects == before
+    assert spline_groups.read_groups(document.sidecar) == (group,)
+    assert document.redo() and document.objects == after
+    assert spline_groups.read_groups(document.sidecar) == (replacement,)
+
+
+def test_failed_replacement_keeps_the_original_spline_group(
+    spline_window: MainWindow, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window: MainWindow = spline_window
+    document: MapDocument = window.document
+    objects: ObjectsController = window.controllers.objects
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    before: tuple[ObjectInfo, ...] = document.objects
+    assert objects.spline_edit()
+
+    def refuse_delete(_member_ids: tuple[int, ...], *, label: str) -> bool:
+        raise kernel.WriteRefusal("read-only-map", f"{label} could not delete the old objects")
+
+    monkeypatch.setattr(document, "delete_objects", refuse_delete)
+    assert not objects.spline_apply()
+    assert document.objects == before
+    assert spline_groups.read_groups(document.sidecar) == (group,)
+    assert document.history.labels == (LABEL,)
+    assert objects.spline.pending()
+
+
+def test_reroll_group_replays_the_new_seed(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("spline_jitter_across", 20.0)
+    assert objects.set("spline_heading", "Random")
+    assert objects.set("spline_types", "Palette")
+    assert objects.set("palette", Palette((("PROP_A", 50), ("PROP_B", 50))))
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    assert objects.spline_edit()
+    original: tuple[SplineGhost, ...] = objects.spline.overlay().ghosts
+    assert objects.spline_cancel()
+    assert objects.set("mode", "Select")
+    assert window.controllers.registry.run("objects.spline_reroll")
+    rolled: tuple[SplineGhost, ...] = objects.spline.overlay().ghosts
+    assert [type_crc for type_crc, _, _ in rolled] != [type_crc for type_crc, _, _ in original]
+    assert [position for _, position, _ in rolled] != [position for _, position, _ in original]
+    assert [heading for _, _, heading in rolled] != [heading for _, _, heading in original]
+    assert spline_groups.read_groups(window.document.sidecar) == (group,)
+    assert objects.spline_cancel() and objects.spline_edit()
+    assert objects.spline.overlay().ghosts == original
+    assert objects.spline_reroll() and objects.spline.overlay().ghosts == rolled
+    assert objects.spline_apply() and objects.spline_edit()
+    assert objects.spline.overlay().ghosts == rolled
+
+
+def test_moved_member_detaches_and_survives_replacement(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    document: MapDocument = window.document
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    member_id: int = group.member_ids[0]
+    assert objects.move_object(member_id, 100.0, 510.0)
+    remaining, = spline_groups.read_groups(document.sidecar)
+    assert remaining.member_ids == group.member_ids[1:]
+    moved: ObjectInfo = document.object(member_id)
+    assert document.undo() and spline_groups.read_groups(document.sidecar) == (group,)
+    assert document.redo() and spline_groups.read_groups(document.sidecar) == (remaining,)
+    assert objects.spline_edit() and objects.spline_apply()
+    assert document.object(member_id) == moved
+    replacement, = spline_groups.read_groups(document.sidecar)
+    assert member_id not in replacement.member_ids
+
+
+def test_deleted_members_leave_group_and_undo_restores_it(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    document: MapDocument = window.document
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    assert document.delete_object(group.member_ids[0])
+    remaining, = spline_groups.read_groups(document.sidecar)
+    assert remaining.member_ids == group.member_ids[1:]
+    assert document.delete_objects(remaining.member_ids)
+    assert spline_groups.SPLINE_GROUPS_KEY not in dict(document.sidecar.extra)
+    assert document.undo() and spline_groups.read_groups(document.sidecar) == (remaining,)
+    assert document.undo() and spline_groups.read_groups(document.sidecar) == (group,)
+
+
+def test_detach_open_spline_leaves_objects(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    document: MapDocument = window.document
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    before: tuple[ObjectInfo, ...] = document.objects
+    assert objects.spline_edit()
+    assert window.controllers.registry.run("objects.spline_detach")
+    assert not objects.spline.pending()
+    assert document.objects == before and not spline_groups.read_groups(document.sidecar)
+    assert document.history.labels == (LABEL, "Detach spline")
+    assert document.undo() and spline_groups.read_groups(document.sidecar) == (group,)
+
+
+def test_replacement_preserves_reused_id_after_reload(spline_window: MainWindow, tmp_path: Path) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    document: MapDocument = window.document
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    last_id: int = group.member_ids[-1]
+    last: ObjectInfo = document.object(last_id)
+    stale_sidecar: sidecar.Sidecar = document.sidecar
+    assert document.delete_object(last_id)
+    new_ids: list[int] = document.place_objects(objects.provider, choice(objects, "PROP_A"),
+                                                (last.position[:2],), heading=last.rotation[-1] + 90.0)
+    assert new_ids == [last_id] and document.object(last_id).position == last.position
+    path: Path = tmp_path / "reused.ted"
+    assert document.save(path).written
+    sidecar.write(sidecar.path_for(path), stale_sidecar)
+    reopened: MapDocument = MapDocument.open(path)
+    independent: ObjectInfo = reopened.object(last_id)
+    window.show_document(reopened)
+    objects.select((group.member_ids[0],))
+    assert objects.spline_edit() and objects.spline_apply()
+    assert reopened.object(last_id) == independent
+
+
+def test_spline_replacement_preserves_reused_id_with_team_entry(
+    spline_window: MainWindow, tmp_path: Path,
+) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    document: MapDocument = window.document
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    stale_sidecar: sidecar.Sidecar = document.sidecar
+    original_bytes: bytes = document.preview_bytes
+    last_id: int = group.member_ids[-1]
+    last: ObjectInfo = document.object(last_id)
+    assert not last.has_team_entry
+    assert document.delete_object(last_id)
+    replacement_ids: list[int] = document.place_objects(
+        objects.provider, choice(objects, "PROP_A"), (last.position[:2],), heading=last.rotation[-1],
+    )
+    assert replacement_ids == [last_id]
+    assert document.preview_bytes == original_bytes
+
+    team_table_chunk_id: int = 0x02
+    team_table: bytes = fx.chunk(team_table_chunk_id, fx.team_entry(last_id, key=crc("PROP_A")), container_bit=True)
+    parsed: TedFile = kernel.parse_readonly(original_bytes)
+    object_root_offset: int = parsed.roots[-1].src_span.offset
+    path: Path = tmp_path / "reused-with-team-entry.ted"
+    path.write_bytes(original_bytes[:object_root_offset] + team_table + original_bytes[object_root_offset:])
+    sidecar.write(sidecar.path_for(path), stale_sidecar)
+    reopened: MapDocument = MapDocument.open(path)
+    independent: ObjectInfo = replace(last, has_team_entry=True)
+    assert reopened.object(last_id) == independent
+    window.show_document(reopened)
+
+    assert objects.spline_edit(group.group_id)
+    assert objects.set("placement_type", choice(objects, "PROP_B"))
+    reports: list[tuple[str, str]] = statuses(objects)
+    assert objects.spline_apply(), reports
+    assert last_id in {item.objectid for item in reopened.objects}
+    assert reopened.object(last_id) == independent
+    replacement_group: spline_groups.SplineGroup
+    replacement_group, = spline_groups.read_groups(reopened.sidecar)
+    assert last_id not in replacement_group.member_ids
+
+
+@pytest.mark.parametrize("reload_sidecar", [False, True], ids=["live", "stale-sidecar"])
+def test_replacement_preserves_edited_build_pad(
+    spline_window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reload_sidecar: bool,
+) -> None:
+    window: MainWindow = spline_window
+    document: MapDocument = pad_map()
+    window.show_document(document)
+    window.set_type_names(NAMES)
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("placement_type", choice(objects, "PROP_A"))
+    assert objects.set("mode", "Spline")
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    original_sidecar: sidecar.Sidecar = document.sidecar
+    pad_id: int = group.member_ids[0]
+    original: ObjectInfo = document.object(pad_id)
+    bacta_crc: int = crc("UC_R_BACTA")
+    assert document.starting_object(pad_id) == 0
+    monkeypatch.setattr(document_module, "STARTING_OBJECT_WRITES_VERIFIED", True)
+    document.set_object_fields((pad_id,), "starting_object", bacta_crc)
+    assert document.object(pad_id) == original
+    assert document.starting_object(pad_id) == bacta_crc
+
+    if reload_sidecar:
+        path: Path = tmp_path / "edited-pad.ted"
+        assert document.save(path).written
+        sidecar.write(sidecar.path_for(path), original_sidecar)
+        document = MapDocument.open(path)
+        window.show_document(document)
+
+    assert objects.spline_edit(group.group_id) and objects.spline_apply()
+    assert document.starting_object(pad_id) == bacta_crc
+    replacement, = spline_groups.read_groups(document.sidecar)
+    assert pad_id not in replacement.member_ids
+    assert not set(group.member_ids[1:]).intersection(item.objectid for item in document.objects)
+
+
+@pytest.mark.parametrize("has_transform_proof", [False, True], ids=["position-only", "transform-proof"])
+def test_legacy_spline_guide_reopens_without_claiming_objects(
+    spline_window: MainWindow, tmp_path: Path, has_transform_proof: bool,
+) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    document: MapDocument = window.document
+    assert objects.set("spline_skip_occupied", False)
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    path: Path = tmp_path / "legacy-spline.ted"
+    assert document.save(path).written
+    group_key: str = spline_groups.SPLINE_GROUPS_KEY
+    stored_groups: list[dict[str, object]] = json.loads(dict(document.sidecar.extra)[group_key])
+    legacy_members: list[LegacySplineMember] = [
+        {"object_id": member_id, "type_crc": document.object(member_id).type_crc,
+         "position": document.object(member_id).position}
+        for member_id in group.member_ids
+    ]
+    stored_groups[0]["members"] = (
+        [asdict(spline_groups.SplineMember(member_id, object_layers.record_proof(document.object(member_id))))
+         for member_id in group.member_ids]
+        if has_transform_proof else legacy_members
+    )
+    legacy_sidecar: sidecar.Sidecar = sidecar.Sidecar(extra=((group_key, json.dumps(stored_groups)),))
+    sidecar.write(sidecar.path_for(path), legacy_sidecar)
+    reopened: MapDocument = MapDocument.open(path)
+    window.show_document(reopened)
+    original_objects: tuple[ObjectInfo, ...] = reopened.objects
+    click(window, *LINE[1])
+    assert tuple(objects.spline.points) == group.points
+    assert objects.spline_apply()
+    assert all(reopened.object(item.objectid) == item for item in original_objects)
+
+
+def test_reopened_spline_palette_is_temporary(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    draft_palette: Palette = Palette((("PROP_A", 25), ("PROP_B", 75)))
+    saved_palette: Palette = Palette((("PROP_A", 80),))
+    assert objects.set("spline_types", "Palette")
+    assert objects.set("palette", draft_palette)
+    place_spline_group(window)
+    preset_name = "My props"
+    assert objects.set("palette_name", preset_name)
+    assert objects.set("palette", saved_palette)
+    preset_key: str = objects.PALETTE_KEY + preset_name
+    assert objects.spline_edit()
+    assert objects.get("palette") == draft_palette
+    assert window.settings.value(preset_key) == saved_palette.to_text()
+    assert objects.set_palette_weight("PROP_A", 50)
+    assert objects.spline_cancel()
+    assert objects.get("palette") == saved_palette and objects.get("palette_name") == preset_name
+    assert window.settings.value(preset_key) == saved_palette.to_text()
+    assert objects.spline_edit() and objects.spline_apply()
+    assert objects.get("palette") == saved_palette
+    assert window.settings.value(preset_key) == saved_palette.to_text()
+
+
+def test_first_spline_click_uses_flat_projection_on_space(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    window.show_document(object_map("space"))
+    window.set_type_names(NAMES)
+    window.terrain_view.camera = EditorCamera((0, 0, 0), 80, 0, 900)
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("placement_type", choice(objects, "PROP_A"))
+    assert objects.set("mode", "Spline")
+    assert objects.set("spline_interval", 50.0)
+    for x in (-200.0, 200.0):
+        assert objects.spline_add_point(x, 0.0)
+    assert objects.spline_apply()
+    click(window, 0.0, 120.0)
+    assert len(objects.spline.points) == 1
+    assert objects.spline_cancel()
+    click(window, 0.0, 0.0)
+    assert objects.spline.points == [(-200.0, 0.0), (200.0, 0.0)]
+
+
+def test_undo_and_redo_cancel_a_draft_of_a_different_revision(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    document: MapDocument = window.document
+    original: spline_groups.SplineGroup = place_spline_group(window)
+    assert objects.spline_edit()
+    assert objects.set("spline_interval", 100.0)
+    assert objects.spline_apply() and objects.spline_edit()
+    assert document.undo()
+    assert not objects.spline.pending()
+    assert objects.spline_edit(original.group_id)
+    assert objects.get("spline_interval") == original.settings.spline_interval
+    assert document.redo()
+    assert not objects.spline.pending()
+    assert objects.spline_edit(original.group_id)
+    assert objects.get("spline_interval") == 100.0
+
+
+def test_shift_map_moves_spline_group_in_same_undo_entry(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    from test_features import helper
+
+    roster: tuple[ObjectInfo, ...] = window.document.objects
+    records: list[bytes] = [
+        selected_record(item.objectid, item.type_crc, item.position, item.rotation, item.owner) for item in roster
+    ]
+    zones: ModuleType = helper("test_ted_hint_zones")
+    hints: bytes = zones.zone(zones.properties(1234, "Alpha", [("Base", 2.0)]), cells=[(1, 2, 1)])
+    grid: bytes = fx.height_grid(33, 33, layers=fx.layer_list(fx.retail_like_names()))
+    extra_terrain: bytes = fx.passability_chunk([1] * 1089) + fx.chunk(0x10B, hints)
+    document: MapDocument = MapDocument.from_bytes(
+        fx.land_map(*records, grid=grid, extra_terrain=extra_terrain), Path("shift.ted")
+    )
+    window.show_document(document)
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("placement_type", choice(objects, "PROP_A"))
+    assert objects.set("mode", "Spline")
+    original: spline_groups.SplineGroup = place_spline_group(window)
+    assert document.shift_map(2, -3)
+    shifted, = spline_groups.read_groups(document.sidecar)
+    assert shifted.points == tuple((x + 40.0, y - 60.0) for x, y in original.points)
+    assert shifted.member_ids == original.member_ids
+    assert shifted.members != original.members
+    assert spline_groups.matching_members(shifted.members, document.objects, document.preview_bytes) == frozenset(
+        shifted.members
+    )
+    assert document.history.labels == (LABEL, "Shift map")
+    assert document.undo() and spline_groups.read_groups(document.sidecar) == (original,)
+    assert document.redo() and spline_groups.read_groups(document.sidecar) == (shifted,)
+    assert objects.spline_edit(shifted.group_id) and objects.spline_apply()
+
+
+def test_edit_selected_spline_activates_place_tool(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    place_spline_group(window)
+    assert window.controllers.session_controller.set("tool", "Raise")
+    assert objects.get("mode") == "Spline"
+    assert window.controllers.registry.run("objects.spline_edit")
+    assert window.controllers.tool() == window.terrain_view.input.effective_tool == "Place"
+
+
+def test_reopen_reports_unavailable_template_source(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    document: MapDocument = window.document
+    objects: ObjectsController = window.controllers.objects
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    missing: TemplateChoice = TemplateChoice("PROP_A", "index")
+    unavailable: spline_groups.SplineGroup = replace(group, settings=replace(group.settings, placement_type=missing))
+    assert document.set_sidecar(spline_groups.write_groups(document.sidecar, (unavailable,)), label="Store index choice")
+    reports: list[tuple[str, str]] = statuses(objects)
+    assert not objects.spline_edit()
+    assert not objects.spline.pending()
+    assert "PROP_A" in reports[-1][1] and "index" in reports[-1][1]
+
+
+def test_reopen_palette_with_unavailable_picker_template(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    window.template_provider.index = fake_provider(window.document).index
+    window._refresh_templates()
+    assert objects.set("placement_type", TemplateChoice("INDEX_ONLY", "index"))
+    assert objects.set("spline_types", "Palette")
+    assert objects.set("palette", Palette().add("PROP_A"))
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    window.template_provider.index = None
+    window._refresh_templates()
+
+    assert objects.spline_edit(group.group_id)
+    ghosts: tuple[SplineGhost, ...] = objects.spline.overlay().ghosts
+    assert ghosts and {type_crc for type_crc, _, _ in ghosts} == {crc("PROP_A")}
+    assert objects.spline_apply()
+
+
+def test_reopen_reports_palette_template_for_wrong_map_kind(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    objects: ObjectsController = window.controllers.objects
+    window.template_provider.index = fake_provider(window.document).index
+    window._refresh_templates()
+    assert objects.set("spline_types", "Palette")
+    assert objects.set("palette", Palette().add("INDEX_ONLY"))
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    window.template_provider.index = fake_provider(object_map("space")).index
+    window._refresh_templates()
+    reports: list[tuple[str, str]] = statuses(objects)
+
+    assert not objects.spline_edit(group.group_id)
+    assert objects.spline.overlay() is None
+    assert "INDEX_ONLY" in reports[-1][1] and "space" in reports[-1][1]
+    assert spline_groups.read_groups(window.document.sidecar) == (group,)
+
+    window.template_provider.index = fake_provider(window.document).index
+    window._refresh_templates()
+    assert objects.spline_edit(group.group_id) and objects.spline.overlay().ghosts
+    reports.clear()
+    window.template_provider.index = fake_provider(object_map("space")).index
+    window._refresh_templates()
+    QApplication.processEvents()
+    assert not objects.spline.overlay().ghosts
+    assert "INDEX_ONLY" in reports[-1][1] and "space" in reports[-1][1]
+    assert not objects.spline_apply()
+    assert spline_groups.read_groups(window.document.sidecar) == (group,)
+
+
+@pytest.mark.parametrize("is_first_source_usable", [False, True], ids=["becomes-usable", "becomes-unusable"])
+def test_spline_palette_revalidates_after_deleting_its_map_source(
+    spline_window: MainWindow, monkeypatch: pytest.MonkeyPatch, is_first_source_usable: bool,
+) -> None:
+    window: MainWindow = spline_window
+    document: MapDocument = window.document
+    objects: ObjectsController = window.controllers.objects
+    group: spline_groups.SplineGroup = place_spline_group(window)
+    palette: Palette = Palette().add("PROP_A")
+    settings: spline_groups.SplineSettings = replace(group.settings, spline_types="Palette", palette=palette)
+    group = replace(group, settings=settings)
+    assert document.set_sidecar(spline_groups.write_groups(document.sidecar, (group,)), label="Store map palette")
+    source_ids: list[int] = sorted(item.objectid for item in document.objects if item.type_crc == crc("PROP_A"))
+    first_id: int = source_ids[0]
+    second_id: int = source_ids[1]
+    unusable_id: int = second_id if is_first_source_usable else first_id
+    from_map: Callable[[int], tuple["TemplateIndex", "Template"]] = objects.provider.from_map
+
+    def resolve_record(object_id: int) -> tuple["TemplateIndex", "Template"]:
+        if object_id == unusable_id:
+            raise kernel.WriteRefusal("test-record", "This record cannot supply a template")
+        return from_map(object_id)
+
+    monkeypatch.setattr(objects.provider, "from_map", resolve_record)
+    assert objects.spline_edit(group.group_id) == is_first_source_usable
+    if is_first_source_usable:
+        assert objects.spline.overlay().ghosts
+    original_types: set[int | None] = {item.type_crc for item in document.objects}
+    assert document.delete_object(first_id)
+    assert {item.type_crc for item in document.objects} == original_types
+
+    if is_first_source_usable:
+        assert not objects.spline.overlay().ghosts
+        assert not objects.spline_apply()
+        assert spline_groups.read_groups(document.sidecar) == (group,)
+    else:
+        assert objects.spline_edit(group.group_id)
+        assert objects.spline.overlay().ghosts
+        assert objects.spline_apply()
+
+
+def test_reroll_sets_seed_before_drawing_without_a_selected_group(app: QApplication) -> None:
+    hub: Controllers
+    objects: ObjectsController
+    hub, _, objects = hub_objects()
+    seed: int = objects.get("spline_seed")
+    assert hub.registry.run("objects.spline_reroll")
+    assert objects.get("spline_seed") != seed
+    assert not objects.spline.pending()
+
+
+def test_old_sidecar_opens_without_spline_groups(spline_window: MainWindow, tmp_path: Path) -> None:
+    window: MainWindow = spline_window
+    path: Path = tmp_path / "old.ted"
+    path.write_bytes(window.document.original_bytes)
+    old_sidecar = sidecar.Sidecar(extra=(("existing_editor_key", "true"),))
+    sidecar.write(sidecar.path_for(path), old_sidecar)
+    reopened: MapDocument = MapDocument.open(path)
+    window.show_document(reopened)
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("mode", "Spline")
+    assert reopened.sidecar == old_sidecar
+    assert window.terrain_view._object_overlays.placed_splines == ()
+    assert not spline_groups.read_groups(reopened.sidecar)
+    place_spline_group(window)
+    assert dict(reopened.sidecar.extra)["existing_editor_key"] == "true"
 
 
 KERNEL_READS = ("stage_operations", "stage_object_operations", "object_position", "import_kernel_module",
@@ -489,6 +1064,48 @@ def test_palette_types_follow_weights_with_seed(app):
     assert objects.get("spline_seed") not in (9, 10)
 
 
+@pytest.mark.parametrize("unusable_name", ["MISSING", "INDEX_ONLY"], ids=["missing", "wrong-kind"])
+def test_new_spline_places_valid_palette_samples(app: QApplication, unusable_name: str) -> None:
+    document: MapDocument
+    objects: ObjectsController
+    _, document, objects = hub_objects()
+    objects.provider.index = fake_provider(object_map("space")).index
+    palette: Palette = Palette().add("PROP_A").add(unusable_name)
+    interval_world: float = 20.0
+    seed: int = 9
+    assert objects.set("palette", palette)
+    assert objects.set("spline_types", "Palette")
+    assert objects.set("spline_interval", interval_world)
+    assert objects.set("spline_seed", seed)
+    assert objects.set("spline_skip_occupied", False)
+    for point in LINE:
+        assert objects.spline_add_point(*point)
+
+    rng: np.random.Generator = seeded.rng_for(seed, objects.spline.gesture)
+    samples: list[tuple[float, float, float]] = splines.spline_positions(LINE, interval_world, rng=rng)
+    names: list[str] = palette.choose(rng, len(samples))
+    expected: tuple[tuple[float, float], ...] = tuple(
+        (x, y) for (x, y, _), name in zip(samples, names) if name == "PROP_A"
+    )
+    missing_count: int = names.count(unusable_name)
+    assert expected and missing_count
+    plan: splines.SplinePlan = objects.spline.plan()
+    assert plan.positions == expected and plan.missing == missing_count
+    ghosts: tuple[SplineGhost, ...] = objects.spline.overlay().ghosts
+    assert [type_crc for type_crc, _, _ in ghosts] == [crc("PROP_A")] * len(expected)
+
+    reports: list[tuple[str, str]] = statuses(objects)
+    assert objects.spline_apply()
+    group: spline_groups.SplineGroup
+    group, = spline_groups.read_groups(document.sidecar)
+    placed: list[ObjectInfo] = [document.object(object_id) for object_id in group.member_ids]
+    assert [(item.type_crc, item.position) for item in placed] == [
+        (type_crc, position) for type_crc, position, _ in ghosts
+    ]
+    assert f"{missing_count} samples skipped" in reports[-1][1]
+    assert unusable_name in reports[-1][1]
+
+
 def test_palette_commit_resolves_each_type_once(app):
     """A mixed-type commit resolves each distinct template once, not once
     per position."""
@@ -569,6 +1186,11 @@ def test_2d_route_reaches_the_spline(spline_window, app):
     view.setFocus()
     QTest.keyClick(view.viewport(), Qt.Key_Return)
     assert window.document.history.labels == (LABEL,)
+    placed, = view._object_overlays.placed_splines
+    assert placed.curve
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.mapFromScene(view.grid_to_scene(15, 18)))
+    assert objects.spline.pending() and len(objects.spline.points) == 3
+    assert view._object_overlays.placed_splines == ()
 
 
 def test_esc_and_tool_switch_cancel_without_entry(spline_window, app):
@@ -823,7 +1445,7 @@ def test_settings_and_commands_reachable_in_both_shells(
     registry = window.controllers.registry
     settings = {k for k, _ in registry.settings() if k in PHASE7_OBJECT_KEYS}
     commands = {k for k, _ in registry.commands() if k in PHASE7_OBJECT_KEYS}
-    assert settings | commands == PHASE7_OBJECT_KEYS and len(commands) == 6
+    assert settings | commands == PHASE7_OBJECT_KEYS and len(commands) == 8
     assert PHASE7_OBJECT_KEYS <= window.shell.reachable()
     # Concrete widgets: each setting bound to a live editor, each command to a trigger.
     shell = window.shell
@@ -963,6 +1585,21 @@ def test_gl_capture_draws_no_spline(adapter, monkeypatch, app):
     assert any(name == "glDrawArrays" and args[2] == len(rows) for name, args in calls)
     calls = recorded_frame(view, monkeypatch, capture=True)
     assert not any(name == "glDrawArrays" for name, _ in calls)
+
+
+def test_gl_draws_placed_guide_with_its_opacity(adapter: "Terrain3DView", monkeypatch: pytest.MonkeyPatch) -> None:
+    from OpenGL import GL
+    from tededit.ui.viewport_input import ObjectOverlays
+
+    guide: PlacedSplineOverlay = PlacedSplineOverlay(1, LINE, 2.0)
+    adapter.set_object_overlays(ObjectOverlays(placed_splines=(guide,)))
+    calls: list[tuple[str, tuple[object, ...]]] = recorded_frame(adapter, monkeypatch, capture=False)
+    draw: int = next(index for index, (name, _) in enumerate(calls) if name == "glDrawArrays")
+    opacity: list[float] = [args[1] for name, args in calls[:draw]
+                            if name == "glUniform1f" and args[0] == "opacity"]
+    assert opacity and opacity[-1] == pytest.approx(overlays.PLACED_SPLINE_OPACITY)
+    assert ("glEnable", (GL.GL_BLEND,)) in calls[:draw]
+    assert ("glDisable", (GL.GL_BLEND,)) in calls[draw:]
 
 
 def test_hover_never_rebuilds_the_preview(spline_window, monkeypatch):

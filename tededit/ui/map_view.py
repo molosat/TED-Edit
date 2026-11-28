@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmap
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QWidget)
 
 from ..replay import ReplayDocument
+from ..d3d.overlays import PLACED_SPLINE_COLOUR
 from ..replay_preview import ReplayPreview
 from ..model import MapModel
 from ..features import PendingTrack
@@ -648,6 +649,13 @@ class MapView(QGraphicsView):
         if state.scatter_ring:
             (x,y,z), radius = state.scatter_ring
             painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
+        if state.placed_splines:
+            placed_pen: QPen = QPen(pen)
+            placed_pen.setColor(QColor.fromRgba(PLACED_SPLINE_COLOUR))
+            painter.setPen(placed_pen)
+            for placed in state.placed_splines:
+                painter.drawPolyline([self.grid_to_scene(*world_to_grid(x, y)) for x, y in placed.curve])
+            painter.setPen(pen)
         spline = state.spline
         for _, (x, y, z), heading in (state.scatter_ghosts + state.mirror_ghosts + state.prefab_ghosts
                                       + state.backdrop_ghost
