@@ -15,9 +15,9 @@ PREVIEW_READS = ("import_kernel_module", "document_kind")
 SPLINE_SCOPES = (("prepare", "prepare"), ("preview", "_preview"), ("idle", "_idle_prepare"))
 
 # The Density fill's: the press (begin, its refusal and any preparation it
-# runs), replays and stamps ("preview"), and the idle preparation and replay.
+# runs), replays and stamps ("preview"), and the idle preparation and timer callback.
 DENSITY_SCOPES = (("press", "begin"), ("prepare", "prepare"), ("preview", "_compute"),
-                  ("idle", "_idle_prepare"), ("idle", "_idle_replay"))
+                  ("idle", "_idle_prepare"), ("idle", "_on_replay_timer_elapsed"))
 DENSITY_READS = (*PREVIEW_READS, "object_capabilities")
 
 # The scope a read is charged to when several are open: the most specific.

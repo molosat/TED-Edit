@@ -3,7 +3,7 @@ import math
 from PySide6.QtCore import QEvent, QLocale, QObject, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QCheckBox, QMenu, QStyledItemDelegate, QVBoxLayout
-from PySide6.QtWidgets import QBoxLayout, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
+from PySide6.QtWidgets import QBoxLayout, QComboBox, QDoubleSpinBox, QFormLayout, QLabel, QLineEdit, QWidget
 
 from .theme import apply_theme, theme_batch
 from .theme.widgets import (ColourSwatch, SearchableChoice, SegmentedControl,
@@ -400,6 +400,11 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
             control = SearchableChoice(setting.choice_list(controller), parent)
         elif setting.editor_id == "segmented":
             control = SegmentedControl(setting.choice_list(controller), parent)
+        elif setting.editor_id == "scatter_dimension":
+            control = QDoubleSpinBox(parent)
+            control.setDecimals(setting.decimals)
+            control.setSuffix(" units")
+            control.setKeyboardTracking(False)
         elif setting.editor_id == "layer_swatches":
             control = SwatchStrip(setting.choice_list(controller), parent)
             control.set_thumbnail_source(controller)
@@ -429,7 +434,7 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
         # A slider over an effectively unbounded value (the track widths take
         # any float) is meaningless, and its field would size for 40 digits.
         if finite and all(abs(v) < 1e9 for v in bounds):
-            control = ValueSlider(*bounds, decimals, parent)
+            control = ValueSlider(*bounds, decimals, parent, logarithmic=key == "objects.scatter_density")
         else:
             control = FloatSpin(parent)
             if finite:

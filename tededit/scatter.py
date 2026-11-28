@@ -53,6 +53,7 @@ MAX_FIELD_OBJECTS = 1000
 MIN_FIELD_CORNERS = 3
 PERCENT_SCALE = 100.0
 RING_RADIUS = "A ring needs an outer radius above 0"
+RECTANGLE_SPAN = "Drag between opposite corners to give the rectangle a width and height"
 POLYGON_CORNERS = "A polygon needs 3 corners"
 POLYGON_AREA = "The polygon encloses no area"
 EMPTY_SPREAD = "The Z spread is empty (its minimum is above its maximum)"
@@ -93,8 +94,8 @@ def z_offset(rng: Generator, low_world: float, high_world: float) -> float:
 def ring_field(centre: tuple[float, float], inner: float, outer: float) -> Ring:
     if outer <= 0:
         raise ValueError(RING_RADIUS)
-    if inner < 0 or inner > outer:
-        raise ValueError("A ring's inner radius must be between zero and its outer radius")
+    if inner < 0 or inner >= outer:
+        raise ValueError("A ring's inner radius must be below its outer radius and at least zero")
     return Ring(*centre, inner, outer)
 
 
@@ -104,6 +105,18 @@ def polygon_field(points: tuple[tuple[float, float], ...]) -> PolygonShape:
     if not encloses_area(points):
         raise ValueError(POLYGON_AREA)
     return PolygonShape(points)
+
+
+def rectangle_corners(
+    first: tuple[float, float], opposite: tuple[float, float],
+) -> tuple[tuple[float, float], ...]:
+    return (first, (opposite[0], first[1]), opposite, (first[0], opposite[1]))
+
+
+def rectangle_field(first: tuple[float, float], opposite: tuple[float, float]) -> PolygonShape:
+    if first[0] == opposite[0] or first[1] == opposite[1]:
+        raise ValueError(RECTANGLE_SPAN)
+    return PolygonShape(rectangle_corners(first, opposite))
 
 
 def name_crc(name: str) -> int:

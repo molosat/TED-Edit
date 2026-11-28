@@ -27,6 +27,12 @@ BAR_LEAD = {"shape": ("height.operation",), "paths": ("height.operation",)}
 BAR_TRAIL = {name: ("session.mirror",) for name in ("height", "texture", "passability", "shape", "objects")}
 # The Scatter mode's bar settings (the Fill chooses between rate and density, W5).
 SCATTER_BAR = ("objects.scatter_fill", "objects.scatter_rate", "objects.scatter_density", "objects.scatter_radius")
+SCATTER_HINTS = {
+    "Brush": "Drag to scatter",
+    "Ring": "Click centre and edge · Enter places · Esc cancels",
+    "Polygon": "Click corners · Enter places · Esc cancels",
+    "Rectangle": "Drag opposite corners · Enter places · Esc cancels",
+}
 # Commands the bar shows after a controller's settings, and when they show.
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
                 "shape": (("shape.apply", "shape.cancel"), lambda c: c.pending()),
@@ -59,7 +65,7 @@ class ContextBar(QFrame):
         self._overflow_timer = QTimer(self)
         self._overflow_timer.setSingleShot(True)
         self._overflow_timer.timeout.connect(self._overflow)
-        self.scope._links.connect(self.registry.setting("objects.mode")[0].changed, self._objects_changed)
+        self.scope._links.connect(self.registry.setting("objects.mode")[0].changed, self._on_objects_setting_changed)
         self.hints = ElidedLabel(self)    # shortens with an ellipsis, never cut at the bar's end
         self.hints.setProperty("role", "muted")
         self.more = QToolButton(self)
@@ -128,7 +134,7 @@ class ContextBar(QFrame):
         page, self.controls, _rows = self.pages[controller_id]
         self._attach(page)
         page.show()
-        self.hints.setText(HINTS.get(controller_id, ""))
+        self._show_tool_hint()
         self._schedule_overflow()
 
     def park_hidden(self):
@@ -214,19 +220,28 @@ class ContextBar(QFrame):
     def _overflow_selected(self):
         self.details_requested.emit(self.sender().objectName())
 
-    def _objects_changed(self, name):
-        if name in ("mode", "scatter_fill") and self.controller_id == "objects":
+    def _show_tool_hint(self) -> None:
+        message: str = HINTS.get(self.controller_id, "")
+        if self.controller_id == "objects":
+            objects = self.registry.controller("objects")
+            if objects.get("mode") == "Scatter":
+                message = SCATTER_HINTS[objects.get("scatter_shape")]
+        self.hints.setText(message)
+
+    def _on_objects_setting_changed(self, name: str) -> None:
+        if name in ("mode", "scatter_fill", "scatter_shape") and self.controller_id == "objects":
+            self._show_tool_hint()
             self._schedule_overflow()
 
-    def _hidden_scatter(self, key):
-        """A Scatter setting outside the Scatter mode, the Rate fill's rate in
-        the Density fill, or the Density fill's density in the Rate fill."""
+    def _hidden_scatter(self, key: str) -> bool:
         if key not in SCATTER_BAR:
             return False
         objects = self.registry.setting(key)[0]
         if objects.get("mode") != "Scatter":
             return True
-        fill = objects.get("scatter_fill")
+        if key == "objects.scatter_radius":
+            return objects.get("scatter_shape") != "Brush"
+        fill: str = objects.get("scatter_fill")
         return (key == "objects.scatter_rate" and fill == "Density") or (
             key == "objects.scatter_density" and fill != "Density")
 

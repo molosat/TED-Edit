@@ -160,8 +160,9 @@ def is_land_obstacle(catalogue: "XmlCatalogue", type_name: str) -> bool:
     return LAND_OBSTACLE_BEHAVIOR in _read_behaviors(synth, synth._type_chain(catalogue.definitions, type_name))
 
 
-def _model_name(synth, chain):
-    node = synth._nearest(chain, "LAND_MODEL_NAME")
+def _model_name(synth: Any, chain: Any, *, kind: str = "land") -> str:
+    tag: str = "SPACE_MODEL_NAME" if kind == "space" else "LAND_MODEL_NAME"
+    node: Any = synth._nearest(chain, tag)
     name = node.text.strip() if node is not None and node.text else ""
     if name and not name.lower().endswith(".alo"):
         name += ".alo"
@@ -239,7 +240,9 @@ class ModelExtent:
     size_z_world: float
 
 
-def _read_scaled_model(game_data: "GameData", catalogue: "XmlCatalogue", type_name: str) -> tuple[str, Any, float]:
+def _read_scaled_model(
+    game_data: "GameData", catalogue: "XmlCatalogue", type_name: str, *, kind: str = "land",
+) -> tuple[str, Any, float]:
     """The type's visual model file name, parsed model and Scale_Factor. ValueError, KeyError, OSError, AloError or
     MegError when any of them cannot be read."""
     from . import kernel
@@ -247,9 +250,9 @@ def _read_scaled_model(game_data: "GameData", catalogue: "XmlCatalogue", type_na
 
     synth: Any = kernel.import_kernel_module("ted_object_synth")
     chain: Any = synth._type_chain(catalogue.definitions, type_name)
-    name: str = _model_name(synth, chain)
+    name: str = _model_name(synth, chain, kind=kind)
     if not name:
-        raise ValueError("LAND_MODEL_NAME is absent")
+        raise ValueError(f"{kind.upper()}_MODEL_NAME is absent")
     scale_node: Any = synth._nearest(chain, "SCALE_FACTOR")
     scale: float = float(scale_node.text.strip()) if scale_node is not None else 1.0
     if not math.isfinite(scale) or scale <= 0:
@@ -257,7 +260,9 @@ def _read_scaled_model(game_data: "GameData", catalogue: "XmlCatalogue", type_na
     return name, parse_alo(game_data.read("DATA/ART/MODELS/" + name)), scale
 
 
-def measure_model_extent(game_data: "GameData", catalogue: "XmlCatalogue", type_name: str) -> ModelExtent:
+def measure_model_extent(
+    game_data: "GameData", catalogue: "XmlCatalogue", type_name: str, *, kind: str = "land",
+) -> ModelExtent:
     """Visual bounds relative to the pivot, independent of obstacle behavior or proxy."""
     from . import kernel
     from .alo import AloError, model_box
@@ -267,7 +272,7 @@ def measure_model_extent(game_data: "GameData", catalogue: "XmlCatalogue", type_
         name: str
         model: Any
         scale: float
-        name, model, scale = _read_scaled_model(game_data, catalogue, type_name)
+        name, model, scale = _read_scaled_model(game_data, catalogue, type_name, kind=kind)
         box: tuple[np.ndarray, np.ndarray] | None = model_box(model)
         if box is None:
             raise ValueError(f"{name}: model bounds are absent")

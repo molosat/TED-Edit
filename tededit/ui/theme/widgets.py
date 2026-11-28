@@ -1,5 +1,7 @@
 """Token-painted controls used by the Modern editing shell."""
 
+import math
+
 from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (QColor, QCursor, QFocusEvent, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath,
                            QPaintEvent, QPalette, QPen)
@@ -590,9 +592,13 @@ class _SegmentButton(QAbstractButton):
 
 
 class ValueSlider(BoundControl):
-    def __init__(self, minimum, maximum, decimals=2, parent=None):
+    def __init__(
+        self, minimum: float, maximum: float, decimals: int = 2, parent: QWidget | None = None,
+        *, logarithmic: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.minimum, self.maximum, self.decimals = minimum, maximum, decimals
+        self._logarithmic = logarithmic
         self.inner = QLineEdit(self)
         self.inner.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._wrap_slider = False
@@ -651,8 +657,12 @@ class ValueSlider(BoundControl):
             self._size_value_field()
         return super().eventFilter(watched, event)
 
-    def _slide(self, position):
-        value = self.minimum + (self.maximum - self.minimum) * position / 1000
+    def _slide(self, position: int) -> None:
+        ratio: float = position / self.slider.maximum()
+        if self._logarithmic:
+            value: float = self.minimum * (self.maximum / self.minimum) ** ratio
+        else:
+            value = self.minimum + (self.maximum - self.minimum) * ratio
         self.inner.setText(f"{value:.{self.decimals}f}")
         self.edited.emit()
         if not self.slider.isSliderDown():
@@ -670,7 +680,6 @@ class ValueSlider(BoundControl):
             self.committed.emit()
 
     def binding_value(self):
-        import math
         value = float(self.text())
         if not math.isfinite(value):
             raise ValueError("Expected a finite number")
@@ -694,11 +703,16 @@ class ValueSlider(BoundControl):
             value = self._value
         self._sync_slider(value)
 
-    def _sync_slider(self, value):
-        if value is not None and self.maximum > self.minimum:
-            blocked = self.slider.blockSignals(True)
-            self.slider.setValue(round((value-self.minimum)/(self.maximum-self.minimum)*1000))
-            self.slider.blockSignals(blocked)
+    def _sync_slider(self, value: float | None) -> None:
+        if value is None or self.maximum <= self.minimum:
+            return
+        if self._logarithmic:
+            ratio: float = math.log(max(value, self.minimum) / self.minimum, self.maximum / self.minimum)
+        else:
+            ratio = (value - self.minimum) / (self.maximum - self.minimum)
+        blocked: bool = self.slider.blockSignals(True)
+        self.slider.setValue(round(ratio * self.slider.maximum()))
+        self.slider.blockSignals(blocked)
 
     def set_value_state(self, state):
         super().set_value_state(state)

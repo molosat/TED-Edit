@@ -1,6 +1,6 @@
 """Classic page-table coverage; UI exposure is exercised by pane/reach tests.
 
-Schema additions must choose a page row or an explicit existing Legacy home.
+Schema additions must choose a page row or document where they belong.
 """
 
 from collections.abc import Callable
@@ -160,7 +160,7 @@ def synthetic_textures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
     return SyntheticTextures(SimpleNamespace(_layers=(), _archives={}, root=tmp_path), worker_threads)
 
 
-# These commands already have a reachable menu/panel home, so the page need not repeat them.
+# These entries have a reachable menu or panel home, or belong to Modern only.
 ELSEWHERE: dict[str, str] = {
     "cinematic.toggle_look_through": "menu: View > Panels > Additional commands",
     "cinematic.camera_track": "menu: View > Panels > Additional commands",
@@ -184,6 +184,12 @@ ELSEWHERE: dict[str, str] = {
     "objects.group": "menu: Edit > Group",
     "objects.ungroup": "menu: Edit > Ungroup",
     "objects.replace_type": "menu: Edit > Replace type",
+    "objects.scatter_ring_outer_radius": "Modern only: Classic sets the outer edge on the map",
+    "objects.scatter_ring_inner_radius": "Modern only: Classic uses the inner radius percentage",
+    "objects.scatter_rectangle_width": "Modern only: Rectangle fields are a Modern shape",
+    "objects.scatter_rectangle_height": "Modern only: Rectangle fields are a Modern shape",
+    "objects.palette_preset": "Modern only: Classic combines presets and saved palettes in one picker",
+    "objects.palette_saved": "Modern only: Classic combines presets and saved palettes in one picker",
 }
 EXPECTED_PAGE_IDS: tuple[str, ...] = (
     "texture", "height", "water", "environment", "objects", "zones", "decals", "tracks", "cinematics",
@@ -204,9 +210,10 @@ def test_classic_pages_cover_every_setting() -> None:
     owned_keys.update(
         command.id for controller_id in owned_controller_ids for command in controllers[controller_id].COMMANDS
     )
-    assert not owned_keys - covered - ELSEWHERE.keys(), "Choose a Classic row or document its existing Legacy home"
+    missing: set[str] = owned_keys - covered - ELSEWHERE.keys()
+    assert not missing, f"Choose a Classic row or document where these belong: {sorted(missing)}"
     assert not ELSEWHERE.keys() - owned_keys, "Remove stale coverage exceptions when a schema entry is removed"
-    assert all(home.startswith(("menu:", "hidden panel:", "no Legacy surface before either"))
+    assert all(home.startswith(("menu:", "hidden panel:", "no Legacy surface before either", "Modern only:"))
                for home in ELSEWHERE.values())
 
     all_keys: set[str] = {

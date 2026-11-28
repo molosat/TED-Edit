@@ -582,6 +582,7 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size, mo
             assert controller.set("scatter_fill", "Density" if mode == "Density" else "Rate")
             assert controller.set("mode", "Scatter" if mode == "Density" else mode)
             app.processEvents(); bar._overflow(); browser.flush(); app.processEvents()
+            assert window.size().toTuple() == size
             assert bar.controller_id == "objects"
             assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()]
             for widget in bar.findChildren(QWidget):
@@ -595,6 +596,7 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size, mo
                 assert scatter <= hidden
                 hidden -= scatter
             else:
+                assert panel.controls["objects.scatter_shape"].isVisibleTo(panel)
                 # The Fill shows the rate or the density, never both.
                 other = "objects.scatter_rate" if mode == "Density" else "objects.scatter_density"
                 assert other in hidden
@@ -608,6 +610,13 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size, mo
             assert bar.controls["objects.mode"].isVisibleTo(bar)
             errors.extend(f"{mode}: {e}" for e in readable_control_errors(bar))
             errors.extend(f"{mode} list={list_mode}: {e}" for e in browser_layout_errors(window, browser))
+    assert controller.set("mode", "Scatter") and controller.set("scatter_fill", "Density")
+    for shape in ("Ring", "Rectangle"):
+        assert controller.set("scatter_shape", shape)
+        app.processEvents()
+        assert window.size().toTuple() == size
+        assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()]
+        errors.extend(details_layout_errors(shell, "Objects"))
     tabs = panel.tabs
     for index in range(tabs.count()):
         tabs.setCurrentIndex(index); app.processEvents()

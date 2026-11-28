@@ -690,7 +690,9 @@ def test_mirrored_density_does_not_depend_on_the_pressed_side(app, monkeypatch):
 
 # -- second-round review fixes -------------------------
 
-def test_an_empty_palette_cold_stroke_previews_and_replays_once(app, monkeypatch):
+def test_an_empty_palette_cold_stroke_previews_and_replays_once(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Second-round fix 1: with the palette empty (the current type alone)
     and every retained cache cold, the press previews at once, and a replay
     deferred to idle runs once, never queueing itself again."""
@@ -698,20 +700,21 @@ def test_an_empty_palette_cold_stroke_previews_and_replays_once(app, monkeypatch
     objects.set("palette", Palette(()))
     density = objects.density
     density._choices, density._footprints, density._map = None, {}, None
-    calls = []
-    from tededit.controllers.density_tool import DensityTool
-    original = DensityTool._idle_replay
+    replay_calls = 0
+    original = density._compute
 
-    def counted(self):
-        calls.append(1)
-        return original(self)
-    monkeypatch.setattr(DensityTool, "_idle_replay", counted)
+    def counted(added: list[tuple[float, float]] | None = None, *, prepared: bool = False) -> bool:
+        nonlocal replay_calls
+        if prepared:
+            replay_calls += 1
+        return original(added, prepared=prepared)
+    monkeypatch.setattr(density, "_compute", counted)
     assert objects.begin_scatter((300.0, 300.0, 0.0))
     assert objects.scatter_ghosts and {g[0] for g in objects.scatter_ghosts} == {crc("PROP_A")}
     density.types_changed()                                      # the choices invalidated
     for _ in range(3):
         app.processEvents()
-    assert len(calls) == 1 and not density._replay
+    assert replay_calls == 1 and not density._replay_timer.isActive()
     assert objects.scatter_ghosts and {g[0] for g in objects.scatter_ghosts} == {crc("PROP_A")}
     objects.cancel_scatter()
 
@@ -760,7 +763,7 @@ def test_a_failed_idle_read_keeps_the_stroke_stale_until_a_read_succeeds(app, mo
     monkeypatch.setattr(density, "prepare", unreadable)
     app.processEvents()                                          # the idle read fails
     assert found[-1][0] == "warning" and "inputs unreadable" in found[-1][1]
-    assert not density._replay
+    assert not density._replay_timer.isActive()
     assert not objects.end_scatter()
     assert doc.history.labels == () and len(doc.objects) == 6
     assert found[-1][0] == "warning" and "inputs unreadable" in found[-1][1]
@@ -1140,6 +1143,7 @@ def test_settings_and_commands_reachable_in_both_shells(density_window: MainWind
     else:
         bar = shell.context_bar
         rows = dict(bar.pages["objects"][2])
+        shape: QWidget = shell.right_panel.controls["objects.scatter_shape"]
 
         def shown():
             """The bar's Scatter settings shown on it or in its More menu."""
@@ -1147,10 +1151,13 @@ def test_settings_and_commands_reachable_in_both_shells(density_window: MainWind
             more = {action.objectName() for action in bar.more_menu.actions()}
             return {key for key in rows if key.startswith("objects.scatter_")
                     and (not rows[key].isHidden() or key in more)}
+        assert shape.isVisibleTo(shell.right_panel)
         assert shown() == {"objects.scatter_fill", "objects.scatter_density", "objects.scatter_radius"}
         objects.set("scatter_fill", "Rate")
+        assert shape.isVisibleTo(shell.right_panel)
         assert shown() == {"objects.scatter_fill", "objects.scatter_rate", "objects.scatter_radius"}
         objects.set("mode", "Place")
+        assert not shape.isVisibleTo(shell.right_panel)
         assert shown() == set()
 
 

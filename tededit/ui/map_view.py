@@ -42,6 +42,9 @@ MARKER_PEN = QPen(QColor("#20252d"), 1.5)
 PROTECT_COLOUR = "#ffb000"     # protect region outlines (X1)
 MASK_POLYGON_COLOUR = "#40a0ff"   # the active family's mask polygon (row 1.7)
 FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells (X3)
+FIELD_MIDPOINT_RADIUS_PX = 3
+FIELD_HANDLE_RADIUS_PX = 5
+FIELD_MIN_VIEW_SCALE = 1e-6
 
 
 def _tint_layers():
@@ -661,8 +664,7 @@ class MapView(QGraphicsView):
                 painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
         field = state.field
         if field is not None:
-            # The pending Ring or Polygon field (M9): its outlines, then its
-            # handles as the spline's points are drawn.
+            # Keep insertion handles smaller so they read differently from corners.
             field_pen = QPen(QColor("#80ff40"), 2)
             field_pen.setCosmetic(True)
             painter.setPen(field_pen)
@@ -670,9 +672,14 @@ class MapView(QGraphicsView):
                 if len(outline) > 1:
                     painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y in outline])
             painter.setPen(pen)
-            ring = 5 / max(self.transform().m11(), 1e-6)
+            scale: float = max(self.transform().m11(), FIELD_MIN_VIEW_SCALE)
+            ring: float = FIELD_HANDLE_RADIUS_PX / scale
             for x, y in field.handles:
                 painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
+            midpoint_radius: float = FIELD_MIDPOINT_RADIUS_PX / scale
+            for midpoint_x, midpoint_y in field.midpoints:
+                midpoint: QPointF = self.grid_to_scene(*world_to_grid(midpoint_x, midpoint_y))
+                painter.drawEllipse(midpoint, midpoint_radius, midpoint_radius)
         self._draw_gesture_overlays(painter)
         if state.marquee:
             painter.resetTransform()

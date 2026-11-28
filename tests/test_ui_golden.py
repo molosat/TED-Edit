@@ -30,7 +30,7 @@ def test_modern_golden(name, app):
 
 
 TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "History",
-        "objects_dock_categories": "Outliner", "objects_details": "Tool Details"}
+        "objects_dock_categories": "Outliner", "objects_details": "Tool Details", "objects_scatter": "Tool Details"}
 TOOL_STATES = {"decals_bar": ("Decals", "decals"), "tracks_pending": ("Tracks", "tracks"),
                "zones_details": ("AI Zones", "zones"), "cinematics_details_pinned": ("Height", "cinematics"),
                "cinematics_bar_options": ("Cinematics", "cinematics"),
@@ -96,6 +96,12 @@ def test_every_scene_builds_its_modern_state(name: str, app: QApplication) -> No
             assert browser.preview.isVisible() == (name == "asset_preview")
             panel = shell.right_panel
             assert panel.current_tab() == TABS.get(name, "Selection")
+            if name == "objects_scatter":
+                assert objects.get("scatter_fill") == "Density" and objects.get("scatter_shape") == "Ring"
+                assert panel.controller_id == "objects"
+                for setting in ("scatter_shape", "scatter_ring_outer_radius", "scatter_ring_inner_radius", "palette"):
+                    assert panel.controls[f"objects.{setting}"].isVisible()
+                assert panel.controls["objects.palette"].rowCount() == 1
             if name == "selection_mixed":
                 assert window.session.selection == (11, 12, 14)
                 assert panel.selection.editor.editors["health"].lineEdit().placeholderText() == "Mixed"

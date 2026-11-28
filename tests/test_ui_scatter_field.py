@@ -1,8 +1,7 @@
-"""Ring and Polygon density fills, both shells (Phase 8 M9 verification criteria, Decision 6;
-X9, Review Focus 3): clicks shape a pending field, its fill is computed at
-idle and previewed as ghosts, Enter places it as one "Scatter objects" entry
-and Esc discards it. Real input in the 2D view and the 3D view, on a space
-map and a land map."""
+"""Exercise scatter fields through both shells and viewport routers.
+
+The 3D tests replace GPU rendering, leaving picking and input under test.
+"""
 
 import os
 
@@ -11,20 +10,24 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import hashlib
 import math
 from collections.abc import Callable
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
 from PySide6.QtGui import QFocusEvent, QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGroupBox, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QGroupBox, QPushButton, QSpinBox, QWidget
 
 from tededit import scatter, symmetry, terrain_surface
-from tededit.controllers.density_tool import LABEL
+from tededit.controllers.density_tool import FIELD_PREVIEW_INTERVAL_MS, LABEL, DensityTool, Stroke, WorldPoint
+from tededit.controllers.object_tools import FieldOverlay
+from tededit.controllers.objects import ObjectsController
 from tededit.d3d import overlays
 from tededit.d3d.camera import EditorCamera
+from tededit.document import MapDocument
 from tededit.object_layers import UserLayer
 from tededit.palette import Palette
 from tededit.terrain import sample_height
@@ -41,6 +44,26 @@ RINGS = {"space": ((0.0, 0.0), (600.0, 0.0)), "land": ((320.0, 320.0), (520.0, 3
 CORNERS = {"space": ((-500.0, -400.0), (500.0, -400.0), (500.0, 400.0), (-500.0, 400.0)),
            "land": ((160.0, 160.0), (480.0, 160.0), (480.0, 480.0), (160.0, 480.0))}
 BRUSH_ERASE = "Erase uses the Brush shape"
+DRAG_DISTANCE_WORLD = 200.0
+TEST_OUTER_RADIUS_WORLD = 700.25
+TEST_INNER_RADIUS_WORLD = 260.5
+FRACTIONAL_INNER_RADIUS_WORLD = 12.34
+FIRST_LEGACY_RADIUS_WORLD = 100.0
+SECOND_LEGACY_RADIUS_WORLD = 200.0
+LEGACY_INNER_PERCENT = 60
+OVERSIZE_DIMENSION_WORLD = 2_000_000.0
+TEST_RECTANGLE_WIDTH_WORLD = 850.0
+TEST_RECTANGLE_HEIGHT_WORLD = 650.0
+TEST_FIELD_DENSITY = 0.25
+MAP_PICK_TOLERANCE_WORLD = 40.0
+BUILTIN_ROCK_SPACING_WORLD = 280.0
+MAP_DIMENSION_PRECISION_WORLD = 0.01
+TEST_PALETTE_WEIGHT = 50
+TEST_FOOTPRINT_WIDTH_WORLD = 30.0
+TEST_FOOTPRINT_HEIGHT_WORLD = 40.0
+DRAG_STEP_WORLD = 40.0
+DRAG_MOVE_COUNT = 5
+FINAL_DRAG_DISTANCE_WORLD = 400.0
 
 
 @pytest.fixture(params=["2d", "3d"])
@@ -112,8 +135,11 @@ class Drive:
         QTest.keyClick(self.keys, code)
 
 
-def open_field(make_window, monkeypatch, app, shell, view, kind, *, document=None, shape="Ring", zoom=1.0,
-               palette=None):
+def open_field(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    shell: str, view: str, kind: str, *, document: MapDocument | None = None, shape: str = "Ring",
+    zoom: float = 1.0, palette: Palette | None = None, fill: str = "Density",
+) -> tuple[MainWindow, ObjectsController, Drive]:
     """A window on a space map (the rock palette) or a land map (PROP_A and
     PROP_B), in the Scatter mode's Density fill with ``shape``; the 3D view
     is the real Direct3D view with only GPU work replaced."""
@@ -124,7 +150,7 @@ def open_field(make_window, monkeypatch, app, shell, view, kind, *, document=Non
         monkeypatch.setattr(main_window, "create_terrain_view", TerrainPickingD3DView)
     window = make_window()
     monkeypatch.setattr(window, "_check_terrain_context", lambda: None)
-    doc = document if document is not None else space_gameplay_map() if kind == "space" else object_map()
+    doc: MapDocument = document if document is not None else space_gameplay_map() if kind == "space" else object_map()
     window.show_document(doc)
     provider = rock_provider(doc) if doc.kind == "space" else fake_provider(doc)
     window.template_provider = provider
@@ -139,7 +165,7 @@ def open_field(make_window, monkeypatch, app, shell, view, kind, *, document=Non
     names = palette if palette is not None else ROCKS if doc.kind == "space" else LAND_PALETTE
     first = next(c for c in provider.choices() if c.name.upper() == names.names[0].upper())
     assert objects.set("placement_type", first)
-    assert objects.set("mode", "Scatter") and objects.set("scatter_fill", "Density")
+    assert objects.set("mode", "Scatter") and objects.set("scatter_fill", fill)
     assert objects.set("palette", names)
     assert objects.set("scatter_shape", shape)
     if view == "3d":
@@ -200,7 +226,7 @@ def test_ring_two_clicks_preview_then_enter(make_window, monkeypatch, app, shell
     # No ghosts until the idle callback; the outline shows at once.
     assert not objects.scatter_ghosts and not shown(window, view).scatter_ghosts
     field = shown(window, view).field
-    assert field is not None and len(field.handles) == 2 and len(field.outlines) == 2
+    assert field is not None and len(field.handles) == 3 and len(field.outlines) == 2
     idle(app)
     ghosts = objects.scatter_ghosts
     shape = ring_of(objects)
@@ -217,6 +243,441 @@ def test_ring_two_clicks_preview_then_enter(make_window, monkeypatch, app, shell
     assert not density.field_pending() and not density.field_points
     assert shown(window, view).field is None and not shown(window, view).scatter_ghosts
     assert not window.controllers.registry.state("objects.field_apply").enabled
+    assert objects.selected_ids()
+    drive.key(Qt.Key_Escape)
+    assert not objects.selected_ids()
+    assert objects.get("mode") == "Scatter"
+
+
+def edit_dimension(spin: QDoubleSpinBox | QSpinBox, value: float) -> None:
+    spin.setFocus()
+    spin.selectAll()
+    QTest.keyClicks(spin, f"{value:g}")
+    QTest.keyClick(spin, Qt.Key_Return)
+
+
+@pytest.mark.parametrize("shape", ["Ring", "Polygon", "Rectangle"])
+def test_shape_buttons_choose_density(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    close_views: list[MainWindow], shape: str,
+) -> None:
+    window, objects, _drive = open_field(
+        make_window, monkeypatch, app, "modern", "2d", "space", shape="Brush", fill="Rate",
+    )
+    close_views.append(window)
+    assert not objects.field_ready()
+    assert window.shell.right_panel.tabs.currentWidget() is window.shell.right_panel.details
+    idle(app)
+    shape_control: QWidget = window.shell.right_panel.controls["objects.scatter_shape"]
+    button: QPushButton = next(button for button in shape_control.buttons if button.text() == shape)
+    assert button.isVisibleTo(window) and button.isEnabled()
+    QTest.mouseClick(button, Qt.LeftButton)
+    assert objects.get("scatter_shape") == shape
+    assert objects.get("scatter_fill") == "Density"
+
+
+def test_ring_radius_fields_and_inner_handle(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    view: str, close_views: list[MainWindow],
+) -> None:
+    window, objects, drive = open_field(make_window, monkeypatch, app, "modern", view, "space")
+    close_views.append(window)
+    window.shell.right_panel.focus_details("objects")
+    centre, edge = RINGS["space"]
+    drive.click(*centre)
+    drive.click(*edge)
+    idle(app)
+    controls: dict[str, QWidget] = window.shell.right_panel.controls
+    outer: QDoubleSpinBox = controls["objects.scatter_ring_outer_radius"]
+    inner: QDoubleSpinBox = controls["objects.scatter_ring_inner_radius"]
+    assert outer.value() == pytest.approx(ring_of(objects).outer, abs=MAP_DIMENSION_PRECISION_WORLD)
+    assert inner.value() == pytest.approx(ring_of(objects).inner, abs=MAP_DIMENSION_PRECISION_WORLD)
+    edit_dimension(outer, TEST_OUTER_RADIUS_WORLD)
+    edit_dimension(inner, TEST_INNER_RADIUS_WORLD)
+    idle(app)
+    assert ring_of(objects).outer == pytest.approx(TEST_OUTER_RADIUS_WORLD)
+    assert ring_of(objects).inner == pytest.approx(TEST_INNER_RADIUS_WORLD)
+    overlay: FieldOverlay = shown(window, view).field
+    inner_handle: tuple[float, float] = overlay.handles[-1]
+    target_x: float = inner_handle[0] - DRAG_DISTANCE_WORLD
+    drive.keys.setFocus()
+    drive.press(*inner_handle)
+    drive.move(target_x, inner_handle[1])
+    drive.release(target_x, inner_handle[1])
+    idle(app)
+    assert ring_of(objects).inner == pytest.approx(
+        TEST_INNER_RADIUS_WORLD + DRAG_DISTANCE_WORLD, abs=MAP_PICK_TOLERANCE_WORLD,
+    )
+    assert inner.value() == pytest.approx(ring_of(objects).inner, abs=MAP_DIMENSION_PRECISION_WORLD)
+    edit_dimension(outer, TEST_INNER_RADIUS_WORLD)
+    idle(app)
+    assert 0 < inner.value() < outer.value() and 0 < ring_of(objects).inner < ring_of(objects).outer
+    edit_dimension(inner, 0)
+    idle(app)
+    assert ring_of(objects).inner == 0 and len(shown(window, view).field.outlines) == 1
+    disc_centre: tuple[float, float] = shown(window, view).field.handles[-1]
+    drive.keys.setFocus()
+    drive.click(*disc_centre)
+    assert objects.get("scatter_ring_inner_radius") == 0
+    drive.press(*disc_centre)
+    drive.release(disc_centre[0] - DRAG_DISTANCE_WORLD, disc_centre[1])
+    idle(app)
+    assert ring_of(objects).inner == pytest.approx(DRAG_DISTANCE_WORLD, abs=MAP_PICK_TOLERANCE_WORLD)
+
+
+def test_selecting_an_asset_to_add_keeps_the_pending_field(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    drive: Drive
+    window, objects, drive = open_field(
+        make_window, monkeypatch, app, "modern", "2d", "land", palette=Palette((("PROP_A", TEST_PALETTE_WEIGHT),)),
+    )
+    close_views.append(window)
+    for point in RINGS["land"]:
+        drive.click(*point)
+    idle(app)
+    pending: Stroke | None = objects.density.stroke
+    assert pending is not None and pending.field
+    points: tuple[tuple[float, float], ...] = tuple(objects.density.field_points)
+    assert window.shell.browser.focus_card("PROP_B")
+    assert objects.density.stroke is pending
+    window.shell.right_panel.focus_details("objects")
+    add: QPushButton = window.shell.right_panel.findChild(QPushButton, "objects.palette_add")
+    assert add.isVisibleTo(window) and add.isEnabled()
+    QTest.mouseClick(add, Qt.LeftButton)
+    idle(app)
+    assert "PROP_B" in objects.get("palette").names
+    assert objects.density.stroke is pending and tuple(objects.density.field_points) == points
+
+
+def test_new_ring_centre_resets_the_radius_fields(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    drive: Drive
+    window, objects, drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
+    close_views.append(window)
+    window.shell.right_panel.focus_details("objects")
+    outer: QDoubleSpinBox = window.shell.right_panel.controls["objects.scatter_ring_outer_radius"]
+    inner: QDoubleSpinBox = window.shell.right_panel.controls["objects.scatter_ring_inner_radius"]
+    centre: WorldPoint
+    edge: WorldPoint
+    centre, edge = RINGS["space"]
+    drive.click(*centre)
+    drive.click(*edge)
+    edit_dimension(outer, TEST_OUTER_RADIUS_WORLD)
+    edit_dimension(inner, FRACTIONAL_INNER_RADIUS_WORLD)
+    assert objects.field_cancel()
+
+    drive.click(*centre)
+    idle(app)
+    assert outer.isEnabled() and outer.value() == 0
+    assert inner.value() == 0
+    inner.setFocus()
+    QTest.keyClick(inner, Qt.Key_Return)
+    edit_dimension(outer, TEST_OUTER_RADIUS_WORLD)
+    idle(app)
+    assert ring_of(objects).outer == pytest.approx(TEST_OUTER_RADIUS_WORLD)
+    assert ring_of(objects).inner == pytest.approx(TEST_OUTER_RADIUS_WORLD * LEGACY_INNER_PERCENT / scatter.PERCENT_SCALE)
+    assert inner.isEnabled()
+
+
+def test_modern_ring_keeps_zero_committed_before_the_outer_edge(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    drive: Drive
+    window, objects, drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
+    close_views.append(window)
+    window.shell.right_panel.focus_details("objects")
+    centre: WorldPoint
+    edge: WorldPoint
+    centre, edge = RINGS["space"]
+    drive.click(*centre)
+    idle(app)
+    inner: QDoubleSpinBox = window.shell.right_panel.controls["objects.scatter_ring_inner_radius"]
+    assert inner.isEnabled() and inner.value() == 0
+    edit_dimension(inner, 0)
+    drive.click(*edge)
+    idle(app)
+    assert ring_of(objects).inner == 0
+    assert len(shown(window, "2d").field.outlines) == 1
+
+
+def test_modern_ring_keeps_map_unit_precision_when_the_edge_moves(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    _drive: Drive
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
+    close_views.append(window)
+    density: DensityTool = objects.density
+    assert density.field_add_point(*RINGS["space"][0])
+    assert objects.set("scatter_ring_inner_radius", FRACTIONAL_INNER_RADIUS_WORLD)
+    assert len(density.field_points) == 1
+    assert density.field_add_point(*RINGS["space"][1])
+    idle(app)
+    assert ring_of(objects).inner == pytest.approx(FRACTIONAL_INNER_RADIUS_WORLD)
+
+
+def test_legacy_outer_handle_keeps_the_inner_percentage(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    _drive: Drive
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "legacy", "2d", "space")
+    close_views.append(window)
+    density: DensityTool = objects.density
+    assert objects.set("scatter_ring_inner", LEGACY_INNER_PERCENT)
+    assert density.field_add_point(0, 0) and density.field_add_point(FIRST_LEGACY_RADIUS_WORLD, 0)
+    assert density.field_begin_drag(1) and density.field_drag_to(SECOND_LEGACY_RADIUS_WORLD, 0)
+    assert density.field_end_drag()
+    idle(app)
+    assert objects.get("scatter_ring_inner") == LEGACY_INNER_PERCENT
+    assert ring_of(objects).inner / ring_of(objects).outer == pytest.approx(LEGACY_INNER_PERCENT / scatter.PERCENT_SCALE)
+
+
+def test_legacy_ring_remains_placeable_when_full_inner_percentage_is_entered(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    drive: Drive
+    window, objects, drive = open_field(make_window, monkeypatch, app, "legacy", "2d", "space")
+    close_views.append(window)
+    window.placement_dock.show()
+    idle(app)
+    inner: QSpinBox = window.placement_dock.findChild(QSpinBox, "objects.scatter_ring_inner")
+    centre: WorldPoint
+    edge: WorldPoint
+    centre, edge = RINGS["space"]
+    drive.click(*centre)
+    drive.click(*edge)
+    idle(app)
+    assert inner.isVisibleTo(window) and inner.isEnabled()
+    edit_dimension(inner, scatter.PERCENT_SCALE)
+    idle(app)
+    ring: scatter.Ring | None = ring_of(objects)
+    assert isinstance(ring, scatter.Ring) and ring.inner < ring.outer
+    assert inner.maximum() < scatter.PERCENT_SCALE
+    assert objects.scatter_ghosts
+    drive.key(Qt.Key_Return)
+    assert window.document.history.labels[-1] == LABEL
+
+
+def test_legacy_shape_list_stays_usable_after_modern_rectangle(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    _drive: Drive
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space", shape="Rectangle")
+    close_views.append(window)
+    sync_shell_panels: Callable[[], None] = window._sync_shell_panels
+
+    def fail_legacy_sync() -> None:
+        sync_shell_panels()
+        if window.shell.name == "legacy":
+            raise RuntimeError("Legacy switch failed after mounting")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window, "_sync_shell_panels", fail_legacy_sync)
+        assert not switch(window, app, "legacy")[0]
+    assert window.shell.name == "modern" and objects.get("scatter_shape") == "Rectangle"
+
+    assert switch(window, app, "legacy") == (True, "")
+    window.placement_dock.show()
+    idle(app)
+    shape: QComboBox = window.placement_dock.findChild(QComboBox, "objects.scatter_shape")
+    assert [shape.itemText(index) for index in range(shape.count())] == ["Brush", "Ring", "Polygon"]
+    assert shape.currentText() == objects.get("scatter_shape") == "Brush"
+
+
+@pytest.mark.parametrize("shape", ["Ring", "Rectangle"])
+def test_field_handle_drag_obeys_the_dimension_ranges(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow], shape: str,
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    _drive: Drive
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space", shape=shape)
+    close_views.append(window)
+    density: DensityTool = objects.density
+    assert density.field_add_point(0, 0)
+    assert density.field_add_point(*RINGS["space"][1])
+    dimension_names: tuple[str, ...]
+    edge_index: int
+    target: WorldPoint
+    if shape == "Ring":
+        dimension_names = ("scatter_ring_outer_radius",)
+        edge_index = 1
+        target = (OVERSIZE_DIMENSION_WORLD, 0.0)
+    else:
+        dimension_names = ("scatter_rectangle_width", "scatter_rectangle_height")
+        edge_index = len(CORNERS["space"]) // 2
+        target = (OVERSIZE_DIMENSION_WORLD, -OVERSIZE_DIMENSION_WORLD)
+    assert density.field_begin_drag(edge_index) and density.field_drag_to(*target)
+    assert density.field_end_drag()
+    maximum_world: float = objects.setting(dimension_names[0]).bounds(objects)[1]
+    for name in dimension_names:
+        assert objects.get(name) == pytest.approx(maximum_world)
+    expected: WorldPoint = (maximum_world, 0.0 if shape == "Ring" else -maximum_world)
+    assert density.field_handles()[edge_index] == pytest.approx(expected)
+
+
+def test_leaving_brush_stops_its_pending_preview(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window: MainWindow
+    objects: ObjectsController
+    _drive: Drive
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "legacy", "2d", "space", shape="Brush")
+    close_views.append(window)
+    density: DensityTool = objects.density
+    assert density.begin(RINGS["space"][0])
+    with monkeypatch.context() as patch:
+        patch.setattr(density, "_ready", lambda _document: False)
+        density.refresh()
+        assert density._replay_timer.isActive()
+    assert window.controllers.session_controller.set("tool", "Cinematics")
+    assert density.stroke is None
+    assert not density._replay_timer.isActive()
+
+
+def test_polygon_midpoint_drag_inserts_corner(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    view: str, close_views: list[MainWindow],
+) -> None:
+    window, objects, drive = open_field(make_window, monkeypatch, app, "modern", view, "space", shape="Polygon")
+    close_views.append(window)
+    for corner in CORNERS["space"]:
+        drive.click(*corner)
+    idle(app)
+    midpoint: tuple[float, float] = shown(window, view).field.midpoints[0]
+    target: tuple[float, float] = (midpoint[0], midpoint[1] - DRAG_DISTANCE_WORLD)
+    drive.click(*midpoint)
+    assert len(objects.density.field_points) == len(CORNERS["space"])
+    drive.press(*midpoint)
+    drive.move(*target)
+    drive.release(*target)
+    idle(app)
+    points: list[tuple[float, float]] = objects.density.field_points
+    assert len(points) == len(CORNERS["space"]) + 1
+    assert points[1] == pytest.approx(target, abs=MAP_PICK_TOLERANCE_WORLD)
+    assert tuple(points) == objects.density.stroke.shape.points
+
+
+def test_rectangle_drag_dimensions_and_commit(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    view: str, close_views: list[MainWindow],
+) -> None:
+    window, objects, drive = open_field(make_window, monkeypatch, app, "modern", view, "space", shape="Rectangle")
+    close_views.append(window)
+    window.shell.right_panel.focus_details("objects")
+    first, _next, opposite, _last = CORNERS["space"]
+    drive.press(*first)
+    drive.move(*opposite)
+    drive.release(*opposite)
+    idle(app)
+    controls: dict[str, QWidget] = window.shell.right_panel.controls
+    width: QDoubleSpinBox = controls["objects.scatter_rectangle_width"]
+    height: QDoubleSpinBox = controls["objects.scatter_rectangle_height"]
+    handles: tuple[tuple[float, float], ...] = shown(window, view).field.handles
+    assert len(handles) == len(CORNERS["space"])
+    assert width.value() == pytest.approx(opposite[0] - first[0], abs=MAP_PICK_TOLERANCE_WORLD)
+    assert height.value() == pytest.approx(opposite[1] - first[1], abs=MAP_PICK_TOLERANCE_WORLD)
+    drive.press(*handles[1])
+    drive.move(handles[1][0] + DRAG_DISTANCE_WORLD, handles[1][1])
+    drive.release(handles[1][0] + DRAG_DISTANCE_WORLD, handles[1][1])
+    idle(app)
+    assert width.value() == pytest.approx(
+        opposite[0] - first[0] + DRAG_DISTANCE_WORLD, abs=MAP_PICK_TOLERANCE_WORLD,
+    )
+    edit_dimension(width, TEST_RECTANGLE_WIDTH_WORLD)
+    edit_dimension(height, TEST_RECTANGLE_HEIGHT_WORLD)
+    idle(app)
+    shape: scatter.PolygonShape = objects.density.stroke.shape
+    left, bottom, right, top = shape.bbox
+    assert right - left == pytest.approx(TEST_RECTANGLE_WIDTH_WORLD)
+    assert top - bottom == pytest.approx(TEST_RECTANGLE_HEIGHT_WORLD)
+    ghosts: tuple = objects.scatter_ghosts
+    assert ghosts and inside(shape, ghosts).all()
+    drive.keys.setFocus()
+    drive.key(Qt.Key_Return)
+    assert window.document.history.labels == (LABEL,)
+    assert np.array_equal(bits([ghost[1] for ghost in ghosts]), bits([obj.position for obj in window.document.objects]))
+
+
+def test_density_accepts_a_quarter(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    close_views: list[MainWindow],
+) -> None:
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
+    close_views.append(window)
+    window.shell.right_panel.focus_details("objects")
+    control: QWidget = window.shell.right_panel.controls["objects.scatter_density"]
+    control.inner.selectAll()
+    QTest.keyClicks(control.inner, str(TEST_FIELD_DENSITY))
+    QTest.keyClick(control.inner, Qt.Key_Return)
+    assert objects.get("scatter_density") == TEST_FIELD_DENSITY
+    assert control.text() == str(TEST_FIELD_DENSITY)
+
+
+def test_spacing_suggestion_waits_for_apply(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    close_views: list[MainWindow],
+) -> None:
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
+    close_views.append(window)
+    window.shell.right_panel.focus_details("objects")
+    button: QPushButton = window.findChild(QPushButton, "scatterSpacingSuggestion")
+    before: float = objects.get("scatter_spacing")
+    assert objects.set("palette", Palette(((SMALL, TEST_PALETTE_WEIGHT),)))
+    idle(app)
+    assert str(int(BUILTIN_ROCK_SPACING_WORLD)) not in button.text()
+    assert objects.set("palette", ROCKS)
+    idle(app)
+    assert str(int(BUILTIN_ROCK_SPACING_WORLD)) in button.text()
+    assert objects.get("scatter_spacing") == before
+    QTest.mouseClick(button, Qt.LeftButton)
+    assert objects.get("scatter_spacing") == BUILTIN_ROCK_SPACING_WORLD
+
+
+def test_spacing_suggestion_uses_idle_footprint_during_stroke(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    close_views: list[MainWindow],
+) -> None:
+    window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "land", shape="Brush")
+    close_views.append(window)
+    document: MapDocument = window.document
+    fresh_type: str = "INDEX_ONLY"
+    read_footprint: Mock = Mock(return_value=(TEST_FOOTPRINT_WIDTH_WORLD, TEST_FOOTPRINT_HEIGHT_WORLD, 0.0, 0.0))
+    monkeypatch.setattr(document, "obstacle_footprint", read_footprint)
+    density: DensityTool = objects.density
+    assert density.begin(RINGS["land"][0])
+    assert objects.set("palette", Palette(((fresh_type, TEST_PALETTE_WEIGHT),)))
+    read_footprint.assert_not_called()
+    idle(app)
+    read_footprint.assert_called_once_with(crc(fresh_type))
+    button: QPushButton = window.findChild(QPushButton, "scatterSpacingSuggestion")
+    expected_world: float = math.hypot(TEST_FOOTPRINT_WIDTH_WORLD, TEST_FOOTPRINT_HEIGHT_WORLD)
+    assert button.isVisible() and f"{expected_world:.1f}" in button.text()
+    assert density.cancel()
 
 
 def test_polygon_clicks_backspace_and_esc(make_window, monkeypatch, app, shell, view, kind, close_views):
@@ -279,7 +740,10 @@ def test_enter_during_a_handle_drag_waits_for_the_release(make_window, monkeypat
     assert doc.history.labels[-1] == LABEL and not density.field_pending()
 
 
-def test_handle_drag_moves_a_point_without_computing(make_window, monkeypatch, app, shell, view, close_views):
+def test_handle_drag_replays_with_a_throttle(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
+    shell: str, view: str, close_views: list[MainWindow],
+) -> None:
     window, objects, drive = open_field(make_window, monkeypatch, app, shell, view, "space")
     close_views.append(window)
     density = objects.density
@@ -287,26 +751,64 @@ def test_handle_drag_moves_a_point_without_computing(make_window, monkeypatch, a
     drive.click(cx, cy)
     drive.click(ex, ey)
     idle(app)
-    calls = []
-    real = scatter.area_points
-    monkeypatch.setattr(scatter, "area_points", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    radius_key: str = "scatter_ring_outer_radius"
+    radius_before_drag: float = objects.get(radius_key)
+    replay: Mock = Mock(wraps=scatter.area_points)
+    monkeypatch.setattr(scatter, "area_points", replay)
+
+    timer: QTimer = density._replay_timer
+    start_timer: Callable[[int], None] = timer.start
+    is_timer_active: Callable[[], bool] = timer.isActive
+    schedule_drag_preview: Mock = Mock(side_effect=timer.setInterval)
+
+    def start_replay(delay_ms: int) -> None:
+        # Hold drag previews for manual delivery so slow moves cannot run out the timer.
+        if delay_ms > 0:
+            schedule_drag_preview(delay_ms)
+            return
+        schedule_drag_preview.reset_mock()
+        start_timer(delay_ms)
+
+    def is_replay_active() -> bool:
+        return schedule_drag_preview.called or is_timer_active()
+
+    monkeypatch.setattr(timer, "start", start_replay)
+    monkeypatch.setattr(timer, "isActive", is_replay_active)
     drive.move(ex, ey, held=Qt.NoButton)                 # the hover finds the handle
     assert density.field_hover == 1
     drive.press(ex, ey)
     assert density.field_dragging == 1
-    outlines = []
-    for n in range(1, 6):
-        drive.move(ex + 40.0 * n, ey)
+    outlines: list[tuple[WorldPoint, ...]] = []
+    for step in range(1, DRAG_MOVE_COUNT + 1):
+        drive.move(ex + DRAG_STEP_WORLD * step, ey)
         outlines.append(shown(window, view).field.outlines[0])
-    assert not calls
+    replay.assert_not_called()
+    assert objects.get(radius_key) == radius_before_drag
     radius = math.hypot(*(np.subtract(density.field_points[1], density.field_points[0])))
-    assert radius == pytest.approx(800.0, abs=40.0)
-    assert len(set(outlines)) == 5                       # the outline followed every move
-    drive.release(ex + 200.0, ey)
-    assert density.field_dragging is None and not calls
+    assert radius == pytest.approx(ex - cx + DRAG_DISTANCE_WORLD, abs=MAP_PICK_TOLERANCE_WORLD)
+    assert len(set(outlines)) == DRAG_MOVE_COUNT
     idle(app)
-    assert len(calls) == 1
-    assert ring_of(objects).outer == pytest.approx(radius, abs=1e-6)
+    replay.assert_not_called()
+    schedule_drag_preview.assert_called_once_with(FIELD_PREVIEW_INTERVAL_MS)
+    assert timer.isSingleShot()
+    schedule_drag_preview.reset_mock()
+    timer.timeout.emit()
+    idle(app)
+    schedule_drag_preview.assert_not_called()
+    replay.assert_called_once()
+    assert density.field_dragging == 1
+    assert ring_of(objects).outer == pytest.approx(radius)
+    assert objects.get(radius_key) == pytest.approx(radius)
+    replay.reset_mock()
+    drive.move(ex + FINAL_DRAG_DISTANCE_WORLD, ey)
+    schedule_drag_preview.assert_called_once_with(FIELD_PREVIEW_INTERVAL_MS)
+    drive.release(ex + FINAL_DRAG_DISTANCE_WORLD, ey)
+    assert density.field_dragging is None
+    replay.assert_not_called()
+    assert objects.get(radius_key) > radius
+    idle(app)
+    replay.assert_called_once()
+    assert ring_of(objects).outer > radius
     # Ctrl+click on a polygon corner removes it.
     assert objects.set("scatter_shape", "Polygon")
     for corner in CORNERS["space"]:
@@ -496,11 +998,10 @@ FIELD_ORDER = ("objects.scatter_shape", "objects.scatter_ring_inner", "objects.s
                "objects.scatter_z_min", "objects.scatter_z_max", "objects.palette_load")
 
 
-def test_field_rows_in_the_same_order_in_both_shells(
+def test_field_rows_follow_each_shells_layout(
     make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
     shell: str, close_views: list[MainWindow],
 ) -> None:
-    """Final review 4: Shape, Ring inner, Depth, Z min, Z max, Saved palettes."""
     from PySide6.QtWidgets import QFormLayout
     from test_ui_scatter_zspread import field_box
     window, objects, drive = open_field(make_window, monkeypatch, app, shell, "2d", "space")
@@ -508,21 +1009,24 @@ def test_field_rows_in_the_same_order_in_both_shells(
     if shell == "modern":
         window.shell.right_panel.focus_details("objects")
         app.processEvents()
-        controls = window.shell.right_panel.controls
-    else:
-        window.placement_dock.show()
-        app.processEvents()
-        controls = {key: widget for key in FIELD_ORDER for widget in window.shell.binder.widgets[key]
-                    if window.placement_dock.isAncestorOf(widget)}
-    box = field_box(window)
+        controls: dict[str, QWidget] = window.shell.right_panel.controls
+        dimension_keys: tuple[str, ...] = ("objects.scatter_shape", "objects.scatter_ring_outer_radius",
+                                           "objects.scatter_ring_inner_radius")
+        scatter_group: QGroupBox = controls["objects.scatter_shape"].parentWidget()
+        assert scatter_group.title() == "Scatter"
+        layout: QFormLayout = scatter_group.layout()
+        rows: list[int] = [layout.getWidgetPosition(controls[key])[0] for key in dimension_keys]
+        assert all(row >= 0 for row in rows) and rows == sorted(rows)
+        assert controls["objects.palette_preset"].parentWidget().title() == "Contents"
+        return
+    window.placement_dock.show()
+    app.processEvents()
+    controls = {key: widget for key in FIELD_ORDER for widget in window.shell.binder.widgets[key]
+                if window.placement_dock.isAncestorOf(widget)}
+    box: QGroupBox | None = field_box(window)
     assert box is not None
-    layout = box.layout()
-
-    def row(widget):
-        if isinstance(layout, QFormLayout):
-            return layout.getWidgetPosition(widget)[0]
-        return layout.indexOf(widget)
-    rows = [row(controls[key]) for key in FIELD_ORDER]
+    legacy_layout = box.layout()
+    rows = [legacy_layout.indexOf(controls[key]) for key in FIELD_ORDER]
     assert all(r >= 0 for r in rows) and rows == sorted(rows), dict(zip(FIELD_ORDER, rows))
 
 
@@ -733,16 +1237,16 @@ def test_commands_reach_both_shells(
     make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
     shell: str, close_views: list[MainWindow],
 ) -> None:
-    from tededit.ui.shells import right_panel
     window, objects, drive = open_field(make_window, monkeypatch, app, shell, "2d", "space")
     close_views.append(window)
     menu = window.scatter_field_menu.actions()
     labels = [action.text() for action in menu]
     assert labels[:2] == ["Place field", "Cancel field"] and "Z spread ±50" in labels
     for cid in ("objects.field_apply", "objects.field_cancel"):
-        assert cid in right_panel.HIDDEN_COMMANDS and cid in window.shell.reachable()
+        assert cid in window.shell.reachable()
         assert window.command_actions[cid] in menu
-    for key in ("objects.scatter_shape", "objects.scatter_ring_inner"):
+    radius_key: str = "scatter_ring_inner" if shell == "legacy" else "scatter_ring_inner_radius"
+    for key in ("objects.scatter_shape", f"objects.{radius_key}"):
         assert key in window.shell.reachable()
     apply = window.command_actions["objects.field_apply"]
     assert not apply.isEnabled()
@@ -750,7 +1254,12 @@ def test_commands_reach_both_shells(
     drive.click(*RINGS["space"][1])
     idle(app)
     assert apply.isEnabled()
-    apply.trigger()
+    if shell == "modern":
+        button: QPushButton = window.shell.right_panel.findChild(QPushButton, "objects.field_apply")
+        assert button.isVisibleTo(window) and button.isEnabled()
+        QTest.mouseClick(button, Qt.LeftButton)
+    else:
+        apply.trigger()
     assert window.document.history.labels[-1] == LABEL
     if shell == "legacy":
         window.placement_dock.show()

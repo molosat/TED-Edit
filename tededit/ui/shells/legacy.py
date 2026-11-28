@@ -9,6 +9,7 @@ from PySide6.QtGui import QAction, QCursor
 from PySide6.QtWidgets import QComboBox, QDockWidget, QMainWindow, QTabBar, QWidget
 import shiboken6
 
+from ...controllers.objects import LEGACY_SCATTER_SHAPES, ObjectsController
 from ...features import TOOLS as FEATURE_TOOLS
 from ..bindings import Binder, Links, _BindingScope
 from ..check_panel import CheckDock
@@ -441,10 +442,14 @@ class LegacyShell(Shell):
         top_levels(self.window).stop_watching()
         self._active_menu_at_unmount = None      # this swap's unmount, if any, records it afresh
 
-    def _on_interface_switcher_finished(self, _destination: str, _ok: bool, _message: str) -> None:
+    def _on_interface_switcher_finished(self, _destination: str, ok: bool, _message: str) -> None:
         """A swap ended, done or rolled back. If Legacy is the mounted shell,
         watch new widgets from now on (never during the swap itself)."""
         if self.window.shell is self and top_levels(self.window).classic:
+            objects: ObjectsController = self.window.controllers.objects
+            has_unsupported_shape: bool = objects.get("scatter_shape") not in LEGACY_SCATTER_SHAPES
+            if ok and has_unsupported_shape:
+                objects.set("scatter_shape", "Brush")
             if not self.window.interface_switcher.is_cursor_rasterisation_blocked:
                 # Fill the per-ratio cache outside the timed swap.
                 rasterise_legacy_cursors(self.window.devicePixelRatioF())

@@ -1,15 +1,18 @@
 """Palette search, keyboard dispatch and real file-command outcomes."""
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QMessageBox, QPushButton, QSlider
 
 from tededit import kernel
 from tededit.controllers.search import fuzzy_score
 from tededit.ui.palette import CommandPalette
 from tededit.ui.main_window import MainWindow
+from tededit.ui.palette_editor import PaletteEditor
 from editing_helpers import (app, fake_3d, make_window, flat_map, two_layer_map,
     legacy_window, settings_map, material_map, map_with_locked_slot, tem_file,
     LOCKED, land_map, make_map)  # noqa: F401
@@ -242,6 +245,7 @@ BUILTIN_NAMES = ["Asteroid rocks (built-in)", "Asteroid fields (built-in)", "Spa
 NEBULAE = "Nebulae (built-in)"
 READ_ONLY = ("Built-in palette Nebulae (built-in) is read-only: type a new palette name to save your "
              "changes")
+EDITED_WEIGHT = 75
 
 
 def palette_keys(settings):
@@ -273,12 +277,13 @@ def density_window(make_window, app, shell, *, space=True, saved=()):
     return window, objects
 
 
-def load_combo(window: MainWindow, app: QApplication) -> QComboBox:
+def load_combo(window: MainWindow, app: QApplication, *, presets: bool = False) -> QComboBox:
     """The bound "Saved palettes" combo of the shell."""
     if window.shell.name == "modern":
         window.shell.right_panel.focus_details("objects")
         app.processEvents()
-        return window.shell.right_panel.controls["objects.palette_load"].combo
+        key: str = "objects.palette_preset" if presets else "objects.palette_saved"
+        return window.shell.right_panel.controls[key].combo
     window.placement_dock.show()
     app.processEvents()
     return window.placement_dock.palette_load
@@ -288,9 +293,9 @@ def combo_items(combo):
     return [combo.itemText(i) for i in range(combo.count())]
 
 
-def choose(window, app, label):
+def choose(window: MainWindow, app: QApplication, label: str) -> None:
     """Pick ``label`` from the combo's popup with a real mouse click."""
-    combo = load_combo(window, app)
+    combo: QComboBox = load_combo(window, app, presets=label in BUILTIN_NAMES)
     combo.showPopup()
     app.processEvents()
     view = combo.view()
@@ -306,20 +311,55 @@ def reports(objects):
     return found
 
 
-def test_builtins_listed_before_saved_names_on_space(make_window, app, shell):
+def test_builtins_listed_separately_from_saved_names_on_modern(
+    make_window: Callable[[], MainWindow], app: QApplication, shell: str,
+) -> None:
     saved = (("Zeta", "Asteroid Small=10"), ("alpha", "Asteroid Huge=20"))
     window, objects = density_window(make_window, app, shell, saved=saved)
-    expected = BUILTIN_NAMES + ["alpha", "Zeta"]
+    saved_names: list[str] = ["alpha", "Zeta"]
+    expected: list[str] = BUILTIN_NAMES + saved_names
     assert [value for value, _label in objects.palette_choices()] == expected
     assert [label for _value, label in objects.palette_choices()] == expected
-    combo = load_combo(window, app)
-    assert combo_items(combo) == expected and combo.isVisibleTo(window)
+    combo: QComboBox = load_combo(window, app)
+    assert combo_items(combo) == (saved_names if shell == "modern" else expected)
+    assert combo.isVisibleTo(window)
+    if shell == "modern":
+        presets: QComboBox = load_combo(window, app, presets=True)
+        assert combo_items(presets) == BUILTIN_NAMES and presets.isVisibleTo(window)
     assert objects.get("palette_load") == ""
     # On land: the saved names only, and the row still shows (the Field box with it).
     window, objects = density_window(make_window, app, shell, space=False, saved=saved)
     assert [value for value, _label in objects.palette_choices()] == ["alpha", "Zeta"]
     combo = load_combo(window, app)
     assert combo_items(combo) == ["alpha", "Zeta"] and combo.isVisibleTo(window)
+    if shell == "modern":
+        assert not load_combo(window, app, presets=True).isVisibleTo(window)
+
+
+def test_modern_contents_add_weigh_remove_and_reroll(
+    make_window: Callable[[], MainWindow], app: QApplication,
+) -> None:
+    window, objects = density_window(make_window, app, "modern")
+    panel = window.shell.right_panel
+    editor: PaletteEditor = panel.controls["objects.palette"]
+    add: QPushButton = panel.findChild(QPushButton, "objects.palette_add")
+    reroll: QPushButton = panel.findChild(QPushButton, "objects.reroll_seed")
+    selected_type: str = objects.get("placement_type").name
+    assert editor.rowCount() == 0
+    QTest.mouseClick(add, Qt.LeftButton)
+    assert editor.item(0, 0).text() == selected_type
+    weight: QSlider = editor.cellWidget(0, 1)
+    assert isinstance(weight, QSlider)
+    weight.setValue(EDITED_WEIGHT)
+    assert objects.get("palette").entries == ((selected_type, EDITED_WEIGHT),)
+    assert editor.item(0, 2).text() == str(EDITED_WEIGHT)
+    seed: int = objects.get("scatter_seed")
+    QTest.mouseClick(reroll, Qt.LeftButton)
+    assert objects.get("scatter_seed") != seed
+    editor.selectRow(0)
+    assert editor.remove_button is not None and editor.remove_button.isEnabled()
+    QTest.mouseClick(editor.remove_button, Qt.LeftButton)
+    assert editor.rowCount() == 0 and not objects.get("palette")
 
 
 def test_saved_palettes_row_hidden_on_land_without_saved_palettes(make_window, app, shell):
@@ -365,7 +405,7 @@ def test_loading_a_builtin_never_writes_qsettings(make_window, app, shell):
     assert settings.value("objects/palette_name") == NEBULAE
     assert palette_keys(settings) == before
     assert f"Palette {NEBULAE} loaded (read-only)" in found
-    assert load_combo(window, app).currentIndex() == -1      # the combo returns to no choice
+    assert load_combo(window, app, presets=True).currentIndex() == -1
     # An edit reports the read-only message once and writes no key.
     found.clear()
     assert window.controllers.registry.run("objects.palette_add")

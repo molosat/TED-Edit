@@ -459,7 +459,7 @@ def _fake_paths(directory: Path):
     return path
 
 
-def _object_scene(name, window, shell, temporary):
+def _object_scene(name: str, window: MainWindow, shell: ModernShell, temporary: str) -> None:
     document = object_document()
     window.show_document(document)
     provider = object_provider(document)
@@ -475,6 +475,10 @@ def _object_scene(name, window, shell, temporary):
     choices = objects.placement_choices()
     objects.set("placement_type", choices[0].value)
     objects.set("mode", {"objects_place": "Place", "objects_scatter": "Scatter"}.get(name, "Select"))
+    if name == "objects_scatter":
+        assert objects.set("scatter_fill", "Density")
+        assert objects.set("scatter_shape", "Ring")
+        assert objects.palette_add()
     browser, panel = shell.browser, shell.right_panel
     browser.set_collapsed(False)
     browser.set_chip("Props")
@@ -647,17 +651,21 @@ def scene(name: str):
                 set_default_variant("dark")   # a light scene must not theme the next test's trees
 
 
-def _main(argv=None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--update", action="store_true")
+    action.add_argument("--update", nargs="*", choices=SCENES, metavar="NAME",
+                        help="Regenerate the named scenes, or all scenes if no names are supplied")
     action.add_argument("--diff", choices=SCENES, metavar="NAME")
     args = parser.parse_args(argv)
     directory = reference_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    if args.update:
-        entries = {}
-        for name in SCENES:
+    if args.update is not None:
+        names: list[str] | tuple[str, ...] = args.update or SCENES
+        entries: dict[str, dict[str, str | list[int]]] = (
+            json.loads(MANIFEST.read_text(encoding="utf-8")) if args.update else {}
+        )
+        for name in names:
             with scene(name) as window:
                 image = capture(window)
             path = directory/(name+".png")
@@ -667,7 +675,7 @@ def _main(argv=None) -> int:
                              "size": [image.width(), image.height()]}
         MANIFEST.parent.mkdir(parents=True, exist_ok=True)
         MANIFEST.write_text(json.dumps(entries, indent=2)+"\n", encoding="utf-8")
-        print(f"Updated {len(entries)} golden scenes")
+        print(f"Updated {len(names)} golden scenes")
     else:
         entries = json.loads(MANIFEST.read_text(encoding="utf-8"))
         reference = reference_image(args.diff, entries[args.diff])

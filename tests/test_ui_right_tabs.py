@@ -318,6 +318,10 @@ def test_history_follows_completed_viewport_strokes(modern_objects, monkeypatch,
                              x + 40 if gesture == "drag" else x,
                              y + 20 if gesture == "drag" else y, QMouseEvent.Type.MouseButtonRelease))
         assert doc.history.labels == (label,)
+        if gesture == "scatter":
+            # The approved Scatter redesign keeps Tool Details open during Scatter.
+            assert window.shell.right_panel.current_tab() == "Tool Details"
+            history(window)
         check(1)
         assert window.session.undo("map")
         check(0)

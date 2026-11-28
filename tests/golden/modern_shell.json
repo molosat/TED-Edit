@@ -98,7 +98,7 @@
     ]
   },
   "objects_scatter": {
-    "sha256": "6f64b8b11478a5a03aa3c276643466becf14076dc37c4a648c8a4fdd0c91cbfa",
+    "sha256": "a5a5cff945a163a9aaac014c644b2f65bbde6e3b7f29daad18aca31c51ca7c58",
     "size": [
       1280,
       800
@@ -378,7 +378,7 @@
     ]
   },
   "objects_scatter@light": {
-    "sha256": "ffcf766f00beafa765d60e5eff476d4e7d9f2a322e29e6f11867ecd24533a3b7",
+    "sha256": "8020d00452a2af5d1c2a3af50af9f16ab631cefa005f3777e50b4388d638405a",
     "size": [
       1280,
       800

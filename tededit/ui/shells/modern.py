@@ -9,6 +9,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
                                QVBoxLayout, QWidget)
 
+from ...controllers.schema import Registry
 from ..theme import apply_theme, set_default_variant, set_title_bar_dark, system_dark, theme_batch
 from ..theme.qss import menubar_stylesheet, window_menu_stylesheet
 from ..theme.tokens import tokens as make_tokens
@@ -23,7 +24,7 @@ from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, KeyHintStrip
 from .context_bar import BAR_TRAIL, ContextBar
 from ..console_panel import CONSOLE_TAB
-from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
+from .right_panel import SCATTER_LEGACY_ROWS, RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
 from ..idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP
 from ..interface_toggle import InterfaceToggle
@@ -636,6 +637,9 @@ class ModernShell(Shell):
     def bind(self):
         if self.resume_parked():
             self.sync_tool_presentation()
+            if self.right_panel.scatter_details is not None:
+                self.right_panel.scatter_details.sync()
+            self._on_objects_mode_changed("mode")
             self._session_changed("renderer")
             self.status.set_segment("selection", f"{len(self.window.session.selection)} selected")
             current_message: str = self.window.statusBar().currentMessage()
@@ -675,6 +679,7 @@ class ModernShell(Shell):
         links.connect(self.toasts.changed, self.overlays.layout)
         links.connect(window.controllers.objects.readout_changed, self._object_readout)
         links.connect(window.controllers.objects.hidden_changed, self._object_readout)
+        links.connect(window.controllers.objects.changed, self._on_objects_mode_changed)
         links.connect(window.budget_changed, self._budget_readout)
         links.connect(window.thumbnail_manager.progress, self._progress_changed)
         links.connect(window.controllers.cinematics.capture_progress, self._capture_progress)
@@ -684,6 +689,7 @@ class ModernShell(Shell):
                                else ("", "")))
         self.minimap.bind()
         self.sync_tool_presentation()
+        self._on_objects_mode_changed("mode")
         self._refresh_overlays()
         self._session_changed("renderer")
         self._session_changed("modifiers")
@@ -691,6 +697,17 @@ class ModernShell(Shell):
 
     def _details_requested(self, key):
         self.right_panel.focus_details(self.context_bar.controller_id, key)
+
+    def _on_objects_mode_changed(self, name: str) -> None:
+        if name != "mode" or self.entry != "Objects":
+            return
+        if self.window.controllers.objects.get("mode") != "Scatter":
+            return
+        if self.right_panel.pinned:
+            return
+        self.right_panel.show_controller("objects")
+        self.right_panel.tabs.setCurrentWidget(self.right_panel.details)
+        self.right_panel.scroll.verticalScrollBar().setValue(0)
 
     def _rail_clicked(self, _checked=False):
         self.activate_entry(self.sender().property("railEntry"))
@@ -752,6 +769,7 @@ class ModernShell(Shell):
             self.status.set_segment("modifiers", self.window.controllers.session_controller.get("modifiers"))
         elif name == "tool":
             self.sync_tool_presentation()
+            self._on_objects_mode_changed("mode")
             if not getattr(self, "_activating_rail", False) and self.entry in self.RAIL_TOOLS:
                 self.hint.activate(self.entry)
 
@@ -901,6 +919,7 @@ class ModernShell(Shell):
         tools = {ENTRY_CONTROLLERS[name] for name in self.RAIL_TOOLS} | set(DETAIL_PAGES) | set(SUB_CONTROLLERS)
         settings = {key for key, (controller, _setting) in registry.settings()
                     if controller.id in tools or layer_setting(key)}
+        settings.difference_update(SCATTER_LEGACY_ROWS)
         # Settings another controller owns, on a tool's context bar (the live mirror).
         settings |= {key for controller_id, keys in BAR_TRAIL.items() if controller_id in tools for key in keys}
         commands = {key for tool in tools for key in tool_commands(registry, tool)}
@@ -911,10 +930,10 @@ class ModernShell(Shell):
         # The rail is Modern's tool selector.
         return super().reachable() | settings | commands | {"session.tool"}
 
-    def deferred(self):
-        """Every schema entry this shell does not expose, with its reason (§8.2);
-        the context bar's Switch to Legacy button is the way to it."""
-        registry = self.window.controllers.registry
-        keys = [key for key, _ in registry.settings()] + [key for key, _ in registry.commands()]
-        reachable = self.reachable()
-        return {key: DEFERRED_REASON for key in keys if key not in reachable}
+    def deferred(self) -> dict[str, str]:
+        """Schema entries that still require switching to Legacy (§8.2)."""
+        registry: Registry = self.window.controllers.registry
+        keys: list[str] = [key for key, _ in registry.settings()] + [key for key, _ in registry.commands()]
+        # Modern uses map-unit ring radii and separate preset and saved palette selectors.
+        covered: set[str] = self.reachable() | SCATTER_LEGACY_ROWS
+        return {key: DEFERRED_REASON for key in keys if key not in covered}

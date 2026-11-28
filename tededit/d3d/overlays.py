@@ -13,6 +13,8 @@ import numpy as np
 
 from .. import drop_zones, space_guides, terrain_surface
 
+FIELD_MIDPOINT_HALF_WIDTH_WORLD = 5.0
+
 
 def marquee_quad(rect):
     """Pixel-space magenta fill, with the shared fixed-function vertex layout."""
@@ -97,7 +99,7 @@ def object_overlay_lines(state, geometry=None, *, ghost_marker=False, surface=te
     vertices[:, 3] = np.array([0xFFFFFF00], np.uint32).view(np.float32)[0]
     field = getattr(state, "field", None)
     if field is not None:
-        # The pending Ring or Polygon field (M9): its outlines draped on the
+        # The pending field: its outlines draped on the
         # view's own triangles on land, flat at FEATURE_LIFT on space; its
         # handles as the path tool's.
         parts = [vertices]
@@ -106,6 +108,9 @@ def object_overlay_lines(state, geometry=None, *, ghost_marker=False, surface=te
         for x, y in field.handles:
             parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT, surface)[0])), 8, YELLOW,
                                 flag=20.0))
+        for midpoint_x, midpoint_y in field.midpoints:
+            midpoint_height: float = float(_ground(heights, (midpoint_x, midpoint_y), FEATURE_LIFT, surface)[0])
+            parts.append(_cross((midpoint_x, midpoint_y, midpoint_height), FIELD_MIDPOINT_HALF_WIDTH_WORLD, FIELD))
         vertices = np.concatenate(parts)
     return vertices
 

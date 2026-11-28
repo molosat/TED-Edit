@@ -375,6 +375,15 @@ class _Binding:
         self.applied_state: Applicability | None = None
 
 
+def _matches_committed_display(binding: _Binding, current: object) -> bool:
+    widget: QWidget = binding.widget
+    # Spin boxes display zero for None, but an edit can commit a concrete zero.
+    is_unset_spin_value: bool = current is None and isinstance(widget, QAbstractSpinBox)
+    if is_unset_spin_value and binding.edited:
+        return False
+    return display_matches(widget, current, choices=binding.setting.choices is not None)
+
+
 class _BindingScope:
     """One dock's registrations in a shared Binder."""
 
@@ -902,14 +911,15 @@ class Binder(QObject):
             value = binding.read()
         except (ValueError, TypeError):
             return
-        if binding.value_state is ValueState.CONCRETE \
-                and setting.commit_policy is not CommitPolicy.EXPLICIT \
-                and (values_equal(value, controller.get(setting.name)) if hasattr(widget, "capture_draft") else
-                     display_matches(widget, controller.get(setting.name), choices=setting.choices is not None)):
-            binding.edited = False
-            if hasattr(widget, "clear_draft"):
-                widget.clear_draft()
-            return
+        if binding.value_state is ValueState.CONCRETE and setting.commit_policy is not CommitPolicy.EXPLICIT:
+            current: object = controller.get(setting.name)
+            is_unchanged: bool = (values_equal(value, current) if hasattr(widget, "capture_draft") else
+                                  _matches_committed_display(binding, current))
+            if is_unchanged:
+                binding.edited = False
+                if hasattr(widget, "clear_draft"):
+                    widget.clear_draft()
+                return
         binding.edited = False
         if hasattr(widget, "clear_draft") and setting.commit_policy is not CommitPolicy.PREVIEW:
             widget.clear_draft()
@@ -1171,8 +1181,8 @@ class Binder(QObject):
                     and (binding.value_state is ValueState.CONCRETE or binding.edited):
                 value = read_pending(widget, binding.key)
                 if binding.value_state is ValueState.CONCRETE:
-                    current = controller.get(setting.name)
-                    if values_equal(value, current) or display_matches(widget, current, choices=setting.choices is not None):
+                    current: object = controller.get(setting.name)
+                    if values_equal(value, current) or _matches_committed_display(binding, current):
                         continue
             else:
                 continue

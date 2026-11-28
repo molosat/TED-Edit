@@ -55,6 +55,7 @@ only; the lead records them in the milestone's execution record.
 import json
 import math
 import os
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 
@@ -2623,6 +2624,19 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
     from test_native_objects import click
     from test_native_objects import send as send_view
     from test_native_tools import ground_pixel
+    clock: Callable[[], float] = cpu_ms()
+    previews: list[tuple[float, int]] = []
+    replay_timer_elapsed: Callable[[DensityTool], None] = DensityTool._on_replay_timer_elapsed
+
+    def timed_replay(tool: DensityTool) -> None:
+        started_ms: float = clock()
+        replay_timer_elapsed(tool)
+        settle_ui(window, view, frame=False)
+        if tool.field_dragging is None:
+            previews.append((clock() - started_ms, len(tool.c.scatter_ghosts)))
+
+    # The timer connects its callback when the controller is constructed.
+    monkeypatch.setattr(DensityTool, "_on_replay_timer_elapsed", timed_replay)
     L, N = Qt.LeftButton, Qt.NoButton
     window, view = space_window(make_window, RENDERER, game_root, tmp_path)
     doc = window.document
@@ -2635,17 +2649,6 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
     _top_down(window, view, centre, 4.5 * radius)
     cx, cy = centre
     centre_px, edge_px = ground_pixel(view, cx, cy), ground_pixel(view, cx + radius, cy)
-    clock = cpu_ms()
-    previews = []
-    original = DensityTool._idle_replay
-
-    def timed_replay(self):
-        started = clock()
-        original(self)
-        settle_ui(window, view, frame=False)
-        if self.field_dragging is None:
-            previews.append((clock() - started, len(self.c.scatter_ghosts)))
-    monkeypatch.setattr(DensityTool, "_idle_replay", timed_replay)
     # The kernel's object synthesis inside each timed commit, timed apart
     # (GUI CPU) with the operations it was given. Both sides synthesize the
     # same operations (asserted per round), so the gated extra leaves this
@@ -2746,7 +2749,8 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
             objects.scatter_changed.emit()
             settle_ui(window, view)
             quiet(window)
-            assert density.stroke is stroke and stroke.placements == placements and not density._replay
+            assert not density._replay_timer.isActive()
+            assert density.stroke is stroke and stroke.placements == placements
         return commit(press, lambda: send_view(view, QEvent.MouseButtonRelease, centre_px, L, N))
 
     rounds = []
@@ -2784,18 +2788,21 @@ def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
     moves, frames = [], []
     for n, point in enumerate(path):
         quiet(window)
+        preview_key: object = density.stroke.key
         started = clock()
         send_view(view, QEvent.MouseMove, point, N, L)
         QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
         done = clock()
+        assert density.stroke.key is preview_key, "Drag motion must queue the fill outside the input handler"
         view.render()
         if n >= 5:                             # the first five are the warm-up
             moves.append(done - started)
             frames.append(clock() - done)
-    assert density.field_dragging == 1 and len(previews) == computed   # no fill during the drag
+    assert density.field_dragging == 1 and len(previews) == computed
     send_view(view, QEvent.MouseButtonRelease, path[-1], L, N)
     assert density.field_dragging is None
     assert wait_for(lambda: len(previews) > computed, 10000)
+    assert density._current(density.stroke), "Release must replay the final outline"
     assert objects.field_cancel()
     settled(window)
     previews_ms = [r[0][0] for r in rounds]
@@ -2869,7 +2876,7 @@ def test_zspread_stamp_cost(make_window, game_root, tmp_path):
     def stroke():
         density.schedule_prepare()
         quiet(window)
-        assert density._ready(doc) and not density._replay     # the press finds its inputs read
+        assert density._ready(doc) and not density._replay_timer.isActive()
         send_view(view, QEvent.MouseMove, first, N, N)
         QApplication.processEvents()
         send_view(view, QEvent.MouseButtonPress, first, L, L)
@@ -2884,7 +2891,7 @@ def test_zspread_stamp_cost(make_window, game_root, tmp_path):
             paints.append(clock() - done)
         held = density.stroke
         assert held is not None and len(held.centres) >= ZSPREAD_STAMPS and held.placements, held
-        assert not density._replay and not held.refused, held.refused       # every stamp was computed
+        assert not density._replay_timer.isActive() and not held.refused, held.refused
         facts = dict(stamps=len(held.centres), placed=len(held.placements), layered=held.zrng is not None,
                      offsets=[round(v, 1) for v in held.offsets[:5]])
         if held.zrng is not None:

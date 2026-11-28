@@ -7,7 +7,7 @@ from typing import Protocol, TYPE_CHECKING, Sequence, Mapping
 import numpy as np
 from ..original_brushes import LEVELING_STYLE
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 
 from .timers import call_later
 from .. import camera_math, kernel
@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from .interface_switch import InterfaceSwitcher
     from .shells import Shell
     from ..brushes import Brush
+    from ..controllers.density_tool import DensityTool, WorldPoint
+    from ..controllers.objects import ObjectsController
     from ..document import MapDocument
     from ..model import MapModel
     from ..cinematic_eval import CinematicSample
@@ -1191,7 +1193,7 @@ class ViewportInput(QObject):
             self.controllers.bounds.cancel()
         self.refresh_cursor()
 
-    def gesture_key(self, event):
+    def gesture_key(self, event: QKeyEvent) -> bool:
         """Enter/Return apply, Backspace removes the last point and Esc cancels
         while the active tool has a pending gesture (Decision 4a); False
         otherwise, so the key falls through to today's handling."""
@@ -1241,6 +1243,12 @@ class ViewportInput(QObject):
                     self._clear_objects()
                     self._finish()
                 objects.field_cancel()
+                return True
+        if key == Qt.Key_Escape and self._object_tools():
+            objects: ObjectsController = self.controllers.objects
+            can_release: bool = self._object_action is None and objects.get("mode") == "Scatter"
+            if can_release and objects.selected_ids():
+                objects.select(())
                 return True
         paths = self.controllers.paths
         if self._path_tools() and (paths.pending or paths.selected_index() is not None
@@ -1464,37 +1472,53 @@ class ViewportInput(QObject):
     def _field_overlay(self):
         return self.controllers.objects.density.field_overlay() if self._object_tools() else None
 
-    def _field_hover(self, pos):
+    def _field_hover(self, pos: QPointF) -> int | None:
         """The field handle within FIELD_HANDLE_PIXELS of the cursor, for
         objects.field_drag and objects.field_remove."""
         from ..controllers.density_tool import FIELD_HANDLE_PIXELS
-        density = self.controllers.objects.density
-        best = None
-        if density.field_pending() and density.field_points:
-            points = np.array([(x, y, self.surface.ground_height_at(x, y)) for x, y in density.field_points],
-                              dtype=float)
-            for index, (x, y) in enumerate(self.surface.project(points)):
-                distance = math.hypot(x - pos.x(), y - pos.y())
-                if math.isfinite(distance) and distance <= FIELD_HANDLE_PIXELS and (
-                        best is None or distance < best[0]):
+        density: DensityTool = self.controllers.objects.density
+        best: tuple[float, int] | None = None
+        handles: tuple[tuple[float, float], ...] = density.field_hit_points()
+        if handles:
+            points: np.ndarray = np.array(
+                [(x, y, self.surface.ground_height_at(x, y)) for x, y in handles], dtype=float,
+            )
+            for index, (screen_x, screen_y) in enumerate(self.surface.project(points)):
+                distance: float = math.hypot(screen_x - pos.x(), screen_y - pos.y())
+                in_reach: bool = math.isfinite(distance) and distance <= FIELD_HANDLE_PIXELS
+                if in_reach and (best is None or distance < best[0]):
                     best = (distance, index)
         density.field_hover = None if best is None else best[1]
         return density.field_hover
 
-    def _field_press(self, event, operation):
-        c = self.controllers.objects
-        density = c.density
+    def _field_press(self, event: QMouseEvent, operation: str) -> None:
+        from ..controllers.density_tool import OPPOSITE_RECTANGLE_CORNER
+
+        objects: ObjectsController = self.controllers.objects
+        density: DensityTool = objects.density
         if operation == "objects.field_drag":
-            if c.field_begin_drag(density.field_hover):
+            if objects.field_begin_drag(density.field_hover):
                 self._object_action = "field_drag"
         elif operation == "objects.field_remove":
-            c.field_remove(density.field_hover)
+            objects.field_remove(density.field_hover)
         elif operation == "objects.field_point":
-            world = self._gesture_xy(event.position())
+            world: WorldPoint | None = self._gesture_xy(event.position())
             if world is None:
-                c.report("warning", "Point at the terrain")
-            else:
-                c.field_add_point(*world)
+                objects.report("warning", "Point at the terrain")
+                return
+            is_rectangle: bool = density.field_shape_name() == "Rectangle"
+            if objects.field_add_point(*world) and is_rectangle:
+                objects.field_begin_drag(OPPOSITE_RECTANGLE_CORNER)
+                self._object_action = "field_drag"
+
+    def _move_field_handle_on_release(self, position: QPointF) -> None:
+        # A click without motion must keep a polygon's midpoint as a handle.
+        if position == self._last:
+            return
+        field_point: WorldPoint | None = self._gesture_xy(position)
+        if field_point is None:
+            return
+        self.controllers.objects.field_drag_to(*field_point)
 
     def _capture(self):
         target = getattr(self.surface, "mouse_capture_target", self.surface)
@@ -2029,7 +2053,7 @@ class ViewportInput(QObject):
         self._last = event.position()
         event.accept()
 
-    def release(self, event):
+    def release(self, event: QMouseEvent) -> None:
         if event.button() != self._button:
             return
         if self._bounds_action is not None:
@@ -2083,9 +2107,7 @@ class ViewportInput(QObject):
                 c.spline.end_drag()
                 c._spline_status()
             elif action == "field_drag":
-                world = self._gesture_xy(event.position())
-                if world is not None:
-                    c.field_drag_to(*world)
+                self._move_field_handle_on_release(event.position())
                 c.field_end_drag()
             elif action == "ruler" and point is not None:
                 c.ruler_click(point)

@@ -606,7 +606,10 @@ def test_density_scatter_move_budget(make_window, game_root, tmp_path, monkeypat
     first = ground_pixel(view, *start)
     send_view(view, QEvent.MouseMove, first, N, N)
     QApplication.processEvents()
+    # The live tool connected its timer before the guard wrapped the callback.
+    objects.density._replay_timer.timeout.disconnect(objects.density._on_replay_timer_elapsed)
     reads = preview_reads(monkeypatch, doc, DensityTool, DENSITY_SCOPES, DENSITY_READS)
+    objects.density._replay_timer.timeout.connect(objects.density._on_replay_timer_elapsed)
     spans = outermost_spans(monkeypatch, KERNEL_WORK)
     send_view(view, QEvent.MouseButtonPress, first, L, L)
     stroke, stroke_frames = timed_moves(L)

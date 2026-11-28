@@ -10,7 +10,15 @@ from time import monotonic
 from PySide6.QtCore import Signal
 from .object_tools import PlacementState, ScatterStroke, RulerState
 from .spline_tool import MODE as SPLINE, SplineTool, reroll
-from .density_tool import DensityTool
+from .density_tool import (
+    FIELD_DIMENSION_DECIMALS,
+    FIELD_DIMENSION_RANGE_WORLD,
+    FIELD_SHAPES,
+    MAX_RING_INNER_PERCENT,
+    RECTANGLE_DIMENSIONS,
+    RING_DIMENSIONS,
+    DensityTool,
+)
 from ..palette import Palette
 from .. import palettes_builtin
 import numpy as np
@@ -19,6 +27,7 @@ from .. import kernel, object_layers, symmetry
 from ..gameplay import team_of
 from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
+from ..templates import TemplateChoice
 from .base import ToolController
 from .schema import Applicability, Choice, Command, CommitPolicy, Setting, StateSource, Visibility
 
@@ -26,6 +35,8 @@ OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.pas
                    "objects.duplicate", "objects.rotate")
 FALLBACK_NOTE = "; model bounds unavailable, using Spacing + 20 world units"
 TEAM_MIRROR_NOTE = "Team_NN types are placed once: live mirror skipped their images"
+PALETTE_PRESET_ROW_ORDER = 41
+SAVED_PALETTE_ROW_ORDER = 42
 
 
 def off_grid_note(count):
@@ -140,6 +151,11 @@ def _palette_clear(c):
 
 # The Scatter mode's Density fill (W5, Phase 7 verification criteria).
 FILLS = ("Rate", "Density")
+DENSITY_RANGE_PER_AREA_UNIT = (0.01, 50.0)
+DENSITY_DECIMAL_PLACES = 2
+DEFAULT_RING_OUTER_RADIUS_WORLD = 100.0
+MAX_SCATTER_SPACING_WORLD = 10_000.0
+SCATTER_SPACING_DECIMALS = 1
 DENSITY_REASON = "Used by the Scatter mode's Density fill"
 SPACE_FILTER_REASON = "Space maps have no terrain: the slope, height and passability filters are off"
 
@@ -174,23 +190,34 @@ def _z_spread(c):
     return Applicability.when(c.get("scatter_depth") == "Layer depth", ZERO_DEPTH_REASON)
 
 
-# The Ring and Polygon shapes (M9 Decision 6), in the lazy "Field" group.
-SHAPES = ("Brush", "Ring", "Polygon")
+LEGACY_SCATTER_SHAPES = ("Brush", "Ring", "Polygon")
+SHAPES = ("Brush", *FIELD_SHAPES)
 RING_REASON = "Used by the Ring shape"
-FIELD_PENDING_REASON = "Click on the map to start a ring or a polygon in the Ring or Polygon shape"
+FIELD_PENDING_REASON = "Draw a Ring, Polygon or Rectangle on the map"
 
 
-def _scatter_shape(c):
-    if c.get("scatter_fill") != "Density":
-        return Applicability(Visibility.HIDDEN, DENSITY_REASON)
-    return _density(c)
+def _scatter_shape(controller: "ObjectsController") -> Applicability:
+    if controller.get("mode") != "Scatter":
+        return Applicability(Visibility.HIDDEN, "Switch to Scatter mode")
+    return Applicability.when(controller.capabilities()[0], "Open a map whose objects can be edited")
 
 
-def _ring_inner(c):
-    state = _scatter_shape(c)
-    if state.hidden or c.get("scatter_shape") != "Ring":
-        return state if state.hidden else Applicability(Visibility.HIDDEN, RING_REASON)
-    return state
+def _choose_scatter_shapes(controller: "ObjectsController") -> tuple[str, ...]:
+    if controller.hub.session_controller.interface() == "legacy":
+        return LEGACY_SCATTER_SHAPES
+    return SHAPES
+
+
+def _ring_inner(controller: "ObjectsController") -> Applicability:
+    if controller.density.field_shape_name() != "Ring":
+        return Applicability(Visibility.HIDDEN, RING_REASON)
+    return _scatter_shape(controller)
+
+
+def _field_dimensions(controller: "ObjectsController", shape: str) -> Applicability:
+    if controller.density.field_shape_name() != shape:
+        return Applicability(Visibility.HIDDEN, f"Used by the {shape} shape")
+    return Applicability.when(controller.density.field_pending(), FIELD_PENDING_REASON)
 
 
 def _field_pending(c):
@@ -213,6 +240,18 @@ def _palette_load(c):
     if not c.palette_choices():
         return Applicability(Visibility.HIDDEN, NO_SAVED_PALETTES)
     return state
+
+
+def _palette_saved(controller: "ObjectsController") -> Applicability:
+    if controller.get("mode") == "Scatter" and controller.saved_palette_choices():
+        return _scatter_shape(controller)
+    return Applicability(Visibility.HIDDEN, NO_SAVED_PALETTES)
+
+
+def _palette_presets(controller: "ObjectsController") -> Applicability:
+    if controller.space() and controller.get("mode") == "Scatter":
+        return _scatter_shape(controller)
+    return Applicability(Visibility.HIDDEN, "Space maps in Scatter mode")
 
 
 def _reapply(c):
@@ -350,7 +389,10 @@ class ObjectsController(ToolController):
     types_changed = Signal()
     readout_changed = Signal()
     spline_changed = Signal()
-    scatter_changed = Signal()      # a density stroke was recomputed without a pointer event
+    # DensityTool emits after geometry or ghosts change so both views redraw.
+    scatter_changed = Signal()
+    # DensityTool emits after idle preparation so Modern can use the retained footprints for spacing.
+    density_inputs_prepared = Signal()
     footprints_updated = Signal()   # the host delivered footprints: a drag's snapped geometry is read again
     id = "objects"
     title = "Objects"
@@ -369,7 +411,8 @@ class ObjectsController(ToolController):
                 tooltip="Rate: the current type at a rate while held. Density: fill the brush to a density "
                         "with the palette, filters and spacing (Ctrl erases)"),
         Setting("scatter_rate", float, 1.25, "Objects per second", "Scatter", 7, range=(0.5, 10.), surface="bar"),
-        Setting("scatter_density", float, 2.0, "Density", "Density", 7, range=(0.1, 50.0), decimals=1,
+        Setting("scatter_density", float, 2.0, "Density", "Density", 7,
+                range=DENSITY_RANGE_PER_AREA_UNIT, decimals=DENSITY_DECIMAL_PLACES,
                 applicability=_density, surface="bar", commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="Objects per 10,000 square units (a radius-100 brush covers 31,416); "
                         "palette objects already there count"),
@@ -423,7 +466,8 @@ class ObjectsController(ToolController):
         Setting("palette_name", str, "Default", "Palette name", "Palette", 18, state_source=StateSource.SESSION,
                 validation=_palette_name, commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="The palette is saved under this name; type a saved name to load that palette"),
-        Setting("scatter_spacing", float, 20.0, "Minimum spacing", "Density", 19, range=(0.0, 500.0), decimals=1,
+        Setting("scatter_spacing", float, 20.0, "Minimum spacing", "Density", 19,
+                range=(0.0, MAX_SCATTER_SPACING_WORLD), decimals=SCATTER_SPACING_DECIMALS,
                 applicability=_density, commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="World units between scattered objects, new and existing palette objects alike"),
         Setting("scatter_random_heading", bool, True, "Random heading", "Density", 20, applicability=_density,
@@ -455,18 +499,43 @@ class ObjectsController(ToolController):
         Setting("scatter_z_max", float, 0.0, "Z spread maximum", "Field", 41, range=(-2000.0, 2000.0), decimals=1,
                 applicability=_z_spread, commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="The highest offset from each type's layer depth (seeded per object)"),
-        # The Ring and Polygon shapes (M9 Decision 6), in the lazy "Field" group.
-        Setting("scatter_shape", str, "Brush", "Shape", "Field", 37, choices=SHAPES, applicability=_scatter_shape,
-                tooltip="Brush: drag to fill the ring cursor (Ctrl erases). Ring: click the centre, then the "
-                        "outer edge. Polygon: click corners. Enter places, Esc cancels"),
-        Setting("scatter_ring_inner", int, 60, "Ring inner (%)", "Field", 38, range=(0, 95),
-                applicability=_ring_inner, commit_policy=CommitPolicy.EDITING_FINISHED,
+        Setting("scatter_shape", str, "Brush", "Shape", "Scatter", 0, choices=_choose_scatter_shapes,
+                applicability=_scatter_shape, editor_id="segmented",
+                tooltip="Brush: paint. Ring: click centre and edge. Polygon: click corners. "
+                        "Rectangle: drag opposite corners. Enter places the field"),
+        Setting("scatter_ring_inner", int, 60, "Ring inner (%)", "Field", 38, range=(0, MAX_RING_INNER_PERCENT),
+                applicability=_ring_inner, commit_policy=CommitPolicy.EDITING_FINISHED, local=True,
                 tooltip="The ring's inner edge, as a percentage of its outer radius (0 fills a disc)"),
-        # The built-in and saved palettes (M9 Decision 5), in the lazy "Field" group.
-        Setting("palette_load", str, "", "Saved palettes", "Field", 42, state_source=StateSource.SESSION,
+        *(Setting(name, float, default_world, label, "Scatter", 0, range=FIELD_DIMENSION_RANGE_WORLD,
+                  decimals=FIELD_DIMENSION_DECIMALS, editor_id="scatter_dimension",
+                  applicability=lambda controller: _field_dimensions(controller, "Ring"),
+                  commit_policy=CommitPolicy.EDITING_FINISHED, local=True, tooltip=tooltip)
+          for name, default_world, label, tooltip in zip(
+              RING_DIMENSIONS, (DEFAULT_RING_OUTER_RADIUS_WORLD, None),
+              ("Outer radius", "Inner radius"),
+              ("Distance from the centre to the outer edge, in map units",
+               "Distance from the centre to the inner edge, in map units. Zero fills a disc"),
+          )),
+        *(Setting(name, float, 0.0, label, "Scatter", 0, range=FIELD_DIMENSION_RANGE_WORLD,
+                  decimals=FIELD_DIMENSION_DECIMALS, editor_id="scatter_dimension",
+                  applicability=lambda controller: _field_dimensions(controller, "Rectangle"),
+                  commit_policy=CommitPolicy.EDITING_FINISHED, local=True, tooltip=tooltip)
+          for name, label, tooltip in zip(RECTANGLE_DIMENSIONS, ("Width", "Height"),
+                                         ("Horizontal span of the rectangle in map units",
+                                          "Vertical span of the rectangle in map units"))),
+        Setting("palette_load", str, "", "Saved palettes", "Field", SAVED_PALETTE_ROW_ORDER,
+                state_source=StateSource.SESSION,
                 choices=lambda c: c.palette_choices(), applicability=_palette_load,
                 tooltip="Load a saved palette, or on space maps a read-only built-in one (asteroids, "
                         "space junk, nebulae); type a new palette name to save an edited built-in"),
+        Setting("palette_preset", str, "", "Presets", "Palette", PALETTE_PRESET_ROW_ORDER,
+                state_source=StateSource.SESSION,
+                choices=lambda controller: controller.palette_preset_choices(), applicability=_palette_presets,
+                tooltip="Load a built-in palette. Enter a new palette name to save your edits"),
+        Setting("palette_saved", str, "", "Saved palettes", "Palette", SAVED_PALETTE_ROW_ORDER,
+                state_source=StateSource.SESSION,
+                choices=lambda controller: controller.saved_palette_choices(), applicability=_palette_saved,
+                tooltip="Load a saved palette"),
         # The object lasso (Phase 8 X3).
         Setting("select_shape", str, "Marquee", "Select shape", "Select", 27, choices=("Marquee", "Lasso"),
                 editor_id="segmented", surface="bar", applicability=_select_mode,
@@ -596,11 +665,6 @@ class ObjectsController(ToolController):
         self._field_seen = False        # the Density fill chosen once: the "Field" group is built
         self._palette_names = None      # the saved palette names, read at the refreshes only
         self._read_only_reported = set()  # built-in names whose read-only message was shown
-        self.types_changed.connect(self._reconcile_add_list)
-        self.types_changed.connect(self.spline.types_changed)
-        self.types_changed.connect(self.density.types_changed)
-        self.changed.connect(self._spline_setting_changed)
-        self.changed.connect(self._density_setting_changed)
         self._drag_origin = self._drag_positions = None
         self._drag_pending = None
         self._extents = {}
@@ -628,8 +692,7 @@ class ObjectsController(ToolController):
         self.face_pending = False  # Face a point armed (X3): the next Select press fires it
         self._lasso_polygon = None # the last object lasso, world (x, y) points (X3)
 
-    def set(self, name, value, *, force=False):
-        from ..templates import TemplateChoice
+    def set(self, name: str, value: object, *, force: bool = False) -> bool:
         if name == "add_list" and (not isinstance(value, tuple)
                                    or not all(isinstance(c, TemplateChoice) for c in value)):
             self.report("warning", "Add List must be a tuple of template choices")
@@ -662,6 +725,11 @@ class ObjectsController(ToolController):
                 finally:
                     self._changing_mode = False
             return accepted
+        if isinstance(value, str):
+            if name == "scatter_shape" and value in FIELD_SHAPES:
+                super().set("scatter_fill", "Density")
+            elif name == "scatter_fill" and value == "Rate":
+                super().set("scatter_shape", "Brush")
         return super().set(name, value, force=force)
 
     def gesture_available(self, entry):
@@ -672,6 +740,8 @@ class ObjectsController(ToolController):
             # and Ctrl+click on one removes it.
             if not field:
                 return False
+            if operation == "objects.field_remove":
+                return self.density.can_remove_field_handle(self.density.field_hover)
             return operation == "objects.field_point" or self.density.field_hover is not None
         if operation in ("objects.scatter", "objects.scatter_erase") and field:
             return False                  # Ctrl+LMB away from a handle: "Erase uses the Brush shape"
@@ -690,11 +760,16 @@ class ObjectsController(ToolController):
             return self.get("scatter_fill") == "Density"   # Rate keeps Ctrl+LMB as before
         return True
 
-    def attached(self):
+    def attached(self) -> None:
+        self.types_changed.connect(self._reconcile_add_list)
+        self.types_changed.connect(self.spline.types_changed)
+        self.types_changed.connect(self.density.types_changed)
+        self.changed.connect(self._spline_setting_changed)
+        self.changed.connect(self._on_objects_setting_changed)
         self.hub.session_controller.changed.connect(self._session_changed)
         # The new map's inputs are read once the session is configured for it.
         self.hub.session_controller.map_configured.connect(self.density.schedule_prepare)
-        self.session.document_replaced.connect(self._palette_document_replaced)
+        self.session.document_replaced.connect(self._on_document_replaced)
         self._load_palette()
 
     def _session_changed(self, name):
@@ -761,14 +836,14 @@ class ObjectsController(ToolController):
             self.request_refresh()     # the palette commands follow them
 
     # The Density fill (W5).
-    def _density_setting_changed(self, name):
+    def _on_objects_setting_changed(self, name: str) -> None:
         self.density.setting_changed(name)
         if name == "palette":
             self._save_palette()
         elif name == "palette_name":
             self._palette_name_changed()
-        elif name == "palette_load":
-            self._palette_chosen()
+        elif name in ("palette_load", "palette_preset", "palette_saved"):
+            self._on_palette_chosen(name)
         if name == "scatter_fill":
             self._read_palette_names()
             self.field_ready()
@@ -844,13 +919,12 @@ class ObjectsController(ToolController):
             self.set("palette", Palette.from_text(text))
             self.report("info", f"Palette {name} loaded")
 
-    def _palette_chosen(self):
-        """A "Saved palettes" choice loads by name, then the row returns to no choice."""
-        name = self.get("palette_load")
+    def _on_palette_chosen(self, setting_name: str) -> None:
+        name: str = self.get(setting_name)
         if not name:
             return
         self.set("palette_name", name, force=True)    # chosen again: loaded again
-        self.set("palette_load", "")
+        self.set(setting_name, "")
 
     def _read_palette_names(self):
         """The user's saved names: the child keys of objects/palettes, read
@@ -867,7 +941,7 @@ class ObjectsController(ToolController):
         self._palette_names = tuple(sorted((n for n in names if not palettes_builtin.is_builtin(n)),
                                            key=str.casefold))
 
-    def _palette_document_replaced(self, kind, _document):
+    def _on_document_replaced(self, kind: str, _document: object) -> None:
         if kind == "map":
             self._read_palette_names()
             self.request_refresh()      # the built-ins follow the map's kind
@@ -875,10 +949,15 @@ class ObjectsController(ToolController):
     def palette_choices(self) -> tuple[tuple[str, str], ...]:
         """The "Saved palettes" list: the built-ins on space maps, then the
         user's saved names."""
+        return (*self.palette_preset_choices(), *self.saved_palette_choices())
+
+    def palette_preset_choices(self) -> tuple[tuple[str, str], ...]:
+        return tuple((name, name) for name in palettes_builtin.names()) if self.space() else ()
+
+    def saved_palette_choices(self) -> tuple[tuple[str, str], ...]:
         if self._palette_names is None:
             self._read_palette_names()
-        builtins = palettes_builtin.names() if self.space() else ()
-        return tuple((name, name) for name in (*builtins, *self._palette_names))
+        return tuple((name, name) for name in self._palette_names)
 
     def reapply_scatter(self):
         return self.density.reapply()
@@ -947,7 +1026,7 @@ class ObjectsController(ToolController):
 
     # The Ring and Polygon fields (M9 Decision 6): the routers feed world
     # points and the handle drag; the density tool owns the field.
-    def field_add_point(self, x, y):
+    def field_add_point(self, x: float, y: float) -> bool:
         return self.density.field_add_point(x, y)
 
     def field_remove(self, index):
@@ -959,7 +1038,7 @@ class ObjectsController(ToolController):
     def field_begin_drag(self, index):
         return self.density.field_begin_drag(index)
 
-    def field_drag_to(self, x, y):
+    def field_drag_to(self, x: float, y: float) -> bool:
         return self.density.field_drag_to(x, y)
 
     def field_end_drag(self):
@@ -984,9 +1063,13 @@ class ObjectsController(ToolController):
             return True
         return self.set("palette", palette.add(choice.name))
 
-    def palette_remove(self):
-        choice = self.get("placement_type")
-        return choice is not None and self.set("palette", self.get("palette").remove(choice.name))
+    def palette_remove(self, name: str | None = None) -> bool:
+        if name is None:
+            choice: TemplateChoice | None = self.get("placement_type")
+            if choice is None:
+                return False
+            name = choice.name
+        return self.set("palette", self.get("palette").remove(name))
 
     def palette_clear(self):
         return self.set("palette", Palette(()))

@@ -4,7 +4,9 @@ from functools import partial
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (QFormLayout, QGroupBox, QLabel, QPushButton,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
+from ..bindings import Links
 from ..controls import RowCaptions, build_control
+from ..palette_editor import PaletteEditor
 from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
 from .history_tab import HistoryTab
@@ -18,9 +20,21 @@ from ..timers import call_later
 from .detail_scroll import DetailContentHeight
 
 from ...controllers.features import ZONE_MODES
+from ...controllers.density_tool import RECTANGLE_DIMENSIONS, RING_DIMENSIONS
+from ...controllers.objects import MAX_SCATTER_SPACING_WORLD, SCATTER_SPACING_DECIMALS, ObjectsController
+from ...controllers.schema import Setting
 from ...controllers.terrain import WaterController
+from .context_bar import SCATTER_HINTS
 
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
+SCATTER_FIELD_COMMANDS = ("objects.field_apply", "objects.field_cancel")
+SCATTER_LEGACY_ROWS = frozenset(("objects.scatter_ring_inner", "objects.palette_load"))
+SCATTER_PRIMARY_ROWS = frozenset(("objects.scatter_density", "objects.scatter_spacing"))
+SCATTER_GROUP_ORDER = ("Scatter", "Palette", "Density", "Field")
+SCATTER_COMMAND_LABELS = {
+    "objects.palette_add": "Add selected asset",
+    "objects.reroll_seed": "Re-roll",
+}
 
 # Decision 10: a Tool Details page shows its controller's commands, less those
 # reached another way, plus the ones another controller owns for the tool.
@@ -33,7 +47,7 @@ HIDDEN_COMMANDS = frozenset({
     "height.load_tip",                                       # File > Import (X7)
     "presets.save", "presets.delete",                        # Tools > Brush presets (X8)
     "checkpoints.jump", "checkpoints.diff", "checkpoints.delete",    # the checkpoints list's buttons (X8)
-    "objects.field_apply", "objects.field_cancel", "objects.z_spread_50",    # Edit > Scatter field (M9)
+    "objects.z_spread_50",                                    # Edit > Scatter field (M9)
     "space.backdrop",                                        # Tools > Place backdrop or planet (M9)
     "generators.erosion", "generators.autopaint",            # Tools > Erosion and Auto-paint (M10)
     "scripting.console", "scripting.batch",                  # Tools > Python console and Macros (M12)
@@ -75,6 +89,9 @@ COMMAND_GROUPS = {
                      "objects.raise_by", "objects.replace_type"), "Arrange"),
     **dict.fromkeys(("objects.select_by_owner", "objects.select_by_category", "objects.select_by_type",
                      "objects.select_in_zone", "objects.group", "objects.ungroup"), "Select"),
+    **dict.fromkeys(SCATTER_FIELD_COMMANDS, "Scatter"),
+    **dict.fromkeys(("objects.palette_add", "objects.palette_remove", "objects.palette_clear",
+                     "objects.reroll_seed"), "Palette"),
 }
 
 
@@ -120,6 +137,100 @@ def layer_setting(key):
                                                 "view.ranges_selection", "view.grid", "view.compass")))
 
 
+class ScatterDetails:
+    """Visibility and guidance for the Scatter rows of the shared Objects page."""
+
+    def __init__(
+        self, controller: ObjectsController, groups: dict[str, QFormLayout], controls: dict[str, QWidget],
+        buttons: dict[str, QPushButton],
+    ) -> None:
+        self.controller = controller
+        self.groups = groups
+        self.controls = controls
+        self.buttons = buttons
+        scatter_form: QFormLayout = groups["Scatter"]
+        self.hint = QLabel(scatter_form.parentWidget())
+        self.hint.setWordWrap(True)
+        scatter_form.insertRow(0, self.hint)
+        palette_form: QFormLayout = groups["Palette"]
+        self.palette_hint: QLabel = QLabel("Choose Density to scatter these contents.", palette_form.parentWidget())
+        self.palette_hint.setWordWrap(True)
+        palette_form.insertRow(0, self.palette_hint)
+        self.spacing = QPushButton(scatter_form.parentWidget())
+        self.spacing.setObjectName("scatterSpacingSuggestion")
+        spacing_tip: str = "Use spacing based on the largest known size in the current contents"
+        self.spacing.setToolTip(spacing_tip)
+        self.spacing.setStatusTip(spacing_tip)
+        self.spacing.hide()
+        spacing_row: int
+        _role: QFormLayout.ItemRole
+        spacing_row, _role = scatter_form.getWidgetPosition(controls["objects.scatter_spacing"])
+        scatter_form.insertRow(spacing_row + 1, self.spacing)
+        self._suggested_spacing_world = 0.0
+
+    def register_handlers(self, panel: "RightPanel") -> None:
+        links: Links = panel.scope._links
+        links.connect(self.controller.changed, self._on_objects_setting_changed)
+        links.connect(self.controller.footprints_updated, self._invalidate_spacing_suggestion)
+        links.connect(self.controller.availability_changed, self._schedule_spacing_suggestion)
+        links.connect(self.controller.density_inputs_prepared, self._on_density_inputs_prepared)
+        links.connect(self.spacing.clicked, self._on_spacing_clicked)
+        self.sync()
+
+    def _on_objects_setting_changed(self, name: str) -> None:
+        if name in ("palette", "placement_type"):
+            self._invalidate_spacing_suggestion()
+        if name not in ("mode", "scatter_fill", "scatter_shape"):
+            return
+        self.sync()
+
+    def sync(self) -> None:
+        controller: ObjectsController = self.controller
+        shape: str = controller.get("scatter_shape")
+        is_scatter: bool = controller.get("mode") == "Scatter"
+        is_density: bool = controller.density.active()
+        self.hint.setText(SCATTER_HINTS[shape])
+        self.groups["Scatter"].parentWidget().setVisible(is_scatter)
+        self.groups["Palette"].parentWidget().setVisible(is_scatter or controller.get("mode") == "Spline")
+        self.palette_hint.setVisible(is_scatter and not is_density)
+        self.groups["Density"].parentWidget().setVisible(is_density)
+        self._set_row_visible("objects.scatter_radius", shape == "Brush")
+        self._set_row_visible("objects.scatter_rate", not is_density)
+        for key in SCATTER_PRIMARY_ROWS:
+            self._set_row_visible(key, is_density)
+        for command_id in SCATTER_FIELD_COMMANDS:
+            self.buttons[command_id].setVisible(is_density and shape != "Brush")
+        self.buttons["objects.reroll_seed"].setVisible(is_density)
+        self._schedule_spacing_suggestion()
+
+    def _set_row_visible(self, key: str, visible: bool) -> None:
+        control: QWidget = self.controls[key]
+        label: QLabel = self.groups["Scatter"].labelForField(control)
+        control.setVisible(visible)
+        label.setVisible(visible)
+
+    def _schedule_spacing_suggestion(self) -> None:
+        if self.controller.density.active():
+            self.controller.density.schedule_prepare()
+        else:
+            self.spacing.hide()
+
+    def _invalidate_spacing_suggestion(self) -> None:
+        self.spacing.setEnabled(False)
+        self._schedule_spacing_suggestion()
+
+    def _on_density_inputs_prepared(self) -> None:
+        suggested_world: float = self.controller.density.suggested_spacing_world()
+        self._suggested_spacing_world = min(suggested_world, MAX_SCATTER_SPACING_WORLD)
+        has_suggestion: bool = self._suggested_spacing_world > 0
+        self.spacing.setText(f"Use {self._suggested_spacing_world:.{SCATTER_SPACING_DECIMALS}f} units")
+        self.spacing.setEnabled(has_suggestion)
+        self.spacing.setVisible(has_suggestion)
+
+    def _on_spacing_clicked(self) -> None:
+        self.controller.set("scatter_spacing", self._suggested_spacing_world)
+
+
 class RightPanel(QWidget):
     def __init__(self, window, binder, parent=None):
         super().__init__(parent)
@@ -128,6 +239,7 @@ class RightPanel(QWidget):
         self.controller_id = ""
         self.pinned = False
         self.pages = {}
+        self.scatter_details: ScatterDetails | None = None
         self.controls = {}
         self.labels = {}         # controller id -> {setting key: the row's QLabel}
         self.setObjectName("modernRightPanel")
@@ -329,8 +441,10 @@ class RightPanel(QWidget):
         controls, groups = {}, {}
         labels = self.labels.setdefault(controller_id, {})
         controller = self.registry.controller(controller_id)
-        entries = [(key, setting) for key, (owner, setting) in self.registry.settings()
-                   if owner.id == controller_id]
+        entries: list[tuple[str, Setting]] = [
+            (key, setting) for key, (owner, setting) in self.registry.settings()
+            if owner.id == controller_id and key not in SCATTER_LEGACY_ROWS
+        ]
         owned = next((PAGE_OWNS[s.editor_id] for _, s in entries if s.editor_id in PAGE_OWNS), ())
         lazy = {}
         for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
@@ -350,11 +464,12 @@ class RightPanel(QWidget):
                 control.set_wrapping()
             elif isinstance(control, ValueSlider):
                 control.set_wrapping(True)
-            if setting.group not in groups:
-                box = QGroupBox(setting.group, page)
-                groups[setting.group] = QFormLayout(box)
-                groups[setting.group].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-                groups[setting.group].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            group_name: str = "Scatter" if key in SCATTER_PRIMARY_ROWS else setting.group
+            if group_name not in groups:
+                box: QGroupBox = QGroupBox("Contents" if group_name == "Palette" else group_name, page)
+                groups[group_name] = QFormLayout(box)
+                groups[group_name].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+                groups[group_name].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
                 layout.addWidget(box)
             caption: str = controller.label_for(setting.name)
             row_control: QWidget = control
@@ -364,11 +479,11 @@ class RightPanel(QWidget):
                 row_layout: QVBoxLayout = QVBoxLayout(row_control)
                 row_layout.setContentsMargins(0, 0, 0, 0)
                 row_layout.addWidget(control)
-            if caption.casefold() == setting.group.casefold():
-                groups[setting.group].addRow(row_control)
+            if caption.casefold() == group_name.casefold():
+                groups[group_name].addRow(row_control)
             else:
-                groups[setting.group].addRow(caption, row_control)
-            labels[key] = groups[setting.group].labelForField(row_control)
+                groups[group_name].addRow(caption, row_control)
+            labels[key] = groups[group_name].labelForField(row_control)
         if controller_id == "height":
             from ..classic.height_preview import HeightPreview
             preview: HeightPreview = HeightPreview(None, page, self.window.controllers)
@@ -393,14 +508,22 @@ class RightPanel(QWidget):
             layout.addWidget(box)
         if controller.RELABEL_ON:
             self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
+        buttons: dict[str, QPushButton] = {}
         for cid in tool_commands(self.registry, controller_id):
             if owned and cid.startswith(owned):
                 continue
             _controller, command = self.registry.command(cid)
-            button = QPushButton(command.label, page)
+            button: QPushButton
+            if cid == "objects.palette_remove":
+                palette_editor: PaletteEditor = controls["objects.palette"]
+                assert palette_editor.remove_button is not None
+                button = palette_editor.remove_button
+            else:
+                button = QPushButton(SCATTER_COMMAND_LABELS.get(cid, command.label), page)
+                self.scope.bind_command(button, cid, run=False)
+                self.scope._links.connect(button.clicked, self._dispatch_command)
             button.setObjectName(cid)
-            self.scope.bind_command(button, cid, run=False)
-            self.scope._links.connect(button.clicked, self._dispatch_command)
+            buttons[cid] = button
             # Commands stack at the same width as their setting group.
             group = groups.get(COMMAND_GROUPS.get(cid))
             if group is not None:
@@ -409,6 +532,20 @@ class RightPanel(QWidget):
                 layout.addWidget(button)
         layout.addStretch(1)
         self.pages[controller_id] = page, controls
+        if controller_id == "objects":
+            for index, group_name in enumerate(name for name in SCATTER_GROUP_ORDER if name in groups):
+                layout.insertWidget(index, groups[group_name].parentWidget())
+            self.scatter_details = ScatterDetails(controller, groups, controls, buttons)
+            self.scatter_details.register_handlers(self)
+            RowCaptions(groups["Palette"].parentWidget(), [
+                (labels[key], controls[key]) for key in ("objects.palette_preset", "objects.palette_saved")
+            ], lambda: None).sync()
+            dimension_keys: tuple[str, ...] = tuple(
+                f"objects.{name}" for name in (*RING_DIMENSIONS, *RECTANGLE_DIMENSIONS)
+            )
+            RowCaptions(groups["Scatter"].parentWidget(), [
+                (labels[key], controls[key]) for key in dimension_keys
+            ], lambda: None).sync()
         if controller_id == "water":
             self._sync_water_rows()
         if controller_id != "cinematics":
@@ -417,10 +554,13 @@ class RightPanel(QWidget):
         # captions and its box follow the rows, as a group built later does.
         for group, form in groups.items():
             if (controller_id, group) in LAZY_GROUPS:
-                keys = [key for key, setting in entries if setting.group == group and key in controls]
+                keys = [key for key, setting in entries if setting.group == group and key in controls
+                        and key not in SCATTER_PRIMARY_ROWS]
                 self._follow_rows(form.parentWidget(), [(labels.get(key), controls[key]) for key in keys])
         for group, members in lazy.items():
             after = next((box for box in reversed(page.findChildren(QGroupBox)) if box.parent() is page), None)
+            if controller_id == "objects" and group == "Field":
+                after = groups["Density"].parentWidget()
             handler = partial(self._lazy_group, controller_id, group, tuple(members), after)
             self.scope._links.connect(controller.changed, handler)
         apply_theme(page)   # under the stack: inherits its sheet, no sheet of its own

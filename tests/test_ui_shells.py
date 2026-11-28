@@ -30,6 +30,7 @@ from tededit.ui.main_window import MainWindow
 from tededit.ui.shells import DEFERRED_REASON
 from tededit.ui.shells.legacy import LegacyShell
 from tededit.ui.shells.modern import ModernShell
+from tededit.ui.shells.right_panel import SCATTER_LEGACY_ROWS
 from tededit.ui.theme import unthemed_widgets
 from tededit.ui.theme.tokens import CONTEXT_BAR_HEIGHT, RAIL_WIDTH
 
@@ -231,12 +232,12 @@ def test_every_rail_entry_is_live_and_settings_switches(map_window):
     assert shell.retry_button in shell.binder.triggers["renderer.retry_3d"]
 
 
-def test_schema_coverage_in_both_shells(make_window):
+def test_schema_coverage_in_both_shells(make_window: Callable[[], MainWindow]) -> None:
     window = make_window()
     registry = window.controllers.registry
     keys = {key for key, _ in registry.settings()} | {key for key, _ in registry.commands()}
-    missing = keys - window.shell.reachable()
-    assert not missing, f"not reachable in Legacy: {sorted(missing)}"
+    missing: set[str] = keys - window.shell.reachable()
+    assert missing == MODERN_SCATTER_KEYS, f"not reachable in Legacy: {sorted(missing)}"
     assert "view.faction_filter" in window.shell.reachable()
     from tededit.ui.classic.pages import PAGES
 
@@ -263,10 +264,14 @@ def test_schema_coverage_in_both_shells(make_window):
     # Elevation colours belongs to the preserved Legacy 2D view, not M1-M3.
     delivered = {key for key in keys if key.startswith(prefixes) and key != "view.elevation"} | {"materials.load", "materials.save"}
     assert delivered <= shell.reachable(), sorted(delivered - shell.reachable())
-    deferred = shell.deferred()
-    assert set(deferred) == keys - shell.reachable() and set(deferred.values()) == {DEFERRED_REASON}
-    assert set(deferred) == {"view.elevation"}   # the preserved Legacy 2D view's colouring
-    assert {key for key, (c, _) in registry.settings() if c.id == "objects"} <= shell.reachable()
+    reachable: set[str] = shell.reachable()
+    deferred: dict[str, str] = shell.deferred()
+    assert SCATTER_LEGACY_ROWS.isdisjoint(reachable)
+    assert MODERN_SCATTER_KEYS <= reachable
+    assert set(deferred) == keys - reachable - SCATTER_LEGACY_ROWS
+    assert deferred == {"view.elevation": DEFERRED_REASON}
+    object_keys: set[str] = {key for key, (controller, _) in registry.settings() if controller.id == "objects"}
+    assert object_keys - SCATTER_LEGACY_ROWS <= reachable
     tools = ("decals", "tracks", "zones", "cinematics", "environment", "events")
     every = {key for key, (c, _) in registry.settings() if c.id in tools}
     every |= {key for key, (c, _) in registry.commands() if c.id in tools}
@@ -740,13 +745,19 @@ PHASE8_OBJECT_KEYS = {*(f"objects.{name}" for name in (
 PHASE8_M9_KEYS = {"objects.scatter_depth", "objects.scatter_z_min", "objects.scatter_z_max",
                   "objects.z_spread_50", "objects.palette_load", "objects.scatter_shape",
                   "objects.scatter_ring_inner", "objects.field_apply", "objects.field_cancel"}
+MODERN_SCATTER_KEYS = frozenset({
+    "objects.scatter_ring_outer_radius", "objects.scatter_ring_inner_radius",
+    "objects.scatter_rectangle_width", "objects.scatter_rectangle_height",
+    "objects.palette_preset", "objects.palette_saved",
+})
 
 
 def phase3_keys(registry):
     prefixed = ("objects.", "thumbnails.")
     named = {"view.toggle_objects", "view.faction_filter", "settings.thumbnails"}
+    other_settings: set[str] = PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS | PHASE8_M9_KEYS
     settings = {k for k, _ in registry.settings()
-                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS | PHASE8_M9_KEYS}
+                if (k.startswith(prefixed) or k in named) and k not in other_settings | MODERN_SCATTER_KEYS}
     commands = {k for k, _ in registry.commands()
                 if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS | PHASE8_M9_KEYS}
     return settings, commands

@@ -47,30 +47,31 @@ an offset drawn from the gesture's own "z" stream
 (``seeded.rng_for_stream``), one uniform per placement in placement order:
 the brush stream is untouched, so x, y, heading and type do not change.
 
-The Ring and Polygon shapes (M9 Decision 6) fill an area instead of a
-stroke. Clicks shape a pending field (``field_points``: a ring's centre and
-edge point, or a polygon's corners); the pending field is a Stroke with no
-stamp centres and its ``shape`` set. Its fill is one ``scatter.area_points``
-call, always computed at idle (after a click, a handle drag's end,
-Backspace, or any input change), and Enter places it through ``end()``'s
-rules: a stale result is replayed first, never placed. A handle drag moves
-the outline only. A tool, mode, fill or shape change, a map replacement or
-a catalogue change cancels the field; focus loss ends a drag and keeps it.
+Ring, Polygon and Rectangle fill an area using the same computation for
+preview and placement. Handle drags move the outline immediately and queue
+the fill on a throttled timer. Focus loss ends the drag and keeps the field.
 """
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
+from PySide6.QtCore import QTimer
 
 from .. import kernel, object_ops, scatter, seeded, space_props, symmetry
 from ..gameplay import team_of
 from ..palette import Palette
 from ..templates import TemplateChoice
 from ..document import footprint_refusal
-from ..placement_tools import footprint_cells
+from ..placement_tools import footprint_cells, measure_model_extent
 from .object_tools import FieldOverlay
 from .spline_tool import type_crc
 
+if TYPE_CHECKING:
+    from ..document import MapDocument
+    from .objects import ObjectsController
+
+WorldPoint = tuple[float, float]
 MODE, FILL = "Scatter", "Density"
 LABEL, ERASE_LABEL, REAPPLY_LABEL = "Scatter objects", "Erase scatter", "Reapply scatter"
 # The settings a density stroke's result depends on.
@@ -86,15 +87,32 @@ LAYER_DEPTH = "Layer depth"
 IMPASSABLE_OFFSET = 500.0
 DEPTH_UNKNOWN = "Layer depth needs the game XML for: "
 EMPTY_SPREAD = scatter.EMPTY_SPREAD
-# Ring and Polygon fills (M9 Decision 6).
-FIELD_SHAPES = ("Ring", "Polygon")
+FIELD_SHAPES = ("Ring", "Polygon", "Rectangle")
+RING_OUTER_RADIUS_SETTING = "scatter_ring_outer_radius"
+RING_INNER_RADIUS_SETTING = "scatter_ring_inner_radius"
+MAX_RING_INNER_PERCENT: int = int(scatter.PERCENT_SCALE) - 1
+RECTANGLE_WIDTH_SETTING = "scatter_rectangle_width"
+RECTANGLE_HEIGHT_SETTING = "scatter_rectangle_height"
+RING_DIMENSIONS = (RING_OUTER_RADIUS_SETTING, RING_INNER_RADIUS_SETTING)
+RECTANGLE_DIMENSIONS = (RECTANGLE_WIDTH_SETTING, RECTANGLE_HEIGHT_SETTING)
+FIELD_DIMENSION_DECIMALS = 2
+FIELD_DIMENSION_STEP_WORLD = 0.01
+FIELD_DIMENSION_RANGE_WORLD = (0.0, 1_000_000.0)
+FIELD_PREVIEW_INTERVAL_MS = 100
+OPPOSITE_RECTANGLE_CORNER = 2
+MODEL_DIAMETER_PER_RADIUS = 2
 RING_EDGE = "Click the ring's outer edge"
 RING_RADIUS = scatter.RING_RADIUS
 POLYGON_CORNERS = scatter.POLYGON_CORNERS
 POLYGON_AREA = scatter.POLYGON_AREA
-INCOMPLETE = (RING_EDGE, POLYGON_CORNERS)    # still being clicked: said at Enter only
+INCOMPLETE = (RING_EDGE, POLYGON_CORNERS, scatter.RECTANGLE_SPAN)
 BRUSH_ERASE = "Erase uses the Brush shape"
 FIELD_HANDLE_PIXELS = 12
+
+
+def _clamp_field_dimension(requested_world: float) -> float:
+    minimum_world, maximum_world = FIELD_DIMENSION_RANGE_WORLD
+    return max(minimum_world, min(requested_world, maximum_world))
 
 
 class Stroke:
@@ -127,13 +145,15 @@ class Stroke:
 
 
 class DensityTool:
-    def __init__(self, controller):
+    def __init__(self, controller: "ObjectsController") -> None:
         self.c = controller
         self.stroke = None
         self._map = None           # (key, inputs): ground, roster
         self._footprints = {}      # type crc -> raw footprint state (previews only)
         self._footprints_revision = None   # the document's footprint revision they were read at
         self._catalogue = None     # the game data and catalogue the footprints were read from
+        self._spacing_catalogue: tuple[object, ...] = ()
+        self._model_spacing_world: dict[tuple[str, str], float] = {}
         self._choices = None       # (key, {upper name: TemplateChoice})
         self._editable = None      # (key, the map's objects are editable)
         self._edits = 0            # map edits and replacements seen
@@ -144,13 +164,16 @@ class DensityTool:
         self._hazards = {}
         self._depths_for = None
         self._idle = False
-        self._replay = False       # a held stroke's replay waits for idle
         self.applying = False      # a release is committing the stroke
-        # The pending Ring or Polygon field (M9): its points, the handle
-        # under the cursor (set by the routers) and the one being dragged.
-        self.field_points = []
-        self.field_hover = None
-        self.field_dragging = None
+        self.field_points: list[WorldPoint] = []
+        self.field_hover: int | None = None
+        self.field_dragging: int | None = None
+        self._inner_radius_world: float | None = None
+        self._inner_direction: WorldPoint | None = None
+        self._syncing_dimensions = False
+        self._replay_timer: QTimer = QTimer(controller)
+        self._replay_timer.setSingleShot(True)
+        self._replay_timer.timeout.connect(self._on_replay_timer_elapsed)
 
     # -- state ---------------------------------------------------------------
 
@@ -228,9 +251,17 @@ class DensityTool:
         else:
             self.schedule_prepare()
 
-    def setting_changed(self, name):
+    def setting_changed(self, name: str) -> None:
+        # Reactivating Objects can emit the current mode while selecting an asset.
+        if name == "mode" and self.active():
+            self.schedule_prepare()
+            return
         if name in ("mode", "scatter_fill", "scatter_shape"):
-            self.cancel_field(quiet=True)     # another mode, fill or shape: the field is dropped
+            self.cancel_field(quiet=True)
+        if name in (*RING_DIMENSIONS, *RECTANGLE_DIMENSIONS, "scatter_ring_inner"):
+            if self.field_pending() and not self._syncing_dimensions:
+                self._apply_field_dimension(name)
+            return
         if name in INPUTS or name in ("mode", "scatter_fill"):
             if self.stroke is not None:
                 self.refresh()
@@ -252,14 +283,15 @@ class DensityTool:
         self._idle = True
         call_later(0, self.c, self._idle_prepare)
 
-    def _idle_prepare(self):
+    def _idle_prepare(self) -> None:
         self._idle = False
         if not self.active():
             return
         try:
             self.prepare()
         except Exception:
-            pass  # an unreadable map reports when a stroke starts (prepare runs again)
+            return  # an unreadable map reports when a stroke starts (prepare runs again)
+        self.c.density_inputs_prepared.emit()
 
     def _ready(self, doc):
         """Whether a replay can run on the retained inputs alone: nothing it
@@ -284,20 +316,19 @@ class DensityTool:
             return all(obj.type_crc is None or obj.type_crc in footprints for obj in doc.objects)
         return True
 
-    def _schedule_replay(self):
-        if self._replay:
-            return
-        from ..ui.timers import call_later
-        self._replay = True
-        call_later(0, self.c, self._idle_replay)
+    def _schedule_replay(self) -> None:
+        delay_ms: int = FIELD_PREVIEW_INTERVAL_MS if self.field_dragging is not None else 0
+        timer: QTimer = self._replay_timer
+        # Release advances the final replay to the next idle turn.
+        if not timer.isActive() or (delay_ms == 0 and timer.interval() != 0):
+            timer.start(delay_ms)
 
-    def _idle_replay(self):
-        self._replay = False
-        stroke = self.stroke
+    def _on_replay_timer_elapsed(self) -> None:
+        stroke: Stroke | None = self.stroke
         if stroke is None or stroke.document is not self.c.session.map_document:
             return
-        if stroke.field and self.field_dragging is not None:
-            return                        # the drag's end schedules the compute
+        if self.field_dragging is not None:
+            self._sync_field_dimensions()
         try:
             self.prepare(stroke.document)
         except Exception as exc:
@@ -404,6 +435,51 @@ class DensityTool:
             footprints[crc] = doc.footprint_state(crc) if doc.kind == "land" else None
         return footprints[crc]
 
+    def suggested_spacing_world(self) -> float:
+        doc: MapDocument | None = self.c.session.map_document
+        if doc is None or not self.active():
+            return 0.0
+        catalogue_state: tuple[object, ...] = self._catalogue_state()
+        if not self._spacing_catalogue or any(
+            held is not current for held, current in zip(self._spacing_catalogue, catalogue_state)
+        ):
+            self._spacing_catalogue = catalogue_state
+            self._model_spacing_world.clear()
+        palette, _missing = self.palette()
+        return max((self._type_spacing_world(doc, name) for name in palette.names), default=0.0)
+
+    def _type_spacing_world(self, doc: "MapDocument", name: str) -> float:
+        choice: TemplateChoice = self._choice(name)
+        if doc.kind == "land":
+            footprint: object = self._footprint_cache(doc).get(type_crc(choice))
+            if isinstance(footprint, tuple):
+                width_world, height_world, *_offsets = footprint
+                return math.hypot(width_world, height_world)
+        key: tuple[str, str] = (doc.kind, name)
+        if key not in self._model_spacing_world:
+            self._model_spacing_world[key] = self._read_model_spacing_world(doc.kind, name)
+        return self._model_spacing_world[key]
+
+    def _read_model_spacing_world(self, kind: str, name: str) -> float:
+        catalogue = getattr(self.c.provider, "xml", None)
+        if catalogue is None:
+            return 0.0
+        if kind == "space":
+            props: space_props.SpaceProps | None = space_props.read(catalogue, name)
+            # The obstacle radius is the game's authored spacing scale for asteroids.
+            if props is not None and props.radius:
+                return props.radius
+        game_data = getattr(self.c.host, "game_data", None)
+        if game_data is None:
+            return 0.0
+        try:
+            extent = measure_model_extent(game_data, catalogue, name, kind=kind)
+        except ValueError:
+            return 0.0  # A missing or unreadable model has no suggestion.
+        far_x_world: float = abs(extent.centre_x_world) + extent.size_x_world * scatter.HALF_RATIO
+        far_y_world: float = abs(extent.centre_y_world) + extent.size_y_world * scatter.HALF_RATIO
+        return MODEL_DIAMETER_PER_RADIUS * math.hypot(far_x_world, far_y_world)
+
     def _retained(self, doc, crc):
         """The type's footprint for the preview and the stroke's stamps: the
         retained state, a failed one refused with the document's reason.
@@ -488,7 +564,7 @@ class DensityTool:
         doc = c.session.map_document
         revision = None if doc is None else doc.footprint_revision()
         return (self._edits, revision, c.mirror_mode(), tuple(_value(c.get(name)) for name in INPUTS),
-                tuple(self.field_points))
+                tuple(self.field_points), self._inner_radius_world)
 
     def _current(self, stroke):
         """Whether the stroke's result was computed from the current inputs
@@ -804,17 +880,21 @@ class DensityTool:
             return False
         had = self.stroke is not None
         self.stroke = None
+        self._replay_timer.stop()
         if had:
             self.c.scatter_ghosts = ()
         self.schedule_prepare()
         return had
 
-    def _clear(self):
+    def _clear(self) -> None:
         """Drop the stroke or the pending field, its points and ghosts."""
         field = self.field_pending() or bool(self.field_points)
         self.stroke = None
         self.field_points = []
         self.field_hover = self.field_dragging = None
+        self._inner_direction = None
+        self._inner_radius_world = None
+        self._replay_timer.stop()
         self.c.scatter_ghosts = ()
         if field:
             self.c.scatter_changed.emit()
@@ -822,55 +902,180 @@ class DensityTool:
             self.c.hub.notify_actions()   # in the menus too
         self.schedule_prepare()
 
-    # -- Ring and Polygon fields (M9 Decision 6) -----------------------------
-
-    def field_shape_name(self):
-        """"Ring" or "Polygon" while the Density fill uses one, else None."""
-        shape = self.c.get("scatter_shape")
+    def field_shape_name(self) -> str | None:
+        shape: str = self.c.get("scatter_shape")
         return shape if self.active() and shape in FIELD_SHAPES else None
 
-    def field_pending(self):
+    def field_pending(self) -> bool:
         return self.stroke is not None and self.stroke.field
 
-    def field_overlay(self):
-        """The pending field's outline and handles (view state only)."""
+    def field_handles(self) -> tuple[WorldPoint, ...]:
+        points: tuple[WorldPoint, ...] = tuple(self.field_points)
+        if len(points) <= 1:
+            return points
+        shape_name: str | None = self.field_shape_name()
+        if shape_name == "Rectangle":
+            return scatter.rectangle_corners(*points)
+        if shape_name != "Ring":
+            return points
+        centre, edge = points
+        direction: WorldPoint = self._inner_direction or self._radial_direction(edge, toward_centre=True)
+        inner_world: float = self._resolve_inner_radius(math.dist(centre, edge))
+        inner: WorldPoint = (centre[0] + direction[0] * inner_world, centre[1] + direction[1] * inner_world)
+        return (*points, inner)
+
+    def _polygon_midpoints(self) -> tuple[WorldPoint, ...]:
+        points: list[WorldPoint] = self.field_points
+        if self.field_shape_name() != "Polygon" or len(points) < scatter.MIN_FIELD_CORNERS:
+            return ()
+        return tuple(((start[0] + end[0]) * scatter.HALF_RATIO, (start[1] + end[1]) * scatter.HALF_RATIO)
+                     for start, end in zip(points, (*points[1:], points[0])))
+
+    def field_hit_points(self) -> tuple[WorldPoint, ...]:
+        return (*self.field_handles(), *self._polygon_midpoints()) if self.field_pending() else ()
+
+    def field_overlay(self) -> FieldOverlay | None:
         if not self.field_pending() or not self.field_points:
             return None
-        points = tuple(self.field_points)
+        shape: scatter.Ring | scatter.PolygonShape | None
+        _reason: str
         shape, _reason = self._field_shape()
         if shape is not None:
-            outlines = shape.outline()
-        elif self.field_shape_name() == "Polygon" and len(points) > 1:
-            outlines = (points,)             # the corners so far, open
+            outlines: tuple[tuple[WorldPoint, ...], ...] = shape.outline()
+        elif self.field_shape_name() == "Polygon" and len(self.field_points) > 1:
+            outlines = (tuple(self.field_points),)
         else:
             outlines = ()
-        return FieldOverlay(outlines=outlines, handles=points)
+        return FieldOverlay(outlines, self.field_handles(), self._polygon_midpoints())
 
     def _field_shape(self) -> tuple[scatter.Ring | scatter.PolygonShape | None, str]:
-        """(the shape of the points, why there is none)."""
-        points = self.field_points
+        points: list[WorldPoint] = self.field_points
+        shape_name: str | None = self.field_shape_name()
         try:
-            if self.field_shape_name() == "Ring":
-                if len(points) < 2:
+            if shape_name == "Ring":
+                if len(points) == 1:
                     return None, RING_EDGE
-                (cx, cy), (ex, ey) = points[:2]
-                outer: float = math.hypot(ex - cx, ey - cy)
-                inner: float = outer * float(self.c.get("scatter_ring_inner")) / scatter.PERCENT_SCALE
-                return scatter.ring_field((cx, cy), inner, outer), ""
+                outer_world: float = _clamp_field_dimension(math.dist(*points))
+                return scatter.ring_field(points[0], self._resolve_inner_radius(outer_world), outer_world), ""
+            if shape_name == "Rectangle":
+                return scatter.rectangle_field(*points), ""
             return scatter.polygon_field(tuple(points)), ""
         except ValueError as error:
             return None, str(error)
 
-    def _field_changed(self):
-        """The points changed: the outline now, the fill at idle."""
+    def _radial_direction(self, edge: WorldPoint, *, toward_centre: bool = False) -> WorldPoint:
+        centre: WorldPoint = self.field_points[0]
+        radius_world: float = math.dist(centre, edge)
+        sign: int = -1 if toward_centre else 1
+        if radius_world == 0:
+            return float(sign), 0.0
+        return (edge[0] - centre[0]) * sign / radius_world, (edge[1] - centre[1]) * sign / radius_world
+
+    def _limit_inner_radius(self, requested_world: float, outer_world: float) -> float:
+        # A displayed inner radius must stay distinguishable from the outer edge.
+        return min(_clamp_field_dimension(requested_world), max(0.0, outer_world - FIELD_DIMENSION_STEP_WORLD))
+
+    def _uses_ring_percentage(self) -> bool:
+        return self.c.hub.session_controller.interface() == "legacy"
+
+    def _calculate_inner_radius_from_percentage(self, outer_world: float) -> float:
+        inner_percent: int = min(self.c.get("scatter_ring_inner"), MAX_RING_INNER_PERCENT)
+        return outer_world * inner_percent / scatter.PERCENT_SCALE
+
+    def _resolve_inner_radius(self, outer_world: float) -> float:
+        if self._uses_ring_percentage():
+            return self._calculate_inner_radius_from_percentage(outer_world)
+        # Modern uses the default percentage until a radius is set or the edge is drawn.
+        inner_world: float | None = self._inner_radius_world
+        if inner_world is None:
+            inner_world = self._calculate_inner_radius_from_percentage(outer_world)
+        return self._limit_inner_radius(inner_world, outer_world)
+
+    def _set_ring_edge(self, point: WorldPoint) -> None:
+        centre: WorldPoint = self.field_points[0]
+        requested_world: float = math.dist(centre, point)
+        outer_world: float = _clamp_field_dimension(requested_world)
+        if outer_world != requested_world:
+            direction: WorldPoint = self._radial_direction(point)
+            point = (centre[0] + direction[0] * outer_world, centre[1] + direction[1] * outer_world)
+        if not self._uses_ring_percentage():
+            self._inner_radius_world = self._resolve_inner_radius(outer_world)
+        self.field_points[1:] = [point]
+
+    def _sync_field_dimensions(self) -> None:
+        if self.field_shape_name() == "Ring":
+            has_edge: bool = len(self.field_points) > 1
+            outer_world: float = 0.0
+            inner_world: float | None = self._inner_radius_world
+            if has_edge:
+                outer_world = _clamp_field_dimension(math.dist(*self.field_points))
+                inner_world = self._resolve_inner_radius(outer_world)
+            values: dict[str, float | int | None] = {
+                RING_OUTER_RADIUS_SETTING: outer_world,
+                RING_INNER_RADIUS_SETTING: inner_world,
+            }
+        elif self.field_shape_name() == "Rectangle":
+            first, opposite = self.field_points
+            values = {
+                RECTANGLE_WIDTH_SETTING: _clamp_field_dimension(abs(opposite[0] - first[0])),
+                RECTANGLE_HEIGHT_SETTING: _clamp_field_dimension(abs(opposite[1] - first[1])),
+            }
+        else:
+            return
+        self._load_field_dimensions(values)
+
+    def _load_field_dimensions(self, values: dict[str, float | int | None]) -> None:
+        self._syncing_dimensions = True
+        try:
+            self.c.load(values)
+        finally:
+            self._syncing_dimensions = False
+
+    def _apply_field_dimension(self, name: str) -> None:
+        shape_name: str | None = self.field_shape_name()
+        if shape_name == "Ring" and name in (*RING_DIMENSIONS, "scatter_ring_inner"):
+            self._resize_ring(name)
+        elif shape_name == "Rectangle" and name in RECTANGLE_DIMENSIONS:
+            first, opposite = self.field_points
+            width_world: float = math.copysign(self.c.get(RECTANGLE_WIDTH_SETTING), opposite[0] - first[0])
+            height_world: float = math.copysign(self.c.get(RECTANGLE_HEIGHT_SETTING), opposite[1] - first[1])
+            self.field_points[1] = (first[0] + width_world, first[1] + height_world)
+        else:
+            return
+        self._field_changed()
+
+    def _resize_ring(self, name: str) -> None:
+        has_edge: bool = len(self.field_points) > 1
+        if name == "scatter_ring_inner":
+            if has_edge and not self._uses_ring_percentage():
+                outer_world: float = math.dist(*self.field_points)
+                inner_world: float = self._calculate_inner_radius_from_percentage(outer_world)
+                self._inner_radius_world = self._limit_inner_radius(inner_world, outer_world)
+            return
+        if self._uses_ring_percentage():
+            return
+        if name == RING_INNER_RADIUS_SETTING:
+            self._inner_radius_world = self.c.get(name)
+            if has_edge:
+                self._inner_radius_world = self._resolve_inner_radius(math.dist(*self.field_points))
+            return
+        centre: WorldPoint = self.field_points[0]
+        edge: WorldPoint = self.field_points[-1]
+        requested_outer_world: float = _clamp_field_dimension(self.c.get(name))
+        direction: WorldPoint = self._radial_direction(edge)
+        self._set_ring_edge((centre[0] + direction[0] * requested_outer_world,
+                             centre[1] + direction[1] * requested_outer_world))
+
+    def _field_changed(self) -> None:
+        # The outline tracks every move. Refreshing the bound editors relays
+        # multiple setting changes, so update them on the preview timer during a drag.
+        if self.field_dragging is None:
+            self._sync_field_dimensions()
         self.c.scatter_changed.emit()
-        self.c.request_refresh()
         self._schedule_replay()
 
-    def field_add_point(self, x, y):
-        """A click: a ring's centre, then its edge (later clicks move the
-        edge); a polygon's next corner."""
-        shape = self.field_shape_name()
+    def field_add_point(self, x: float, y: float) -> bool:
+        shape: str | None = self.field_shape_name()
         if shape is None:
             return False
         doc = self.c.session.map_document
@@ -883,52 +1088,132 @@ class DensityTool:
                 return False
             self.stroke = Stroke(doc, doc.next_gesture(), (x, y), False)
             self.stroke.field = True
-            self.field_points = []
+            self.c.request_refresh()
             self.c.hub.notify_actions()   # Place field and Cancel field, in the menus
-        point = (float(x), float(y))
-        if shape == "Ring" and len(self.field_points) >= 2:
-            self.field_points[1] = point
+        point: WorldPoint = (float(x), float(y))
+        if shape == "Rectangle":
+            if self.field_points:
+                self._drag_rectangle_corner(OPPOSITE_RECTANGLE_CORNER, point)
+            else:
+                self.field_points[:] = [point, point]
+        elif shape == "Ring" and self.field_points:
+            self._set_ring_edge(point)
         else:
             self.field_points.append(point)
         self._field_changed()
         return True
 
-    def field_remove(self, index):
-        if (not self.field_pending() or index is None or not 0 <= index < len(self.field_points)
-                or self.field_dragging is not None):
+    def can_remove_field_handle(self, index: int | None) -> bool:
+        if index is None or not self.field_pending():
             return False
+        if self.field_shape_name() == "Rectangle":
+            return 0 <= index < len(self.field_handles())
+        return 0 <= index < len(self.field_points)
+
+    def field_remove(self, index: int | None) -> bool:
+        if self.field_dragging is not None or not self.can_remove_field_handle(index):
+            return False
+        assert index is not None
+        if self.field_shape_name() == "Rectangle":
+            self._clear()
+            return True
         self.field_points.pop(index)
         self.field_hover = None
-        if not self.field_points:
-            self._clear()
-        else:
+        if self.field_points:
+            if self.field_shape_name() == "Ring":
+                self._inner_radius_world = None
+                self._inner_direction = None
             self._field_changed()
+        else:
+            self._clear()
         return True
 
-    def field_remove_last(self):
-        return self.field_remove(len(self.field_points) - 1) if self.field_points else False
+    def field_remove_last(self) -> bool:
+        return self.field_remove(len(self.field_points) - 1)
 
-    def field_begin_drag(self, index):
-        if not self.field_pending() or index is None or not 0 <= index < len(self.field_points):
+    def field_begin_drag(self, index: int | None) -> bool:
+        if not self.field_pending() or index is None:
             return False
+        if not 0 <= index < len(self.field_hit_points()):
+            return False
+        is_ring_centre: bool = index == 0 and self.field_shape_name() == "Ring"
+        if is_ring_centre and len(self.field_points) > 1:
+            inner_world: float = self._resolve_inner_radius(math.dist(*self.field_points))
+            if inner_world == 0:
+                # The inner edge shares the centre on a disc. A drag can reopen the hole.
+                index = len(self.field_points)
         self.field_dragging = index
+        if self._replay_timer.isActive() and self._replay_timer.interval() == 0:
+            self._replay_timer.start(FIELD_PREVIEW_INTERVAL_MS)
         return True
 
-    def field_drag_to(self, x, y):
-        """The outline follows the handle; nothing is computed until the drag ends."""
-        if self.field_dragging is None:
+    def field_drag_to(self, x: float, y: float) -> bool:
+        index: int | None = self.field_dragging
+        if index is None:
             return False
-        self.field_points[self.field_dragging] = (float(x), float(y))
-        self.c.scatter_changed.emit()
+        point: WorldPoint = (float(x), float(y))
+        shape_name: str | None = self.field_shape_name()
+        if shape_name == "Ring":
+            self._drag_ring_handle(index, point)
+        elif shape_name == "Rectangle":
+            self._drag_rectangle_corner(index, point)
+        elif index < len(self.field_points):
+            self.field_points[index] = point
+        else:
+            corner: int = index - len(self.field_points) + 1
+            self.field_points.insert(corner, point)
+            self.field_dragging = self.field_hover = corner
+        self._field_changed()
         return True
 
-    def field_end_drag(self):
-        """The drag ends (its release, or an interruption): the point stays
-        where it was moved, and the fill is computed at idle."""
+    def _drag_ring_handle(self, index: int, point: WorldPoint) -> None:
+        centre: WorldPoint = self.field_points[0]
+        if index == 0:
+            self.field_points[0] = point
+            if len(self.field_points) > 1:
+                edge: WorldPoint = self.field_points[1]
+                if not self._uses_ring_percentage():
+                    edge = (edge[0] + point[0] - centre[0], edge[1] + point[1] - centre[1])
+                self._set_ring_edge(edge)
+        elif index == 1:
+            self._set_ring_edge(point)
+        else:
+            self._inner_direction = self._radial_direction(point)
+            outer_world: float = math.dist(*self.field_points)
+            inner_world: float = self._limit_inner_radius(math.dist(centre, point), outer_world)
+            if not self._uses_ring_percentage():
+                self._inner_radius_world = inner_world
+            elif outer_world > 0:
+                # The Legacy handle edits the integer percentage without closing the ring.
+                inner_percent: int = round(inner_world / outer_world * scatter.PERCENT_SCALE)
+                self._load_field_dimensions({"scatter_ring_inner": min(inner_percent, MAX_RING_INNER_PERCENT)})
+
+    def _drag_rectangle_corner(self, index: int, point: WorldPoint) -> None:
+        corners: tuple[WorldPoint, ...] = scatter.rectangle_corners(*self.field_points)
+        anchor: WorldPoint = corners[(index + OPPOSITE_RECTANGLE_CORNER) % len(corners)]
+        delta_x_world: float = point[0] - anchor[0]
+        delta_y_world: float = point[1] - anchor[1]
+        point = (anchor[0] + math.copysign(_clamp_field_dimension(abs(delta_x_world)), delta_x_world),
+                 anchor[1] + math.copysign(_clamp_field_dimension(abs(delta_y_world)), delta_y_world))
+        first, opposite = self.field_points
+        if index == 0:
+            self.field_points[0] = point
+        elif index == OPPOSITE_RECTANGLE_CORNER:
+            self.field_points[1] = point
+        elif index == 1:
+            self.field_points[:] = [(first[0], point[1]), (point[0], opposite[1])]
+        else:
+            self.field_points[:] = [(point[0], first[1]), (opposite[0], point[1])]
+
+    def field_end_drag(self) -> bool:
         if self.field_dragging is None:
             return False
         self.field_dragging = None
-        self._field_changed()
+        self._sync_field_dimensions()
+        stroke: Stroke | None = self.stroke
+        assert stroke is not None
+        if self._replay_timer.isActive() or not self._current(stroke):
+            self._schedule_replay()
         return True
 
     def cancel_field(self, quiet=False):
@@ -939,10 +1224,10 @@ class DensityTool:
             self.c.report("info", "Field cancelled")
         return True
 
-    def field_apply(self):
+    def field_apply(self) -> bool:
         """Enter: place the field through end()'s rules."""
         if not self.field_pending():
-            self.c.report("warning", "Click on the map to start a ring or a polygon")
+            self.c.report("warning", "Draw a field on the map first")
             return False
         if self.field_dragging is not None:
             return False
@@ -962,7 +1247,7 @@ class DensityTool:
                 c.report("warning", "The scatter document was replaced")
                 return False
             keep = stroke.field
-            if self._replay or not self._current(stroke):
+            if self._replay_timer.isActive() or not self._current(stroke):
                 # Never commit a result older than its inputs: release reads
                 # what the idle turn has not read yet, and replays.
                 try:

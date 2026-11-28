@@ -10,6 +10,7 @@ import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import hashlib
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -421,10 +422,8 @@ def test_settings_hidden_and_lazy(make_window, app, shell):
     for key, control in controls.items():
         assert control.isHidden(), key                 # land: the space-only rows are hidden
         assert objects.applicability(key.split(".", 1)[1]).reason == "Space maps only"
-    # Their captions too. The box shows for verification criteria's land row ("Saved
-    # palettes"), and hides with the fill while every row in it is hidden.
     assert all(label.isHidden() for label in field_labels(window).values())
-    assert field_box(window).isVisibleTo(panel(window))
+    assert field_box(window).isVisibleTo(panel(window)) == (shell == "legacy")
     assert set(FIELD_KEYS) <= window.shell.reachable()
     # Back to Rate: the group stays built (built once), hidden.
     assert objects.set("scatter_fill", "Rate")
@@ -465,10 +464,10 @@ def test_preset_through_the_edit_menu(make_window, app, shell):
     assert controls["objects.scatter_z_min"].isEnabled()
 
 
-def test_field_rows_follow_when_the_page_is_built_after_density(make_window, app):
-    """Modern builds the Field group with the page when the Density fill was
-    chosen first: its land rows hide their captions all the same (the box
-    shows for verification criteria's land row, and hides with the fill)."""
+def test_field_rows_follow_when_the_page_is_built_after_density(
+    make_window: Callable[[], MainWindow], app: QApplication,
+) -> None:
+    """The space-only Field box stays hidden on land when built after Density activates."""
     window = make_window()
     doc = object_map()
     window.show_document(doc)
@@ -481,7 +480,7 @@ def test_field_rows_follow_when_the_page_is_built_after_density(make_window, app
     controls = field_controls(window, app)
     assert set(controls) == set(FIELD_KEYS) and all(c.isHidden() for c in controls.values())
     assert all(label.isHidden() for label in field_labels(window).values())
-    assert field_box(window).isVisibleTo(panel(window))
+    assert not field_box(window).isVisibleTo(panel(window))
     assert objects.set("scatter_fill", "Rate")
     app.processEvents()
     assert not field_box(window).isVisibleTo(panel(window))

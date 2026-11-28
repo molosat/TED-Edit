@@ -5,8 +5,11 @@ is charged to the press, never passed off as "other"."""
 
 from types import SimpleNamespace
 
+import pytest
+from PySide6.QtCore import QObject
+
 from tededit import kernel
-from tededit.controllers.density_tool import DensityTool
+from tededit.controllers.density_tool import DensityTool, Stroke
 from preview_guard import DENSITY_READS, DENSITY_SCOPES, gesture_reads, preview_reads
 
 
@@ -19,12 +22,23 @@ class Stop(Exception):
     pass
 
 
-def rig(monkeypatch):
-    doc = Doc()
-    reads = preview_reads(monkeypatch, doc, DensityTool, DENSITY_SCOPES, DENSITY_READS)
-    reports = []
-    tool = DensityTool(SimpleNamespace(report=lambda level, text: reports.append((level, text))))
-    return doc, reads, tool, reports
+class ControllerStub(QObject):
+    def __init__(self, document: Doc) -> None:
+        super().__init__()
+        self.session: SimpleNamespace = SimpleNamespace(map_document=document)
+        self.reports: list[tuple[str, str]] = []
+
+    def report(self, level: str, message: str) -> None:
+        self.reports.append((level, message))
+
+
+def build_preview_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Doc, list[tuple[str, str]], DensityTool, list[tuple[str, str]]]:
+    document: Doc = Doc()
+    reads: list[tuple[str, str]] = preview_reads(monkeypatch, document, DensityTool, DENSITY_SCOPES, DENSITY_READS)
+    controller: ControllerStub = ControllerStub(document)
+    return document, reads, DensityTool(controller), controller.reports
 
 
 def read_capabilities():
@@ -35,7 +49,7 @@ def read_capabilities():
 
 
 def test_a_read_in_the_press_refusal_is_caught(monkeypatch):
-    doc, reads, tool, reports = rig(monkeypatch)
+    doc, reads, tool, reports = build_preview_guard(monkeypatch)
 
     def refusal(erase):
         doc.obstacle_footprint(1)
@@ -53,7 +67,7 @@ def test_a_preparation_inside_the_press_is_charged_to_the_press(monkeypatch):
         doc.obstacle_footprint(2)
         raise Stop
     monkeypatch.setattr(DensityTool, "prepare", prepare)        # wrapped by the guard below
-    doc, reads, tool, reports = rig(monkeypatch)
+    doc, reads, tool, reports = build_preview_guard(monkeypatch)
     tool.refusal = lambda erase: ""
     tool._active_document = lambda: doc
     assert not tool.begin((0.0, 0.0))                           # a failed read refuses the press
@@ -61,10 +75,24 @@ def test_a_preparation_inside_the_press_is_charged_to_the_press(monkeypatch):
     assert reads == [("press", "obstacle_footprint")] and gesture_reads(reads) == reads
 
 
-def test_reads_outside_a_gesture_are_other_and_idle_is_its_own(monkeypatch):
-    doc, reads, tool, _reports = rig(monkeypatch)
-    doc.obstacle_footprint(3)                                   # a command refresh, say
-    tool.stroke = None
-    tool._replay = True
-    tool._idle_replay()                                         # no stroke: reads nothing
-    assert reads == [("other", "obstacle_footprint")] and not gesture_reads(reads)
+def test_reads_outside_a_gesture_are_other_and_idle_is_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    def prepare(_tool: DensityTool, document: Doc) -> None:
+        document.obstacle_footprint(1)
+
+    def compute(tool: DensityTool, *, prepared: bool) -> bool:
+        assert prepared, "Timer replay must prepare the retained inputs"
+        tool.stroke.document.obstacle_footprint(1)
+        return False
+
+    monkeypatch.setattr(DensityTool, "prepare", prepare)
+    monkeypatch.setattr(DensityTool, "_compute", compute)
+    document, reads, tool, _reports = build_preview_guard(monkeypatch)
+    document.obstacle_footprint(1)
+    tool._replay_timer.timeout.emit()
+    assert reads == [("other", "obstacle_footprint")]
+
+    tool.stroke = Stroke(document, 1, (0.0, 0.0), False)
+    tool._replay_timer.timeout.emit()
+    assert reads == [("other", "obstacle_footprint"), ("idle", "obstacle_footprint"),
+                     ("preview", "obstacle_footprint")]
+    assert gesture_reads(reads) == [("preview", "obstacle_footprint")]
