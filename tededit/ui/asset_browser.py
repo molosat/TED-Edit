@@ -6,14 +6,31 @@ from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF,
                             QRunnable, QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QImage, QPaintEvent, QPainter, QPixmap, QPolygonF, QRegion
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
-                               QMenu, QPushButton, QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QMenu, QPushButton, QSizePolicy, QStackedWidget, QStyledItemDelegate,
+                               QStyleOptionViewItem, QVBoxLayout, QWidget)
 
 from ..templates import BROWSER_SOURCE_PREFERENCE
 from .bindings import Links
 from .theme import apply_theme
 from .timers import call_later
+
+LIST_THUMBNAIL_SIZE_PX = 24
+GRID_THUMBNAIL_SIZE_PX = 96
+CARD_HORIZONTAL_INSET_PX = 8
+CARD_VERTICAL_INSET_PX = 4
+LIST_THUMBNAIL_LABEL_GAP_PX = 8
+GRID_THUMBNAIL_LABEL_GAP_PX = 2
+PLACEHOLDER_STROKE_INSET_PX = 0.5
+PLACEHOLDER_CORNER_RADIUS_PX = 3
+PLACEHOLDER_DIAMOND_RADIUS_RATIO = 1 / 16
+
+
+def calculate_thumbnail_rect(card_rect: QRect, list_mode: bool) -> QRect:
+    size_px: int = LIST_THUMBNAIL_SIZE_PX if list_mode else GRID_THUMBNAIL_SIZE_PX
+    return QRect(card_rect.x() + CARD_HORIZONTAL_INSET_PX, card_rect.y() + CARD_VERTICAL_INSET_PX,
+                 size_px, size_px)
 
 
 @dataclass(eq=False)
@@ -310,6 +327,21 @@ class _AssetFilter(QSortFilterProxyModel):
         self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
 
 
+class _AssetView(QListView):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.paint_region: QRegion = QRegion()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        # Qt's system clip is not exposed by QPainter.clipRegion().
+        previous_region: QRegion = self.paint_region
+        self.paint_region = event.region()
+        try:
+            super().paintEvent(event)
+        finally:
+            self.paint_region = previous_region
+
+
 class _AssetDelegate(QStyledItemDelegate):
     def __init__(self, browser):
         super().__init__(browser.view)
@@ -322,47 +354,55 @@ class _AssetDelegate(QStyledItemDelegate):
         from .theme import tokens as tk
         return tk.tokens(self.browser.property("tedThemeVariant") or "dark").palette
 
-    def _thumbnail(self, painter: QPainter, image: QPixmap, x: int, y: int, size: int) -> None:
+    def _draw_thumbnail(self, painter: QPainter, image: QPixmap, card: AssetCard, rect: QRect) -> None:
         """The card's thumbnail; a card still waiting for one shows the theme's
         placeholder (a raised tile and a diamond), in either variant."""
         if image is not self.browser.model.generic:
-            painter.drawPixmap(x, y, size, size, image)
+            painter.drawPixmap(rect, image)
+            view: _AssetView = self.browser.view
+            has_type_image: bool = card.choice is not None and bool(card.path) and not image.isNull()
+            if has_type_image and view.isVisible() and view.paint_region.intersects(rect):
+                self.browser.type_thumbnail_painted.emit(card.name, card.kind, card.path)
             return
         p = self._palette()
+        inset_px: float = PLACEHOLDER_STROKE_INSET_PX
+        outline: QRectF = QRectF(rect).adjusted(inset_px, inset_px, -inset_px, -inset_px)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QColor(p.border))
         painter.setBrush(QColor(p.surface_raised))
-        painter.drawRoundedRect(QRectF(x + .5, y + .5, size - 1, size - 1), 3, 3)
+        painter.drawRoundedRect(outline, PLACEHOLDER_CORNER_RADIUS_PX, PLACEHOLDER_CORNER_RADIUS_PX)
         painter.setPen(QColor(p.text_muted))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        c, d = QPointF(x + size / 2, y + size / 2), size / 16
-        painter.drawPolygon(QPolygonF([c + QPointF(0, -d), c + QPointF(d, 0), c + QPointF(0, d), c + QPointF(-d, 0)]))
+        center: QPointF = outline.center()
+        radius_px: float = rect.width() * PLACEHOLDER_DIAMOND_RADIUS_RATIO
+        painter.drawPolygon(QPolygonF([center + QPointF(0, -radius_px), center + QPointF(radius_px, 0),
+                                       center + QPointF(0, radius_px), center + QPointF(-radius_px, 0)]))
 
-    def paint(self, painter, option, index):
-        card = index.data(Qt.UserRole)
-        image = self.browser.model.load_image(card)
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        card: AssetCard = index.data(Qt.UserRole)
+        image: QPixmap = self.browser.model.load_image(card)
         painter.save()
         from PySide6.QtWidgets import QStyle
         if option.state & QStyle.State_Selected:
             painter.fillRect(option.rect, QColor(self._palette().rail_active))
-        r = option.rect.adjusted(8, 4, -8, -4)
+        text_rect: QRect = option.rect.adjusted(CARD_HORIZONTAL_INSET_PX, CARD_VERTICAL_INSET_PX,
+                                                -CARD_HORIZONTAL_INSET_PX, -CARD_VERTICAL_INSET_PX)
+        image_rect: QRect = calculate_thumbnail_rect(option.rect, self.browser.list_mode)
+        self._draw_thumbnail(painter, image, card, image_rect)
         painter.setPen(option.palette.text().color())
         if self.browser.list_mode:
-            self._thumbnail(painter, image, r.x(), r.y(), 24)
-            painter.setPen(option.palette.text().color())
-            text = f"{card.name}   ·   {card.category}   ·   {card.source}"
+            text: str = f"{card.name}   ·   {card.category}   ·   {card.source}"
             if card.origin:
                 text += f"   ·   {card.origin}"
-            r.adjust(32, 0, 0, 0)
+            text_rect.adjust(image_rect.width() + LIST_THUMBNAIL_LABEL_GAP_PX, 0, 0, 0)
         else:
-            self._thumbnail(painter, image, r.x(), r.y(), 96)
-            painter.setPen(option.palette.text().color())
             badge: str = self.browser.badge_text(card)
             if badge:
-                self._badge(painter, r.x(), r.y(), 96, badge)
-            r.adjust(0, 98, 0, 0)
+                self._badge(painter, image_rect.x(), image_rect.y(), image_rect.width(), badge)
+            text_rect.adjust(0, image_rect.height() + GRID_THUMBNAIL_LABEL_GAP_PX, 0, 0)
             text = card.name
-        painter.drawText(r, Qt.AlignVCenter, painter.fontMetrics().elidedText(text, Qt.ElideRight, r.width()))
+        painter.drawText(text_rect, Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(text, Qt.ElideRight, text_rect.width()))
         painter.restore()
 
     @staticmethod
@@ -471,6 +511,9 @@ class AssetPreview(QDialog):
 
 
 class AssetBrowser(QWidget):
+    # The delegate emits after drawing a visible object thumbnail. The native startup gate observes it.
+    type_thumbnail_painted = Signal(str, str, str)
+
     def __init__(self, window, parent=None):
         super().__init__(parent)
         self.window = window
@@ -511,7 +554,7 @@ class AssetBrowser(QWidget):
             chips.addWidget(button)
         chips.addStretch()
         body.addLayout(chips)
-        self.view = QListView(self.body)
+        self.view: _AssetView = _AssetView(self.body)
         self.view.setObjectName("thumbnailCards")
         self.view.setUniformItemSizes(True)
         self.view.setResizeMode(QListView.Adjust)
@@ -547,6 +590,9 @@ class AssetBrowser(QWidget):
         self.links.connect(window.thumbnail_manager.card_ready, self.card_ready)
         self.links.connect(window.thumbnail_manager.card_failed, self.card_failed)
         self.links.connect(window.thumbnail_manager.progress, self.progress_changed)
+        self.links.connect(window.thumbnail_manager.last_session_cards_loaded,
+                           self._on_thumbnail_manager_last_session_cards_loaded)
+        self.links.connect(window.thumbnail_manager.card_outdated, self._on_thumbnail_manager_card_outdated)
         self.links.connect(window.controllers.favourites.library_changed, self.favourites_changed)
         self.links.connect(window.session.document_replaced, self.favourites_changed)
         self._catalogue_signature = None
@@ -683,7 +729,7 @@ class AssetBrowser(QWidget):
             # catalogue, built on its worker, so no disk read here.
             origin = getattr(provider, "definition_source", None) or _no_origin
             cards = [card(c.name, kind, c, category, c.source, chip,
-                          str(manager.path(c.name, kind) or ""), failures.get((c.name, kind), ""),
+                          str(manager.shown_path(c.name, kind) or ""), failures.get((c.name, kind), ""),
                           origin=origin(c.name))
                      for c, (category, chip) in zip(values, meta)]
         if doc.kind == "land":
@@ -945,15 +991,30 @@ class AssetBrowser(QWidget):
             self._dirty_rows.add(row)
             self._schedule_flush()
 
-    def card_ready(self, name, kind, path):
+    def card_ready(self, name: str, kind: str, path: str) -> None:
         self._card_changed(self.model.update_card(name, kind, path=path))
-        if self.preview and self.preview.isVisible() and self.preview.card and (self.preview.card.name, self.preview.card.kind) == (name, kind):
-            self.preview.draw_still()
+        self._refresh_card_preview(name, kind)
 
-    def card_failed(self, name, kind, reason):
+    def card_failed(self, name: str, kind: str, reason: str) -> None:
         self._card_changed(self.model.update_card(name, kind, reason=reason))
-        if self.preview and self.preview.isVisible() and self.preview.card and (self.preview.card.name, self.preview.card.kind) == (name, kind):
-            self.preview.draw_still()
+        self._refresh_card_preview(name, kind)
+
+    def _on_thumbnail_manager_card_outdated(self, name: str, kind: str) -> None:
+        self._card_changed(self.model.update_card(name, kind))
+        self._refresh_card_preview(name, kind)
+
+    def _refresh_card_preview(self, name: str, kind: str) -> None:
+        preview: AssetPreview | None = self.preview
+        if preview is None or not preview.isVisible():
+            return
+        card: AssetCard | None = preview.card
+        if card is not None and (card.name, card.kind) == (name, kind):
+            preview.draw_still()
+
+    def _on_thumbnail_manager_last_session_cards_loaded(self) -> None:
+        self._paths_dirty = True
+        if self._shows_cards():
+            self.sync_catalogue()
 
     def progress_changed(self, done, total):
         if done != 0:
@@ -970,7 +1031,7 @@ class AssetBrowser(QWidget):
         manager = self.window.thumbnail_manager
         for card in self.model.cards:
             if card.choice is not None:
-                path = str(manager.path(card.name, card.kind) or "")
+                path = str(manager.shown_path(card.name, card.kind) or "")
                 if path != card.path:
                     self._card_changed(self.model.update_card(card.name, card.kind, path=path))
 

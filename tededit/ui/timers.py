@@ -1,4 +1,4 @@
-"""Single-shot callbacks that never keep their targets alive."""
+"""Lifetime-safe single-shot timers for Qt objects."""
 
 import weakref
 

@@ -4406,7 +4406,7 @@ class MainWindow(QMainWindow):
         return self._game_generation
 
     def set_game_folder(self, root: str | Path | None) -> None:
-        self.thumbnail_manager.stop()
+        self.thumbnail_manager.reset_install()
         self._game_generation += 1
         self.controllers.overlays.game_changed()      # an earlier game's Openness or Symmetry is stale (M6)
         self.controllers.transfer.game_changed()      # an import planned under the old game is stale (M7)
@@ -4527,6 +4527,7 @@ class MainWindow(QMainWindow):
             if key[2] != self.thumbnail_manager.generation:
                 return
             if isinstance(result, Exception):
+                self.thumbnail_manager.drop_last_session_cards()
                 self.statusBar().showMessage(f'Thumbnails unavailable. {result}')
             elif self._map_loading():
                 # Fingerprinting is seconds of background Python: started now
@@ -4545,6 +4546,8 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
                 return
             self.game_data, names = result
+            # Cached cards show now; the thumbnail pass confirms them once the XML catalogue arrives.
+            self.thumbnail_manager.load_last_session_cards(self.game_data)
             from ..gamedata import GameData, load_environment_choices
             environment_data: GameData = self.game_data
             self._start_task(("environment_choices", self._game_generation),
@@ -4599,6 +4602,7 @@ class MainWindow(QMainWindow):
             # The Footprints layer's types can resolve now (X3).
             self.controllers.overlays.footprints_arrived()
             if isinstance(result, Exception):
+                self.thumbnail_manager.drop_last_session_cards()
                 self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
             else:
                 # Every DATA/XML tree (definitions.parsed_xml, about 500k
@@ -4764,6 +4768,7 @@ class MainWindow(QMainWindow):
             self.thumbnail_manager.start(assets, xml, choices)
         except Exception as exc:  # thumbnails never break a game load (§6)
             self.thumbnail_manager.stop()
+            self.thumbnail_manager.drop_last_session_cards()
             self.statusBar().showMessage(f'Thumbnails unavailable. {exc}')
 
     def _launch_parked_thumbnails(self):

@@ -4,13 +4,16 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal, TypedDict
 
 from ..alo import parse_alo
 from ..d3d.objects import model_key, resolve_type, _model_textures, shield_meshes
 from ..definitions import definitions as shared_definitions
 from ..gamedata import texture_path, type_crc
 from ..kernel import import_kernel_module
+
+if TYPE_CHECKING:
+    from ..gamedata import GameData
 
 
 @dataclass(frozen=True)
@@ -20,9 +23,30 @@ class ThumbnailKey:
     digest: str
 
 
-def policy(data):
-    return dict(game=str(data.root), mods=[str(p) for p in getattr(data, 'mods', ()) or ()],
-                patches=bool(getattr(data, 'patches', True)))
+class AssetPolicy(TypedDict):
+    game: str
+    mods: list[str]
+    patches: bool
+
+
+class ThumbnailIndexStamp(TypedDict):
+    renderer: str
+    game: str
+    mods: list[str]
+
+
+def policy(data: 'GameData') -> AssetPolicy:
+    return AssetPolicy(game=str(data.root), mods=[str(path) for path in getattr(data, 'mods', ()) or ()],
+                       patches=bool(getattr(data, 'patches', True)))
+
+
+def index_stamp(asset_policy: AssetPolicy, renderer_version: str) -> ThumbnailIndexStamp:
+    """What every card key hashes that is known before the XML catalogue: the
+    renderer build and the install (game folder, mods). The last session's
+    index is used only under an equal stamp, so a rebuilt tedrender.dll or
+    another install never shows its cards; any other change (an edited mod
+    file) shows the old card only until the fingerprint pass replaces it."""
+    return ThumbnailIndexStamp(renderer=renderer_version, game=asset_policy['game'], mods=asset_policy['mods'].copy())
 
 
 def from_policy(value, *, cache_root=None):

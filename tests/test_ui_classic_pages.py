@@ -565,12 +565,12 @@ def test_unchanged_preview_refresh_does_not_read_cache(
         return snapshot()
 
     def reject_cache_io() -> None:
-        pytest.fail("Preview refresh must not read or flush the cache")
+        pytest.fail("Preview refresh must not read failure records from disk")
 
     monkeypatch.setattr(window.thumbnail_manager.cache, "failure_snapshot", read_snapshot)
     monkeypatch.setattr(window.thumbnail_manager.cache, "failures", reject_cache_io)
     monkeypatch.setattr(window.thumbnail_manager.cache, "_read_failures", reject_cache_io)
-    monkeypatch.setattr(window.thumbnail_manager.cache, "flush", reject_cache_io)
+    monkeypatch.setattr(window.thumbnail_manager.cache, "_failure_records", reject_cache_io)
     preview.refresh()
     app.processEvents()
     window.thumbnail_manager.card_failed.emit("UNRELATED_TYPE", document.kind, "Unrelated failure")

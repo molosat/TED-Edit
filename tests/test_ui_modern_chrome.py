@@ -4,13 +4,14 @@ minimap, the per-tool browser and the themed widgets (design notes 1-13, 21)."""
 import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt
-from PySide6.QtGui import QHelpEvent, QImage
+from PySide6.QtGui import QHelpEvent, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 from editing_helpers import app, fake_3d, make_window  # noqa: F401
 from test_features import feature_map, fx, settings_map  # noqa: F401
 from test_ui_interface_switch import switch
 from tededit.ui import theme
+from tededit.ui.asset_browser import GRID_THUMBNAIL_SIZE_PX, AssetCard, _AssetDelegate
 from tededit.ui.shells.modern import RAIL
 from tededit.ui.theme import tokens as tk
 from tededit.ui.theme.icons import ICONS, icon_path
@@ -673,12 +674,12 @@ def test_light_theme_covers_menu_bar_cards_and_minimap(modern, app):
     # The browser's waiting cards and the minimap frame in light colours.
     browser = shell.browser
     assert browser.property("tedThemeVariant") == "light"
-    delegate = browser.view.itemDelegate()
-    from PySide6.QtGui import QPainter
-    image = QImage(100, 100, QImage.Format.Format_RGB32)
+    delegate: _AssetDelegate = browser.view.itemDelegate()
+    card: AssetCard = AssetCard("Waiting prop", "land")
+    image: QImage = QImage(GRID_THUMBNAIL_SIZE_PX, GRID_THUMBNAIL_SIZE_PX, QImage.Format.Format_RGB32)
     image.fill(0)
-    painter = QPainter(image)
-    delegate._thumbnail(painter, browser.model.generic, 2, 2, 96)
+    painter: QPainter = QPainter(image)
+    delegate._draw_thumbnail(painter, browser.model.generic, card, image.rect())
     painter.end()
     assert QImage.pixelColor(image, 50, 30).name() == tk.LIGHT.surface_raised
     minimap = shell.minimap

@@ -466,8 +466,9 @@ def _object_scene(name, window, shell, temporary):
     window.template_provider = provider
     window.type_names = provider.names
     window.controllers.objects.provider = provider
-    # Instance override, not a signal: the browser reads cached thumbnail paths through it.
-    window.thumbnail_manager.path = _fake_paths(Path(temporary) / "thumbnails")
+    # Instance overrides, not signals: the asset browser reads cached thumbnail paths
+    # through shown_path, the other card readers through path.
+    window.thumbnail_manager.path = window.thumbnail_manager.shown_path = _fake_paths(Path(temporary) / "thumbnails")
     objects = window.controllers.objects
     if not shell.activate_entry("Objects"):
         raise RuntimeError(f"{name}: the Objects tool did not activate")

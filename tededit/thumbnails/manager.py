@@ -1,6 +1,8 @@
-"""Asynchronous fingerprinting, one-job-at-a-time workers and safe publication."""
+"""Asynchronous fingerprinting, one-job-at-a-time workers and safe publication,
+plus the last session's cards shown until fingerprinting confirms them."""
 from functools import partial
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -8,14 +10,29 @@ import signal
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
+import shiboken6
 from PySide6.QtCore import QCoreApplication, QGenericArgument, QObject, QProcess, QProcessEnvironment, QThreadPool, QTimer, Signal
 
 from ..ui.background import Task
 from ..ui.timers import call_later
-from .identity import FingerprintBatches, ThumbnailKey, policy
+from .cache import ThumbnailCache, wait_for_cache_writes
+from .identity import AssetPolicy, FingerprintBatches, ThumbnailIndexStamp, ThumbnailKey, index_stamp, policy
 from .worker import renderer_version
+
+if TYPE_CHECKING:
+    from ..gamedata import GameData
+
+_LOG: logging.Logger = logging.getLogger(__name__)
+# Cards publish every ~70 ms while the worker renders: the index is saved at
+# most once per this delay (and when the manager stops).
+INDEX_SAVE_DELAY_MS = 2000
+FAILURE_SAVE_DELAY_MS = 250
+SHUTDOWN_TIMEOUT_SECONDS = 2.0
+MILLISECONDS_PER_SECOND = 1000
 
 
 def _terminate_native_process(pid):
@@ -51,6 +68,25 @@ def fingerprint_batch(batches, choices, budget_s):
     return batches, batches.run(choices, budget_s)
 
 
+class _ApplicationThumbnailShutdown(QObject):
+    def __init__(self, app: QCoreApplication) -> None:
+        super().__init__(app)
+        self.managers: WeakValueDictionary[int, ThumbnailManager] = WeakValueDictionary()
+        app.aboutToQuit.connect(self._on_application_about_to_quit)
+
+    def _on_application_about_to_quit(self) -> None:
+        deadline_seconds: float = time.monotonic() + SHUTDOWN_TIMEOUT_SECONDS
+        # Closing a parent window can delete the QObject before its wrapper is collected.
+        managers: tuple[ThumbnailManager, ...] = tuple(
+            manager for manager in self.managers.values() if shiboken6.isValid(manager))
+        for manager in managers:
+            manager.stop()
+        for manager in managers:
+            manager._finish_shutdown(deadline_seconds)
+        if not wait_for_cache_writes(max(0.0, deadline_seconds - time.monotonic())):
+            _LOG.warning('Thumbnail cache writer still running at application shutdown')
+
+
 class ThumbnailManager(QObject):
     # Types are fingerprinted in batches so cards render while indexing
     # continues: at most BATCH_LIMIT types, ending once a batch has spent its
@@ -63,8 +99,12 @@ class ThumbnailManager(QObject):
     card_failed = Signal(str, str, str)
     progress = Signal(int, int)
     status = Signal(str, str)
+    # load_last_session_cards found cards; the asset browser re-reads shown_path().
+    last_session_cards_loaded = Signal()
+    # The manager withdrew a card; the asset browser blanks it until card_ready.
+    card_outdated = Signal(str, str)
 
-    def __init__(self, cache, backend: str, timeout_s: float = 20.):
+    def __init__(self, cache: ThumbnailCache, backend: str, timeout_s: float = 20.) -> None:
         super().__init__()
         self.cache, self.backend, self.timeout_s = cache, backend, timeout_s
         self.process = None
@@ -72,7 +112,8 @@ class ThumbnailManager(QObject):
         self._retiring = set()
         self._reported_survivors = False
         self.generation = 0
-        self.asset_policy = self.xml_policy = None
+        self.asset_policy: AssetPolicy | None = None
+        self.xml_policy: AssetPolicy | None = None
         self.task_starter = None
         self._tasks = {}
         # In-flight fingerprint batches by batch id; ids never repeat. A
@@ -101,6 +142,16 @@ class ThumbnailManager(QObject):
         # for: path() answers the browser without touching the disk.
         self._ready = {}
         self._failures_dirty = False
+        # The request fingerprints and updates the index under this same stamp.
+        self._index_stamp: ThumbnailIndexStamp | None = None
+        self._index_digests: dict[tuple[str, str], str] = {}
+        self._index_dirty = False
+        self._index_save_timer: QTimer = QTimer(self)
+        self._index_save_timer.setSingleShot(True)
+        self._index_save_timer.setInterval(INDEX_SAVE_DELAY_MS)
+        self._index_save_timer.timeout.connect(self._save_index)
+        # Cards shown from the index until each choice's fingerprint arrives.
+        self._last_session_cards: dict[tuple[str, str], Path] = {}
         self._pending_fingerprints = []
         self._current = None
         self._buffer = b''
@@ -116,19 +167,99 @@ class ThumbnailManager(QObject):
         self._timeout = QTimer(self)
         self._timeout.setSingleShot(True)
         self._timeout.timeout.connect(self._timed_out)
-        app = QCoreApplication.instance()
+        app: QCoreApplication | None = QCoreApplication.instance()
         if app is not None:
-            app.aboutToQuit.connect(self.shutdown)
+            shutdown: _ApplicationThumbnailShutdown | None = getattr(app, '_thumbnail_shutdown', None)
+            if shutdown is None:
+                # Keep the Python wrapper alive for the application's signal connection.
+                shutdown = app._thumbnail_shutdown = _ApplicationThumbnailShutdown(app)
+            shutdown.managers[id(self)] = self
 
-    def start(self, gamedata, xml_gamedata, choices: list[tuple[str, str]]):
+    def start(self, gamedata: 'GameData', xml_gamedata: 'GameData', choices: list[tuple[str, str]]) -> None:
         self.stop()
         self._remove_old_staging()
-        self._stopped = False
         self.asset_policy, self.xml_policy = policy(gamedata), policy(xml_gamedata)
+        self._keys, self._ready = {}, {}
         self._hash_root = gamedata.cache_root
         self._choices = list(dict.fromkeys(choices))
-        self._keys = {}
+        request: int = self._request
+        self._adopt_index(index_stamp(self.asset_policy, renderer_version(self.backend)))
+        if request != self._request:
+            return
+        # Every index card still shown is one this request confirms or replaces.
+        offered: set[tuple[str, str]] = set(self._choices)
+        self._last_session_cards = {choice: card for choice, card in self._last_session_cards.items()
+                                    if choice in offered}
+        for choice in self._index_digests.keys() - offered:
+            self._forget_index_card(choice)
+        self._stopped = False
         self._fingerprint(self._choices)
+
+    def load_last_session_cards(self, gamedata: "GameData") -> None:
+        """Show the index's cards for this install (shown_path) as soon as game
+        data is known, long before the XML catalogue lets fingerprinting start.
+        Each stays until its fingerprint confirms or replaces it."""
+        stamp: ThumbnailIndexStamp = index_stamp(policy(gamedata), renderer_version(self.backend))
+        request: int = self._request
+        if self._index_stamp is not None and stamp != self._index_stamp:
+            # reset_install stops the old request once before emitting card_outdated.
+            request += 1
+            self.reset_install()
+            if request != self._request:
+                return
+        self._adopt_index(stamp)
+        if request != self._request:
+            return
+        self._last_session_cards = {choice: self.cache.card_path(digest)
+                                    for choice, digest in self._index_digests.items()}
+        if self._last_session_cards:
+            self.last_session_cards_loaded.emit()
+
+    def drop_last_session_cards(self) -> None:
+        """Withdraw provisional cards when no fingerprint pass can confirm them."""
+        cards: dict[tuple[str, str], Path] = self._last_session_cards
+        self._last_session_cards = {}
+        for name, kind in cards:
+            self.card_outdated.emit(name, kind)
+
+    def reset_install(self) -> None:
+        """Retire the old install before the new one has render sources."""
+        self.stop()
+        outdated: set[tuple[str, str]] = self._ready.keys() | self._last_session_cards.keys()
+        self.asset_policy = self.xml_policy = None
+        self._choices = []
+        self._keys, self._ready, self._last_session_cards = {}, {}, {}
+        self._index_stamp, self._index_digests = None, {}
+        for name, kind in outdated:
+            self.card_outdated.emit(name, kind)
+
+    def _adopt_index(self, stamp: ThumbnailIndexStamp) -> None:
+        if stamp == self._index_stamp:
+            return
+        self._index_stamp, self._index_digests = stamp, self.cache.read_index(stamp)
+        self.drop_last_session_cards()
+
+    def _remember_card(self, key: ThumbnailKey) -> None:
+        choice: tuple[str, str] = (key.type_name, key.kind)
+        if self._index_digests.get(choice) != key.digest:
+            self._index_digests[choice] = key.digest
+            self._schedule_index_save()
+
+    def _forget_index_card(self, choice: tuple[str, str]) -> None:
+        if self._index_digests.pop(choice, None) is not None:
+            self._schedule_index_save()
+
+    def _schedule_index_save(self) -> None:
+        if not self._index_dirty:
+            self._index_dirty = True
+            self._index_save_timer.start()
+
+    def _save_index(self) -> None:
+        if not self._index_dirty:
+            return
+        assert self._index_stamp is not None, 'Dirty thumbnail index must have a request stamp'
+        self.cache.queue_index_save(self._index_stamp, self._index_digests)
+        self._index_dirty = False
 
     def prioritize(self, choices):
         """Fingerprint and render these choices first, in this order."""
@@ -150,7 +281,8 @@ class ThumbnailManager(QObject):
             choices, key=lambda choice: (choice not in first, self._rank_of(choice)))
         cancel = threading.Event()
         self._fingerprint_cancels.append(cancel)
-        batches = FingerprintBatches(self.asset_policy, self.xml_policy, renderer_version(self.backend),
+        assert self._index_stamp is not None, 'Fingerprint request must have a thumbnail index stamp'
+        batches = FingerprintBatches(self.asset_policy, self.xml_policy, self._index_stamp['renderer'],
                                      self._hash_root, cancel.is_set, self._paused.is_set)
         self._unfingerprinted, self._batch_count = choices, 0
         self._known_failures = None
@@ -239,33 +371,45 @@ class ThumbnailManager(QObject):
         deadline = time.perf_counter() + .004
         while self._pending_fingerprints and time.perf_counter() < deadline:
             name, kind, key, reason = self._pending_fingerprints.pop()
+            choice: tuple[str, str] = (name, kind)
+            last_session_card: Path | None = self._last_session_cards.pop(choice, None)
             if key is None:
                 self._failure(ThumbnailKey(name, kind, ''), reason)
                 if request != self._request or self._stopped:
                     return
                 continue
-            self._keys[(name, kind)] = key
-            cached = self.cache.get(key)
+            self._keys[choice] = key
+            cached: Path | None = self.cache.get(key)
             if cached is not None:
-                self._ready[(name, kind)] = (key, cached)
+                self._ready[choice] = (key, cached)
+                self._remember_card(key)
                 self.card_ready.emit(name, kind, str(cached))
                 if request != self._request or self._stopped:
                     return
                 self._advance()
-            elif self._known_failures.get((name, kind), (None,))[0] == key.digest:
-                self.card_failed.emit(name, kind, self._known_failures[(name, kind)][1])
+                continue
+            self._forget_index_card(choice)
+            previously_ready: tuple[ThumbnailKey, Path] | None = self._ready.pop(choice, None)
+            if self._known_failures.get(choice, (None,))[0] == key.digest:
+                self.card_failed.emit(name, kind, self._known_failures[choice][1])
                 if request != self._request or self._stopped:
                     return
                 self._advance()
             else:
                 self._queue.append(key)
                 self._queue_ranked = not self._rank
+                if last_session_card is not None or previously_ready is not None:
+                    self.card_outdated.emit(name, kind)
+                    if request != self._request or self._stopped:
+                        return
         call_later(0, self, self._next)
         if self._pending_fingerprints and not self._accept_scheduled:
             self._accept_scheduled = True
             call_later(0, self, self._accept_next)
 
-    def retry(self, choices):
+    def retry(self, choices: list[tuple[str, str]]) -> None:
+        if self.asset_policy is None:
+            return
         choices = list(dict.fromkeys(choices))
         pending = [(k.type_name, k.kind) for k in self._queue]
         pending += [(n, k) for n, k, _, _ in reversed(self._pending_fingerprints)]
@@ -275,31 +419,51 @@ class ThumbnailManager(QObject):
         if self._current is not None:
             pending.append((self._current.type_name, self._current.kind))
         self._cancel()
+        request: int = self._request
+        stamp: ThumbnailIndexStamp = index_stamp(self.asset_policy, renderer_version(self.backend))
+        if stamp != self._index_stamp:
+            self._keys, self._ready = {}, {}
+            self._adopt_index(stamp)
+            if request != self._request:
+                return
+            pending = self._choices.copy()
         self._stopped = False
         for name, kind in choices:
             self.cache.forget_failure(name, kind, defer=True)
             if (name, kind) not in self._choices:
                 self._choices.append((name, kind))
-        self.cache.save_failures()
+        self.save_failures()
         self._fingerprint(list(dict.fromkeys(choices + pending)), first=choices)
 
-    def rebuild(self):
-        self._cancel()
+    def rebuild(self) -> None:
+        self._index_save_timer.stop()
+        self._index_dirty = False
+        # Without render sources there is no request to cancel. Leave source
+        # preparation for this install eligible for delivery.
+        if self.asset_policy is not None:
+            self._cancel()
         self.cache.clear()
         self._keys, self._ready = {}, {}
-        if self.asset_policy is not None:
+        self._index_digests = {}
+        request: int = self._request
+        self.drop_last_session_cards()
+        if request == self._request and self.asset_policy is not None:
+            self._index_stamp = index_stamp(self.asset_policy, renderer_version(self.backend))
             self._stopped = False
             self._fingerprint(self._choices)
 
     def reindex(self, gamedata, xml_gamedata):
         self.start(gamedata, xml_gamedata, self._choices)
 
-    def stop(self):
+    def stop(self) -> None:
         self._stopped = True
         self._cancel()
 
-    def _cancel(self):
+    def _cancel(self) -> None:
         self.save_failures()
+        self._index_save_timer.stop()
+        self._save_index()
+        self.cache.retry_pending_saves()
         for cancel in self._fingerprint_cancels:
             cancel.set()
         self._fingerprint_cancels.clear()
@@ -372,14 +536,19 @@ class ThumbnailManager(QObject):
         shutil.rmtree(process.property('staging'), ignore_errors=True)
         process.deleteLater()
 
-    def shutdown(self):
-        """Only application shutdown may wait, with one shared two-second budget."""
+    def shutdown(self) -> None:
+        """Finish this manager and its cache within the shutdown budget."""
+        deadline_seconds: float = time.monotonic() + SHUTDOWN_TIMEOUT_SECONDS
         self.stop()
-        deadline = time.monotonic() + 2.
+        self._finish_shutdown(deadline_seconds)
+        if not self.cache.wait_for_writes(max(0.0, deadline_seconds - time.monotonic())):
+            _LOG.warning('Thumbnail cache writer still running at application shutdown')
+
+    def _finish_shutdown(self, deadline_seconds: float) -> None:
         for process in tuple(self._retiring):
-            remaining = max(0, int((deadline - time.monotonic()) * 1000))
-            if process.state() != QProcess.ProcessState.NotRunning and remaining:
-                process.waitForFinished(remaining)
+            remaining_ms: int = max(0, int((deadline_seconds - time.monotonic()) * MILLISECONDS_PER_SECOND))
+            if process.state() != QProcess.ProcessState.NotRunning and remaining_ms:
+                process.waitForFinished(remaining_ms)
             if process in self._retiring and process.state() == QProcess.ProcessState.NotRunning:
                 self._dispose_retired(process)
         if self._retiring:
@@ -517,6 +686,7 @@ class ThumbnailManager(QObject):
                 self._failure(key, str(exc))
             else:
                 self._ready[(key.type_name, key.kind)] = (key, path)
+                self._remember_card(key)
                 self.card_ready.emit(key.type_name, key.kind, str(path))
                 if generation != self.generation or self._stopped:
                     return
@@ -570,11 +740,12 @@ class ThumbnailManager(QObject):
     def _failure(self, key, reason):
         request = self._request
         self._ready.pop((key.type_name, key.kind), None)
+        self._forget_index_card((key.type_name, key.kind))
         # Hundreds of types fail on a real game: save the record once per burst.
         self.cache.fail(key, reason, defer=True)
         if not self._failures_dirty:
             self._failures_dirty = True
-            call_later(250, self, self._save_failures_later)
+            call_later(FAILURE_SAVE_DELAY_MS, self, self.save_failures)
         self.card_failed.emit(key.type_name, key.kind, reason)
         if request == self._request and not self._stopped:
             self._advance()
@@ -583,13 +754,15 @@ class ThumbnailManager(QObject):
         self._done += 1
         self.progress.emit(self._done, self._total)
 
-    def save_failures(self):
-        self._failures_dirty = False
-        self.cache.save_failures()
-
-    def _save_failures_later(self):
+    def save_failures(self) -> None:
         self._failures_dirty = False
         self.cache.save_failures(background=True)
+
+    def shown_path(self, type_name: str, kind: str) -> Path | None:
+        """path(), or until this type's fingerprint is known, the last session's card."""
+        if (type_name, kind) in self._keys:
+            return self.path(type_name, kind)
+        return self._last_session_cards.get((type_name, kind))
 
     def path(self, type_name, kind) -> Path | None:
         key = self._keys.get((type_name, kind))

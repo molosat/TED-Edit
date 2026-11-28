@@ -1,19 +1,25 @@
 """Virtual browser, asynchronous cards and nonmutating preview workflows."""
+from pathlib import Path
 from time import perf_counter
 import gc
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtWidgets import QListView, QMenu
+from PySide6.QtCore import QCoreApplication, QEvent, QModelIndex, QRect, Qt
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import QListView, QMenu, QWidget
 
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window
 from test_thumbnail_worker import wait_until
 from test_thumbnail_identity import Install
 from test_ui_interface_switch import switch
 from test_settings import settings_map
-from tededit.templates import TemplateChoice
-from tededit.ui.asset_browser import AssetCard, AssetPreview
+from tededit.gamedata import GameData
+from tededit.templates import TemplateChoice, XmlCatalogue
+from tededit.thumbnails.identity import index_stamp, policy
+from tededit.thumbnails.manager import ThumbnailManager
+from tededit.ui.asset_browser import GRID_THUMBNAIL_SIZE_PX, AssetBrowser, AssetCard, AssetPreview
+from tededit.ui.main_window import MainWindow
 
 
 def first(browser, texture=False):
@@ -591,3 +597,169 @@ def test_decal_card_places_at_view_centre(modern_features, app, monkeypatch):
     assert (window.controllers.decals.get("column"), window.controllers.decals.get("row")) == (1, 1)
     track = feature_cards(browser, "Tracks")[0].data(Qt.UserRole)
     assert not browser._place_card(track) and calls == ["decals.place_centre"]
+
+
+def test_last_session_cards_show_until_outdated(modern_objects: MainWindow, monkeypatch: pytest.MonkeyPatch,
+                                                tmp_path: Path) -> None:
+    browser: AssetBrowser = modern_objects.shell.browser
+    manager: ThumbnailManager = modern_objects.thumbnail_manager
+    card: AssetCard = next(card for card in browser.model.cards if card.choice is not None)
+    last_session_card: Path = tmp_path / "last-session.png"
+    image: QImage = QImage(1, 1, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.magenta)
+    assert image.save(str(last_session_card))
+    monkeypatch.setattr(manager, "shown_path", lambda name, kind: last_session_card
+                        if (name, kind) == (card.name, card.kind) else None)
+    manager.last_session_cards_loaded.emit()
+    assert card.path == str(last_session_card)
+    browser.open_preview(browser.model.index(browser.model.rows[(card.name, card.kind)]))
+    preview: AssetPreview = browser.preview
+    preview.timer.stop()
+    assert preview.image.pixmap().toImage().pixelColor(0, 0) == Qt.GlobalColor.magenta
+    manager.card_outdated.emit(card.name, card.kind)
+    assert card.path == "" and not card.failure
+    assert preview.image.pixmap().toImage().pixelColor(0, 0) != Qt.GlobalColor.magenta
+
+
+def test_visible_warm_thumbnail_is_reported_only_when_its_pixmap_is_painted(
+        modern_objects: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    browser: AssetBrowser = modern_objects.shell.browser
+    manager: ThumbnailManager = modern_objects.thumbnail_manager
+    card: AssetCard = first(browser).data(Qt.ItemDataRole.UserRole)
+    image_path: Path = tmp_path / "warm.png"
+    image: QImage = QImage(1, 1, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.magenta)
+    assert image.save(str(image_path))
+    painted: list[tuple[str, str, str]] = []
+
+    def on_type_thumbnail_painted(name: str, kind: str, path: str) -> None:
+        painted.append((name, kind, path))
+
+    browser.type_thumbnail_painted.connect(on_type_thumbnail_painted)
+    monkeypatch.setattr(manager, "shown_path", lambda name, kind: image_path if name == card.name else None)
+    with monkeypatch.context() as placeholder:
+        placeholder.setattr(browser.model, "load_image", lambda card: browser.model.generic)
+        manager.last_session_cards_loaded.emit()
+        assert card.path == str(image_path)
+        browser.view.viewport().repaint()
+        assert not painted
+
+    browser.view.viewport().update()
+    wait_until(lambda: bool(painted))
+    assert painted[0] == (card.name, card.kind, str(image_path))
+    assert manager.path(card.name, card.kind) is None
+
+
+def test_label_repaint_does_not_report_a_warm_thumbnail(
+        modern_objects: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    browser: AssetBrowser = modern_objects.shell.browser
+    index: QModelIndex = first(browser)
+    card: AssetCard = index.data(Qt.ItemDataRole.UserRole)
+    card.path = "warm.png"
+    image: QPixmap = QPixmap(GRID_THUMBNAIL_SIZE_PX, GRID_THUMBNAIL_SIZE_PX)
+    image.fill(Qt.GlobalColor.magenta)
+    painted: list[tuple[str, str, str]] = []
+
+    def _on_browser_type_thumbnail_painted(name: str, kind: str, path: str) -> None:
+        painted.append((name, kind, path))
+
+    browser.type_thumbnail_painted.connect(_on_browser_type_thumbnail_painted)
+    viewport: QWidget = browser.view.viewport()
+    with monkeypatch.context() as placeholder:
+        placeholder.setattr(browser.model, "load_image", lambda card: browser.model.generic)
+        viewport.repaint()
+    card_rect: QRect = browser.view.visualRect(index)
+    label: QRect = card_rect.adjusted(0, card_rect.height() - 1, 0, 0)
+    assert viewport.rect().contains(label)
+    monkeypatch.setattr(browser.model, "load_image", lambda card: image)
+    viewport.repaint(label)
+    assert not painted
+    viewport.repaint(card_rect)
+    assert (card.name, card.kind, card.path) in painted
+
+
+def test_native_page_counts_only_cards_with_a_visible_thumbnail(modern_objects: MainWindow) -> None:
+    from test_native_thumbnails import visible_type_cards
+
+    browser: AssetBrowser = modern_objects.shell.browser
+    index: QModelIndex = first(browser)
+    browser.view.setFrameShape(QListView.Shape.NoFrame)
+    browser.view.setFixedHeight(1)
+    QCoreApplication.processEvents()
+    viewport_rect: QRect = browser.view.viewport().rect()
+    assert browser.view.visualRect(index).intersects(viewport_rect)
+    assert visible_type_cards(modern_objects) == []
+    browser.view.setFixedHeight(GRID_THUMBNAIL_SIZE_PX)
+    QCoreApplication.processEvents()
+    assert index.data(Qt.ItemDataRole.UserRole) in visible_type_cards(modern_objects)
+
+
+@pytest.mark.parametrize("stage", ["xml", "thumbnail_sources", "start"])
+def test_thumbnail_preparation_failure_withdraws_warm_cards(
+        modern_objects: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    window: MainWindow = modern_objects
+    browser: AssetBrowser = window.shell.browser
+    manager: ThumbnailManager = window.thumbnail_manager
+    card: AssetCard = next(card for card in browser.model.cards if card.choice is not None)
+    choice: tuple[str, str] = (card.name, card.kind)
+    install: Install = Install(tmp_path / "game")
+    sources: tuple[GameData, GameData] = install.sources()
+    assets, xml = sources
+    window.game_data = assets
+    manager.cache.write_index(index_stamp(policy(assets), "fake-1"), {choice: install.key().digest})
+    manager.load_last_session_cards(assets)
+    assert card.path and manager.path(*choice) is None
+    failure: RuntimeError = RuntimeError("synthetic thumbnail preparation failure")
+    if stage == "xml":
+        window._apply_task_result(("xml", window.game_generation), failure)
+    else:
+        key: tuple[str, int, int] = ("thumbnail_sources", window.game_generation, manager.generation)
+        if stage == "start":
+            def fail_start(*sources: object) -> None:
+                raise failure
+
+            monkeypatch.setattr(manager, "start", fail_start)
+            monkeypatch.setattr(window, "_map_loading", lambda: False)
+            window._apply_task_result(key, (assets, xml, [choice]))
+        else:
+            window._apply_task_result(key, failure)
+    browser.sync_catalogue()
+    assert str(failure) in window.statusBar().currentMessage()
+    assert manager.shown_path(*choice) is None
+    assert not browser.model.cards[browser.model.rows[choice]].path
+
+
+def test_game_folder_switch_rebuild_waits_for_new_sources(
+        modern_objects: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    window: MainWindow = modern_objects
+    manager: ThumbnailManager = window.thumbnail_manager
+    old_install: Install = Install(tmp_path / "old-game")
+    new_install: Install = Install(tmp_path / "new-game")
+    choice: tuple[str, str] = ("A", "land")
+    manager.start(*old_install.sources(), [choice])
+    wait_until(lambda: manager.path(*choice) is not None)
+
+    requested: list[tuple[object, ...]] = []
+
+    def record_task(key: tuple[object, ...], operation: object) -> None:
+        requested.append(key)
+
+    monkeypatch.setattr(window, "_start_task", record_task)
+    window.set_game_folder(new_install.root)
+    assert manager.path(*choice) is None and manager.shown_path(*choice) is None
+
+    sources: tuple[GameData, GameData] = new_install.sources()
+    assets, xml = sources
+    window.game_data = assets
+    manager.load_last_session_cards(assets)
+    catalogue = XmlCatalogue({}, [], (choice[0],), {"land": (choice[0],), "space": ()})
+    window._start_thumbnails(catalogue)
+    source_key: tuple[object, ...] = requested[-1]
+    assert source_key[0] == "thumbnail_sources"
+    manager.rebuild()
+    assert manager.asset_policy is None and requested[-1] == source_key
+
+    monkeypatch.setattr(window, "_map_loading", lambda: False)
+    window._apply_task_result(source_key, (assets, xml, [choice]))
+    assert requested[-1][0] == "thumbnails"
+    assert manager.asset_policy == policy(assets)
