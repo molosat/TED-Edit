@@ -1825,7 +1825,8 @@ def register_layout_tools() -> None:
         "and suggested_crossings gives place_bridge start and end points: place them, then plan again. "
         "Apply immediately with the same arguments; terrain or marker changes require an explicit replan. "
         f"Team distance spread under {MAX_APPLY_BALANCE_SPREAD_RATIO:.0%} may be applied with a pad-placement warning."),
-        {"type": "object", "properties": PLAN_PROPERTIES, "additionalProperties": False}, False, plan_layout))
+        {"type": "object", "properties": PLAN_PROPERTIES, "additionalProperties": False},
+        False, plan_layout, stage_on_worker=True))
     register(ToolSpec("plan_markers", "Plan markers", (
         "Choose capture and reinforcement point positions before routes; no map edits. Each marker stands at one of "
         "the session's own clearings or pockets, in pairs, one on each team's side, whose least-cost walks from the "

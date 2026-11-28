@@ -1428,6 +1428,8 @@ def search_layouts(context: AgentContext, ground: np.ndarray, request: frame_bui
     first_faced: FrameTrial | None = None
     attempt: int = 0
     for attempt in range(1, LAYOUT_ATTEMPTS + 1):
+        if context.check_cancelled is not None:
+            context.check_cancelled()
         attempt_request: frame_builder.FrameRequest = replace(
             request, seed=request.seed + (attempt - 1) * SEED_STRIDE_PER_ATTEMPT)
         attempt_limits: FrameLimits = replace(limits, border_fill_world=build_border_fill_world(
@@ -1903,4 +1905,4 @@ def register_frame_tools() -> None:
                              "description": "Optional rock texture slot painted on frame faces steeper than "
                                             f"{census.CLIFF_SLOPE_DEGREES:g} degrees."}},
          "required": ["frame_type"], "additionalProperties": False},
-        True, frame_map, prepare=_prepare_frame_map))
+        True, frame_map, prepare=_prepare_frame_map, stage_on_worker=True))

@@ -59,9 +59,9 @@ OWNED_PLANES = ("heights", "layers", "passability")
 # During a run set_sidecar takes only a sidecar built from TED-Edit's own
 # types (Ruling R32): no script-defined class, so no script code runs when
 # the run's outcome or commit compares it.
-# What the last script run left (MapDocument._run_verdict, Rulings R31 and
-# R32): "" nothing changed; ENTRY_KEPT the map changed and the Script entry
-# was pushed; NO_ENTRY_KEPT the map changed but the history keeps no entries.
+# What the last edit transaction left (MapDocument._run_verdict, Rulings R31 and R32).
+# ENTRY_KEPT and NO_ENTRY_KEPT mark a changed map; staged agent edits also use
+# REVERTED to distinguish a write that cleared Redo from an untouched map.
 ENTRY_KEPT, NO_ENTRY_KEPT = "entry kept", "no entry kept"
 SIDECAR_TYPES_REFUSAL = ("A script's sidecar is built from TED-Edit's own types only "
                          "(no subclasses; tuples, not lists)")
@@ -937,10 +937,7 @@ class MapDocument:
     # by identity, and spends the token on entry, before the call can
     # dispatch anything (Rulings R20, R22, R23).
     _run_issued = None
-    # What the last script run left (Rulings R31, R32): "", ENTRY_KEPT or
-    # NO_ENTRY_KEPT, set by script_run alone, after the script's code is
-    # over, from the run's one outcome; scripting.run's result and summary
-    # read it.
+    # The edit transaction's outcome after its writes and history are settled.
     _run_verdict = ""
 
     def __setattr__(self, name, value):
@@ -1659,7 +1656,7 @@ class MapDocument:
         self._write("height_reference_range", transform_state[-1])
         self._transform_state = transform_state
 
-    def _restore_objects(self, state):
+    def _restore_objects(self, state: tuple[Any, ...], *, layer_names: tuple[str, ...] | None = None) -> None:
         (operations, objects, self._object_preview_bytes,
          fields, ordered, self._settings_signature, decals, tracks, zones,
          transform_state, self._check, self._preview_origin, sidecar) = state
@@ -1695,7 +1692,10 @@ class MapDocument:
         self._transform_state = transform_state
         if self._run is not None:
             self._record_lists()        # restored by the document's own restore
-        self._refresh_layer_names()
+        if layer_names is None:
+            self._refresh_layer_names()
+        else:
+            self._write("layer_names", layer_names)
 
     def object_occurrences(self):
         """Index the already parsed roster once per object snapshot."""
@@ -4241,6 +4241,9 @@ class MapDocument:
                     self._write("clamps", clamps)
                 if outcome == CHANGED:
                     verdict = ENTRY_KEPT if settings["max_entries"] else NO_ENTRY_KEPT
+                elif agent_notifications and outcome == REVERTED:
+                    # A staged agent edit must clear Redo even if it wrote back the original content.
+                    verdict = REVERTED
             completed = True
         finally:
             self._run_verdict = verdict

@@ -1229,8 +1229,26 @@ def _fade_hold_ratio(kept: np.ndarray, feature_scale_world: float) -> np.ndarray
     return np.where(kept, 1.0, np.clip(blurred * KEPT_GROUND_EDGE_GAIN, 0.0, 1.0))
 
 
+@dataclass(frozen=True)
+class GeneratedReliefMasks:
+    heaps: np.ndarray | None
+    valley_skeleton: np.ndarray | None
+
+
+def capture_generated_relief(document: MapDocument) -> GeneratedReliefMasks:
+    heaps: np.ndarray | None = read_generated_heaps(document)
+    valley_skeleton: np.ndarray | None = read_generated_valley_skeleton(document)
+    return GeneratedReliefMasks(
+        heaps.copy() if heaps is not None else None,
+        valley_skeleton.copy() if valley_skeleton is not None else None,
+    )
+
+
 def read_generated_heaps(document: MapDocument) -> np.ndarray | None:
     """The heap cells shape_reference_relief generated in this session, else those its sidecar record holds."""
+    detached: GeneratedReliefMasks | None = getattr(document, "_agent_generated_relief", None)
+    if detached is not None:
+        return detached.heaps
     heaps: np.ndarray | None = GENERATED_HEAP_CELLS.get(document)
     if heaps is None:
         heaps = unpack_relief_cells(document, "heaps")
@@ -1240,6 +1258,9 @@ def read_generated_heaps(document: MapDocument) -> np.ndarray | None:
 
 def read_generated_valley_skeleton(document: MapDocument) -> np.ndarray | None:
     """The valley skeleton shape_reference_relief generated in this session, else the one its sidecar record holds."""
+    detached: GeneratedReliefMasks | None = getattr(document, "_agent_generated_relief", None)
+    if detached is not None:
+        return detached.valley_skeleton
     skeleton: np.ndarray | None = GENERATED_VALLEY_SKELETONS.get(document)
     if skeleton is None:
         skeleton = unpack_relief_cells(document, "valley_skeleton")

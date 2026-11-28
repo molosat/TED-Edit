@@ -1710,4 +1710,4 @@ def register_water_tools() -> None:
                 "polygon": {**POLYGON, "description": "Area to sink ponds in; default the playable area. The pond "
                             "count and water share scale with its share of the playable area."},
                 "seed": {"type": "integer"}}},
-        True, sink_ponds, prepare=_prepare_sink_ponds))
+        True, sink_ponds, prepare=_prepare_sink_ponds, stage_on_worker=True))

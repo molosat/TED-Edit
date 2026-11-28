@@ -74,6 +74,8 @@ class ToolSpec:
     dynamic_properties: Callable[[], dict[str, object]] | None = None
     # Runs before the undo step opens: reading reference maps constructs documents, which a step refuses.
     prepare: Callable[[AgentContext, dict[str, object]], None] | None = None
+    # Live calls can stage an agent_step edit (or a layout plan) on a detached document.
+    stage_on_worker: bool = False
 
     def resolve_schema(self) -> dict[str, Any]:
         schema: dict[str, Any] = deepcopy(self.input_schema)
@@ -139,10 +141,10 @@ def prune_no_step_calls(document: MapDocument) -> list[NoStepCall]:
     return calls
 
 
-def _record_if_no_step(context: AgentContext, spec: ToolSpec, previous_entries: int) -> None:
-    if count_history_entries(context.document) != previous_entries:
+def _record_if_no_step(document: MapDocument, spec: ToolSpec, previous_entries: int) -> None:
+    if count_history_entries(document) != previous_entries:
         return
-    prune_no_step_calls(context.document).append(NoStepCall(spec.title, previous_entries))
+    prune_no_step_calls(document).append(NoStepCall(spec.title, previous_entries))
 
 
 def register_edit_guard(guard: EditGuard) -> None:
@@ -244,7 +246,7 @@ def _run_spec(context: AgentContext, spec: ToolSpec, arguments: dict[str, object
             unchanged: bool = result.data.get("changed") is False and current_entries == previous_entries
             if not unchanged:
                 history.relabel_newest(label, previous_entries=previous_entries)
-            _record_if_no_step(context, spec, previous_entries)
+            _record_if_no_step(context.document, spec, previous_entries)
             return result
         try:
             with context.document.agent_step(label):
@@ -254,7 +256,7 @@ def _run_spec(context: AgentContext, spec: ToolSpec, arguments: dict[str, object
         except AgentNotificationFailed as error:
             # The edit already committed; retrying it would repeat the operation.
             return replace(result, warning=str(error))
-        _record_if_no_step(context, spec, previous_entries)
+        _record_if_no_step(context.document, spec, previous_entries)
         return result
     except (kernel.WriteRefusal, SaveRefused) as error:
         raise AgentToolError(str(error)) from error

@@ -944,4 +944,4 @@ def register_forest_tools() -> None:
                                                  "_MP_LAND_ENDOR.TED."},
                 "family": {"type": "string", "enum": list(landmarks.FAMILIES),
                            "description": "Learn from this planet family's pool of shipped maps instead."}}},
-        True, close_forest_ground, prepare=_prepare_close_forest_ground))
+        True, close_forest_ground, prepare=_prepare_close_forest_ground, stage_on_worker=True))

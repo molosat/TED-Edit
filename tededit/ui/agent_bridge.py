@@ -20,10 +20,10 @@ from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 import numpy as np
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
-from tededit import generators, headless
+from tededit import collector, generators, headless
 from tededit.agent.bridge_protocol import (
     CHANGED_MAP,
     CLOSED_MAP,
@@ -47,9 +47,12 @@ from tededit.agent.registry import (
     _validate,
 )
 from tededit.agent.results import ToolResult
+from tededit.agent.staged import (
+    CachedObjectGeometry, Footprint, Occupancy, StagedTool, apply_staged_tool, detach_context, stage_tool,
+)
 from tededit.agent.tools_render import register_render_tools
 from tededit.agent.tools_environment import read_environment_preset
-from tededit.document import MapDocument, SaveResult
+from tededit.document import ENTRY_KEPT, NO_ENTRY_KEPT, MapDocument, SaveResult
 from tededit.templates import TemplateProvider
 
 from .timers import call_later
@@ -60,10 +63,60 @@ if TYPE_CHECKING:
 TOKEN_ENTROPY_BYTES = 32
 ENDPOINT_FILE_MODE = 0o600
 WORKER_POLL_MS = 10
+WORKER_SHUTDOWN_TIMEOUT_SECONDS = 2.0
+MAX_AGENT_GUI_STALL_SECONDS = 2.0
 MAX_RECOMPUTES = 1
 LIVE_CAPTURE_TIMEOUT_SECONDS = 10.0
 CAPTURE_WAIT_SECONDS = 0.05
 LOGGER: logging.Logger = logging.getLogger(__name__)
+
+
+class _WorkerCollectionRelease(QObject):
+    def __init__(self, owner_id: int, workers: list[Thread], shutdown: _CancelledWorkerShutdown) -> None:
+        super().__init__(shutdown)
+        self._owner_id: int = owner_id
+        self.workers: list[Thread] = workers
+        call_later(WORKER_POLL_MS, self, self._release_when_workers_exit)
+
+    def _release_when_workers_exit(self) -> None:
+        if any(worker.is_alive() for worker in self.workers):
+            call_later(WORKER_POLL_MS, self, self._release_when_workers_exit)
+            return
+        self.return_collection()
+
+    def return_collection(self) -> None:
+        collector.return_automatic_collection(self._owner_id)
+        self.deleteLater()
+
+
+class _CancelledWorkerShutdown(QObject):
+    """One per application, with pending worker groups as its Qt children."""
+
+    def __init__(self, application: QCoreApplication) -> None:
+        super().__init__(application)
+        self._register_handlers(application)
+
+    def _register_handlers(self, application: QCoreApplication) -> None:
+        application.aboutToQuit.connect(self._on_application_about_to_quit)
+
+    def _on_application_about_to_quit(self) -> None:
+        # The last window can close before the next poll, so all groups share one quit budget.
+        deadline_seconds: float = monotonic() + WORKER_SHUTDOWN_TIMEOUT_SECONDS
+        pending_groups: list[_WorkerCollectionRelease] = self.findChildren(_WorkerCollectionRelease)
+        workers: list[Thread] = [worker for group in pending_groups for worker in group.workers]
+        for worker in workers:
+            worker.join(timeout=max(0.0, deadline_seconds - monotonic()))
+        running_worker_names: list[str] = [worker.name for worker in workers if worker.is_alive()]
+        if running_worker_names:
+            LOGGER.error(
+                "Agent workers still running after %.1f seconds at shutdown: %s. "
+                "Automatic collection remains disabled.",
+                WORKER_SHUTDOWN_TIMEOUT_SECONDS,
+                ", ".join(running_worker_names),
+            )
+            return
+        for group in pending_groups:
+            group.return_collection()
 
 
 @dataclass
@@ -97,6 +150,10 @@ class PendingCall:
     retries: int = 0
     captures: Queue[CaptureJob] = dataclass_field(default_factory=Queue)
     capture_seconds: float = 0.0
+    footprint_revision: object = None
+    original_limits: bool = False
+    mod_folder: Path | None = None
+    worker: Thread | None = None
 
     @property
     def title(self) -> str:
@@ -123,12 +180,17 @@ class AgentBridge(QObject):
         self._identities: weakref.WeakKeyDictionary[MapDocument, str] = weakref.WeakKeyDictionary()
         self._pending: PendingCall | PendingOperation | None = None
         self._endpoint: Endpoint | None = None
-        self._reply_queues: list[tuple[QLocalSocket, Queue[bytes | Exception]]] = []
+        self._reply_queues: list[tuple[QLocalSocket, Queue[bytes]]] = []
+        self._workers: list[Thread] = []
+        self._worker_collection_owner: int | None = None
+        self._worker_timer: QTimer = QTimer(self)
+        self._worker_timer.setInterval(WORKER_POLL_MS)
         self._register_handlers()
 
     def _register_handlers(self) -> None:
         self.server.newConnection.connect(self._on_server_connection_received)
         self.window.destroyed.connect(self._on_window_destroyed)
+        self._worker_timer.timeout.connect(self._on_worker_timer_timeout)
 
     def _on_window_destroyed(self) -> None:
         self.stop()
@@ -172,6 +234,40 @@ class AgentBridge(QObject):
             self._authenticated.clear()
             self._save_options.clear()
             self._decoders.clear()
+            self._reply_queues.clear()
+            self._stop_tracking_workers()
+
+    def _start_worker(self, worker: Thread) -> Thread:
+        if self._worker_collection_owner is None:
+            self._worker_collection_owner = collector.take_automatic_collection()
+            self._worker_timer.start()
+        worker.start()
+        self._workers.append(worker)
+        return worker
+
+    def _on_worker_timer_timeout(self) -> None:
+        self._workers = [worker for worker in self._workers if worker.is_alive()]
+        if not self._workers:
+            self._stop_tracking_workers()
+
+    def _stop_tracking_workers(self) -> None:
+        owner_id: int | None = self._worker_collection_owner
+        if owner_id is None:
+            return
+        self._worker_timer.stop()
+        workers: list[Thread] = [worker for worker in self._workers if worker.is_alive()]
+        self._workers.clear()
+        self._worker_collection_owner = None
+        if workers:
+            # The application keeps polling on the GUI thread after the bridge is destroyed.
+            application: QCoreApplication | None = QCoreApplication.instance()
+            assert application is not None, "The agent bridge requires a Qt application"
+            shutdown: _CancelledWorkerShutdown | None = application.findChild(_CancelledWorkerShutdown)
+            if shutdown is None:
+                shutdown = _CancelledWorkerShutdown(application)
+            _WorkerCollectionRelease(owner_id, workers, shutdown)
+        else:
+            collector.return_automatic_collection(owner_id)
 
     def _remove_owned_endpoint(self) -> None:
         if self._endpoint is None:
@@ -224,39 +320,42 @@ class AgentBridge(QObject):
             connection.write(encode_frame(reply))
             connection.flush()
 
-    def _queue_reply(self, connection: QLocalSocket, reply: Callable[[], Reply]) -> None:
-        encoded: Queue[bytes | Exception] = Queue()
+    def _queue_reply(self, connection: QLocalSocket, request_id: str, result: ToolResult,
+                     has_committed_edit: bool) -> None:
+        encoded: Queue[bytes] = Queue()
 
         def encode_reply() -> None:
-            try:
-                encoded.put(encode_frame(reply()))
-            except Exception as error:  # noqa: BLE001 - return encoding failures to the GUI.
-                encoded.put(error)
+            encoded.put(AgentBridge._encode_tool_reply(request_id, result, has_committed_edit))
 
+        self._start_worker(Thread(target=encode_reply, daemon=True))
         self._reply_queues.append((connection, encoded))
-        Thread(target=encode_reply, daemon=True).start()
         if len(self._reply_queues) == 1:
             call_later(WORKER_POLL_MS, self, self._deliver_replies)
 
     def _deliver_replies(self) -> None:
-        waiting: list[tuple[QLocalSocket, Queue[bytes | Exception]]] = []
+        waiting: list[tuple[QLocalSocket, Queue[bytes]]] = []
         for connection, encoded in self._reply_queues:
-            try:
-                frame: bytes | Exception = encoded.get_nowait()
-            except Empty:
-                waiting.append((connection, encoded))
-                continue
             if connection not in self._decoders:
                 continue
-            if isinstance(frame, Exception):
-                LOGGER.error("Agent reply encoding failed: %s", frame)
-                connection.disconnectFromServer()
+            try:
+                frame: bytes = encoded.get_nowait()
+            except Empty:
+                waiting.append((connection, encoded))
                 continue
             connection.write(frame)
             connection.flush()
         self._reply_queues = waiting
         if waiting:
             call_later(WORKER_POLL_MS, self, self._deliver_replies)
+
+    @staticmethod
+    def _encode_tool_reply(request_id: str, result: ToolResult, has_committed_edit: bool) -> bytes:
+        try:
+            return encode_frame({"id": request_id, "ok": True, "result": result_to_wire(result)})
+        except Exception as error:  # noqa: BLE001 - preserve the request and commit status on encoding failure.
+            LOGGER.error("Agent reply encoding failed: %s", error)
+            status: str = "The edit committed" if has_committed_edit else "No map edit committed"
+            return encode_frame({"id": request_id, "ok": False, "error": f"{status}. The result could not be encoded."})
 
     def _reply_error(self, connection: QLocalSocket, request_id: str, error: Exception) -> None:
         reply: Reply = {"id": request_id, "ok": False, "error": str(error)}
@@ -327,14 +426,10 @@ class AgentBridge(QObject):
                 raise AgentToolError(f"Unknown tool {name!r}")
             arguments: dict[str, object] = request["arguments"]
             _validate(arguments, spec.resolve_schema(), name)
-            game: headless.Game | None = None
-            if self.window.game_data is not None and self.window.template_provider.xml is not None:
-                mod: str = str(self.window.settings.value("modFolder", "") or "")
-                game = headless.Game(self.window.game_data, self.window.type_names,
-                                     self.window.template_provider.xml, Path(mod) if mod else None)
             save_options: SaveOptions = self._save_options.setdefault(connection, SaveOptions(
                 self.window.controllers.session_controller.get("recompute_lighting")))
-            context: AgentContext = AgentContext(self.window.document, game, self.window.template_provider, save_options)
+            context: AgentContext = AgentContext(self.window.document, self._read_game(self._read_mod_folder()),
+                                                 self.window.template_provider, save_options)
             if name in ("render_view", "compare_views"):
                 context.capture_view = self._capture_view
                 context.capture_game_view = partial(self._capture_view, game_view=True)
@@ -342,7 +437,7 @@ class AgentBridge(QObject):
             self._pending = pending
             self.agent_call_started.emit(spec.title)
             self._check_call(pending)
-            if spec.compute is not None:
+            if spec.stage_on_worker or spec.compute is not None:
                 self._start_compute(pending)
             else:
                 self._commit_call(pending, None)
@@ -350,6 +445,16 @@ class AgentBridge(QObject):
             self._reply_error(connection, request["id"], error)
             if self._pending is not None and self._pending.socket is connection:
                 self._finish_call(self._pending)
+
+    def _read_mod_folder(self) -> Path | None:
+        folder: str = str(self.window.settings.value("modFolder", "") or "")
+        return Path(folder) if folder else None
+
+    def _read_game(self, mod_folder: Path | None) -> headless.Game | None:
+        if self.window.game_data is None or self.window.template_provider.xml is None:
+            return None
+        return headless.Game(self.window.game_data, self.window.type_names,
+                             self.window.template_provider.xml, mod_folder)
 
     def _capture_view(self, camera: object, size_px: int, *, game_view: bool = False, fog: bool = True) -> np.ndarray:
         from tededit.agent.render_host import (
@@ -444,6 +549,9 @@ class AgentBridge(QObject):
         document: MapDocument = pending.context.document
         pending.revision = document.revision
         arguments: dict[str, object] = pending.request.get("arguments", {})
+        if pending.spec.stage_on_worker:
+            self._start_staged_tool(pending, arguments)
+            return
         captured: object | None = None
         snapshot_context: AgentContext | None = None
         if pending.spec.name in ("render_view", "compare_views"):
@@ -473,8 +581,8 @@ class AgentBridge(QObject):
             worker: Thread = Thread(
                 target=self._compute_review, args=(pending, snapshot_context, arguments), daemon=True,
             )
-            worker.start()
-            call_later(WORKER_POLL_MS, self, self._poll_compute)
+            pending.worker = self._start_worker(worker)
+            call_later(WORKER_POLL_MS, self, self._poll_compute, pending)
             return
         if pending.spec.capture is not None:
             captured = pending.spec.capture(pending.context, arguments)
@@ -497,8 +605,50 @@ class AgentBridge(QObject):
             snapshot_context = replace(pending.context, document=snapshot, provider=provider,
                                        check_cancelled=check_cancelled)
         worker: Thread = Thread(target=self._compute, args=(pending, snapshot_context, captured, arguments), daemon=True)
-        worker.start()
-        call_later(WORKER_POLL_MS, self, self._poll_compute)
+        pending.worker = self._start_worker(worker)
+        call_later(WORKER_POLL_MS, self, self._poll_compute, pending)
+
+    def _start_staged_tool(self, pending: PendingCall, arguments: dict[str, object]) -> None:
+        document: MapDocument = pending.context.document
+        if document.history.stroke is not None:
+            raise AgentToolError("Finish the current edit before the agent runs")
+        pending.original_limits = document.original_limits
+        pending.mod_folder = self._read_mod_folder()
+        pending.footprint_revision = document.footprint_revision()
+        types: set[int] = {record.type_crc for record in document.objects}
+        footprints: dict[int, Footprint] = {
+            type_crc: document.obstacle_footprint(type_crc) for type_crc in types
+            if self.window._footprint_cached(type_crc)
+        }
+        occupancies: dict[int, Occupancy | None] = {type_crc: document.occupancy(type_crc) for type_crc in types}
+        geometry: CachedObjectGeometry = CachedObjectGeometry(footprints, occupancies, pending.footprint_revision)
+        cancelled: Event = pending.cancelled
+
+        def check_cancelled() -> None:
+            if cancelled.is_set():
+                raise AgentToolError("Agent call cancelled")
+
+        context: AgentContext = replace(pending.context, game=self._read_game(pending.mod_folder),
+                                        provider=self.window.template_provider)
+        snapshot: AgentContext = detach_context(context, geometry, check_cancelled)
+        # The worker owns only Python inputs and a queue, so Stop can release the socket and window immediately.
+        worker: Thread = Thread(target=self._compute_staged, args=(snapshot, pending.spec, arguments, geometry,
+                                pending.outcomes), daemon=True)
+        pending.worker = self._start_worker(worker)
+        call_later(WORKER_POLL_MS, self, self._poll_compute, pending)
+
+    @staticmethod
+    def _compute_staged(snapshot: AgentContext, spec: ToolSpec, arguments: dict[str, object],
+                        geometry: CachedObjectGeometry, outcomes: Queue[object]) -> None:
+        try:
+            check_cancelled: Callable[[], None] | None = snapshot.check_cancelled
+            assert check_cancelled is not None, "Live snapshots have a cancellation check"
+            check_cancelled()
+            outcome: StagedTool | Exception = stage_tool(snapshot, spec, arguments, geometry)
+            check_cancelled()
+        except Exception as error:  # noqa: BLE001 - deliver the tool failure through the normal bridge path.
+            outcome = error
+        outcomes.put(outcome)
 
     @staticmethod
     def _compute_review(pending: PendingCall, context: AgentContext,
@@ -547,19 +697,25 @@ class AgentBridge(QObject):
             outcome = error
         pending.outcomes.put(outcome)
 
-    def _poll_compute(self) -> None:
-        pending: PendingCall | PendingOperation | None = self._pending
-        if not isinstance(pending, PendingCall):
-            return
-        self._capture_next_view(pending)
-        try:
-            outcome: object = pending.outcomes.get_nowait()
-        except Empty:
-            call_later(WORKER_POLL_MS, self, self._poll_compute)
+    def _poll_compute(self, pending: PendingCall) -> None:
+        if self._pending is not pending:
             return
         try:
             self._check_call(pending)
-            if pending.context.document.revision != pending.revision:
+            self._capture_next_view(pending)
+            worker: Thread | None = pending.worker
+            assert worker is not None, "A compute poll must follow a worker launch"
+            # Check liveness before reading the queue so an exiting worker's last outcome is visible.
+            is_running: bool = worker.is_alive()
+            try:
+                outcome: object = pending.outcomes.get_nowait()
+            except Empty:
+                if not is_running:
+                    raise AgentToolError("The agent worker exited without a result") from None
+                call_later(WORKER_POLL_MS, self, self._poll_compute, pending)
+                return
+            document: MapDocument = pending.context.document
+            if document.revision != pending.revision or self._have_staged_inputs_changed(pending):
                 if pending.retries >= MAX_RECOMPUTES:
                     raise AgentToolError(CHANGED_MAP)
                 pending.retries += 1
@@ -577,8 +733,20 @@ class AgentBridge(QObject):
                     outcome = replace(outcome, document=weakref.ref(pending.context.document))
             self._commit_call(pending, outcome)
         except Exception as error:
-            self._reply_error(pending.socket, pending.request["id"], error)
-            self._finish_call(pending)
+            pending.cancelled.set()
+            try:
+                self._reply_error(pending.socket, pending.request["id"], error)
+            finally:
+                self._finish_call(pending)
+
+    def _have_staged_inputs_changed(self, pending: PendingCall) -> bool:
+        if not pending.spec.stage_on_worker:
+            return False
+        document: MapDocument = pending.context.document
+        # These editor settings can change without a document edit or a new geometry cache.
+        settings_changed: bool = (document.original_limits != pending.original_limits
+                                  or self._read_mod_folder() != pending.mod_folder)
+        return settings_changed or document.footprint_revision() != pending.footprint_revision
 
     def _check_call(self, pending: PendingCall | PendingOperation) -> None:
         if pending.cancelled.is_set():
@@ -596,6 +764,21 @@ class AgentBridge(QObject):
         if pending.context.document.history.stroke is not None:
             raise AgentToolError("Finish the current edit before the agent runs")
 
+        has_committed_edit: bool = False
+        if isinstance(outcome, StagedTool):
+            document: MapDocument = pending.context.document
+            result: ToolResult = apply_staged_tool(document, pending.spec, outcome)
+            has_committed_edit = pending.spec.mutates and document._run_verdict in (ENTRY_KEPT, NO_ENTRY_KEPT)
+        else:
+            result = self._run_and_check_call(pending, outcome)
+        request_id: str = pending.request["id"]
+        if pending.spec.stage_on_worker or pending.spec.name in ("render_view", "compare_views"):
+            self._queue_reply(pending.socket, request_id, result, has_committed_edit)
+        else:
+            self._reply(pending.socket, {"id": request_id, "ok": True, "result": result_to_wire(result)})
+        self._finish_call(pending)
+
+    def _run_and_check_call(self, pending: PendingCall, outcome: object) -> ToolResult:
         def commit_checked(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
             result: ToolResult = (pending.spec.commit(context, outcome) if pending.spec.compute is not None
                                   else pending.spec.run(context, arguments))
@@ -606,16 +789,7 @@ class AgentBridge(QObject):
             self._check_call(pending)
 
         context: AgentContext = replace(pending.context, check_cancelled=check_cancelled)
-        result: ToolResult = _run_spec(context, replace(pending.spec, run=commit_checked),
-                                       pending.request.get("arguments", {}))
-        def result_reply() -> Reply:
-            return {"id": pending.request["id"], "ok": True, "result": result_to_wire(result)}
-
-        if pending.spec.name in ("render_view", "compare_views"):
-            self._queue_reply(pending.socket, result_reply)
-        else:
-            self._reply(pending.socket, result_reply())
-        self._finish_call(pending)
+        return _run_spec(context, replace(pending.spec, run=commit_checked), pending.request.get("arguments", {}))
 
     def _save_map(self, context: AgentContext, arguments: dict[str, object]) -> ToolResult:
         document: MapDocument = context.document
