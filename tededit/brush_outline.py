@@ -3,7 +3,7 @@ triangles the view draws (terrain_surface)."""
 import math
 import numpy as np
 from . import terrain_surface
-from .terrain import HeightfieldGeometry
+from .terrain import CELL_SIZE, HeightfieldGeometry
 
 
 _CORNERS = np.array(((-1, -1), (1, -1), (1, 1), (-1, 1), (-1, -1)), dtype=float)
@@ -43,9 +43,21 @@ def brush_outline(heights, centre_world, brush, surface=terrain_surface.D3D):
     points = outline_unit(brush)
     points = centre + radius*points
     points = np.vstack((points, points[0]))
-    xmax, ymax = (heights.shape[1]-1)*20., (heights.shape[0]-1)*20.
+    extent: tuple[float, float] = (
+        (heights.shape[1] - 1) * CELL_SIZE,
+        (heights.shape[0] - 1) * CELL_SIZE,
+    )
+    return tuple(
+        surface.polyline(heights, path, OUTLINE_LIFT).astype(np.float32)
+        for path in clip_outline_to_extent(points, extent)
+    )
 
+
+def clip_outline_to_extent(
+    points: np.ndarray, extent_world: tuple[float, float]
+) -> tuple[np.ndarray, ...]:
     # Liang-Barsky for every segment and all four boundaries at once.
+    xmax, ymax = extent_world
     a, delta = points[:-1], np.diff(points, axis=0)
     p = np.column_stack((-delta[:, 0], delta[:, 0], -delta[:, 1], delta[:, 1]))
     q = np.column_stack((a[:, 0], xmax-a[:, 0], a[:, 1], ymax-a[:, 1]))
@@ -67,4 +79,4 @@ def brush_outline(heights, centre_world, brush, surface=terrain_surface.D3D):
     if len(paths) > 1 and np.all(abs(paths[-1][-1]-paths[0][0]) <= 1e-7):
         paths[0] = np.vstack((paths[-1], paths[0][1:]))
         paths.pop()
-    return tuple(surface.polyline(heights, path, OUTLINE_LIFT).astype(np.float32) for path in paths)
+    return tuple(paths)

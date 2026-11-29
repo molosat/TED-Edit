@@ -222,7 +222,7 @@ def test_lights_follow_object_assets(make_window, app, shell, monkeypatch):
     assert "? lights" in window.budget().text
     view = _AssetView()
     monkeypatch.setattr(window, "terrain_view", view)
-    key = ("object_assets", window._game_generation, window._map_generation, "request")
+    key = ("object_assets", window._game_generation, window._map_generation, "request", False)
     window._object_assets_requested = key
     window._task_finished(key, "assets")      # the worker's result, through the window's delivery
     assert view.assets == ["assets"]

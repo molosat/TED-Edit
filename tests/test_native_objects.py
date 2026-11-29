@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import struct
+from collections.abc import Callable
 from time import perf_counter
 
 import numpy as np
@@ -21,10 +22,17 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from tededit import kernel
+from tededit.alo import AloModel, model_box
+from tededit.brush_outline import OUTLINE_LIFT
 from tededit.controllers.object_tools import SplineOverlay
+from tededit.controllers.view import OUTSIDE_DIM_SETTING
 from tededit.document import MapDocument
 from tededit.d3d.camera import EditorCamera
-from tededit.overlay_style import MODERN_STYLE
+from tededit.d3d.objects import ObjectAssets, ObjectType, model_key, object_box, object_matrix
+from tededit.d3d.overlays import pick_terrain, selection_size, view_ray
+from tededit.model import ObjectInfo
+from tededit.overlay_style import HALF_RATIO, MODERN_STYLE
+from tededit.terrain import HeightfieldGeometry
 from tededit.tools.hotswap_spike import percentile
 from tededit.ui.main_window import MainWindow
 from tededit.ui.terrain3d import Terrain3DView
@@ -32,8 +40,15 @@ from tededit.ui.d3d_view import D3DTerrainView
 from tededit.ui.viewport_input import ObjectOverlays
 from test_document_save import fx
 from test_native_d3d_lifecycle import make_map  # noqa: F401
-from test_native_ui_modern import (app, game_root, make_window, wait_for, switch,
-    presents_again, qualify_d3d_scene)  # noqa: F401
+from test_native_ui_modern import (
+    app,  # noqa: F401
+    game_root,  # noqa: F401
+    make_window,  # noqa: F401
+    presents_again,
+    qualify_d3d_scene,
+    switch,
+    wait_for,
+)
 from test_native_editing import (map_bytes, pixel_for, screen_image, assert_overlay_pixels)
 
 pytestmark = pytest.mark.native_windows
@@ -454,6 +469,18 @@ SPLINE_MIN_CORE_CONTRAST_RGB_LEVELS = 20
 SPLINE_OUTLINE_TOLERANCE_RGB_LEVELS = 4
 SPLINE_AMBER_RGB = np.array([255, 176, 32])
 SPLINE_COLOUR_TOLERANCE = 5
+DIM_VIEW_CAMERA = EditorCamera((650.0, 420.0, 0.0), 18.0, 0.0, 1250.0)
+DIM_PLAYABLE_BOUNDS = ((280.0, 240.0), (1000.0, 990.0))
+DIM_INSIDE_WORLD = (600.0, 540.0, 0.0)
+DIM_OUTSIDE_WORLD = (190.0, 540.0, 0.0)
+DIM_SKY_ROW = 10
+DIM_COLOUR_TOLERANCE = 3
+SELECTION_PROBE_RADIUS_PX = 2
+SELECTION_ASSETS_TIMEOUT_MS = 60000
+MAP_BOUNDS_CHUNK_ID = 0x103
+PLAYABLE_MIN_MINI_ID = 0x05
+PLAYABLE_MAX_MINI_ID = 0x06
+
 
 
 def test_native_modern_spline_overlay_pixels(object_window: tuple[MainWindow, D3DTerrainView | Terrain3DView]) -> None:
@@ -491,7 +518,73 @@ def test_native_modern_spline_overlay_pixels(object_window: tuple[MainWindow, D3
                 lambda pixels: np.all(abs(pixels - SPLINE_AMBER_RGB) < SPLINE_COLOUR_TOLERANCE, axis=-1))
 
 
-def test_native_object_overlay_pixels(object_window):
+def test_native_outside_bounds_dims_terrain_without_dimming_sky(
+    make_window: Callable[[str], MainWindow],  # noqa: F811
+    renderer: str,
+    game_root: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    lower, upper = DIM_PLAYABLE_BOUNDS
+    bounds_minis: bytes = fx.mini(
+        PLAYABLE_MIN_MINI_ID, struct.pack("<3f", *lower, 0.0)
+    ) + fx.mini(PLAYABLE_MAX_MINI_ID, struct.pack("<3f", *upper, 0.0))
+    extra_terrain: bytes = fx.chunk(
+        MAP_BOUNDS_CHUNK_ID, bounds_minis
+    ) + fx.passability_chunk([1] * (SIZE * SIZE))
+    grid: bytes = fx.height_grid(
+        SIZE, SIZE, layers=fx.layer_list(fx.retail_like_names())
+    )
+    map_path: Path = tmp_path / "outside-dim.ted"
+    map_path.write_bytes(fx.land_map(grid=grid, extra_terrain=extra_terrain))
+    window, view = open_object_window(make_window, renderer, game_root, map_path, set())
+    assert window.document.playable_bounds() == DIM_PLAYABLE_BOUNDS
+    view.camera = DIM_VIEW_CAMERA
+    view.set_show_objects(False)
+    plain, ratio = frame_image(window, view)
+    assert window.controllers.view.set(OUTSIDE_DIM_SETTING, True)
+    dimmed, _ratio = frame_image(window, view)
+    outside: QPoint = pixel_for(view, DIM_OUTSIDE_WORLD)
+    inside: QPoint = pixel_for(view, DIM_INSIDE_WORLD)
+    width, height = view.view_size()
+    sky_ray = view_ray(
+        view.effective_camera, width, height, width / 2, DIM_SKY_ROW / ratio
+    )
+    assert sky_ray is not None
+    assert pick_terrain(HeightfieldGeometry(window.model.heights), *sky_ray) is None
+    outside_pixel = (round(outside.y() * ratio), round(outside.x() * ratio))
+    inside_pixel = (round(inside.y() * ratio), round(inside.x() * ratio))
+    assert plain[outside_pixel].max() > SPLINE_MIN_CORE_CONTRAST_RGB_LEVELS
+    np.testing.assert_allclose(
+        dimmed[outside_pixel],
+        plain[outside_pixel] * (1 - MODERN_STYLE.outside_dim_ratio),
+        atol=DIM_COLOUR_TOLERANCE,
+    )
+    np.testing.assert_array_equal(dimmed[inside_pixel], plain[inside_pixel])
+    np.testing.assert_array_equal(dimmed[DIM_SKY_ROW], plain[DIM_SKY_ROW])
+
+
+def _opengl_selection_ring_probe(view: Terrain3DView, selected: ObjectInfo) -> QPoint:
+    assets: ObjectAssets | None = view._selection_assets
+    assert assets is not None, "OpenGL selection assets did not load"
+    object_type: ObjectType | None = assets.types.get(selected.type_crc)
+    assert object_type is not None, f"Missing object type for {selected.objectid}"
+    model: AloModel | None = assets.models.get(model_key(object_type))
+    assert model is not None, f"Missing model for {object_type.name}"
+    bounds: tuple[np.ndarray, np.ndarray] | None = model_box(model)
+    assert bounds is not None, f"Expected model bounds for {object_type.name}"
+    placement: np.ndarray = object_matrix(selected.position, selected.rotation, object_type.scale)
+    centre, extents = object_box(bounds, placement)
+    radius_world: float = float(selection_size(extents, object_type.select_box)) * HALF_RATIO
+    return pixel_for(view, (centre[0] + radius_world, centre[1], OUTLINE_LIFT))
+
+
+def _is_amber(pixels: np.ndarray) -> np.ndarray:
+    return (np.abs(pixels - SPLINE_AMBER_RGB) <= SPLINE_COLOUR_TOLERANCE).all(axis=-1)
+
+
+def test_native_object_overlay_pixels(
+    object_window: tuple[MainWindow, D3DTerrainView | Terrain3DView],
+) -> None:
     window, view = object_window
     renderer = window.settings.value("terrainRenderer")
     doc = window.document
@@ -515,14 +608,17 @@ def test_native_object_overlay_pixels(object_window):
     results["marquee_edge_pixels"] = near(marked, ratio, edge, 2, magenta)
     assert results["marquee_edge_pixels"] > 0, results
     assert near(plain, ratio, edge, 2, magenta) == 0
-    if renderer == "OpenGL":
-        # Selection highlight: a magenta box around each selected marker.
+    if isinstance(view, Terrain3DView):
         assert selection(window) == {11, 12}
+        assert wait_for(lambda: view._selection_assets is not None, SELECTION_ASSETS_TIMEOUT_MS)
+        selected_object: ObjectInfo = next(
+            entry for entry in window.model.objects if entry.objectid == 11
+        )
+        ring_edge: QPoint = _opengl_selection_ring_probe(view, selected_object)
         selected, _ = frame_image(window, view)
-        box = pixel_for(view, (LAYOUT[11][0], LAYOUT[11][1], 11))
-        results["selection_pixels"] = near(selected, ratio, box, 18, magenta)
+        results["selection_pixels"] = near(selected, ratio, ring_edge, SELECTION_PROBE_RADIUS_PX, _is_amber)
         assert results["selection_pixels"] > 0
-        assert near(plain, ratio, box, 18, magenta) == 0
+        assert near(plain, ratio, ring_edge, SELECTION_PROBE_RADIUS_PX, _is_amber) == 0
     # Ghost: Place mode hover.
     mode(window, "Place")
     point = empty_ground(view)

@@ -3,13 +3,15 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QObject, Signal, Qt, QPoint, QEvent, QSize
-from PySide6.QtGui import QResizeEvent
+from PySide6.QtCore import QObject, Signal, Qt, QPoint, QEvent, QSettings, QSize
+from PySide6.QtGui import QAction, QResizeEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget, QTabWidget, QMainWindow
 
 from editing_helpers import app, hub, flat_map, bumpy_map, big_map, make_map, fake_3d, make_window, fx  # noqa: F401
+from tededit.controllers.view import OUTSIDE_DIM_SETTING
 from tededit.d3d.camera import EditorCamera, LookThroughCamera
+from tededit.ui import main_window
 from tededit.ui.minimap import Minimap, capture_minimap, render_minimap, frustum_polygon
 from tededit.ui.shells.chips import CameraChips, KeyHintStrip, LayerMenu
 from tededit.ui.toasts import ToastHost
@@ -49,7 +51,7 @@ def test_chips_camera_layers_hints_and_theme(hub, app):
     assert isinstance(layers, LayerMenu) and camera.layers_button.menu() is layers
     assert layers.property("tedTheme")
     assert list(layers.items) == ["objects", "passability", "wireframe", "particles", "shadows", "fog",
-                                  "water", "decals", "tracks", "heat", "ranges", "zones"]
+                                  "water", "decals", "tracks", "heat", "ranges", "zones", "outside_dim"]
     assert [action for action in layers.actions()] == list(layers.items.values())
     camera.buttons["Overhead"].click()
     camera.refresh()
@@ -539,6 +541,12 @@ def test_each_layer_chip_updates_setting_and_view_setter(make_window, flat_map, 
                    particles="set_show_particles", shadows="set_show_shadows", fog="set_show_fog",
                    water="set_show_water", heat="set_post", ranges="set_show_ranges",
                    decals="set_decals", tracks="set_tracks", zones="set_zones")
+    setters["outside_dim"] = "set_outside_dim_visible"
+    monkeypatch.setattr(
+        view, setters["outside_dim"],
+        lambda visible: calls.__setitem__("set_outside_dim_visible", (visible,)),
+        raising=False,
+    )
     for key, button in window.shell.layer_menu.items.items():
         before = window.controllers.view.get(key + "_visible")
         if not button.isEnabled():
@@ -548,6 +556,19 @@ def test_each_layer_chip_updates_setting_and_view_setter(make_window, flat_map, 
         button.trigger()
         assert window.controllers.view.get(key + "_visible") is not before
         assert setters[key] in calls, key
+
+    layers_entry: QAction = window.shell.layer_menu.items["outside_dim"]
+    view_entry: QAction = window.outside_dim_action
+    assert layers_entry.isChecked() and view_entry.isChecked()
+    for checked in (False, True):
+        calls.clear()
+        view_entry.trigger()
+        assert view_entry.isChecked() is checked
+        assert layers_entry.isChecked() is checked
+        assert calls[setters["outside_dim"]] == (checked,)
+        window.settings.sync()
+        settings: QSettings = main_window.QSettings("tededit", "tededit")
+        assert settings.value(f"view/{OUTSIDE_DIM_SETTING}", type=bool) is checked
 
 
 @pytest.mark.parametrize("shell", ["legacy", "modern"])

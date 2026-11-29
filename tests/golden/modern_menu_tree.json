@@ -1015,6 +1015,15 @@
     "visible": true
    },
    {
+    "text": "Dim outside playable bounds",
+    "data": null,
+    "shortcuts": [],
+    "checkable": true,
+    "icon_null": true,
+    "status_tip": "",
+    "visible": true
+   },
+   {
     "menu": "Reference image",
     "items": [
      {

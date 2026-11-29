@@ -5,10 +5,11 @@ from collections.abc import Callable
 from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QWidget
 
 from ..theme import apply_theme
-from ...controllers.view import LAYER_LABELS
+from ...controllers.view import LAYER_LABELS, OUTSIDE_DIM_LABEL
 
 LAYERS = ("objects", "passability", "wireframe", "particles", "shadows", "fog", "water", "decals",
-          "tracks", "heat", "ranges", "zones")
+          "tracks", "heat", "ranges", "zones", "outside_dim")
+MENU_LABELS: dict[str, str] = {**LAYER_LABELS, "ranges": "Ranges", "outside_dim": OUTSIDE_DIM_LABEL}
 LAYER_SUPPORT = {"wireframe": "set_wireframe", "particles": "set_show_particles",
                  "shadows": "set_show_shadows", "fog": "set_show_fog",
                  "water": "set_show_water", "heat": "set_post", "ranges": "set_show_ranges",
@@ -87,7 +88,7 @@ class LayerMenu(QMenu):
         self.setToolTipsVisible(True)
         self.items = {}
         for key in LAYERS:
-            action = self.addAction("Ranges" if key == "ranges" else LAYER_LABELS[key])
+            action = self.addAction(MENU_LABELS[key])
             action.setObjectName("view." + key + "_visible")
             action.setCheckable(True)
             action.triggered.connect(lambda checked=False, key=key: self.hub.view.set(key + "_visible", checked))

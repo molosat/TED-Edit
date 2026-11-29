@@ -412,6 +412,8 @@ def test_native_view_places_the_overlays_and_follows_the_tool(app):
         terrain_draws, brush_draws, selection_draws, boundary_draws = [("pass",)], [("blob",)], [("ring",)], [("line",)]
         object_draws = zone_draws = feature_draws = []   # Phase 4 lists, empty here
         grid_draws = reference_draws = compass_draws = []   # Phase 8 M8 lists, empty here
+        outside_dim_draws: list[tuple[int, ...]] = []
+        ground_screen_draws: list[tuple[int, ...]] = []
         def __getattr__(self, name):
             return lambda *args, **kwargs: calls.append((name, args))
     view._scene, view._objects, view._prims, view._overlays = scene, Objects(), Prims(), Overlays()

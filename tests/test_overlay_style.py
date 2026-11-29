@@ -4,6 +4,12 @@ import numpy as np
 import pytest
 
 from tededit.d3d.camera import perspective_fov_rh
+from tededit.overlay_shapes import (
+    Marker,
+    PointWorld,
+    ShapeRole,
+    spline_screen_triangles,
+)
 from tededit.overlay_style import (
     MODERN_STYLE,
     ProjectedPoints,
@@ -29,6 +35,8 @@ VERTEX_COLUMNS = 6
 VIEWPORT_CORNERS = 2
 CAMERA_HEIGHT_WORLD = 100.0
 CLIP_MARGIN_PX = 10.0
+CAMERA_FOV_RADIANS: float = np.pi * 0.5
+
 
 
 def test_band_is_constant_width_in_pixels() -> None:
@@ -117,10 +125,60 @@ def test_clip_polyline_runs_keep_visible_segments_at_the_near_plane() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("start_world", "expected_pixels"),
+    [
+        ((0.0, 0.0, -50.0), [[400.0, 300.0], [445.0, 300.0]]),
+        ((-1.0, 0.0, 0.0), [[432.0, 300.0], [459.0, 300.0]]),
+    ],
+)
+def test_clip_polyline_runs_keeps_visible_segment_at_the_far_plane(
+    start_world: PointWorld, expected_pixels: list[list[float]]
+) -> None:
+    near_world = 10.0
+    far_world = 100.0
+    projection: np.ndarray = perspective_fov_rh(
+        CAMERA_FOV_RADIANS,
+        VIEWPORT_WIDTH_PX / VIEWPORT_HEIGHT_PX,
+        near_world,
+        far_world,
+    )
+    points: np.ndarray = np.array([start_world, (30.0, 0.0, -150.0)])
+    projected: ProjectedPoints = project_points(
+        points,
+        np.eye(MATRIX_DIMENSION),
+        projection,
+        VIEWPORT_WIDTH_PX,
+        VIEWPORT_HEIGHT_PX,
+    )
+    run: np.ndarray
+    (run,) = clip_polyline_runs(
+        projected, VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX, CLIP_MARGIN_PX
+    )
+    np.testing.assert_allclose(run, expected_pixels, atol=PIXEL_TOLERANCE_PX)
+
+
+@pytest.mark.parametrize(
+    "role", [ShapeRole.HANDLE, ShapeRole.ACTIVE_HANDLE, ShapeRole.GHOST]
+)
+def test_spline_markers_beyond_the_far_plane_are_discarded(role: ShapeRole) -> None:
+    beyond_far_plane_world = (0.0, 0.0, 2.0)
+    marker: Marker = Marker(beyond_far_plane_world, role, 0.0)
+    rows: np.ndarray = spline_screen_triangles(
+        (marker,),
+        np.eye(MATRIX_DIMENSION),
+        np.eye(MATRIX_DIMENSION),
+        VIEWPORT_WIDTH_PX,
+        VIEWPORT_HEIGHT_PX,
+        1.0,
+    )
+    assert rows.size == 0
+
+
 def test_clip_polyline_runs_drops_unprojectable_and_offscreen_segments() -> None:
     pixels = np.array([[1e308, 25.0], [-1e308, 50.0], [100.0, -100.0], [200.0, -100.0]])
     projected = ProjectedPoints(
-        pixels, np.zeros(len(pixels)), np.ones(len(pixels), dtype=bool)
+        pixels, np.ones(len(pixels), dtype=bool)
     )
     assert not clip_polyline_runs(
         projected, VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX, CLIP_MARGIN_PX
@@ -152,3 +210,5 @@ def test_tokens_match_the_spec() -> None:
     assert MODERN_STYLE.handle_radius_px == 6.5
     assert MODERN_STYLE.active_radius_px == 9.0
     assert MODERN_STYLE.active_argb == 0xFFFFB020
+    assert MODERN_STYLE.ghost_opacity_ratio == 0.65
+    assert MODERN_STYLE.ghost_radius_px == 4.0

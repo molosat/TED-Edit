@@ -20,15 +20,43 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from .. import terrain_surface
 from ..model import MapModel
-from ..overlay_shapes import spline_screen_triangles, spline_shapes
-from ..overlay_style import (ALPHA_MAX, ALPHA_SHIFT, COLOUR_COLUMN, HALF_RATIO, MODERN_STYLE, UV_COLUMN,
+from ..overlay_shapes import (
+    BrushRings,
+    Marker,
+    PointWorld,
+    Polyline,
+    SelectionBox,
+    WorldBounds,
+    boundary_shapes,
+    brush_overlay_shapes,
+    build_brush_rings,
+    ground_screen_triangles,
+    ordered_bounds,
+    selection_box_for_object,
+    selection_shapes,
+    spline_screen_triangles,
+    spline_shapes,
+    static_guides_match_heights,
+)
+from ..overlay_style import (ALPHA_MAX, ALPHA_SHIFT, COLOUR_COLUMN, GHOST_UV_STRIDE, HALF_RATIO, MODERN_STYLE, UV_COLUMN,
                              VERTEX_COLUMNS, OverlayStyle, OverlayStyleName, apply_opacity, validate_overlay_style)
 from ..feature_preview import track_mesh, _texture
 from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
                        build_mesh, object_markers, texture_array)
 
 if TYPE_CHECKING:
+    from ..brushes import Brush
+    from ..d3d.camera import LookThroughCamera
+    from ..d3d.objects import ObjectAssets
     from ..terrain import HeightfieldGeometry
+
+
+@dataclass(frozen=True)
+class _StaticGroundScreen:
+    key: tuple[object, ...]
+    geometry: "HeightfieldGeometry"
+    shapes: tuple[Polyline, ...]
+    rows: np.ndarray
 
 
 @dataclass
@@ -155,6 +183,8 @@ uniform float overlay_opacity;
 uniform bool has_overlay;
 uniform bool has_light;
 uniform bool flat_plane;
+uniform vec4 playable_bounds;
+uniform float outside_dim_ratio;
 out vec4 colour;
 void main() {
     vec2 uv = grid / repeat_cells;
@@ -198,6 +228,10 @@ void main() {
                              (fog_far - fog_near), 0.0, 1.0);
         base.rgb = mix(base.rgb, fog_colour, factor);
     }
+    if (outside_dim_ratio > 0.0 &&
+        (any(lessThan(grid, playable_bounds.xy)) || any(greaterThan(grid, playable_bounds.zw)))) {
+        base.rgb *= 1.0 - outside_dim_ratio;
+    }
     colour = vec4(base.rgb, 1.0);
 }
 """
@@ -217,17 +251,19 @@ void main() { colour = vec4(marker_colour, opacity > 0.0 ? opacity : 1.0); }
 """
 
 _SCREEN_OVERLAY_VERTEX = """#version 330 core
-layout(location=0) in vec3 position;
+layout(location=0) in vec2 position;
 layout(location=1) in vec4 packed_bgra;
 layout(location=2) in vec2 local_position;
+uniform float ghost_uv_stride;
 out vec4 vertex_colour;
 out vec2 ghost_position;
 flat out float ghost_shape;
 void main() {
-    gl_Position = vec4(position.xy, 0.0, 1.0);
+    gl_Position = vec4(position, 0.0, 1.0);
     vertex_colour = packed_bgra.bgra;
+    ghost_shape = round(local_position.x / ghost_uv_stride);
     ghost_position = local_position;
-    ghost_shape = position.z;
+    ghost_position.x -= ghost_shape * ghost_uv_stride;
 }
 """
 
@@ -254,7 +290,7 @@ void main() {
 }
 """
 
-SCREEN_POSITION_COMPONENTS = 3
+SCREEN_POSITION_COMPONENTS = 2
 SCREEN_COLOUR_COMPONENTS = 4
 SCREEN_UV_COMPONENTS = 2
 SCREEN_UV_ATTRIBUTE = 2
@@ -405,7 +441,6 @@ void main() {
 """
 
 
-from dataclasses import replace
 from ..d3d.camera import EditorCamera, map_camera, for_document, editor_view_basis
 from ..d3d.overlays import pick_terrain as terrain_hit, pick_boxes
 from .viewport_input import (CameraSurface, CinematicOverlays, FeatureOverlays, ViewportInput, ObjectOverlays,
@@ -509,6 +544,16 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._screen_spline_key: tuple[ObjectOverlays, int, int, int, float, bytes, bytes] | None = None
         self._screen_spline_rows: np.ndarray = EMPTY_SCREEN_ROWS
         self._screen_spline_uploaded: np.ndarray | None = None
+        self._ground_screen_key: tuple[object, ...] | None = None
+        self._ground_screen_rows: np.ndarray = EMPTY_SCREEN_ROWS
+        self._static_ground_screen: _StaticGroundScreen | None = None
+        self._brush_rings: BrushRings | None = None
+        self._combined_screen_sources: tuple[np.ndarray, np.ndarray] | None = None
+        self._combined_screen_rows: np.ndarray = EMPTY_SCREEN_ROWS
+        self._selection_assets: ObjectAssets | None = None
+        self._selection_ground_boxes: tuple[tuple[int, ...], tuple[SelectionBox, ...]] | None = None
+        self._playable_bounds: WorldBounds | None = None
+        self._outside_dim_visible = False
         self._screen_spline_program = 0
         self._screen_spline_vao = 0
         self._screen_spline_vbo = 0
@@ -691,10 +736,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self.input.set_effective_tool(tool)
         self._apply_overlay()
 
-    def set_brush(self, brush):
+    def set_brush(self, brush: "Brush | None") -> None:
         if self._brush == brush:
             return
         self._brush = brush
+        self._brush_rings = None
         self._push_brush()
 
     @property
@@ -738,9 +784,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if style == self._overlay_style:
             return
         self._overlay_style = style
+        self._push_brush()
         self.request_frame()
 
-    def _refresh_markers(self):
+    def _refresh_markers(self) -> None:
+        self._selection_ground_boxes = None
         model = self._model
         hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
         visible = tuple(o for o in model.objects if o.objectid not in hidden) if model else ()
@@ -773,8 +821,9 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._base_markers[2*i:2*i+2, 2] = (z+1, z+21)
             self._markers_dirty = True
 
-    def set_object_drag_preview(self, positions):
+    def set_object_drag_preview(self, positions: dict[int, PointWorld]) -> None:
         if positions != self._drag_preview:
+            self._selection_ground_boxes = None
             changed = set(positions) | set(self._drag_preview)
             self._drag_preview = dict(positions)
             for oid in changed:
@@ -809,7 +858,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         elif state.placed_splines:
             state = replace(state, placed_splines=())
         parts = []
-        if self._show_objects:
+        if self._show_objects and self._overlay_style == "legacy":
             for oid, (centre, extents) in self.object_pick_boxes(self._selection).items():
                 corners = np.array([centre+extents*np.array((x, y, z)) for x, y, z in
                     ((-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1))])
@@ -832,15 +881,135 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             return EMPTY_SCREEN_ROWS
         has_heights: bool = self._model is not None and self._model.heights is not None
         geometry: HeightfieldGeometry | None = self._heightfield_geometry() if has_heights else None
-        _world, view, projection = self.effective_camera.matrices(*self.view_size())
+        camera: EditorCamera | LookThroughCamera = self.look_through or self._camera
+        _world, view, projection = camera.matrices(*self.view_size())
         key = (state, id(geometry), width_px, height_px, ratio, view.tobytes(), projection.tobytes())
         if key != self._screen_spline_key:
             heights_geometry: HeightfieldGeometry | None = geometry if geometry is not None and geometry.valid else None
             shapes = spline_shapes(state, heights_geometry, self.TERRAIN_SURFACE)
             self._screen_spline_rows = spline_screen_triangles(shapes, view, projection, width_px, height_px, ratio,
-                                                               ghost_markers=True, analytic_ghosts=True)
+                                                               analytic_ghosts=True)
             self._screen_spline_key = key
         return self._screen_spline_rows
+
+    def ground_overlay_screen_rows(
+        self, width_px: int, height_px: int, ratio: float
+    ) -> np.ndarray:
+        if self._overlay_style != "modern":
+            return EMPTY_SCREEN_ROWS
+        selected: tuple[SelectionBox, ...] = self._selected_ground_boxes()
+        centre: PointWorld | None = (
+            (*self._hover, 0.0) if self._hover is not None else None
+        )
+        has_brush: bool = centre is not None and self._brush is not None
+        has_ground_guides: bool = (
+            bool(selected) or has_brush or self._playable_bounds is not None
+        )
+        if not has_ground_guides:
+            return EMPTY_SCREEN_ROWS
+        mirror = self._feature_overlays.mirror
+        geometry: HeightfieldGeometry = self._heightfield_geometry()
+        camera: EditorCamera | LookThroughCamera = self.look_through or self._camera
+        _world, view, projection = camera.matrices(*self.view_size())
+        static_key: tuple[object, ...] = (
+            selected,
+            self._playable_bounds,
+            width_px,
+            height_px,
+            ratio,
+            view.tobytes(),
+            projection.tobytes(),
+        )
+        key: tuple[object, ...] = (*static_key, id(geometry), self._hover, self._brush, mirror)
+        if key == self._ground_screen_key:
+            return self._ground_screen_rows
+        heights: np.ndarray | None = geometry.pick_heights if geometry.valid else None
+        cached: _StaticGroundScreen | None = self._static_ground_screen
+        if cached is not None and self._static_guides_match(cached, static_key, geometry):
+            if cached.geometry is not geometry:
+                cached = replace(cached, geometry=geometry)
+        else:
+            rings: tuple[Polyline, ...] = selection_shapes(selected, heights, self.TERRAIN_SURFACE)
+            boundary: tuple[Polyline, ...] = boundary_shapes(
+                self._playable_bounds, heights, self.TERRAIN_SURFACE
+            )
+            shapes: tuple[Polyline, ...] = (*boundary, *rings)
+            rows: np.ndarray = ground_screen_triangles(
+                shapes, view, projection, width_px, height_px, ratio
+            )
+            cached = _StaticGroundScreen(static_key, geometry, shapes, rows)
+        self._static_ground_screen = cached
+        brush: "Brush | None" = self._brush
+        if self._brush_rings is None and brush is not None:
+            self._brush_rings = build_brush_rings(brush, brush.radius, brush.falloff)
+        brush_shapes: tuple[Polyline | Marker, ...] = brush_overlay_shapes(
+            centre, brush, mirror, heights, self.TERRAIN_SURFACE, rings=self._brush_rings
+        )
+        brush_rows: np.ndarray = ground_screen_triangles(
+            brush_shapes, view, projection, width_px, height_px, ratio
+        )
+        self._ground_screen_rows = brush_rows if len(brush_rows) else cached.rows
+        if len(cached.rows) and len(brush_rows):
+            self._ground_screen_rows = np.concatenate((cached.rows, brush_rows))
+        self._ground_screen_key = key
+        return self._ground_screen_rows
+
+    def _static_guides_match(
+        self,
+        cached: _StaticGroundScreen,
+        key: tuple[object, ...],
+        geometry: "HeightfieldGeometry",
+    ) -> bool:
+        if cached.key != key:
+            return False
+        if cached.geometry is geometry:
+            return True
+        if cached.geometry.valid != geometry.valid:
+            return False
+        if not geometry.valid:
+            return True
+        return static_guides_match_heights(cached.shapes, geometry.pick_heights, self.TERRAIN_SURFACE)
+
+    def set_selection_assets(self, assets: "ObjectAssets | None") -> None:
+        if assets is self._selection_assets:
+            return
+        self._selection_assets = assets
+        self._selection_ground_boxes = None
+        self.request_frame()
+
+    def set_playable_bounds(self, bounds: WorldBounds | None) -> None:
+        if bounds != self._playable_bounds:
+            self._playable_bounds = bounds
+            self.request_frame()
+
+    def set_outside_dim_visible(self, visible: bool) -> None:
+        if visible != self._outside_dim_visible:
+            self._outside_dim_visible = visible
+            self.request_frame()
+
+    def _selected_ground_boxes(self) -> tuple[SelectionBox, ...]:
+        has_visible_selection: bool = self._show_objects and bool(self._selection)
+        if not has_visible_selection or self._model is None:
+            return ()
+        cached_boxes: tuple[tuple[int, ...], tuple[SelectionBox, ...]] | None = (
+            self._selection_ground_boxes
+        )
+        if cached_boxes is not None and cached_boxes[0] == self._selection:
+            return cached_boxes[1]
+        wanted: set[int] = set(self._selection).intersection(self._marker_rows)
+        boxes: tuple[SelectionBox, ...] = ()
+        if wanted:
+            boxes = tuple(
+                selection_box_for_object(
+                    selected,
+                    self._drag_preview.get(selected.objectid, selected.position),
+                    self._selection_assets,
+                )
+                for selected in self._model.objects
+                if selected.objectid in wanted
+            )
+        self._selection_ground_boxes = self._selection, boxes
+        return boxes
 
     def set_track_selection(self, index=-1, point=-1):
         self._track_selection = (int(index), int(point))
@@ -1081,7 +1250,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._hover = hover
         self._push_brush()
 
-    def _push_brush(self):
+    def _push_brush(self) -> None:
+        if self._overlay_style == "modern":
+            if not self._suspended:
+                self.update()
+            return
         outline = self._brush_paths(self._hover)
         if outline is getattr(self, "_outline", None):
             return
@@ -1106,8 +1279,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def set_model(self, model: MapModel) -> None:
         self._heightfield_cache = None
         self._screen_spline_key = None
+        self._ground_screen_key = None
+        self._selection_ground_boxes = None
         self._zone_dirty = True   # the tint drapes on the new heights
         if model is None:
+            self._static_ground_screen = None
             self._model = self._mesh = self._feature_rows = self._cinematic_marker_rows = None
             self._push_brush()
             return
@@ -2024,8 +2200,22 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def _draw_screen_spline(self) -> None:
         ratio: float = self.devicePixelRatioF()
-        rows: np.ndarray = self.object_overlay_screen_rows(round(self.width() * ratio), round(self.height() * ratio),
-                                                            ratio)
+        width_px: int = round(self.width() * ratio)
+        height_px: int = round(self.height() * ratio)
+        ground: np.ndarray = self.ground_overlay_screen_rows(width_px, height_px, ratio)
+        objects: np.ndarray = self.object_overlay_screen_rows(
+            width_px, height_px, ratio
+        )
+        if not len(ground) or not len(objects):
+            self._draw_screen_rows(ground if len(ground) else objects)
+            return
+        sources: tuple[np.ndarray, np.ndarray] | None = self._combined_screen_sources
+        if sources is None or ground is not sources[0] or objects is not sources[1]:
+            self._combined_screen_sources = ground, objects
+            self._combined_screen_rows = np.concatenate((ground, objects))
+        self._draw_screen_rows(self._combined_screen_rows)
+
+    def _draw_screen_rows(self, rows: np.ndarray) -> None:
         if not len(rows):
             return
         needs_program: bool = not self._screen_spline_program
@@ -2052,6 +2242,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows, GL.GL_DYNAMIC_DRAW)
             self._screen_spline_uploaded = rows
         GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glDepthMask(GL.GL_FALSE)
         GL.glEnable(GL.GL_BLEND)
         GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
         try:
@@ -2063,6 +2254,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         finally:
             GL.glDisable(GL.GL_BLEND)
             GL.glEnable(GL.GL_DEPTH_TEST)
+            GL.glDepthMask(GL.GL_TRUE)
 
     def _set_screen_ghost_uniforms(self) -> None:
         style: OverlayStyle = MODERN_STYLE
@@ -2071,6 +2263,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         disc_extent_px: float = style.ghost_radius_px + style.feather_px
         tick_half_width_px: float = style.line_px * HALF_RATIO + style.feather_px
         program: int = self._screen_spline_program
+        GL.glUniform1f(GL.glGetUniformLocation(program, "ghost_uv_stride"), GHOST_UV_STRIDE)
         GL.glUniform4f(GL.glGetUniformLocation(program, "ghost_rim_colour"), *rim_colour)
         GL.glUniform1f(GL.glGetUniformLocation(program, "disc_fill_radius"),
                        (style.ghost_radius_px - style.handle_rim_px) / disc_extent_px)
@@ -2213,6 +2406,20 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glUniform1i(uniform("has_overlay"), not preview and not capture and self._overlay is not None)
         GL.glUniform1i(uniform("has_light"), self._mesh.has_light and (preview or self._show_light))
         GL.glUniform1i(uniform("flat_plane"), self._mesh.flat)
+        bounds: WorldBounds | None = None
+        if not (preview or capture):
+            is_dimmed: bool = self._outside_dim_visible and self._overlay_style == "modern"
+            if is_dimmed:
+                bounds = self._playable_bounds
+        if bounds is not None and self._model.heights is not None:
+            lower, upper = ordered_bounds(bounds)
+            GL.glUniform4f(
+                uniform("playable_bounds"),
+                *(value / CELL_SIZE for value in (*lower, *upper)),
+            )
+            GL.glUniform1f(uniform("outside_dim_ratio"), MODERN_STYLE.outside_dim_ratio)
+        else:
+            GL.glUniform1f(uniform("outside_dim_ratio"), 0.0)
         h, w = self._model.heights.shape if self._model.heights is not None else (2, 2)
         GL.glUniform2f(uniform("grid_extent"), w - 1, h - 1)
         GL.glBindVertexArray(self._vao)
@@ -2240,7 +2447,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glDrawArrays(GL.GL_LINES, 0, len(self._markers))
             self._draw_calls += 1
         if not preview and not capture:
-            self._draw_brush(mvp)
+            if self._overlay_style == "legacy":
+                self._draw_brush(mvp)
             self._draw_object_overlays(mvp)
             self._draw_object_lines(self.feature_overlay_vertices(), mvp)
             self._draw_object_lines(self.cinematic_marker_vertices(), mvp)

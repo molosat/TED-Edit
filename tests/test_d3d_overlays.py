@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from editing_helpers import app  # noqa: F401
 
+from tededit.brushes import Brush
 from tededit.d3d import overlay_scene as scene_module
 from tededit.d3d import overlays as ov
 from tededit.d3d import prim_scene
@@ -277,6 +278,7 @@ CAMERA = EditorCamera((200, 200, 0), 34, 70, 460)
 SPLINE_VIEWPORT_PX = (640, 480)
 SPLINE_POINTS_WORLD = ((100.0, 120.0, 5.0), (200.0, 200.0, 5.0), (280.0, 180.0, 5.0))
 DRAW_MESH_INDEX = 1
+DRAW_START_INDEX = 2
 DRAW_COUNT_INDEX = 3
 DRAW_AFTER_PRESET_INDEX = 6
 DRAW_TOPOLOGY_INDEX = 8
@@ -292,6 +294,12 @@ D3DRS_BLENDFACTOR = 193
 D3DCOLORWRITE_RGB = 7
 D3DCOLORWRITE_ALPHA = 8
 SCREEN_RADIUS_TOLERANCE_PX = 0.001
+GHOST_OPACITY_RATIO = 0.65
+LEGACY_BRUSH_CENTRE = (120.0, 100.0, 0.0)
+LEGACY_BRUSH_RADIUS_WORLD = 50.0
+SELECTION_EXTENTS_WORLD = (20.0, 10.0, 5.0)
+PLAYABLE_CORNER_WORLD = (40.0, 40.0)
+TEXTURE_TRANSPARENT_EDGE_UV = 0.25
 
 
 def test_modern_spline_uploads_only_screen_triangles(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -305,8 +313,70 @@ def test_modern_spline_uploads_only_screen_triangles(monkeypatch: pytest.MonkeyP
     assert draw[DRAW_TOPOLOGY_INDEX] == TOPOLOGY_SCREEN
     rows, _fvf, indices = renderer.prim_meshes[draw[DRAW_MESH_INDEX]]
     assert indices is None
+    assert draw[DRAW_START_INDEX] == 0
     assert draw[DRAW_COUNT_INDEX] * TRIANGLE_VERTICES == len(rows)
+    assert not rows["position"][:, -1].any()
+    states: dict[str, int] = ov.expected_render_states(
+        renderer.state_presets[draw[DRAW_AFTER_PRESET_INDEX]]
+    )
+    assert states["ZENABLE"] == states["ZWRITEENABLE"] == 0
     assert {MODERN_STYLE.neutral_argb, MODERN_STYLE.active_argb} <= set(rows["colour"])
+
+
+def test_modern_brush_and_selection_replace_legacy_quads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scene, renderer, _loaded = overlay_scene(monkeypatch)
+    scene.set_brush(LEGACY_BRUSH_CENTRE, LEGACY_BRUSH_RADIUS_WORLD)
+    scene.set_selection(((LEGACY_BRUSH_CENTRE, SELECTION_EXTENTS_WORLD),))
+    scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
+    (legacy_brush,) = scene.brush_draws
+    legacy_selection = scene.selection_draws[0]
+    legacy_rows: tuple[bytes, ...] = tuple(
+        renderer.prim_meshes[draw[DRAW_MESH_INDEX]][0].tobytes()
+        for draw in (legacy_brush, legacy_selection)
+    )
+    scene.set_overlay_style("modern")
+    scene.set_modern_brush(
+        LEGACY_BRUSH_CENTRE, Brush(radius=LEGACY_BRUSH_RADIUS_WORLD), None
+    )
+    scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
+    assert not scene.brush_draws and not scene.selection_draws
+    (modern,) = scene.ground_screen_draws
+    rows, _fvf, _indices = renderer.prim_meshes[modern[DRAW_MESH_INDEX]]
+    assert {MODERN_STYLE.neutral_argb, MODERN_STYLE.active_argb} <= set(rows["colour"])
+    scene.set_overlay_style("legacy")
+    scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
+    (legacy_brush,) = scene.brush_draws
+    restored: tuple[bytes, ...] = tuple(
+        renderer.prim_meshes[draw[DRAW_MESH_INDEX]][0].tobytes()
+        for draw in (legacy_brush, scene.selection_draws[0])
+    )
+    assert restored == legacy_rows
+
+
+def test_d3d_outside_dim_maps_playable_corner_to_clear_texel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scene, renderer, _loaded = overlay_scene(monkeypatch)
+    scene.set_overlay_style("modern")
+    scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
+    assert not scene.outside_dim_draws
+    scene.set_outside_dim_visible(True)
+    scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
+    first_band = scene.outside_dim_draws[0]
+    assert first_band[DRAW_TOPOLOGY_INDEX] == TOPOLOGY_TRIANGLES
+    rows, _fvf, indices = renderer.prim_meshes[first_band[DRAW_MESH_INDEX]]
+    assert indices is not None
+    corner: np.ndarray = np.all(
+        rows["position"][:, :2] == PLAYABLE_CORNER_WORLD, axis=1
+    )
+    assert corner.any()
+    assert (rows[corner]["uv"] == TEXTURE_TRANSPARENT_EDGE_UV).all()
+    assert not rows["position"][:, -1].any()
+    scene.set_overlay_style("legacy")
+    scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
+    assert not scene.outside_dim_draws
 
 
 @pytest.mark.parametrize("ratio", [1.5, 2.0])
@@ -345,16 +415,22 @@ def test_overlay_style_switch_invalidates_cache_and_restores_legacy_rows(monkeyp
         scene.set_overlay_style("classic")
 
 
-def test_modern_spline_draws_preview_markers_while_models_are_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("uses_model", [False, True])
+def test_modern_spline_draws_preview_markers_with_or_without_models(
+    monkeypatch: pytest.MonkeyPatch, uses_model: bool
+) -> None:
     scene, renderer, _loaded = overlay_scene(monkeypatch)
     spline = SplineOverlay(ghosts=((1, SPLINE_POINTS_WORLD[0], 0.0),))
-    scene.set_object_overlays(ObjectOverlays(spline=spline), ghost_marker=True)
+    scene.set_object_overlays(
+        ObjectOverlays(spline=spline), ghost_marker=not uses_model
+    )
     scene.set_overlay_style("modern")
     scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
     draw, = scene.object_draws
     assert draw[DRAW_TOPOLOGY_INDEX] == TOPOLOGY_SCREEN
     rows, _fvf, _indices = renderer.prim_meshes[draw[DRAW_MESH_INDEX]]
     assert apply_opacity(MODERN_STYLE.neutral_argb, MODERN_STYLE.ghost_opacity_ratio) in rows["colour"]
+    assert apply_opacity(MODERN_STYLE.outline_argb, MODERN_STYLE.ghost_opacity_ratio) in rows["colour"]
 
 
 @pytest.mark.parametrize("texel_alpha", [0.0, 0.6, 1.0])
@@ -391,21 +467,48 @@ def test_spline_ghost_opacity_scales_material_alpha(
 
 
 @pytest.mark.usefixtures("app")
-def test_d3d_draws_modern_spline_after_feature_and_cinematic_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("style", ["legacy", "modern"])
+def test_d3d_draws_guides_after_post_processing_in_editor_order(
+    monkeypatch: pytest.MonkeyPatch, style: str,
+) -> None:
+    from tededit.d3d.renderer import CLEAR_DEPTH_DRAW
+
     scene, _renderer, _loaded = overlay_scene(monkeypatch)
-    spline = SplineOverlay(SPLINE_POINTS_WORLD, SPLINE_POINTS_WORLD, active_index=1)
-    scene.set_object_overlays(ObjectOverlays(spline=spline))
-    scene.set_overlay_style("modern")
+    spline: SplineOverlay = SplineOverlay(
+        SPLINE_POINTS_WORLD, SPLINE_POINTS_WORLD, active_index=1
+    )
+    state: ObjectOverlays = ObjectOverlays(spline=spline, ruler=SPLINE_POINTS_WORLD[:2])
+    scene.set_object_overlays(state)
+    scene.set_overlay_style(style)
     scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
-    screen_draw, = scene.object_draws
-    scene._feature_meshes = [(screen_draw[DRAW_MESH_INDEX] + 1, 1)]
-    scene._marker_meshes = [(screen_draw[DRAW_MESH_INDEX] + 2, 1)]
-    view = D3DTerrainView()
-    view._scene = SimpleNamespace(draws=[])
-    view._overlays = scene
-    draws = view._scene_draws()
-    assert draws[-3:] == [*scene.feature_draws, screen_draw]
-    view.close()
+    scene._feature_meshes = [(1, 1)]
+    scene._marker_meshes = [(2, 1)]
+    world_draws: list[tuple[int, ...]] = [
+        draw for draw in scene.object_draws if draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_SCREEN
+    ]
+    screen_draws: list[tuple[int, ...]] = [
+        draw for draw in scene.object_draws if draw[DRAW_TOPOLOGY_INDEX] == TOPOLOGY_SCREEN
+    ]
+    assert world_draws
+    assert bool(screen_draws) is (style == "modern")
+    view: D3DTerrainView = D3DTerrainView()
+    try:
+        view._scene = SimpleNamespace(draws=[])
+        view._overlays = scene
+        view._post = SimpleNamespace(draws=lambda _heat: [CLEAR_DEPTH_DRAW])
+        expected_tail: list[tuple[int, ...]] = [
+            CLEAR_DEPTH_DRAW,
+            *scene.boundary_draws,
+            *world_draws,
+            *scene.feature_draws,
+            *scene.ground_screen_draws,
+            *screen_draws,
+            *scene.compass_draws,
+        ]
+        assert view._scene_draws()[-len(expected_tail) :] == expected_tail
+    finally:
+        view._post = None
+        view.close()
 
 
 def test_overlapping_spline_ghost_materials_each_scale_their_alpha(
@@ -438,7 +541,10 @@ def test_overlapping_spline_ghost_materials_each_scale_their_alpha(
         opacity = (alpha_states[D3DRS_BLENDFACTOR] >> ARGB_ALPHA_SHIFT) / D3D_COLOUR_CHANNEL_MAX
         coverage = texel_alpha * opacity
         pixel = texel_colour * coverage + pixel * (1 - coverage)
-    expected = 0.4 * 0.28 + (0.9 * 0.21 + 0.2 * 0.79) * 0.72
+    first_coverage: float = 0.6 * GHOST_OPACITY_RATIO
+    second_coverage: float = 0.8 * GHOST_OPACITY_RATIO
+    first_pixel: float = 0.9 * first_coverage + 0.2 * (1 - first_coverage)
+    expected: float = 0.4 * second_coverage + first_pixel * (1 - second_coverage)
     assert pixel == pytest.approx(expected, abs=1 / D3D_COLOUR_CHANNEL_MAX)
 
 

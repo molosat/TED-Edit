@@ -1,10 +1,11 @@
-"""Paint Modern spline guides and markers in Qt's 2D logical pixel coordinates.
+"""Paint Modern guides and markers in Qt's 2D logical pixel coordinates.
 The OpenGL and Direct3D viewports draw their own overlays.
 """
 
 import math
 from collections.abc import Sequence
 
+import numpy as np
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import (
     QColor,
@@ -21,11 +22,46 @@ from ..overlay_style import (
     RGB_MASK,
     OverlayStyle,
     apply_opacity,
+    dash_runs,
 )
 
 STROKE_SIDES = 2
 # Midpoint coverage samples for the two halves of the one-logical-pixel fade.
 FEATHER_STROKE_COVERAGE = ((1.0, 0.25), (HALF_RATIO, 0.75), (0.0, 1.0))
+
+
+def paint_ground_path(
+    painter: QPainter,
+    points_px: list[QPointF],
+    stroke_argb: int,
+    fill_argb: int,
+    style: OverlayStyle,
+    *,
+    is_dashed: bool,
+) -> None:
+    if fill_argb:
+        path = QPainterPath()
+        path.addPolygon(QPolygonF(points_px))
+        painter.fillPath(path, QColor.fromRgba(fill_argb))
+    if is_dashed:
+        pixels: np.ndarray = np.array([(point.x(), point.y()) for point in points_px])
+        for run in dash_runs(pixels, style.brush_dash_px, style.brush_dash_gap_px):
+            paint_band(
+                painter,
+                [QPointF(x, y) for x, y in run],
+                stroke_argb,
+                style.line_px,
+                style,
+            )
+        return
+    paint_band(painter, points_px, stroke_argb, style.line_px, style)
+
+
+def paint_brush_dot(painter: QPainter, centre_px: QPointF, style: OverlayStyle) -> None:
+    radius_px: float = style.brush_dot_px * HALF_RATIO
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor.fromRgba(style.neutral_argb))
+    painter.drawEllipse(centre_px, radius_px, radius_px)
 
 
 def paint_band(

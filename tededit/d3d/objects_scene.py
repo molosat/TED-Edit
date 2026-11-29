@@ -1546,7 +1546,8 @@ class GhostScene(ObjectScene):
         vertices: np.ndarray = np.zeros(len(SCREEN_QUAD_XY), dtype=LINE_VERTEX)
         vertices["position"][:, :2] = SCREEN_QUAD_XY
         vertices["colour"] = apply_opacity(WHITE_ARGB, 1 - self._opacity_ratio)
-        # Sampling the copied frame at texel centres avoids softening the underlying scene.
+        # Restore the original frame by the complement of the ghost opacity.
+        # Sampling at texel centres keeps the underlying scene sharp.
         vertices["uv"] = (SCREEN_QUAD_XY * [HALF_RATIO, -HALF_RATIO] + HALF_RATIO
                           + [HALF_RATIO / width_px, HALF_RATIO / height_px])
         mesh: int = self.renderer.set_prim_mesh(vertices, FVF_LINE)
@@ -1570,7 +1571,6 @@ class GhostScene(ObjectScene):
             return []
         assert self._fade_effect is not None and self._fade_mesh is not None, "Ghost fade resources are missing"
         # Blend with the original frame after the material's alpha test and blend.
-        # Restoring 65% of the background multiplies the preview contribution by 35%.
         fade: tuple[int, ...] = (self._fade_effect, self._fade_mesh, 0, SCREEN_QUAD_TRIANGLES, -1, -1,
                                 GHOST_FADE_PRESET, FRAME_TEXTURE, TOPOLOGY_SCREEN, -1)
         return [COPY_FRAME_DRAW, *(_with_ghost_preset(draw, GHOST_BLEND_PRESET) for draw in draws), fade]

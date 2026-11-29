@@ -7,6 +7,8 @@ from .. import balance, drop_zones, footprints, openness, symmetry_check
 from .base import ToolController
 from ..d3d.quality import (DETAIL_CHOICES, DETAIL_POST_EFFECTS_MIN, SHADER_LEVEL_MAX, WATER_LEVEL_MAX,
                            GraphicsQuality, SHADER_CHOICES, WATER_CHOICES, detail_preset)
+from ..model import MapModel
+from ..overlay_style import MODERN_STYLE
 from dataclasses import replace
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -79,16 +81,23 @@ LAYER_TOOLTIPS = {"footprints": footprints.NOTE, "openness": openness.NOTE, "sym
                               "while it moved, E10); grey where some objects' asteroid flags are unknown"),
                   "drop_zones": drop_zones.NOTE}
 # Why a layer this map kind cannot show is unavailable (else "Unavailable").
-LAYER_UNAVAILABLE = {"arrival": "Space maps only"}
+LAYER_UNAVAILABLE = {
+    "arrival": "Space maps only",
+    "outside_dim": "Requires land terrain",
+}
 
 DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect",
                    "reference")
 DEFAULT_OPACITY = {"height": 100, "light": 25, "texture": 35, "passability": 35, "objects": 100}
 SETTINGS_GROUP = "view/"
+OUTSIDE_DIM_LABEL = "Dim outside playable bounds"
+OUTSIDE_DIM_SETTING = "outside_dim_visible"
+OUTSIDE_DIM_ORDER = 108
+FULL_OPACITY_PERCENT = 100
 
 
-def _layer_settings():
-    settings = []
+def _layer_settings() -> tuple[Setting, ...]:
+    settings: list[Setting] = []
     for order, (key, label) in enumerate(LAYER_LABELS.items()):
         settings.append(Setting(f"{key}_visible", bool, key in DEFAULT_VISIBLE, label, "Layers", 2 * order,
                                 state_source=StateSource.VIEW,
@@ -131,13 +140,19 @@ def _layer_settings():
     settings.append(Setting("original_limits", bool, False, "Original numeric limits", "Compatibility", 104,
                             state_source=StateSource.VIEW,
                             tooltip="Constrain edits to the original editor's bounds; loaded values stay untouched"))
+    settings.append(Setting(
+        OUTSIDE_DIM_SETTING, bool, False, OUTSIDE_DIM_LABEL, "Layers", OUTSIDE_DIM_ORDER,
+        state_source=StateSource.VIEW, applicability=lambda controller: controller.layer_applicability(
+            "outside_dim", slider=False
+        ),
+    ))
     return tuple(settings)
 
 
 GRID_MODES = ("Off", "Cell", "Patch", "Custom")
 
 
-def layer_data(model):
+def layer_data(model: MapModel) -> dict[str, object | None]:
     """The data each layer draws; None marks a layer this model cannot show."""
     space = model.kind == "space"
     return {"height": model.heights, "light": model.light, "texture": model.layers,
@@ -151,7 +166,8 @@ def layer_data(model):
             "footprints": None if space else model.objects,
             "openness": None if space or model.heights is None else model.passability,
             "symmetry": None if space else model.heights, "reference": None if space else model.heights,
-            "arrival": model.objects if space else None, "drop_zones": model.objects}
+            "arrival": model.objects if space else None, "drop_zones": model.objects,
+            "outside_dim": None if space else model.heights}
 
 
 class ViewController(ToolController):
@@ -278,10 +294,12 @@ class ViewController(ToolController):
         return (model is not None and layer_data(model)[key] is not None
                 and not model.errors.get(key, ""))
 
-    def layer_applicability(self, key, *, slider):
+    def layer_applicability(self, key: str, *, slider: bool) -> Applicability:
         model = self.model
         if model is None:
             return Applicability.when(False, "Open a map")
+        if key == "outside_dim" and slider:
+            return Applicability.when(False, "Outside-bounds dimming uses a fixed opacity")
         error = model.errors.get(key, "")
         enabled = self.layer_available(key)
         unknown = self.hub.overlays.tint_unknown(key) if key in ("openness", "symmetry") and enabled else ""
@@ -324,8 +342,11 @@ class ViewController(ToolController):
         return Applicability.when(self.layer_available("height"), "No heightfield",
                                   self.model.errors.get("height", ""))
 
-    def state(self, key):
-        return self.layer_available(key) and self.get(f"{key}_visible"), self.get(f"{key}_opacity") / 100
+    def state(self, key: str) -> tuple[bool, float]:
+        is_visible: bool = self.layer_available(key) and self.get(f"{key}_visible")
+        if key == "outside_dim":
+            return is_visible, MODERN_STYLE.outside_dim_ratio
+        return is_visible, self.get(f"{key}_opacity") / FULL_OPACITY_PERCENT
 
     def show_layer(self, key):
         self.set(f"{key}_visible", True)

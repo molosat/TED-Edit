@@ -23,8 +23,25 @@ from dataclasses import replace
 import numpy as np
 
 from .. import reference_image, terrain_surface, tint_drape
-from ..overlay_shapes import spline_screen_triangles, spline_shapes
-from ..overlay_style import OverlayStyleName, validate_overlay_style
+from ..brushes import Brush
+from ..overlay_shapes import (
+    PointWorld,
+    WorldBounds,
+    boundary_shapes,
+    brush_overlay_shapes,
+    ground_screen_triangles,
+    ordered_bounds,
+    selection_shapes,
+    spline_screen_triangles,
+    spline_shapes,
+)
+from ..overlay_style import (
+    ALPHA_MAX,
+    MODERN_STYLE,
+    OverlayStyleName,
+    validate_overlay_style,
+)
+from ..symmetry import MirrorOverlay
 from . import overlays
 from .camera import EditorCamera, LookThroughCamera, TopDownCamera, prim_projection
 from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE
@@ -69,6 +86,9 @@ _TEXTURES = {BRUSH_TEXTURE_KEY: overlays.BRUSH_TEXTURE, HIGHLIGHT_TEXTURE_KEY: o
 _NOT_READY = -4
 LINE_VERTICES = 2
 TRIANGLE_VERTICES = 3
+OUTSIDE_DIM_TEXTURE_SIDE = 4
+OUTSIDE_DIM_CLEAR_TEXEL = 1
+RGBA_CHANNELS = 4
 
 
 def _recoverable(exc):
@@ -128,6 +148,18 @@ class OverlayScene:
         self._obstacles = frozenset()
         self._shields = {}
         self._boundary_visible = True
+        self._outside_dim_visible = False
+        self._outside_dim_meshes: list[tuple[int, int]] = []
+        self._outside_dim_key: tuple[object, ...] | None = None
+        self._outside_dim_texture: int | None = None
+        self._outside_dim_failures: list[str] = []
+        self._modern_brush: tuple[
+            PointWorld | None, Brush | None, MirrorOverlay | None
+        ] = (None, None, None)
+        self._ground_screen_mesh: tuple[int, int] | None = None
+        self._ground_screen_key: tuple[object, ...] | None = None
+        self._ground_screen_failures: list[str] = []
+        self._static_ground_screen: tuple[tuple[object, ...], np.ndarray] | None = None
         self._brush = None             # (x, y, radius) or None
         self._selection = ()           # ((centre, extents, select box), ...)
         self._ranges = ()              # ((centre, radius), ...) in draw order
@@ -212,7 +244,13 @@ class OverlayScene:
         self._ghost_marker = ghost_marker
 
     def set_overlay_style(self, name: str) -> None:
-        self._overlay_style = validate_overlay_style(name)
+        style: OverlayStyleName = validate_overlay_style(name)
+        if style != self._overlay_style:
+            self._overlay_style = style
+            self._boundary_dirty = True
+
+    def set_outside_dim_visible(self, visible: bool) -> None:
+        self._outside_dim_visible = visible
 
     def set_feature_overlays(self, state):
         self._feature_state = state
@@ -655,17 +693,22 @@ class OverlayScene:
             if has_modern_spline:
                 shapes = spline_shapes(state, self._object_geometry, terrain_surface.D3D)
                 screen = spline_screen_triangles(shapes, view, projection, width, height, self._object_ratio,
-                                                 ghost_markers=self._ghost_marker)
+                                                 ghost_headings=self._ghost_marker)
                 if len(screen):
                     arrays.append((screen, None, TOPOLOGY_SCREEN))
             try:
                 for vertices, indices, topology in arrays:
                     # The geometry helpers build float rows shared with the
                     # OpenGL view; the device takes the same bytes as LINE_VERTEX.
-                    vertices = np.ascontiguousarray(vertices, np.float32).view(LINE_VERTEX).reshape(-1)
-                    mesh = self.renderer.set_prim_mesh(vertices, FVF_LINE, indices)
+                    world_rows: np.ndarray = vertices
                     vertices_per_primitive: int = LINE_VERTICES if topology == TOPOLOGY_LINES else TRIANGLE_VERTICES
-                    count: int = (len(indices) if indices is not None else len(vertices)) // vertices_per_primitive
+                    count: int = (len(indices) if indices is not None else len(world_rows)) // vertices_per_primitive
+                    mesh_rows: np.ndarray = (
+                        np.ascontiguousarray(world_rows, np.float32)
+                        .view(LINE_VERTEX)
+                        .reshape(-1)
+                    )
+                    mesh = self.renderer.set_prim_mesh(mesh_rows, FVF_LINE, indices)
                     self._object_meshes.append((mesh, count, topology))
             except Exception as exc:
                 if not _recoverable(exc): raise
@@ -736,6 +779,14 @@ class OverlayScene:
         self._outline = tuple(paths)
         self._brush = ("outline", tuple(path.tobytes() for path in paths)) if paths else None
 
+    def set_modern_brush(
+        self,
+        centre: PointWorld | None,
+        brush: Brush | None,
+        mirror: MirrorOverlay | None,
+    ) -> None:
+        self._modern_brush = centre, brush, mirror
+
     def set_selection(self, boxes):
         """(centre, extents[, select box]) per selected object, in selection
         order; the select box is the type's Scale_Factor x Select_Box_Scale
@@ -781,7 +832,7 @@ class OverlayScene:
                 + self._drape_failures
                 + self._generator_failures + self._line_failures
                 + (self._grid_failures if self._grid_source is not None else [])
-                + self._reference_failures
+                + self._reference_failures + self._outside_dim_failures + self._ground_screen_failures
                 + self._effect_failures(self._needed))
 
     # --- effects ------------------------------------------------------------
@@ -904,7 +955,7 @@ class OverlayScene:
                 raise
             return True   # the rebuild reports it
 
-    def _build_boundary(self):
+    def _build_boundary(self) -> None:
         for mesh, _ in self._boundary:
             self.renderer.release_mesh(mesh)
         self._boundary, failures = [], []
@@ -914,7 +965,15 @@ class OverlayScene:
             try:
                 kind = "space" if model.heights is None else "land"
                 self._boundary_inputs = bounds, water = overlays.map_bounds(document), self._water()
-                lines = overlays.boundary_lines(kind, bounds, model.heights, water)
+                if self._overlay_style == "modern":
+                    extent = bounds.get("extent") if bounds else None
+                    lines = (
+                        [overlays.space_rectangle(extent, overlays.EXTENT_COLOUR)]
+                        if extent is not None
+                        else []
+                    )
+                else:
+                    lines = overlays.boundary_lines(kind, bounds, model.heights, water)
                 for array in lines:
                     self._boundary.append((self.renderer.set_prim_mesh(array, FVF_LINE), len(array)))
             except Exception as exc:
@@ -922,6 +981,98 @@ class OverlayScene:
                     raise
                 failures.append(f"Map boundary not drawn: {exc}")
         self._boundary_failures, self._boundary_dirty = failures, False
+
+    def _playable_bounds(self) -> WorldBounds | None:
+        bounds = self._boundary_inputs[0] if self._boundary_inputs is not None else None
+        return bounds.get("playable") if bounds else None
+
+    def _sync_outside_dim(self) -> None:
+        if self._overlay_style != "modern" or not self._outside_dim_visible:
+            if self._outside_dim_key is not None:
+                self._release_outside_dim()
+            return
+        heights: np.ndarray | None = self._heights()
+        bounds: WorldBounds | None = self._playable_bounds()
+        if heights is None or bounds is None or self._model.kind == "space":
+            self._release_outside_dim()
+            return
+        key: tuple[object, ...] = (self._heights_key, bounds)
+        if key == self._outside_dim_key:
+            return
+        self._release_outside_dim()
+        lower, upper = (np.asarray(corner) for corner in ordered_bounds(bounds))
+        extent: np.ndarray = upper - lower
+        if (extent <= 0).any():
+            self._outside_dim_key = key
+            return
+        try:
+            texture: np.ndarray = np.zeros(
+                (OUTSIDE_DIM_TEXTURE_SIDE, OUTSIDE_DIM_TEXTURE_SIDE, RGBA_CHANNELS),
+                dtype=np.uint8,
+            )
+            texture[..., -1] = round(ALPHA_MAX * MODERN_STYLE.outside_dim_ratio)
+            texture[OUTSIDE_DIM_CLEAR_TEXEL, OUTSIDE_DIM_CLEAR_TEXEL, -1] = 0
+            self._outside_dim_texture = self.renderer.load_texture(
+                reference_image.tga_bytes(texture)
+            )
+            self._upload_outside_dim_bands(heights, lower, extent)
+        except RendererError as exc:
+            self._release_outside_dim()
+            if not _recoverable(exc):
+                raise
+            self._outside_dim_failures = [f"Outside-bounds dimming unavailable: {exc}"]
+        self._outside_dim_key = key
+
+    def _upload_outside_dim_bands(
+        self, heights: np.ndarray, lower: np.ndarray, extent: np.ndarray
+    ) -> None:
+        # Point sampling the centre texel makes the tint stop at the playable edge.
+        # Matching the terrain triangles without a height offset keeps the sky clear.
+        for first, last in tint_drape.bands(heights.shape):
+            vertices: np.ndarray = (
+                tint_drape.drape(heights, (first, last), lift=0.0)
+                .view(LINE_VERTEX)
+                .reshape(-1)
+            )
+            vertices["uv"] = (
+                (vertices["position"][:, :2] - lower) / extent + OUTSIDE_DIM_CLEAR_TEXEL
+            ) / OUTSIDE_DIM_TEXTURE_SIDE
+            indices: np.ndarray = tint_drape.triangles(
+                (last - first + 1, heights.shape[1]), terrain_surface.D3D
+            )
+            mesh: int = self.renderer.set_prim_mesh(vertices, FVF_LINE, indices)
+            self._outside_dim_meshes.append((mesh, len(indices) // TRIANGLE_VERTICES))
+
+    def _release_outside_dim(self) -> None:
+        for mesh, _count in self._outside_dim_meshes:
+            self.renderer.release_mesh(mesh)
+        self._outside_dim_meshes.clear()
+        if self._outside_dim_texture is not None:
+            self.renderer.release_texture(self._outside_dim_texture)
+            self._outside_dim_texture = None
+        self._outside_dim_key = None
+        self._outside_dim_failures = []
+
+    @property
+    def outside_dim_draws(self) -> list[tuple[int, ...]]:
+        effect: int | None = self._effects.get((ALPHA_EFFECT, -1))
+        if effect is None or self._outside_dim_texture is None:
+            return []
+        return [
+            (
+                effect,
+                mesh,
+                0,
+                count,
+                -1,
+                PRESET_TINT,
+                PRESET_TINT_AFTER,
+                self._outside_dim_texture,
+                TOPOLOGY_TRIANGLES,
+                -1,
+            )
+            for mesh, count in self._outside_dim_meshes
+        ]
 
     def _release_textures(self):
         for texture in self._textures.values():
@@ -948,7 +1099,10 @@ class OverlayScene:
     def _sync_blob(self):
         model = self._model
         key = None
-        if self._brush is not None and model is not None and model.heights is not None:
+        has_terrain_brush: bool = (
+            self._brush is not None and model is not None and model.heights is not None
+        )
+        if has_terrain_brush and self._overlay_style == "legacy":
             key = self._brush
         # New heights rebuild the blob under an unchanged brush, and release it when the
         # brush went away: kept, an outline's lines mesh drew as a blob (brush_draws).
@@ -983,13 +1137,14 @@ class OverlayScene:
         self._blob_key, self._blob_heights_changed = key, False
 
     def _sync_selection(self):
-        if self._selection == self._selection_key:
+        selection = self._selection if self._overlay_style == "legacy" else ()
+        if selection == self._selection_key:
             return
         if self._selection_mesh is not None:
             self.renderer.release_mesh(self._selection_mesh)
         self._selection_mesh, self._selection_key, self._selection_failures = None, None, []
-        if self._selection:
-            quads = [overlays.selection_quad(*entry) for entry in self._selection]
+        if selection:
+            quads = [overlays.selection_quad(*entry) for entry in selection]
             vertices = np.concatenate([q[0] for q in quads])
             indices = np.concatenate([q[1] + 4 * i for i, q in enumerate(quads)]).astype(np.uint32)
             try:
@@ -998,7 +1153,113 @@ class OverlayScene:
                 if not _recoverable(exc):
                     raise
                 self._selection_failures = [f"Selection highlight not drawn: {exc}"]
-        self._selection_key = self._selection
+        self._selection_key = selection
+
+    def _sync_ground_screen(
+        self,
+        camera: EditorCamera | LookThroughCamera | TopDownCamera,
+        width_px: int,
+        height_px: int,
+    ) -> None:
+        centre, brush, mirror = self._modern_brush
+        has_brush: bool = centre is not None and brush is not None
+        bounds: WorldBounds | None = (
+            self._playable_bounds() if self._boundary_visible else None
+        )
+        if self._overlay_style != "modern" or not (
+            has_brush or self._selection or bounds is not None
+        ):
+            if self._ground_screen_key is not None:
+                self._release_ground_screen()
+                self._static_ground_screen = None
+            return
+        heights: np.ndarray | None = (
+            self._model.heights if self._model is not None else None
+        )
+        _world, view, projection = camera.matrices(width_px, height_px)
+        static_key: tuple[object, ...] = (
+            self._selection,
+            id(heights),
+            width_px,
+            height_px,
+            self._object_ratio,
+            view.tobytes(),
+            projection.tobytes(),
+            self._heights_key,
+            bounds,
+            self._boundary_inputs,
+        )
+        key: tuple[object, ...] = (*static_key, self._modern_brush)
+        if key == self._ground_screen_key:
+            return
+        self._release_ground_screen()
+        surface: terrain_surface.Surface = terrain_surface.D3D
+        # Pointer motion rebuilds the brush, while the boundary and selection
+        # only change with the camera, terrain or their own inputs.
+        if (
+            self._static_ground_screen is None
+            or self._static_ground_screen[0] != static_key
+        ):
+            water_world: float | None = (
+                self._boundary_inputs[1] if self._boundary_inputs is not None else None
+            )
+            boundary = boundary_shapes(bounds, heights, surface, water_world)
+            rings = selection_shapes(self._selection, heights, surface)
+            static_rows: np.ndarray = ground_screen_triangles(
+                (*boundary, *rings),
+                view,
+                projection,
+                width_px,
+                height_px,
+                self._object_ratio,
+            )
+            self._static_ground_screen = static_key, static_rows
+        brush_shapes = brush_overlay_shapes(centre, brush, mirror, heights, surface)
+        brush_rows: np.ndarray = ground_screen_triangles(
+            brush_shapes, view, projection, width_px, height_px, self._object_ratio
+        )
+        rows: np.ndarray = np.concatenate((self._static_ground_screen[1], brush_rows))
+        if len(rows):
+            mesh_rows: np.ndarray = rows.view(LINE_VERTEX).reshape(-1)
+            try:
+                mesh: int = self.renderer.set_prim_mesh(mesh_rows, FVF_LINE)
+                self._ground_screen_mesh = mesh, len(rows) // TRIANGLE_VERTICES
+            except RendererError as exc:
+                if not _recoverable(exc):
+                    raise
+                self._ground_screen_failures = [f"Ground guides unavailable: {exc}"]
+        self._ground_screen_key = key
+
+    def _release_ground_screen(self) -> None:
+        if self._ground_screen_mesh is not None:
+            self.renderer.release_mesh(self._ground_screen_mesh[0])
+        self._ground_screen_mesh = None
+        self._ground_screen_key = None
+        self._ground_screen_failures = []
+
+    @property
+    def ground_screen_draws(self) -> list[tuple[int, ...]]:
+        effect: int | None = self._effects.get((ALPHA_EFFECT, -1))
+        if self._ground_screen_mesh is None or effect is None:
+            return []
+        assert self._object_white is not None, (
+            "Modern ground guides require a white texture"
+        )
+        mesh, count = self._ground_screen_mesh
+        return [
+            (
+                effect,
+                mesh,
+                0,
+                count,
+                -1,
+                PRESET_SELECTION,
+                PRESET_SHAPE_XRAY_AFTER,
+                self._object_white,
+                TOPOLOGY_SCREEN,
+                -1,
+            )
+        ]
 
     def _sync_presets(self):
         if self._presets_for is self.lighting:
@@ -1061,9 +1322,11 @@ class OverlayScene:
             self._boundary_dirty = self._boundary_changed()
         if self._boundary_dirty:
             self._build_boundary()
+        self._sync_outside_dim()
         self._sync_rings()
         self._sync_blob()
         self._sync_selection()
+        self._sync_ground_screen(camera, width, height)
         self._sync_object_overlays(camera, width, height)
         self._sync_slope()
         self._sync_footprints()
@@ -1081,7 +1344,8 @@ class OverlayScene:
                     or self._shape_surface is not None or self._generator is not None
                     or self._slope is not None or self._footprints is not None
                     or any(part is not None for part in self._tints.values()))
-        if (self._object_meshes or features) and self._object_white is None:
+        needs_alpha: bool = bool(self._object_meshes or features or self._ground_screen_mesh is not None)
+        if needs_alpha and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
         needed = []
@@ -1089,13 +1353,18 @@ class OverlayScene:
             needed += [(overlays.PASSABILITY_EFFECT, 0), (overlays.PASSABILITY_EFFECT, 1)]
         if self._boundary or self._rings is not None or (self._brush and self._brush[0] == "outline"):
             needed.append((OPAQUE_EFFECT, -1))
-        if self._blob is not None or self._selection_mesh is not None or self._object_meshes or features:
+        if (
+            self._blob is not None
+            or self._selection_mesh is not None
+            or needs_alpha
+            or self._outside_dim_meshes
+        ):
             needed.append((ALPHA_EFFECT, -1))
         for key in needed:
             self._effect(key)
         self._needed = needed
-        if (self._chunks or self._boundary or self._rings or self._blob or self._selection_mesh or self._object_meshes
-                or features):
+        if (self._chunks or self._boundary or self._rings or self._blob or self._selection_mesh
+                or needs_alpha or self._outside_dim_meshes):
             world, view, projection = camera.matrices(width, height)
             # The same per-frame inputs PrimScene sets (pass41 D4).
             self.renderer.set_fixed_function(world, view, projection, prim_lights(self.lighting), d3d_material())
@@ -1163,6 +1432,9 @@ class OverlayScene:
                 for mesh, count in meshes]
 
     def clear(self):
+        self._release_outside_dim()
+        self._release_ground_screen()
+        self._static_ground_screen = None
         if self._object_white is not None:
             self.renderer.release_texture(self._object_white)
             self._object_white = None

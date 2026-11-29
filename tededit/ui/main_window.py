@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .agent_bridge import AgentBridge
+    from ..d3d.objects import ObjectAssets, ObjectRequest
     from ..gamedata import GameData
 
 import numpy as np
@@ -51,6 +52,8 @@ from ..controllers.schema import Applicability, Command
 from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
 from ..controllers.tactical import RENDERER_SWITCH
+from ..controllers.view import OUTSIDE_DIM_LABEL, OUTSIDE_DIM_SETTING
+from ..overlay_shapes import WorldBounds
 from .shells import shell_class
 from .view_host import WORKSPACE_2D, WORKSPACE_3D, WORKSPACE_ORDER, WORKSPACE_TITLES, ViewHost, workspace_at
 from .activity import InputWatch
@@ -996,8 +999,30 @@ class MainWindow(QMainWindow):
         if name == "original_limits":
             self.original_limits_action.setChecked(self.controllers.view.get(name))
 
-    def _view_setting_changed(self, _name):
+    def _view_setting_changed(self, name: str) -> None:
+        if name == OUTSIDE_DIM_SETTING:
+            self._sync_outside_dim()
+            return
         self.update_layers()
+
+    def _on_outside_dim_action_triggered(self, checked: bool) -> None:
+        self.controllers.view.set(OUTSIDE_DIM_SETTING, checked)
+        self._sync_outside_dim()
+
+    def _sync_outside_dim(self) -> None:
+        controller = self.controllers.view
+        visible: bool = bool(controller.get(OUTSIDE_DIM_SETTING))
+        self.outside_dim_action.setChecked(visible)
+        self.outside_dim_action.setEnabled(controller.layer_available("outside_dim"))
+        layer_menu = getattr(self.shell, "layer_menu", None)
+        if layer_menu is not None:
+            layer_menu.refresh()
+        self.view.set_outside_dim_visible(visible)
+        setter: Callable[[bool], None] | None = getattr(
+            self.terrain_view, "set_outside_dim_visible", None
+        )
+        if callable(setter):
+            setter(visible)
 
     def _zone_setting_changed(self, name):
         if name in ("brush", "cell_radius"):
@@ -1548,6 +1573,11 @@ class MainWindow(QMainWindow):
         self.compass_action.setStatusTip(self.controllers.view.setting("compass").tooltip)
         self.compass_action.toggled.connect(self._set_compass)
         view_menu.addAction(self.compass_action)
+        self.outside_dim_action = QAction(OUTSIDE_DIM_LABEL, self)
+        self.outside_dim_action.setObjectName("viewOutsideDim")
+        self.outside_dim_action.setCheckable(True)
+        self.outside_dim_action.triggered.connect(self._on_outside_dim_action_triggered)
+        view_menu.addAction(self.outside_dim_action)
         # Phase 8 X8: View > Reference image.
         self.reference_menu = view_menu.addMenu("Reference image")
         for command in ("reference.load", "reference.place", "reference.fit", "reference.lock", "reference.remove"):
@@ -2062,6 +2092,7 @@ class MainWindow(QMainWindow):
     def update_layers(self, window=None):
         if self.model is None:
             return
+        self._sync_outside_dim()
         self._push_ranges()
         self._sync_grid_actions()
         self._push_grid()
@@ -2920,6 +2951,8 @@ class MainWindow(QMainWindow):
             objects.select_objectids(ids)
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_selection"):
             self.terrain_view.set_selection(self._selection_order)
+        if ids and self.shell is not None and self.shell.name == "modern":
+            self._request_object_assets()
         self._push_ranges()          # "Selection only", and moved objects' rings (X8)
         self._request_object_actions()
 
@@ -2982,9 +3015,8 @@ class MainWindow(QMainWindow):
         if view is not None and hasattr(view, "set_footprint_overlay"):
             view.set_footprint_overlay(overlays.footprints())
 
-    def _push_bounds(self):
-        """The playable rectangle (X6) in the 2D map, for land and space; None
-        when the bounds cannot be read."""
+    def _push_bounds(self) -> None:
+        """Refresh the playable limits used by the 2D map and OpenGL view."""
         document = self.document
         bounds = None
         if document is not None:
@@ -2993,6 +3025,11 @@ class MainWindow(QMainWindow):
             except Exception:
                 bounds = None
         self.view.show_playable_bounds(bounds)
+        setter: Callable[[WorldBounds | None], None] | None = getattr(
+            self.terrain_view, "set_playable_bounds", None
+        )
+        if callable(setter):
+            setter(bounds)
 
     def _push_tints(self):
         """The Openness and Symmetry differences layers (X6) and the
@@ -4429,6 +4466,7 @@ class MainWindow(QMainWindow):
         self.controllers.tactical.game_changed()       # the camera table is the built-in one until the next is read (M11)
         # Parsed object types, ALOs and textures are shared by one installation's loads.
         self._object_asset_cache = None
+        self._set_selection_assets(None)
         self._particle_asset_cache = None
         mod = self.settings.value("modFolder", "")
         self._mods = (Path(mod),) if mod else ()
@@ -4693,13 +4731,19 @@ class MainWindow(QMainWindow):
             if failures:
                 self.statusBar().showMessage("Feature texture fallbacks: " + "; ".join(failures))
         elif key[0] == "object_assets":
-            if key != self._object_assets_requested or self.terrain_view is None:
+            if key != self._object_assets_requested:
                 return
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Map objects unavailable in the 3D view. {result}")
                 return
-            if hasattr(self.terrain_view, "set_object_assets"):
+            _family, _game_generation, _map_generation, _request, is_selection_only = (
+                key
+            )
+            if not is_selection_only and hasattr(
+                self.terrain_view, "set_object_assets"
+            ):
                 self.terrain_view.set_object_assets(result)
+            self._set_selection_assets(result)
             self.schedule_budget()          # the lights of the models now loaded
             self._request_particle_assets()
         elif key[0] == "particle_assets":
@@ -4804,7 +4848,7 @@ class MainWindow(QMainWindow):
         self._request_actions()
         self._resume_thumbnails()
 
-    def _activate_3d(self, *, retry=False):
+    def _activate_3d(self, *, retry: bool = False) -> None:
         self._end_stroke()
         if self.terrain_view is None and self.renderer_failure and not retry:
             return  # Retry 3D, or choosing a 3D renderer, starts it again (§2.5)
@@ -4819,6 +4863,9 @@ class MainWindow(QMainWindow):
                     view.failed.connect(self._defer_terrain_failure)
                 self._connect_terrain_view(view)
                 self.terrain_view = view
+                self._push_bounds()
+                self._sync_outside_dim()
+                self._set_selection_assets(self.view.selection_assets)
                 self._grid_dirty = self._reference_dirty = True
                 self._push_grid()
                 self._schedule_reference()
@@ -5135,13 +5182,36 @@ class MainWindow(QMainWindow):
         else:
             self._start_task(key, lambda: load_slot_images(root, names, **options))
 
-    def _request_object_assets(self):
+    def _request_object_assets(self) -> None:
         """Resolve the map's object types, ALOs and textures off the GUI thread
         (pass44); only a new set of types starts a load, and the shared cache
         parses each model and texture once per installation."""
         view = self.terrain_view
-        if (self.game_data is None or self.model is None or view is None or not self.view_host.three_d_active()
-                or not hasattr(view, "object_request")):
+        if self.game_data is None or self.model is None:
+            return
+        if not self.view_host.three_d_active() or not hasattr(view, "object_request"):
+            if (
+                self.shell is None
+                or self.shell.name != "modern"
+                or not self.session.selection
+            ):
+                return
+            from ..d3d.objects import ObjectRequest
+
+            selected: set[int] = set(self.session.selection)
+            selected_types: tuple[int, ...] = tuple(
+                sorted(
+                    {
+                        entry.type_crc
+                        for entry in self.model.objects
+                        if entry.objectid in selected
+                    }
+                )
+            )
+            if not selected_types:
+                return
+            request = ObjectRequest(self.model.kind, selected_types)
+            self._load_requested_object_assets(request, is_selection_only=True)
             return
         choice = self.controllers.objects.get("placement_type")
         extra = ()
@@ -5152,7 +5222,26 @@ class MainWindow(QMainWindow):
         extra = tuple(dict.fromkeys((*extra, *self.controllers.prefabs.armed_crcs(),
                                      *(ghost[0] for ghost in self.controllers.backdrop.ghost))))
         request = view.object_request(self.model, self.document, extra_types=extra)
-        key = ("object_assets", self._game_generation, self._map_generation, request)
+        self._load_requested_object_assets(request)
+
+    def _set_selection_assets(self, assets: "ObjectAssets | None") -> None:
+        self.view.set_selection_assets(assets)
+        setter: Callable[[ObjectAssets | None], None] | None = getattr(
+            self.terrain_view, "set_selection_assets", None
+        )
+        if callable(setter):
+            setter(assets)
+
+    def _load_requested_object_assets(
+        self, request: "ObjectRequest | None", *, is_selection_only: bool = False
+    ) -> None:
+        key = (
+            "object_assets",
+            self._game_generation,
+            self._map_generation,
+            request,
+            is_selection_only,
+        )
         if self._object_assets_requested == key:
             return
         self._object_assets_requested = key
@@ -5164,7 +5253,7 @@ class MainWindow(QMainWindow):
         cache, root = self._object_asset_cache, self.game_data.root
         options = {"mods": self._mods} if self._mods else {}
 
-        def load():
+        def load() -> "ObjectAssets":
             # Types come from the unpatched XML, as the Add Object list (pass38 section 7).
             return load_object_assets(GameData(root, **options), request, cache,
                                       xml_gamedata=GameData(root, patches=False, **options))
@@ -5778,6 +5867,9 @@ class MainWindow(QMainWindow):
         no controller is reconfigured."""
         self._set_view_overlay_style(self.view, self.shell.name)
         self._set_view_overlay_style(self.terrain_view, self.shell.name)
+        self._sync_outside_dim()
+        if self.shell.name == "modern" and self.session.selection:
+            self._request_object_assets()
         if self._checkpoint_dialog is not None and self._checkpoint_dialog.binder is not self.shell.binder:
             self._drop_checkpoint_dialog()      # bound to the shell that left (X8)
         if self.shell.name == "legacy":

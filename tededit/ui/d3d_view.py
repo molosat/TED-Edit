@@ -652,6 +652,7 @@ class D3DTerrainView(D3DView):
         self._show_fog = True
         self._show_objects = True
         self._overlay_style: OverlayStyleName = "legacy"
+        self._outside_dim_visible = False
         from ..d3d.quality import GraphicsQuality
         self.graphics_quality = GraphicsQuality()
         self._show_shadows, self._soft_shadows = True, False
@@ -951,7 +952,13 @@ class D3DTerrainView(D3DView):
         self._overlay_style = style
         if self._overlays is not None:
             self._overlays.set_overlay_style(style)
+        self._push_brush()
         self.request_frame()
+
+    def set_outside_dim_visible(self, visible: bool) -> None:
+        if visible != self._outside_dim_visible:
+            self._outside_dim_visible = visible
+            self.request_frame()
 
     def set_feature_overlays(self, overlays: FeatureOverlays):
         """Decal, track and zone gesture overlays (view state, never document state)."""
@@ -1068,7 +1075,10 @@ class D3DTerrainView(D3DView):
         if self._prims is not None:
             self._prims.set_track_tool(self._tool == "Tracks", *self._track_selection)
 
-    def _push_brush(self):
+    def _push_brush(self) -> None:
+        if self._overlay_style == "modern":
+            self.request_frame()
+            return
         self._outline = self._brush_paths(self._hover)
         if self._overlays is not None:
             self._overlays.set_brush_outline(self._outline)
@@ -1634,7 +1644,11 @@ class D3DTerrainView(D3DView):
                 raise
             return [f"Heat and bloom not drawn: {exc}"]
 
-    def _sync_overlays(self, camera=None, size=None):
+    def _sync_overlays(
+        self,
+        camera: EditorCamera | LookThroughCamera | TopDownCamera | None = None,
+        size: tuple[int, int] | None = None,
+    ) -> list[str]:
         """Passability, wireframe, brush, selection and boundary (pass48);
         failures leave the frame without them (the terrain draws instead)."""
         if self._overlays is None:
@@ -1643,7 +1657,9 @@ class D3DTerrainView(D3DView):
         try:
             has_terrain = self._model is not None and self._model.heights is not None
             self._overlays.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
-            boxes = self._selection_boxes(self._selection, select=True) if self._selection else {}
+            uses_legacy_selection: bool = self._overlay_style == "legacy"
+            shows_selection: bool = bool(self._selection) and (uses_legacy_selection or self._show_objects)
+            boxes = self._selection_boxes(self._selection, select=uses_legacy_selection) if shows_selection else {}
             select = (select_boxes(self._model.objects, self._types(), self._selection)
                       if self._selection and self._model is not None else {})
             self._overlays.set_selection([(*boxes[oid], select.get(oid, 0.))
@@ -1652,6 +1668,8 @@ class D3DTerrainView(D3DView):
             self._sync_ghost(camera, *size)
             self._overlays.set_object_overlays(self._object_overlays, self.devicePixelRatioF(),
                                                ghost_marker=not bool(self.ghost_draws))
+            self._overlays.set_modern_brush(self._hover, self._brush, self._feature_overlays.mirror)
+            self._overlays.set_outside_dim_visible(self._outside_dim_visible)
             self._overlays.set_feature_overlays(self._feature_overlays)
             self._overlays.set_cinematic_overlays(self._cinematic_overlays)
             self._overlays.set_zones(*self._zones)
@@ -1748,7 +1766,7 @@ class D3DTerrainView(D3DView):
         self._water.suspend()
         return [f"Water not drawn: {self._water_error}"]
 
-    def _scene_draws(self, *, editing=True):
+    def _scene_draws(self, *, editing: bool = True) -> list[tuple[int, ...]]:
         # ``editing`` False (a capture frame, Decision 8) leaves out the editing
         # overlays: brush, zone tint, selection, ghosts, boundary, object,
         # feature and cinematic lines; the presented game view remains.
@@ -1785,15 +1803,24 @@ class D3DTerrainView(D3DView):
             prim_draws = [draw for draw in prim_draws
                           if len(draw) <= DRAW_TOPOLOGY_INDEX or draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_LINES]
             water_track_draws = [draw for draw in water_track_draws if draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_LINES]
+        post_draws: list[tuple[int, ...]] = self._post.draws(heat[0]) if self._post is not None else []
         overlay_draws: list[tuple[int, ...]] = []
         if overlays is not None:
             object_draws: list[tuple[int, ...]] = overlays.object_draws
             world_draws: list[tuple[int, ...]] = [draw for draw in object_draws if draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_SCREEN]
             screen_draws: list[tuple[int, ...]] = [draw for draw in object_draws if draw[DRAW_TOPOLOGY_INDEX] == TOPOLOGY_SCREEN]
-            overlay_draws = overlays.boundary_draws + world_draws + overlays.feature_draws + screen_draws + overlays.compass_draws
+            overlay_draws = (
+                overlays.boundary_draws
+                + world_draws
+                + overlays.feature_draws
+                + overlays.ground_screen_draws
+                + screen_draws
+                + overlays.compass_draws
+            )
         return ((sky.background_draws if sky is not None else [])
                 + (background + [CLEAR_DEPTH_DRAW] if background else [])
                 + (overlay_terrain or self._scene.draws)
+                + (overlays.outside_dim_draws if overlays is not None and editing else [])
                 + prim_draws
                 + (overlays.reference_draws if overlays is not None else [])
                 + (overlays.brush_draws if overlays is not None else [])
@@ -1808,7 +1835,7 @@ class D3DTerrainView(D3DView):
                 + (sky.transparent_draws if sky is not None else [])
                 + transparent[0]
                 + (overlays.selection_draws if overlays is not None else [])
-                + (self._post.draws(heat[0]) if self._post is not None else [])
+                + post_draws
                 + (self.ghost_draws if editing else [])
                 + overlay_draws)
 

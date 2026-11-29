@@ -22,6 +22,7 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QApplication
 
 from tededit import kernel
+from tededit.controllers.view import OUTSIDE_DIM_LABEL
 from tededit.document import MapDocument
 from tededit.model import ObjectInfo
 from tededit.ui.classic.menus import LABELS, STATUS_BAR_SHORTCUT, TOOLBAR_SHORTCUT
@@ -236,7 +237,7 @@ def test_every_action_reachable_in_both_layouts(make_window, app):
     assert switch(window, app, "legacy") == (True, "")
     classic = reachable(window)
     missing = {action.text() for action in modern - classic if action.parent() is not window.recent_menu}
-    assert missing == set()
+    assert missing == {OUTSIDE_DIM_LABEL}
     classic_recent = {action.data() for action in classic if action.data() in modern_recent}
     assert classic_recent == modern_recent
     # The docks' toggles and the faction menu are reachable only in Legacy, as before.

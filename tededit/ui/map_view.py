@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from ..original_brushes import TED_EDIT_STYLE
@@ -9,21 +10,45 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                            QTransform, QWheelEvent)
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
-                               QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QWidget)
+                               QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
+                               QStyle, QStyleOptionGraphicsItem, QWidget)
 
 from ..replay import ReplayDocument
 from ..d3d.overlays import PLACED_SPLINE_COLOUR
 from ..replay_preview import ReplayPreview
 from ..model import MapModel
-from ..overlay_shapes import Marker, Polyline, ShapeRole, spline_shapes
+from ..overlay_shapes import (
+    Marker,
+    PointWorld,
+    Polyline,
+    SelectionBox,
+    ShapeRole,
+    WorldBounds,
+    boundary_shapes,
+    brush_overlay_shapes,
+    ground_shape_colours,
+    ordered_bounds,
+    selection_box_for_object,
+    selection_shapes,
+    spline_shapes,
+)
 from ..overlay_style import MODERN_STYLE, OverlayStyle, OverlayStyleName, apply_opacity, validate_overlay_style
 from ..terrain import CELL_SIZE
 from ..terrain_surface import D3D
 from ..features import PendingTrack
 from ..feature_preview import decal_image, track_image
 from ..raster import RGBA, grid_to_world, world_to_grid
-from .overlay_painter import paint_band, paint_ghost, paint_handle
+from .overlay_painter import (
+    paint_band,
+    paint_brush_dot,
+    paint_ghost,
+    paint_ground_path,
+    paint_handle,
+)
 from .viewport_input import FeatureOverlays, ObjectOverlays, ViewportInput
+
+if TYPE_CHECKING:
+    from ..d3d.objects import ObjectAssets
 
 
 class FeaturePixmapItem(QGraphicsPixmapItem):
@@ -67,6 +92,8 @@ def _tint_layers():
 TINT_LAYERS = _tint_layers()
 BOUNDS_COLOUR = "#ffff00"        # the playable rectangle (X6), the 3D BOUNDARY_COLOUR
 BOUNDS_Z = 19
+OUTSIDE_DIM_Z = 0.7
+OUTSIDE_DIM_ARGB = 0xFF000000
 VIEW_FOOTPRINT_COLOUR = "#eedd89"   # the tactical preview's view footprint (M11), the minimap frustum's colour
 VIEW_FOOTPRINT_Z = 19.5
 OUTSIDE_COLOUR = "#ff2828"       # objects outside the bounds while the handles are on (X6)
@@ -98,6 +125,7 @@ class ObjectMarker(QGraphicsPathItem):
         path.moveTo(0, 0)
         path.lineTo(heading_tip(QPointF(0, 0), obj.rotation[2], 11))
         super().__init__(path)
+        self._uses_legacy_selection = True
         self.setData(0, row)
         self.setData(1, obj)
         gx, gy = world_to_grid(*obj.position[:2])
@@ -110,9 +138,29 @@ class ObjectMarker(QGraphicsPathItem):
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: object) -> object:
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged:
-            self.setPen(MARKER_SELECTED_PEN if value else MARKER_PEN)
+            self.setPen(
+                MARKER_SELECTED_PEN
+                if value and self._uses_legacy_selection
+                else MARKER_PEN
+            )
             self.setZValue(11 if value else 10)
         return super().itemChange(change, value)
+
+    def set_legacy_selection(self, uses_legacy_selection: bool) -> None:
+        self._uses_legacy_selection = uses_legacy_selection
+        if self.isSelected():
+            self.setPen(MARKER_SELECTED_PEN if uses_legacy_selection else MARKER_PEN)
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionGraphicsItem,
+        widget: QWidget | None = None,
+    ) -> None:
+        if not self._uses_legacy_selection and self.isSelected():
+            option = QStyleOptionGraphicsItem(option)
+            option.state &= ~QStyle.StateFlag.State_Selected
+        super().paint(painter, option, widget)
 
 
 # Type checks keep the real class even where a factory replaces ObjectMarker.
@@ -193,9 +241,13 @@ class MapView(QGraphicsView):
         self._bounds_item = None         # X6: the playable rectangle
         self._view_footprint_item = None  # M11: the tactical preview's view footprint
         self._bounds_shown = None        # the bounds it shows
+        self._outside_dim_visible = False
+        self._outside_dim_item: QGraphicsPathItem | None = None
+        self._outside_dim_ground: QRectF | None = None
         self._tint_images = {}           # X6: key -> the QImage shown
         self._outline = None
         self._brush = None
+        self.selection_assets: ObjectAssets | None = None
         self._centring = False          # the button of an Alt centre (E11) or an Alt pick or centre (X8)
         self._gesture_button = None     # the button that owns the held gesture (one at a time)
         self._wheel_rest = 0            # Alt+wheel angleDelta short of a whole notch (X8)
@@ -317,11 +369,12 @@ class MapView(QGraphicsView):
         else:
             self._tint_items[key] = item
 
-    def show_playable_bounds(self, bounds):
-        """The playable rectangle ((x0, y0), (x1, y1)) in world units, for
-        land and space: a yellow cosmetic 1 px outline at z 19 that takes no
-        mouse button; None hides it."""
+    def show_playable_bounds(self, bounds: WorldBounds | None) -> None:
+        """Keep world bounds for the Modern band and the Legacy yellow item."""
         self._bounds_shown = bounds
+        self._sync_outside_dim()
+        if self._overlay_style == "modern":
+            self.viewport().update()
         item = self._bounds_item
         if item is None:
             item = self._bounds_item = QGraphicsRectItem()
@@ -336,8 +389,54 @@ class MapView(QGraphicsView):
             item.setVisible(False)
             return
         (x0, y0), (x1, y1) = bounds
-        item.setRect(QRectF(min(x0, x1) / 20, -max(y0, y1) / 20, abs(x1 - x0) / 20, abs(y1 - y0) / 20))
-        item.setVisible(True)
+        item.setRect(
+            QRectF(
+                min(x0, x1) / CELL_SIZE,
+                -max(y0, y1) / CELL_SIZE,
+                abs(x1 - x0) / CELL_SIZE,
+                abs(y1 - y0) / CELL_SIZE,
+            )
+        )
+        item.setVisible(self._overlay_style == "legacy")
+
+    def set_outside_dim_visible(self, visible: bool) -> None:
+        if visible != self._outside_dim_visible:
+            self._outside_dim_visible = visible
+            self._sync_outside_dim()
+
+    def _sync_outside_dim(self) -> None:
+        ground: QRectF | None = self._outside_dim_ground
+        bounds: WorldBounds | None = self._bounds_shown
+        is_visible: bool = self._outside_dim_visible and self._overlay_style == "modern"
+        item: QGraphicsPathItem | None = self._outside_dim_item
+        if not is_visible or ground is None or bounds is None:
+            if item is not None:
+                item.hide()
+            return
+        if item is None:
+            item = QGraphicsPathItem()
+            item.setZValue(OUTSIDE_DIM_Z)
+            item.setPen(Qt.PenStyle.NoPen)
+            item.setBrush(
+                QColor.fromRgba(
+                    apply_opacity(OUTSIDE_DIM_ARGB, MODERN_STYLE.outside_dim_ratio)
+                )
+            )
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.scene().addItem(item)
+            self._outside_dim_item = item
+        (left, bottom), (right, top) = ordered_bounds(bounds)
+        playable = QPainterPath()
+        playable.addRect(
+            QRectF(
+                QPointF(left / CELL_SIZE, -top / CELL_SIZE),
+                QPointF(right / CELL_SIZE, -bottom / CELL_SIZE),
+            )
+        )
+        terrain = QPainterPath()
+        terrain.addRect(ground)
+        item.setPath(terrain.subtracted(playable))
+        item.show()
 
     def show_view_footprint(self, polygon):
         """The tactical preview's view footprint (M11, Decision 9): the z = 0
@@ -490,6 +589,14 @@ class MapView(QGraphicsView):
         if style == self._overlay_style:
             return
         self._overlay_style = style
+        for marker in self.markers:
+            marker.set_legacy_selection(style == "legacy")
+        if self._bounds_item is not None:
+            self._bounds_item.setVisible(
+                style == "legacy" and self._bounds_shown is not None
+            )
+        self._sync_outside_dim()
+        self.set_brush(self._brush)
         self.viewport().update()
 
     def set_object_overlays(self, overlays: ObjectOverlays):
@@ -655,6 +762,8 @@ class MapView(QGraphicsView):
         painter.save()
         self._draw_grid(painter, rect)
         self._draw_range_rings(painter, rect)
+        if self._overlay_style == "modern":
+            self._paint_ground_guides(painter)
         pen = QPen(QColor("#ffff00"), 2); pen.setCosmetic(True)
         painter.setPen(pen)
         if state.ruler:
@@ -719,6 +828,77 @@ class MapView(QGraphicsView):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPolygon([QPointF(x, y) for x, y in state.lasso])
         painter.restore()
+
+    def _paint_ground_guides(self, painter: QPainter) -> None:
+        selected: list[SelectionBox] = []
+        for item in self.scene().selectedItems():
+            if isinstance(item, _MARKER_CLASS) and item.isVisible():
+                position: QPointF = item.pos()
+                centre: PointWorld = (
+                    position.x() * CELL_SIZE,
+                    -position.y() * CELL_SIZE,
+                    0.0,
+                )
+                selected.append(
+                    selection_box_for_object(
+                        item.data(1), centre, self.selection_assets
+                    )
+                )
+        cursor: QPointF | None = self._cursor_point
+        brush_centre: PointWorld | None = (
+            (cursor.x() * CELL_SIZE, -cursor.y() * CELL_SIZE, 0.0)
+            if cursor is not None
+            else None
+        )
+        rings: tuple[Polyline, ...] = selection_shapes(selected)
+        boundary: tuple[Polyline, ...] = boundary_shapes(self._bounds_shown)
+        brush: tuple[Polyline | Marker, ...] = brush_overlay_shapes(
+            brush_centre, self._brush, self._feature_overlays.mirror, None, D3D
+        )
+        if not (boundary or rings or brush):
+            return
+        transform: QTransform = painter.worldTransform()
+        first_brush_index: int = len(boundary) + len(rings)
+        painter.save()
+        try:
+            painter.resetTransform()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for index, shape in enumerate((*boundary, *rings, *brush)):
+                if index == first_brush_index and self._outside_dim_ground is not None:
+                    painter.setClipRect(
+                        transform.mapRect(self._outside_dim_ground),
+                        Qt.ClipOperation.IntersectClip,
+                    )
+                if isinstance(shape, Marker):
+                    x, y, _height = shape.point_world
+                    paint_brush_dot(
+                        painter,
+                        transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE)),
+                        MODERN_STYLE,
+                    )
+                    continue
+                points_px: list[QPointF] = [
+                    transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE))
+                    for x, y, _height in shape.points_world
+                ]
+                stroke_argb, fill_argb = ground_shape_colours(shape.role, MODERN_STYLE)
+                paint_ground_path(
+                    painter,
+                    points_px,
+                    stroke_argb,
+                    fill_argb,
+                    MODERN_STYLE,
+                    is_dashed=shape.role is ShapeRole.BRUSH_HALF,
+                )
+        finally:
+            painter.restore()
+
+    def set_selection_assets(self, assets: "ObjectAssets | None") -> None:
+        if assets is self.selection_assets:
+            return
+        self.selection_assets = assets
+        if self._overlay_style == "modern":
+            self.viewport().update()
 
     def _paint_spline(self, painter: QPainter, state: ObjectOverlays) -> None:
         shapes: tuple[Polyline | Marker, ...] = spline_shapes(state, None, D3D)
@@ -1194,6 +1374,12 @@ class MapView(QGraphicsView):
         self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().clear()
+        self._outside_dim_item = None
+        self._outside_dim_ground = (
+            QRectF(0, -(model.height - 1), model.width - 1, model.height - 1)
+            if model.kind == "land" and model.heights is not None
+            else None
+        )
         self.space_grid = self.space_boundary = None
         self.setBackgroundBrush(QColor("#151b26" if model.kind == "space" else "#30353d"))
         self._raster = self.scene().addPixmap(QPixmap())
@@ -1225,6 +1411,7 @@ class MapView(QGraphicsView):
         self.set_brush(self._brush)
         for row in range(len(model.objects)):
             marker = ObjectMarker(row, model)
+            marker.set_legacy_selection(self._overlay_style == "legacy")
             self.scene().addItem(marker)
             self.markers.append(marker)
         self._marker_objects = list(model.objects)
@@ -1655,6 +1842,11 @@ class MapView(QGraphicsView):
 
     def set_brush(self, brush) -> None:
         self._brush = brush
+        if self._overlay_style == "modern":
+            if self._outline is not None:
+                self._outline.hide()
+            self.viewport().update()
+            return
         if self._outline is None:
             return
         self._outline.setVisible(brush is not None and self._cursor_point is not None)
@@ -1880,6 +2072,7 @@ class MapView(QGraphicsView):
         obj = model.objects[row]
         names = getattr(self, "_type_names", {})
         marker = ObjectMarker(row, model)
+        marker.set_legacy_selection(self._overlay_style == "legacy")
         marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
         hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
         marker.setVisible(obj.objectid not in hidden and getattr(self, "_objects_visible", True))
@@ -2402,7 +2595,9 @@ class MapView(QGraphicsView):
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - round(delta.y()))
         point = self.mapToScene(event.position().toPoint())
         self._cursor_point = point
-        if self._outline is not None:
+        if self._overlay_style == "modern" and self._brush is not None:
+            self.viewport().update()
+        elif self._outline is not None:
             self._place_outline(point)
             self._outline.setVisible(self._brush is not None)
         gy = -point.y()
@@ -2486,6 +2681,8 @@ class MapView(QGraphicsView):
         if self.object_input is not None:
             self.object_input.leave()
         self._cursor_point = None
+        if self._overlay_style == "modern" and self._brush is not None:
+            self.viewport().update()
         if self._outline is not None:
             self._outline.hide()
         super().leaveEvent(event)

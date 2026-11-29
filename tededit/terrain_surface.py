@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 CELL = 20.0
+SPLIT_TOLERANCE_RATIO = 1e-12
 
 
 @dataclass(frozen=True)
@@ -42,16 +43,24 @@ class Surface:
         """The height of this renderer's terrain triangles at world (x, y)
         (broadcast; points off the grid take the nearest edge)."""
         heights = np.asarray(heights, dtype=np.float64)
-        rows, cols = heights.shape
         x, y = np.broadcast_arrays(np.asarray(x, np.float64), np.asarray(y, np.float64))
+        rows, cols = heights.shape
         gx = np.clip(x / CELL, 0, cols - 1)
         gy = np.clip(y / CELL, 0, rows - 1)
-        i = np.minimum(np.floor(gx).astype(np.intp), max(cols - 2, 0))
-        j = np.minimum(np.floor(gy).astype(np.intp), max(rows - 2, 0))
-        fx, fy = gx - i, gy - j
-        i1, j1 = np.minimum(i + 1, cols - 1), np.minimum(j + 1, rows - 1)
-        h00, h10 = heights[j, i], heights[j, i1]
-        h01, h11 = heights[j1, i], heights[j1, i1]
+        return self._sample_cell_heights(heights, gx, gy)
+
+    def _sample_cell_heights(
+        self, heights: np.ndarray, grid_x: np.ndarray, grid_y: np.ndarray
+    ) -> np.ndarray:
+        rows, cols = heights.shape
+        left: np.ndarray = np.minimum(np.floor(grid_x).astype(np.intp), max(cols - 2, 0))
+        bottom: np.ndarray = np.minimum(np.floor(grid_y).astype(np.intp), max(rows - 2, 0))
+        fx: np.ndarray = grid_x - left
+        fy: np.ndarray = grid_y - bottom
+        right: np.ndarray = np.minimum(left + 1, cols - 1)
+        top: np.ndarray = np.minimum(bottom + 1, rows - 1)
+        h00, h10 = heights[bottom, left], heights[bottom, right]
+        h01, h11 = heights[top, left], heights[top, right]
         if self.rising:
             lower = fx >= fy                    # triangle (0,0) (1,0) (1,1)
             return np.where(lower, h00 + fx * (h10 - h00) + fy * (h11 - h10),
@@ -100,12 +109,70 @@ class Surface:
         order = np.lexsort((ts, ids))
         ids, ts = ids[order], ts[order]
         keep = np.ones(len(ts), bool)                # drop repeats (a vertex is on three lines)
-        keep[1:] = (ids[1:] != ids[:-1]) | (ts[1:] - ts[:-1] > 1e-12)
+        keep[1:] = (ids[1:] != ids[:-1]) | (ts[1:] - ts[:-1] > SPLIT_TOLERANCE_RATIO)
         ids, ts = ids[keep], ts[keep]
         xy = a[ids] + (b - a)[ids] * ts[:, None]
         points = np.column_stack((xy, self.heights_at(heights, xy[:, 0], xy[:, 1]) + lift))
         same = ids[1:] == ids[:-1]
         return np.stack((points[:-1][same], points[1:][same]), axis=1)
+
+    def drape_rings(
+        self, heights: np.ndarray, paths: np.ndarray, centre_xy: tuple[float, float], lift: float
+    ) -> tuple[tuple[np.ndarray, ...], float]:
+        """Drape two closed, equal-length XY rings and their centre in one sample."""
+        starts: np.ndarray = paths[:, :-1].reshape(-1, paths.shape[-1])
+        ends: np.ndarray = paths[:, 1:].reshape(starts.shape)
+        families: np.ndarray = np.array(self._families(starts / CELL, ends / CELL))
+        origins: np.ndarray = families[:, 0, :].T
+        deltas: np.ndarray = families[:, 1, :].T
+        limits: np.ndarray = origins + deltas
+        first_lines: np.ndarray = np.floor(np.minimum(origins, limits)) + 1
+        high_lines: np.ndarray = np.maximum(origins, limits)
+        if (first_lines + 1 < high_lines).any():
+            centre_z: float = float(self.heights_at(heights, *centre_xy)) + lift
+            return tuple(self.polyline(heights, path, lift) for path in paths), centre_z
+        crosses: np.ndarray = (first_lines < high_lines) & (deltas != 0)
+        samples: np.ndarray = np.empty((len(starts), origins.shape[1] + 2))
+        samples[:, 0], samples[:, 1:] = 0, 1
+        # 1 stands in for a missing crossing. Only a ring's final chord can
+        # contribute its endpoint, which is also at 1.
+        fractions: np.ndarray = samples[:, 1:-1]
+        np.divide(first_lines - origins, deltas, out=fractions, where=crosses)
+        fractions.sort(axis=1)
+        # A crossing shared by grid lines is a single vertex. Intermediate
+        # endpoints are supplied by the next chord, which starts at ratio 0.
+        keep_samples: np.ndarray = np.empty(samples.shape, dtype=bool)
+        keep_samples[:, 0], keep_samples[:, -1] = True, False
+        keep_samples[:, 1:-1] = (fractions < 1) & (
+            fractions - samples[:, :-2] > SPLIT_TOLERANCE_RATIO
+        )
+        segments_per_ring: int = paths.shape[1] - 1
+        ring_ends: np.ndarray = np.arange(segments_per_ring - 1, len(starts), segments_per_ring)
+        has_near_end_crossing: np.ndarray = (
+            (fractions < 1) & (1 - fractions <= SPLIT_TOLERANCE_RATIO)
+        ).any(axis=1)
+        keep_samples[ring_ends, -1] = ~has_near_end_crossing[ring_ends]
+        # The legacy polyline omits each intermediate chord's last retained
+        # sample, even when a crossing takes the place of its endpoint.
+        has_near_end_crossing[ring_ends] = False
+        chords_with_replaced_end: np.ndarray = np.flatnonzero(has_near_end_crossing)
+        last_kept_sample: np.ndarray = samples.shape[1] - 1 - np.argmax(
+            keep_samples[chords_with_replaced_end, ::-1], axis=1
+        )
+        keep_samples[chords_with_replaced_end, last_kept_sample] = False
+        chords, samples_idx = np.nonzero(keep_samples)
+        world: np.ndarray = np.empty((len(chords) + 1, paths.shape[-1] + 1))
+        world[:-1, :-1] = (
+            starts[chords] + (ends - starts)[chords] * samples[chords, samples_idx, None]
+        )
+        world[-1, :-1] = centre_xy
+        # Clipping is unnecessary here: every chord and the centre lie
+        # inside the terrain extent, which the brush checks before batching.
+        world[:, -1] = self._sample_cell_heights(
+            np.asarray(heights, dtype=np.float64), world[:, 0] / CELL, world[:, 1] / CELL
+        ) + lift
+        split: int = int(chords.searchsorted(ring_ends[0], side="right"))
+        return (world[:split], world[split:-1]), float(world[-1, -1])
 
     def polyline(self, heights, points, lift=0.0):
         """(n, 3) points of the 2D polyline ``points`` on this renderer's

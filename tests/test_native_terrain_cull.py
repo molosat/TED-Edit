@@ -49,6 +49,20 @@ def chunk_draws_dropped(draws: list[tuple], mesh: int) -> list[tuple]:
     return [draw for draw in draws if draw[1] != mesh]
 
 
+def first_visible_chunk_difference(view: D3DTerrainView, culled: list[tuple], unculled_shot: np.ndarray) -> int:
+    """Pixels changed by dropping the first visible chunk whose removal changes the frame (0 if none does)."""
+    width, height = view._pixel_size()
+    drawn_meshes: set[int] = {draw[1] for draw in view._scene.draws}
+    for mesh, *_ in view._scene.chunk_meshes.values():
+        if mesh not in drawn_meshes:
+            continue
+        shot: np.ndarray = view.renderer.capture(width, height, chunk_draws_dropped(culled, mesh), view.clear_colour)
+        changed: int = int((shot != unculled_shot).any(axis=-1).sum())
+        if changed:
+            return changed
+    return 0
+
+
 def unculled_frame(view: D3DTerrainView) -> tuple[list[tuple], list[tuple]]:
     """(the frame's draw list, the same list with every terrain pass put back)."""
     scene = view._scene
@@ -97,6 +111,10 @@ def test_culled_terrain_captures_equal_the_unculled_frame(make_window: Callable[
                                  ("chunk_dropped", chunk_draws_dropped(culled, view._scene.chunk_meshes[target_chunk][0])))}
         differing: dict[str, int] = {label: int((shot != shots["unculled"]).any(axis=-1).sum())
                                      for label, shot in shots.items() if label != "unculled"}
+        if differing["chunk_dropped"] == 0:
+            # The target chunk can sit under water with only a sliver showing, which a
+            # Modern guide band may cover; any other visible chunk proves the comparison can fail.
+            differing["chunk_dropped"] = first_visible_chunk_difference(view, culled, shots["unculled"])
         results[name] = {"terrain_draws": len(view._scene.draws), "every_pass": len(view._scene._draws),
                          **differing}
         print(f"TERRAIN_CULL_PIXELS {name} {json.dumps(results[name])}", flush=True)

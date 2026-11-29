@@ -9,15 +9,37 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import QRectF
+from PySide6.QtGui import QImage, QPainter, QPolygonF
+
 from tededit import brushes, symmetry
 from tededit.brushes import Brush
 from tededit.d3d import overlays
 from tededit.document import MapDocument
+from tededit.overlay_style import HALF_RATIO, MODERN_STYLE
+from tededit.terrain import CELL_SIZE
+from tededit.ui.main_window import MainWindow
+from tededit.ui.map_view import MapView
 from editing_helpers import (app, fake_3d, make_window, make_map, flat_map, hub, make_editable_map,  # noqa: F401
                              selected_document)
 from test_ui_shaping import shape_window, shell, click  # noqa: F401
 
 HS = 25 / 512
+BRUSH_TEST_RADII_WORLD = (80.0, 40.0)
+BRUSH_MIRROR_OFFSET_CELLS = 22.0
+
+
+class BrushBoundsPainter(QPainter):
+    def __init__(self, image: QImage) -> None:
+        super().__init__(image)
+        self.stroke_rect: QRectF = QRectF()
+
+    def drawPolyline(self, polygon: QPolygonF) -> None:
+        radius_px: float = self.pen().widthF() * HALF_RATIO
+        bounds: QRectF = polygon.boundingRect().adjusted(
+            -radius_px, -radius_px, radius_px, radius_px
+        )
+        self.stroke_rect = self.stroke_rect.united(bounds)
 
 
 @pytest.fixture
@@ -310,7 +332,9 @@ def test_mirrored_stamp_budget(hub, flat_map, monkeypatch):
     assert len(calls) == plain and set(calls) == {"heights"}
 
 
-def test_axis_and_image_outlines_in_2d_and_3d(shape_window, flat_map):
+def test_axis_and_image_outlines_in_2d_and_3d(
+    shape_window: MainWindow, flat_map: MapDocument
+) -> None:
     window = shape_window
     hub = window.controllers
     hub.session_controller.set("tool", "Raise")
@@ -327,18 +351,30 @@ def test_axis_and_image_outlines_in_2d_and_3d(shape_window, flat_map):
     paths = window.terrain_view._brush_paths((100.0, 200.0, 0.0))
     xs = np.concatenate([p[:, 0] for p in paths])
     assert xs.min() < 200 and xs.max() > 440
-    window.view.set_brush(Brush("circle", 40.0))
-    window.view._place_outline(window.view.grid_to_scene(5, 10))
-    rect = window.view._outline.path().boundingRect()
-    assert rect.width() > 20      # the image at x 540 is part of the outline
     # Review fix: resizing the brush with the pointer still keeps the images.
-    view = window.view
+    view: MapView = window.view
     view._cursor_point = view.grid_to_scene(5, 10)
-    view.set_brush(Brush("circle", 80.0))
-    rect = view._outline.path().boundingRect()
-    assert (rect.width(), rect.height()) == pytest.approx((22 + 8, 8))
-    view.set_brush(Brush("circle", 40.0))
-    assert view._outline.path().boundingRect().width() == pytest.approx(22 + 4)
+    view._bounds_shown = None
+    for radius_world in BRUSH_TEST_RADII_WORLD:
+        view.set_brush(Brush("circle", radius_world))
+        diameter_px: float = radius_world / (CELL_SIZE * HALF_RATIO)
+        if view._overlay_style == "modern":
+            # Use an identity transform: a scene cell spans one logical pixel.
+            image: QImage = QImage(1, 1, QImage.Format.Format_ARGB32)
+            painter: BrushBoundsPainter = BrushBoundsPainter(image)
+            try:
+                view._paint_ground_guides(painter)
+            finally:
+                painter.end()
+            rect: QRectF = painter.stroke_rect
+            diameter_px += MODERN_STYLE.line_px + (
+                MODERN_STYLE.outline_px + MODERN_STYLE.feather_px
+            ) / HALF_RATIO
+        else:
+            rect = view._outline.path().boundingRect()
+        assert (rect.width(), rect.height()) == pytest.approx(
+            (BRUSH_MIRROR_OFFSET_CELLS + diameter_px, diameter_px)
+        )
     hub.session_controller.set("mirror", "Off")
     assert window.view._feature_overlays.mirror is None
     assert window.terrain_view._feature_overlays.mirror is None
