@@ -408,6 +408,8 @@ class ObjectsController(ToolController):
     readout_changed = Signal()
     # SplineTool emits when the pending draft or placed guides change so both views redraw.
     spline_changed = Signal()
+    # SplineTool emits the temporary member IDs to the 2D and 3D views.
+    draft_members_changed = Signal(frozenset)
     # DensityTool emits after geometry or ghosts change so both views redraw.
     scatter_changed = Signal()
     # DensityTool emits after idle preparation so Modern can use the retained footprints for spacing.

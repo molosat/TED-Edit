@@ -39,15 +39,17 @@ import numpy as np
 
 from ..alo import AloError, declaration_vertices
 from ..model import ObjectInfo
+from ..overlay_style import ALPHA_MAX, ALPHA_SHIFT, HALF_RATIO, apply_opacity
 from .members import BlockerBox, company_members, occluded_mask, placed_blocker_boxes
 from .objects import (DRAW_KEYS, HEAT_PHASE, OCCLUDED_PHASE, OCCLUDED_SHADERS, OPAQUE_PHASES, SHADOW_STEMS, SKIN,
                       SKIPPED_PHASES, TRANSPARENT_PHASE, TREE, draw_constant_rows, frame_constants, hysteresis_lods,
                       idle_pose, lod_factors, member_company, member_draws, member_id, object_draws, scene_time, shadow_bounds,
                       shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend, wind_vector,
                       ObjectAssets)
-from .prims import RS, d3d_material, prim_lights
-from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_RENDER, STATE_SAMPLER, STATE_TRANSFORM,
-                       TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError)
+from .prims import FVF_LINE, LINE_VERTEX, RS, TSS_TEXCOORDINDEX, TSS_TEXTURETRANSFORMFLAGS, d3d_material, prim_lights
+from .renderer import (COPY_FRAME_DRAW, D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, FRAME_TEXTURE,
+                       STATE_RENDER, STATE_SAMPLER, STATE_STAGE, STATE_TRANSFORM,
+                       TOPOLOGY_SCREEN, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError)
 from .scene import solid_texture
 from .terrain_lighting import _read, cloud_planes, terrain_lighting
 from .water import CUBE_SIZE, d3dcolor, fow_texgen
@@ -88,6 +90,68 @@ SHADOW_PHASE = "SHADOW"
 # then still runs after them (plan Decision 7).
 _BACKGROUND, _OPAQUE, _TRANSPARENT, _SHADOW, _HEAT, _SILHOUETTE = 0, 1, 2, 3, 4, 5
 _GROUPS = 6
+GHOST_BLEND_PRESET = 50005
+GHOST_FADE_PRESET = 23
+GHOST_ALPHA_WRITE_PRESET, GHOST_COLOUR_WRITE_PRESET = 50001, 50003
+GHOST_FADE_EFFECT = "PrimAlpha"
+D3DRS_ALPHATESTENABLE = 15
+D3DRS_STENCILENABLE = 52
+D3DRS_BLENDOP = 171
+D3DRS_BLENDFACTOR = 193
+D3DRS_SEPARATEALPHABLENDENABLE = 206
+D3DBLEND_SRCALPHA = 5
+D3DBLEND_INVSRCALPHA = 6
+D3DBLEND_DESTALPHA = 7
+D3DBLEND_INVDESTALPHA = 8
+D3DBLEND_BLENDFACTOR = 14
+D3DBLEND_ZERO = 1
+D3DBLENDOP_ADD = 1
+D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1 = 1, 2, 4, 5
+D3DTOP_SELECTARG1 = 2
+D3DTA_DIFFUSE, D3DTA_TEXTURE = 0, 2
+D3DCOLORWRITE_RGB = 7
+D3DCOLORWRITE_ALPHA = 8
+D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER = 5, 6
+D3DTEXF_POINT = 1
+WHITE_ARGB = 0xFFFFFFFF
+SCREEN_QUAD_TRIANGLES = 2
+SCREEN_QUAD_XY = np.array(((-1, -1), (1, -1), (-1, 1), (-1, 1), (1, -1), (1, 1)))
+DRAW_POST_PRESET_INDEX = 6
+GHOST_COMMON_STATES = (
+    (STATE_RENDER, 0, RS["ALPHABLENDENABLE"], 1),
+    (STATE_RENDER, 0, D3DRS_BLENDOP, D3DBLENDOP_ADD),
+    (STATE_RENDER, 0, D3DRS_SEPARATEALPHABLENDENABLE, 0),
+    (STATE_RENDER, 0, RS["ZWRITEENABLE"], 0),
+)
+GHOST_ALPHA_STATES = (
+    *GHOST_COMMON_STATES,
+    (STATE_RENDER, 0, RS["SRCBLEND"], D3DBLEND_SRCALPHA),
+    (STATE_RENDER, 0, RS["DESTBLEND"], D3DBLEND_INVSRCALPHA),
+)
+GHOST_COLOUR_WRITE_STATES = (
+    *GHOST_COMMON_STATES,
+    (STATE_RENDER, 0, RS["SRCBLEND"], D3DBLEND_DESTALPHA),
+    (STATE_RENDER, 0, RS["DESTBLEND"], D3DBLEND_INVDESTALPHA),
+    (STATE_RENDER, 0, RS["COLORWRITEENABLE"], D3DCOLORWRITE_RGB),
+)
+GHOST_FADE_STATES = (
+    *GHOST_ALPHA_STATES,
+    (STATE_RENDER, 0, RS["ZENABLE"], 0),
+    (STATE_RENDER, 0, D3DRS_ALPHATESTENABLE, 0),
+    (STATE_RENDER, 0, D3DRS_STENCILENABLE, 0),
+    (STATE_RENDER, 0, RS["CULLMODE"], 1),
+    (STATE_RENDER, 0, RS["LIGHTING"], 0),
+    (STATE_RENDER, 0, RS["FOGENABLE"], 0),
+    (STATE_RENDER, 0, RS["COLORWRITEENABLE"], D3DCOLORWRITE_RGB),
+    (STATE_STAGE, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1),
+    (STATE_STAGE, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE),
+    (STATE_STAGE, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1),
+    (STATE_STAGE, 0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE),
+    (STATE_STAGE, 0, TSS_TEXCOORDINDEX, 0),
+    (STATE_STAGE, 0, TSS_TEXTURETRANSFORMFLAGS, 0),
+    (STATE_SAMPLER, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT),
+    (STATE_SAMPLER, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT),
+)
 # How far a terrain edit reaches: companies within this many world units of
 # the changed cells re-spawn their members (their ground and cells moved).
 MEMBER_REACH = 120.
@@ -297,6 +361,7 @@ class ObjectScene:
         self._settings_stale = True
         self._visible = True
         self._hidden_objects = frozenset()
+        self._draft_hidden_objects: frozenset[int] = frozenset()
         self._position_preview = {}
         self._ff_preset_base, self._ff_matrix_base = OBJECT_FF_PRESET, OBJECT_FF_MATRIX
         self._shadows = True
@@ -421,14 +486,29 @@ class ObjectScene:
     def set_visible(self, visible):
         self._visible = bool(visible)
 
-    def set_hidden_objects(self, ids):
-        ids = frozenset(ids)
-        if ids != self._hidden_objects:
-            self._hidden_objects = ids
-            if self._flat is not None:
-                self._flat.selected_serial = None
-            # Hidden objects neither spawn members nor block them (pass54 §1.2 (5)).
-            self._rebuild_members()
+    @property
+    def hidden_objects(self) -> frozenset[int]:
+        if not self._draft_hidden_objects:
+            return self._hidden_objects
+        return self._hidden_objects | self._draft_hidden_objects
+
+    def set_hidden_objects(self, ids: frozenset[int]) -> None:
+        previous: frozenset[int] = self.hidden_objects
+        self._hidden_objects = frozenset(ids)
+        self._refresh_hidden_objects(previous)
+
+    def set_draft_hidden_objects(self, ids: frozenset[int]) -> None:
+        previous: frozenset[int] = self.hidden_objects
+        self._draft_hidden_objects = ids
+        self._refresh_hidden_objects(previous)
+
+    def _refresh_hidden_objects(self, previous: frozenset[int]) -> None:
+        if self.hidden_objects == previous:
+            return
+        if self._flat is not None:
+            self._flat.selected_serial = None
+        # Hidden objects neither spawn members nor block them (pass54 §1.2 (5)).
+        self._rebuild_members()
 
     def set_members(self, on):
         """Draw the companies' members (render_capture --no-members off)."""
@@ -574,7 +654,7 @@ class ObjectScene:
         objects = [self._objects[oid] for oid in self._objects if oid >= 0]
         members, reports = company_members(objects, self._assets, self._model.heights,
                                            getattr(self._model, "passability", None),
-                                           hidden=self._hidden_objects, only=company_ids,
+                                           hidden=self.hidden_objects, only=company_ids,
                                            placed_boxes=self._placed_blocker_boxes(objects))
         placed = []
         for oid, spawned in members.items():
@@ -598,10 +678,11 @@ class ObjectScene:
         """The placed objects' blocker boxes, rebuilt only when the objects,
         the assets or the hidden set changed since the last call."""
         memo: PlacedBoxesMemo | None = self._placed_boxes_memo
-        if memo is not None and memo.is_for(objects, self._assets, self._hidden_objects):
+        hidden: frozenset[int] = self.hidden_objects
+        if memo is not None and memo.is_for(objects, self._assets, hidden):
             return memo.boxes
-        boxes: list[BlockerBox] = placed_blocker_boxes(objects, self._assets, self._hidden_objects)
-        self._placed_boxes_memo = PlacedBoxesMemo(tuple(objects), self._assets, self._hidden_objects, boxes)
+        boxes: list[BlockerBox] = placed_blocker_boxes(objects, self._assets, hidden)
+        self._placed_boxes_memo = PlacedBoxesMemo(tuple(objects), self._assets, hidden, boxes)
         return boxes
 
     def _pose(self, member_type, member):
@@ -1044,8 +1125,9 @@ class ObjectScene:
             centres[flat.shadow], radii[flat.shadow] = shadow_bounds(
                 flat.centres[flat.shadow], flat.radii[flat.shadow], flat.extrusions[flat.shadow], self.lighting)
         mask = visible(None, view, projection, centres=centres, radii=radii)
-        if self._hidden_objects:
-            mask &= ~np.isin(flat.object_ids[flat.object_rows], tuple(self._hidden_objects))
+        hidden: frozenset[int] = self.hidden_objects
+        if hidden:
+            mask &= ~np.isin(flat.object_ids[flat.object_rows], tuple(hidden))
         if not self._shadows:
             mask &= ~flat.shadow
         if flat.silhouette.any():
@@ -1059,8 +1141,8 @@ class ObjectScene:
             rows = np.unique(flat.object_rows[flat.silhouette & mask])
             if len(rows):
                 have = np.isfinite(flat.collisions[:, 0, 0])
-                if self._hidden_objects:
-                    have &= ~np.isin(flat.object_ids, tuple(self._hidden_objects))
+                if hidden:
+                    have &= ~np.isin(flat.object_ids, tuple(hidden))
                 box_rows = np.flatnonzero(have)
                 own = np.full(len(flat.anchors), -1, dtype=np.int64)
                 own[box_rows] = np.arange(len(box_rows))
@@ -1285,15 +1367,17 @@ class ObjectScene:
         selection highlight uses instead (pass52). ``ids`` limits the result."""
         wanted = self._draws if ids is None else {oid: self._draws[oid] for oid in ids if oid in self._draws}
         key = "select" if select else "box"
+        hidden: frozenset[int] = self.hidden_objects
         return {oid: np.asarray(getattr(draws[0], key), dtype=np.float64) for oid, draws in wanted.items()
-                  if oid >= 0 and oid not in self._hidden_objects and draws and getattr(draws[0], key) is not None}
+                  if oid >= 0 and oid not in hidden and draws and getattr(draws[0], key) is not None}
 
     def _drawn_members(self):
         """(company objectid, first draw) per drawn member of a visible company."""
         if not self._visible:
             return []
+        hidden: frozenset[int] = self.hidden_objects
         return [(member_company(oid), draws[0]) for oid, draws in self._draws.items()
-                if oid < 0 and draws and member_company(oid) not in self._hidden_objects]
+                if oid < 0 and draws and member_company(oid) not in hidden]
 
     def member_hit(self, origin, direction, *, within=None):
         """The company objectid of the nearest drawn member whose placed model
@@ -1414,6 +1498,10 @@ class GhostScene(ObjectScene):
     def __init__(self, renderer, effects):
         super().__init__(renderer, effects)
         self._ghosts = ()
+        self._opacity_ratio = 1.0
+        self._fade_effect: int | None = None
+        self._fade_mesh: int | None = None
+        self._fade_key: tuple[int, int, float] | None = None
         # Keep transient fixed-function world matrices/presets disjoint from
         # all 16,000 retained map slots.
         self._ff_preset_base, self._ff_matrix_base = 50000, 50002
@@ -1425,6 +1513,75 @@ class GhostScene(ObjectScene):
         if ghosts != self._ghosts:
             self._ghosts = tuple(ghosts)
             self._place()
+
+    def set_opacity(self, opacity_ratio: float) -> None:
+        if opacity_ratio == self._opacity_ratio:
+            return
+        if opacity_ratio < 1 and self.renderer.back_buffer_alpha:
+            alpha_factor: int = round(opacity_ratio * ALPHA_MAX) << ALPHA_SHIFT
+            self.renderer.set_state_preset(GHOST_ALPHA_WRITE_PRESET, (
+                *GHOST_COMMON_STATES,
+                (STATE_RENDER, 0, RS["SRCBLEND"], D3DBLEND_BLENDFACTOR),
+                (STATE_RENDER, 0, RS["DESTBLEND"], D3DBLEND_ZERO),
+                (STATE_RENDER, 0, D3DRS_BLENDFACTOR, alpha_factor),
+                (STATE_RENDER, 0, RS["COLORWRITEENABLE"], D3DCOLORWRITE_ALPHA),
+            ))
+            self.renderer.set_state_preset(GHOST_COLOUR_WRITE_PRESET, GHOST_COLOUR_WRITE_STATES)
+        elif opacity_ratio < 1:
+            self.renderer.set_state_preset(GHOST_BLEND_PRESET, GHOST_ALPHA_STATES)
+        self._opacity_ratio = opacity_ratio
+
+    def sync_preview(self, width_px: int, height_px: int) -> None:
+        if self._opacity_ratio == 1 or self.renderer.back_buffer_alpha:
+            return
+        if not self.draws:
+            return
+        key: tuple[int, int, float] = (width_px, height_px, self._opacity_ratio)
+        if key == self._fade_key:
+            return
+        self._fade_key = None
+        if self._fade_effect is None:
+            self.renderer.set_state_preset(GHOST_FADE_PRESET, GHOST_FADE_STATES)
+            self._fade_effect = self.renderer.load_effect(self._effect_data(GHOST_FADE_EFFECT))
+        vertices: np.ndarray = np.zeros(len(SCREEN_QUAD_XY), dtype=LINE_VERTEX)
+        vertices["position"][:, :2] = SCREEN_QUAD_XY
+        vertices["colour"] = apply_opacity(WHITE_ARGB, 1 - self._opacity_ratio)
+        # Sampling the copied frame at texel centres avoids softening the underlying scene.
+        vertices["uv"] = (SCREEN_QUAD_XY * [HALF_RATIO, -HALF_RATIO] + HALF_RATIO
+                          + [HALF_RATIO / width_px, HALF_RATIO / height_px])
+        mesh: int = self.renderer.set_prim_mesh(vertices, FVF_LINE)
+        if self._fade_mesh is not None:
+            self.renderer.release_mesh(self._fade_mesh)
+        self._fade_mesh, self._fade_key = mesh, key
+
+    @property
+    def preview_draws(self) -> list[tuple[int, ...]]:
+        draws: list[tuple[int, ...]] = self.draws
+        if not draws or self._opacity_ratio == 1:
+            return draws
+        if self.renderer.back_buffer_alpha:
+            # Stage the scaled alpha, then use it for RGB. Both draws retain material alpha testing.
+            return [
+                _with_ghost_preset(draw, preset)
+                for draw in draws
+                for preset in (GHOST_ALPHA_WRITE_PRESET, GHOST_COLOUR_WRITE_PRESET)
+            ]
+        if self._fade_key is None:
+            return []
+        assert self._fade_effect is not None and self._fade_mesh is not None, "Ghost fade resources are missing"
+        # Blend with the original frame after the material's alpha test and blend.
+        # Restoring 65% of the background multiplies the preview contribution by 35%.
+        fade: tuple[int, ...] = (self._fade_effect, self._fade_mesh, 0, SCREEN_QUAD_TRIANGLES, -1, -1,
+                                GHOST_FADE_PRESET, FRAME_TEXTURE, TOPOLOGY_SCREEN, -1)
+        return [COPY_FRAME_DRAW, *(_with_ghost_preset(draw, GHOST_BLEND_PRESET) for draw in draws), fade]
+
+    def clear(self) -> None:
+        if self._fade_mesh is not None:
+            self.renderer.release_mesh(self._fade_mesh)
+        if self._fade_effect is not None:
+            self.renderer.release_effect(self._fade_effect)
+        self._fade_mesh = self._fade_effect = self._fade_key = None
+        super().clear()
 
     def _place(self, force=False):
         from ..model import ObjectInfo
@@ -1448,3 +1605,7 @@ class GhostScene(ObjectScene):
 
     def object_boxes(self, ids=None, select=False):
         return {}
+
+
+def _with_ghost_preset(draw: tuple[int, ...], preset: int) -> tuple[int, ...]:
+    return (*draw[:DRAW_POST_PRESET_INDEX], preset, *draw[DRAW_POST_PRESET_INDEX + 1:])

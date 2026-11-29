@@ -20,6 +20,9 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from .. import terrain_surface
 from ..model import MapModel
+from ..overlay_shapes import spline_screen_triangles, spline_shapes
+from ..overlay_style import (ALPHA_MAX, ALPHA_SHIFT, COLOUR_COLUMN, HALF_RATIO, MODERN_STYLE, UV_COLUMN,
+                             VERTEX_COLUMNS, OverlayStyle, OverlayStyleName, apply_opacity, validate_overlay_style)
 from ..feature_preview import track_mesh, _texture
 from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
                        build_mesh, object_markers, texture_array)
@@ -212,6 +215,52 @@ uniform float opacity;  // 0 (never set) draws opaque; the zone tint sets 0.35, 
 out vec4 colour;
 void main() { colour = vec4(marker_colour, opacity > 0.0 ? opacity : 1.0); }
 """
+
+_SCREEN_OVERLAY_VERTEX = """#version 330 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec4 packed_bgra;
+layout(location=2) in vec2 local_position;
+out vec4 vertex_colour;
+out vec2 ghost_position;
+flat out float ghost_shape;
+void main() {
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+    vertex_colour = packed_bgra.bgra;
+    ghost_position = local_position;
+    ghost_shape = position.z;
+}
+"""
+
+_SCREEN_OVERLAY_FRAGMENT = """#version 330 core
+in vec4 vertex_colour;
+in vec2 ghost_position;
+flat in float ghost_shape;
+uniform vec4 ghost_rim_colour;
+uniform float disc_fill_radius;
+uniform float disc_feather;
+uniform vec2 tick_feather;
+out vec4 colour;
+void main() {
+    colour = vertex_colour;
+    if (ghost_shape > 0.0) {
+        float radius = length(ghost_position);
+        float rim = smoothstep(disc_fill_radius, disc_fill_radius + disc_feather, radius);
+        colour = mix(vertex_colour, ghost_rim_colour, rim);
+        colour.a *= clamp((1.0 - radius) / disc_feather, 0.0, 1.0);
+    } else if (ghost_shape < 0.0) {
+        vec2 coverage = clamp((1.0 - abs(ghost_position)) / tick_feather, 0.0, 1.0);
+        colour.a *= min(coverage.x, coverage.y);
+    }
+}
+"""
+
+SCREEN_POSITION_COMPONENTS = 3
+SCREEN_COLOUR_COMPONENTS = 4
+SCREEN_UV_COMPONENTS = 2
+SCREEN_UV_ATTRIBUTE = 2
+RGBA_CHANNEL_SHIFTS = (16, 8, 0, ALPHA_SHIFT)
+FLOAT32_BYTES = np.dtype(np.float32).itemsize
+EMPTY_SCREEN_ROWS = np.empty((0, VERTEX_COLUMNS), dtype=np.float32)
 
 # Phase 8 X8: the reference image draped on the terrain; fragments outside
 # the image (its (u, v) outside [0, 1]) are discarded.
@@ -455,6 +504,14 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._features_dirty = True
         self._overlay_opacity = 0.5
         self._show_objects = True
+        self._draft_hidden_objects: frozenset[int] = frozenset()
+        self._overlay_style: OverlayStyleName = "legacy"
+        self._screen_spline_key: tuple[ObjectOverlays, int, int, int, float, bytes, bytes] | None = None
+        self._screen_spline_rows: np.ndarray = EMPTY_SCREEN_ROWS
+        self._screen_spline_uploaded: np.ndarray | None = None
+        self._screen_spline_program = 0
+        self._screen_spline_vao = 0
+        self._screen_spline_vbo = 0
         self._show_light = True
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
         self._program = self._marker_program = 0
@@ -655,8 +712,15 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def warm_ghost_types(self, crcs):
         """The GL view draws ghosts as markers: nothing to warm (X5)."""
 
-    def set_hidden_objects(self, ids: frozenset[int]):
+    def set_hidden_objects(self, ids: frozenset[int]) -> None:
         self._hidden_objects = frozenset(ids)
+        self._refresh_markers()
+        self.request_frame()
+
+    def set_draft_hidden_objects(self, ids: frozenset[int]) -> None:
+        if ids == self._draft_hidden_objects:
+            return
+        self._draft_hidden_objects = ids
         self._refresh_markers()
         self.request_frame()
 
@@ -669,9 +733,17 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._object_overlays = overlays
             self.request_frame()
 
+    def set_overlay_style(self, name: str) -> None:
+        style: OverlayStyleName = validate_overlay_style(name)
+        if style == self._overlay_style:
+            return
+        self._overlay_style = style
+        self.request_frame()
+
     def _refresh_markers(self):
         model = self._model
-        visible = tuple(o for o in model.objects if o.objectid not in self.hidden_objects) if model else ()
+        hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
+        visible = tuple(o for o in model.objects if o.objectid not in hidden) if model else ()
         self._marker_ids = tuple(o.objectid for o in visible)
         self._marker_rows = {oid: i for i, oid in enumerate(self._marker_ids)}
         self._markers = object_markers(replace(model, objects=visible)) if model else np.empty((0, 6), np.float32)
@@ -732,7 +804,9 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def object_overlay_vertices(self) -> np.ndarray:
         from ..d3d.overlays import ghost_list, object_overlay_lines
         state: ObjectOverlays = self._object_overlays
-        if state.placed_splines:
+        if self._overlay_style == "modern" and (state.spline is not None or state.placed_splines):
+            state = replace(state, spline=None, placed_splines=())
+        elif state.placed_splines:
             state = replace(state, placed_splines=())
         parts = []
         if self._show_objects:
@@ -751,6 +825,22 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                       (x,y,z+2),(x,y,z+22),(x,y,z+2),(x-20*math.sin(angle),y+20*math.cos(angle),z+2))
             parts.append(np.c_[points, np.tile((1., 1., 0.), (8, 1))])
         return np.ascontiguousarray(np.concatenate(parts) if parts else np.empty((0, 6)), dtype=np.float32)
+
+    def object_overlay_screen_rows(self, width_px: int, height_px: int, ratio: float) -> np.ndarray:
+        state: ObjectOverlays = self._object_overlays
+        if self._overlay_style != "modern" or (state.spline is None and not state.placed_splines):
+            return EMPTY_SCREEN_ROWS
+        has_heights: bool = self._model is not None and self._model.heights is not None
+        geometry: HeightfieldGeometry | None = self._heightfield_geometry() if has_heights else None
+        _world, view, projection = self.effective_camera.matrices(*self.view_size())
+        key = (state, id(geometry), width_px, height_px, ratio, view.tobytes(), projection.tobytes())
+        if key != self._screen_spline_key:
+            heights_geometry: HeightfieldGeometry | None = geometry if geometry is not None and geometry.valid else None
+            shapes = spline_shapes(state, heights_geometry, self.TERRAIN_SURFACE)
+            self._screen_spline_rows = spline_screen_triangles(shapes, view, projection, width_px, height_px, ratio,
+                                                               ghost_markers=True, analytic_ghosts=True)
+            self._screen_spline_key = key
+        return self._screen_spline_rows
 
     def set_track_selection(self, index=-1, point=-1):
         self._track_selection = (int(index), int(point))
@@ -1015,6 +1105,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def set_model(self, model: MapModel) -> None:
         self._heightfield_cache = None
+        self._screen_spline_key = None
         self._zone_dirty = True   # the tint drapes on the new heights
         if model is None:
             self._model = self._mesh = self._feature_rows = self._cinematic_marker_rows = None
@@ -1252,12 +1343,13 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                                getattr(self, '_reference_vbo', 0), getattr(self, '_reference_ebo', 0),
                                getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0),
                                getattr(self, '_shape_vbo', 0), getattr(self, '_shape_ebo', 0),
-                               getattr(self, '_generator_vbo', 0), getattr(self, '_generator_ebo', 0)) if n]
+                               getattr(self, '_generator_vbo', 0), getattr(self, '_generator_ebo', 0),
+                               getattr(self, "_screen_spline_vbo", 0)) if n]
         arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
                               getattr(self, '_grid_vao', 0), getattr(self, '_compass_vao', 0),
                               getattr(self, '_reference_vao', 0),
                               getattr(self, '_zone_vao', 0), getattr(self, '_shape_vao', 0),
-                              getattr(self, '_generator_vao', 0)) if n]
+                              getattr(self, '_generator_vao', 0), getattr(self, "_screen_spline_vao", 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -1266,6 +1358,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glDeleteTextures([self._corners_tex])
         self._brush_vao = self._brush_vbo = 0
         self._object_vao = self._object_vbo = 0
+        self._screen_spline_vao = self._screen_spline_vbo = 0
+        self._screen_spline_uploaded = None
         self._grid_vao = self._grid_vbo = 0
         self._grid_count, self._grid_for = 0, None
         self._compass_vao = self._compass_vbo = 0
@@ -1292,7 +1386,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if textures:
             GL.glDeleteTextures(textures)
         for program in (self._program, self._marker_program, self._track_program,
-                        getattr(self, "_reference_program", 0), getattr(self, "_tint_program", 0)):
+                        getattr(self, "_reference_program", 0), getattr(self, "_tint_program", 0),
+                        getattr(self, "_screen_spline_program", 0)):
             if program:
                 GL.glDeleteProgram(program)
         for prefix in _TINT_PREFIXES:
@@ -1300,6 +1395,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             setattr(self, prefix + "_count", 0)
             setattr(self, prefix + "_for", None)
         self._reference_program = self._reference_tex = self._tint_program = 0
+        self._screen_spline_program = 0
         self._reference_tex_for = None
         self._terrain_tex = self._overlay_tex = self._features_tex = self._program = self._marker_program = 0
         self._features_multiply_tex = self._features_additive_tex = 0
@@ -1898,7 +1994,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         from ..d3d.overlays import PLACED_SPLINE_OPACITY, object_overlay_lines
 
         self._draw_object_lines(self.object_overlay_vertices(), mvp)
-        if self._object_overlays.placed_splines:
+        if self._overlay_style == "legacy" and self._object_overlays.placed_splines:
             guides: ObjectOverlays = ObjectOverlays(placed_splines=self._object_overlays.placed_splines)
             geometry: HeightfieldGeometry = self._heightfield_geometry()
             lines: np.ndarray = object_overlay_lines(guides, geometry if geometry.valid else None,
@@ -1925,6 +2021,62 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             vertices = np.ascontiguousarray(np.c_[points, np.tile((1., 0., 1.), (len(points), 1))],
                                             dtype=np.float32)
             self._draw_object_lines(vertices, np.eye(4, dtype=np.float32))
+
+    def _draw_screen_spline(self) -> None:
+        ratio: float = self.devicePixelRatioF()
+        rows: np.ndarray = self.object_overlay_screen_rows(round(self.width() * ratio), round(self.height() * ratio),
+                                                            ratio)
+        if not len(rows):
+            return
+        needs_program: bool = not self._screen_spline_program
+        if needs_program:
+            self._screen_spline_program = self._compile(_SCREEN_OVERLAY_VERTEX, _SCREEN_OVERLAY_FRAGMENT)
+        if not self._screen_spline_vao:
+            self._screen_spline_vao = int(GL.glGenVertexArrays(1))
+            self._screen_spline_vbo = int(GL.glGenBuffers(1))
+            GL.glBindVertexArray(self._screen_spline_vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._screen_spline_vbo)
+            stride_bytes: int = VERTEX_COLUMNS * FLOAT32_BYTES
+            GL.glEnableVertexAttribArray(0)
+            GL.glVertexAttribPointer(0, SCREEN_POSITION_COMPONENTS, GL.GL_FLOAT, False, stride_bytes, ctypes.c_void_p(0))
+            GL.glEnableVertexAttribArray(1)
+            colour_offset_bytes: int = COLOUR_COLUMN * FLOAT32_BYTES
+            GL.glVertexAttribPointer(1, SCREEN_COLOUR_COMPONENTS, GL.GL_UNSIGNED_BYTE, True, stride_bytes,
+                                     ctypes.c_void_p(colour_offset_bytes))
+            GL.glEnableVertexAttribArray(SCREEN_UV_ATTRIBUTE)
+            GL.glVertexAttribPointer(SCREEN_UV_ATTRIBUTE, SCREEN_UV_COMPONENTS, GL.GL_FLOAT, False, stride_bytes,
+                                     ctypes.c_void_p(UV_COLUMN * FLOAT32_BYTES))
+        GL.glBindVertexArray(self._screen_spline_vao)
+        if rows is not self._screen_spline_uploaded:
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._screen_spline_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows, GL.GL_DYNAMIC_DRAW)
+            self._screen_spline_uploaded = rows
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        try:
+            GL.glUseProgram(self._screen_spline_program)
+            if needs_program:
+                self._set_screen_ghost_uniforms()
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, len(rows))
+            self._draw_calls += 1
+        finally:
+            GL.glDisable(GL.GL_BLEND)
+            GL.glEnable(GL.GL_DEPTH_TEST)
+
+    def _set_screen_ghost_uniforms(self) -> None:
+        style: OverlayStyle = MODERN_STYLE
+        rim_argb: int = apply_opacity(style.outline_argb, style.ghost_opacity_ratio)
+        rim_colour: tuple[float, ...] = tuple((rim_argb >> shift & ALPHA_MAX) / ALPHA_MAX for shift in RGBA_CHANNEL_SHIFTS)
+        disc_extent_px: float = style.ghost_radius_px + style.feather_px
+        tick_half_width_px: float = style.line_px * HALF_RATIO + style.feather_px
+        program: int = self._screen_spline_program
+        GL.glUniform4f(GL.glGetUniformLocation(program, "ghost_rim_colour"), *rim_colour)
+        GL.glUniform1f(GL.glGetUniformLocation(program, "disc_fill_radius"),
+                       (style.ghost_radius_px - style.handle_rim_px) / disc_extent_px)
+        GL.glUniform1f(GL.glGetUniformLocation(program, "disc_feather"), style.feather_px / disc_extent_px)
+        GL.glUniform2f(GL.glGetUniformLocation(program, "tick_feather"),
+                       style.feather_px / (style.ghost_tick_px * HALF_RATIO), style.feather_px / tick_half_width_px)
 
     def paintGL(self) -> None:
         if self._failure is not None or self._suspended:
@@ -2092,6 +2244,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._draw_object_overlays(mvp)
             self._draw_object_lines(self.feature_overlay_vertices(), mvp)
             self._draw_object_lines(self.cinematic_marker_vertices(), mvp)
+            if self._overlay_style == "modern":
+                self._draw_screen_spline()
         GL.glBindVertexArray(0)
         GL.glUseProgram(0)
         GL.glActiveTexture(GL.GL_TEXTURE0)

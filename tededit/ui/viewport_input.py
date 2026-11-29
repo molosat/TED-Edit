@@ -15,6 +15,7 @@ from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the 
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from .. import terrain_surface
 from ..controllers.object_tools import FieldOverlay, PlacedSplineOverlay, SplineOverlay
+from ..overlay_shapes import spline_handle_points
 from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
@@ -1434,8 +1435,10 @@ class ViewportInput(QObject):
         return objects.spline.overlay() if objects.get("mode") == "Spline" else None
 
     def _push_spline(self):
-        """The preview changed outside a pointer move (a click, a setting, Enter,
-        Esc, an undo): redraw it. A point drag redraws on its own moves."""
+        """Redraw when the preview or the shared active handle changes.
+
+        A point drag redraws on its own moves.
+        """
         if self.controllers is None or not self._object_tools() or self._object_action == "spline_drag":
             return
         # The other view of a drag only redraws the spline: no object pick per move.
@@ -1444,20 +1447,30 @@ class ViewportInput(QObject):
         else:
             self._set_objects(ObjectOverlays(spline=self._spline_overlay(), field=self._field_overlay()))
 
-    def _spline_hover(self, pos):
-        """The control point within HANDLE_PIXELS of the cursor, for
-        objects.spline_drag and objects.spline_remove."""
+    def _update_spline_hover(self, pos: QPointF) -> None:
         from ..controllers.spline_tool import HANDLE_PIXELS
-        spline = self.controllers.objects.spline
-        best = None
-        if spline.points:
-            points = np.array([(x, y, self.surface.ground_height_at(x, y)) for x, y in spline.points], dtype=float)
-            for index, (x, y) in enumerate(self.surface.project(points)):
-                distance = math.hypot(x - pos.x(), y - pos.y())
-                if math.isfinite(distance) and distance <= HANDLE_PIXELS and (best is None or distance < best[0]):
-                    best = (distance, index)
+        spline: SplineTool = self.controllers.objects.spline
+        spline.hover = None
+        if not spline.points:
+            return
+        is_modern_camera: bool = isinstance(self.surface, CameraSurface) and getattr(
+            self.surface, "_overlay_style", "legacy"
+        ) == "modern"
+        if is_modern_camera:
+            pending: SplineOverlay | None = spline.overlay()
+            assert pending is not None, "A pending spline has no handle positions"
+            geometry: HeightfieldGeometry = self.surface._heightfield_geometry()
+            heights: np.ndarray | None = geometry.heights if geometry.valid else None
+            points: np.ndarray = np.asarray(spline_handle_points(pending, heights, terrain_surface.of(self.surface)))
+        else:
+            points = np.asarray([(x, y, self.surface.ground_height_at(x, y)) for x, y in spline.points])
+        best: tuple[float, int] | None = None
+        for index, (x, y) in enumerate(self.surface.project(points)):
+            distance: float = math.hypot(x - pos.x(), y - pos.y())
+            is_nearest: bool = best is None or distance < best[0]
+            if distance <= HANDLE_PIXELS and is_nearest:
+                best = (distance, index)
         spline.hover = None if best is None else best[1]
-        return spline.hover
 
     def _placed_spline_at(self, pos: QPointF) -> int | None:
         from ..bounds_edit import edge_distance
@@ -1501,8 +1514,11 @@ class ViewportInput(QObject):
             world: tuple[float, float] | None = self._gesture_xy(event.position())
             if world is None:
                 objects.report("warning", "Point at the terrain")
-            else:
-                objects.spline_add_point(*world)
+                return
+            added: bool = objects.spline_add_point(*world)
+            is_modern: bool = getattr(self.surface, "_overlay_style", "legacy") == "modern"
+            if added and is_modern:
+                self.refresh_cursor()
 
     # The Density fill's Ring and Polygon shapes (M9 Decision 6), as the
     # Spline mode: the density tool owns the pending field and its preview;
@@ -1868,7 +1884,7 @@ class ViewportInput(QObject):
         if button == Qt.LeftButton and self._path_tools():
             self._path_hover(event.position())      # path.handle / path.remove over a point
         if button == Qt.LeftButton and self._spline_mode():
-            self._spline_hover(event.position())    # objects.spline_drag / _remove over a point
+            self._update_spline_hover(event.position())    # objects.spline_drag / _remove over a point
         if button == Qt.LeftButton and self._field_mode():
             self._field_hover(event.position())     # objects.field_drag / _remove over a handle (M9)
         if button == Qt.LeftButton and self._bounds_mode():
@@ -2020,7 +2036,11 @@ class ViewportInput(QObject):
                 if world is not None:
                     self.controllers.objects.spline.drag_to(*world)
             elif self._object_action is None and self._spline_mode():
-                self._spline_hover(event.position())
+                objects: ObjectsController = self.controllers.objects
+                previous_hover: int | None = objects.spline.hover
+                self._update_spline_hover(event.position())
+                if objects.spline.hover != previous_hover:
+                    objects.spline_changed.emit()
             if self._object_action == "field_drag":
                 world = self._gesture_xy(event.position())
                 if world is not None:
@@ -2416,11 +2436,12 @@ class ViewportInput(QObject):
                 self.surface.viewport().unsetCursor()
             self.surface.setCursor(cursor)
 
-    def leave(self):
+    def leave(self) -> None:
         if self.controllers is not None:
             self.controllers.objects.set_hovered(None)
         if self._object_tools() and not self.active():
-            c = self.controllers.objects
+            c: ObjectsController = self.controllers.objects
+            c.spline.hover = None
             c.ghost_at(None)
             ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
             field = self._field_overlay()

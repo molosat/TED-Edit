@@ -18,14 +18,31 @@ their own small meshes; the terrain overlay re-uploads only chunks whose
 vertices (heights, normals or colours) changed.
 """
 
+from dataclasses import replace
+
 import numpy as np
 
 from .. import reference_image, terrain_surface, tint_drape
+from ..overlay_shapes import spline_screen_triangles, spline_shapes
+from ..overlay_style import OverlayStyleName, validate_overlay_style
 from . import overlays
-from .camera import prim_projection
+from .camera import EditorCamera, LookThroughCamera, TopDownCamera, prim_projection
 from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE
-from .prims import FVF_LINE, FVF_PRIM, LINE_VERTEX, MODE_EFFECTS, d3d_material, prim_lights
-from .renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
+from .prims import (
+    FVF_LINE,
+    FVF_PRIM,
+    LINE_VERTEX,
+    MODE_EFFECTS,
+    d3d_material,
+    prim_lights,
+)
+from .renderer import (
+    TOPOLOGY_LINES,
+    TOPOLOGY_SCREEN,
+    TOPOLOGY_TRIANGLES,
+    RendererError,
+    UnknownParameterError,
+)
 from .scene import WHOLE_CHUNK, solid_texture
 from .terrain_lighting import terrain_lighting
 from .terrain_passes import editor_normals
@@ -50,6 +67,8 @@ OPAQUE_EFFECT, ALPHA_EFFECT = MODE_EFFECTS[0], MODE_EFFECTS[2]   # PrimOpaque, P
 BRUSH_TEXTURE_KEY, HIGHLIGHT_TEXTURE_KEY = "editor_select_overlay", "select_overlay"
 _TEXTURES = {BRUSH_TEXTURE_KEY: overlays.BRUSH_TEXTURE, HIGHLIGHT_TEXTURE_KEY: overlays.HIGHLIGHT_TEXTURE}
 _NOT_READY = -4
+LINE_VERTICES = 2
+TRIANGLE_VERTICES = 3
 
 
 def _recoverable(exc):
@@ -145,6 +164,7 @@ class OverlayScene:
         self._object_white = None
         self._object_geometry = None
         self._ghost_marker = False
+        self._overlay_style: OverlayStyleName = "legacy"
         # Phase 4: AI zone tint and the decal, track and zone gesture lines.
         self._feature_state = None
         self._cinematic_state = None   # Phase 5: the cinematic paths and markers
@@ -190,6 +210,9 @@ class OverlayScene:
     def set_object_overlays(self, state, ratio=1., *, ghost_marker=False):
         self._object_state, self._object_ratio = state, ratio
         self._ghost_marker = ghost_marker
+
+    def set_overlay_style(self, name: str) -> None:
+        self._overlay_style = validate_overlay_style(name)
 
     def set_feature_overlays(self, state):
         self._feature_state = state
@@ -590,10 +613,12 @@ class OverlayScene:
         return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, self._object_white,
                  TOPOLOGY_LINES, -1) for mesh, count in (*self._feature_meshes, *self._marker_meshes)]
 
-    def _sync_object_overlays(self, camera, width, height):
+    def _sync_object_overlays(
+        self, camera: EditorCamera | LookThroughCamera | TopDownCamera, width: int, height: int
+    ) -> None:
         state = self._object_state
         _, view, projection = camera.matrices(width, height)
-        key = (state, self._object_ratio, self._ghost_marker, id(self._object_geometry), width, height,
+        key = (state, self._overlay_style, self._object_ratio, self._ghost_marker, id(self._object_geometry), width, height,
                view.tobytes(), projection.tobytes())
         if key == self._object_key:
             return
@@ -601,8 +626,10 @@ class OverlayScene:
         self._object_meshes = []
         self._object_failures = []
         if state is not None:
-            arrays = []
-            lines = overlays.object_overlay_lines(state, self._object_geometry, ghost_marker=self._ghost_marker)
+            arrays: list[tuple[np.ndarray, np.ndarray | None, int]] = []
+            has_modern_spline: bool = self._overlay_style == "modern" and bool(state.spline or state.placed_splines)
+            line_state = replace(state, spline=None, placed_splines=()) if has_modern_spline else state
+            lines = overlays.object_overlay_lines(line_state, self._object_geometry, ghost_marker=self._ghost_marker)
             if len(lines): arrays.append((lines, None, TOPOLOGY_LINES))
             if state.marquee is not None:
                 quad, indices = overlays.marquee_quad(tuple(v*self._object_ratio for v in state.marquee))
@@ -625,13 +652,20 @@ class OverlayScene:
                     world = clip @ np.linalg.inv(view @ projection)
                     outline[:, :3] = world[:, :3]/world[:, 3, None]
                     arrays.append((outline, None, TOPOLOGY_LINES))
+            if has_modern_spline:
+                shapes = spline_shapes(state, self._object_geometry, terrain_surface.D3D)
+                screen = spline_screen_triangles(shapes, view, projection, width, height, self._object_ratio,
+                                                 ghost_markers=self._ghost_marker)
+                if len(screen):
+                    arrays.append((screen, None, TOPOLOGY_SCREEN))
             try:
                 for vertices, indices, topology in arrays:
                     # The geometry helpers build float rows shared with the
                     # OpenGL view; the device takes the same bytes as LINE_VERTEX.
                     vertices = np.ascontiguousarray(vertices, np.float32).view(LINE_VERTEX).reshape(-1)
                     mesh = self.renderer.set_prim_mesh(vertices, FVF_LINE, indices)
-                    count = (len(indices) if indices is not None else len(vertices))//(3 if topology == TOPOLOGY_TRIANGLES else 2)
+                    vertices_per_primitive: int = LINE_VERTICES if topology == TOPOLOGY_LINES else TRIANGLE_VERTICES
+                    count: int = (len(indices) if indices is not None else len(vertices)) // vertices_per_primitive
                     self._object_meshes.append((mesh, count, topology))
             except Exception as exc:
                 if not _recoverable(exc): raise
@@ -644,7 +678,8 @@ class OverlayScene:
         texture = self._object_white
         if effect is None or texture is None:
             return []
-        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, texture, topology, -1)
+        return [(effect, mesh, 0, count, -1, PRESET_SELECTION,
+                 PRESET_SHAPE_XRAY_AFTER if topology == TOPOLOGY_SCREEN else PRESET_BLOB_AFTER, texture, topology, -1)
                 for mesh, count, topology in self._object_meshes]
 
     def set_model(self, model):

@@ -49,10 +49,11 @@ class SplineOverlay:
     as world (x, y, z) ``lift`` above the ground, and one ghost per object
     to be placed, (type crc, (x, y, z), heading) as the scatter ghosts. The
     3D views drape the curve on their own triangles at ``lift``."""
-    points: tuple = ()
-    curve: tuple = ()
+    points: tuple[tuple[float, float, float], ...] = ()
+    curve: tuple[tuple[float, float, float], ...] = ()
     ghosts: tuple[SplineGhost, ...] = ()
     lift: float = 0.0
+    active_index: int | None = None
 
 
 @dataclass(frozen=True)

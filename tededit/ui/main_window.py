@@ -4,6 +4,7 @@ import html
 import logging
 import math
 import os
+from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
 from dataclasses import replace
@@ -544,6 +545,7 @@ class MainWindow(QMainWindow):
         self.controllers.objects.readout_changed.connect(self._update_object_status)
         self.controllers.objects.hidden_changed.connect(self._update_object_status)
         self.controllers.objects.hidden_changed.connect(self._push_ranges)
+        self.controllers.objects.draft_members_changed.connect(self._push_ranges)
         self.session.selection_changed.connect(self._update_object_status)
         self.session.document_edited.connect(self._budget_edited)
         self.session.document_replaced.connect(self._budget_replaced)
@@ -3041,7 +3043,8 @@ class MainWindow(QMainWindow):
             return
         objects = document.objects
         radii, unknown = self.cached_range_radii({o.type_crc for o in objects if o.type_crc is not None})
-        self.view.set_range_rings(range_rings.rings(objects, radii, hidden=hub.objects.hidden_ids(), ids=ids))
+        hidden: frozenset[int] = hub.objects.hidden_ids() | hub.objects.spline.draft_member_ids
+        self.view.set_range_rings(range_rings.rings(objects, radii, hidden=hidden, ids=ids))
         if unknown and self._ranges_reported is not document:
             self._ranges_reported = document
             self.statusBar().showMessage(f"{unknown} types' ranges unknown (no game data)")
@@ -3209,12 +3212,16 @@ class MainWindow(QMainWindow):
             return
         self.controllers.objects.pick(ids, mode="toggle" if additive else "primary")
 
-    def _bind_object_visibility(self, view):
-        setter = getattr(view, "set_hidden_objects", None)
+    def _bind_object_visibility(self, view: object) -> None:
+        setter: Callable[[frozenset[int]], None] | None = getattr(view, "set_hidden_objects", None)
         if callable(setter):
             setter(self.controllers.objects.hidden_ids())
             self.controllers.objects.hidden_changed.connect(setter)
-        locker = getattr(view, "set_locked_objects", None)
+        draft_setter: Callable[[frozenset[int]], None] | None = getattr(view, "set_draft_hidden_objects", None)
+        if callable(draft_setter):
+            draft_setter(self.controllers.objects.spline.draft_member_ids)
+            self.controllers.objects.draft_members_changed.connect(draft_setter)
+        locker: Callable[[frozenset[int]], None] | None = getattr(view, "set_locked_objects", None)
         if callable(locker):
             locker(self.controllers.objects.locked_ids())
             self.controllers.objects.locked_changed.connect(locker)
@@ -3248,6 +3255,8 @@ class MainWindow(QMainWindow):
             self._thumbnail_gesture_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
         self._terrain_edit_links = Links()
         self._bind_object_visibility(view)
+        if self.shell is not None:
+            self._set_view_overlay_style(view, self.shell.name)
         from .viewport_input import ViewportInput
         if isinstance(getattr(view, "input", None), ViewportInput):
             view.input.bind_controllers(self.controllers)
@@ -5758,9 +5767,17 @@ class MainWindow(QMainWindow):
         self._sync_shell_panels()
         return shell
 
-    def _sync_shell_panels(self):
+    @staticmethod
+    def _set_view_overlay_style(view: object, style: str) -> None:
+        setter: Callable[[str], None] | None = getattr(view, "set_overlay_style", None)
+        if callable(setter):
+            setter(style)
+
+    def _sync_shell_panels(self) -> None:
         """Fill a newly mounted shell's unbound panels from the live session;
         no controller is reconfigured."""
+        self._set_view_overlay_style(self.view, self.shell.name)
+        self._set_view_overlay_style(self.terrain_view, self.shell.name)
         if self._checkpoint_dialog is not None and self._checkpoint_dialog.binder is not self.shell.binder:
             self._drop_checkpoint_dialog()      # bound to the shell that left (X8)
         if self.shell.name == "legacy":

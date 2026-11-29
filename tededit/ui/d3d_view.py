@@ -24,12 +24,13 @@ from ..d3d.overlay_scene import (TINT_KEYS, OverlayScene, is_overlay_texture_key
 from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
 from ..d3d.particle_scene import (ParticleScene, merge_far_first, object_sources, particle_request, sky_sources,
                                   weather_scenario_name)
-from ..d3d.renderer import CLEAR_DEPTH_DRAW, TOPOLOGY_LINES, QualityLevels, Renderer, RendererError, WindowLostError
+from ..d3d.renderer import CLEAR_DEPTH_DRAW, TOPOLOGY_LINES, TOPOLOGY_SCREEN, QualityLevels, Renderer, RendererError, WindowLostError
 from ..d3d.post import PostScene
 from ..d3d.shadows import ShadowScene
 from ..d3d.sky import SKY_ASSETS_KEY, sky_settings
 from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
+from ..overlay_style import MODERN_STYLE, OverlayStyleName, validate_overlay_style
 from ..terrain import mesh_bounds
 from .timers import call_later
 from .viewport_input import CameraSurface, CinematicOverlays, FeatureOverlays, ViewportInput, ObjectOverlays
@@ -650,6 +651,7 @@ class D3DTerrainView(D3DView):
         self._show_water = True
         self._show_fog = True
         self._show_objects = True
+        self._overlay_style: OverlayStyleName = "legacy"
         from ..d3d.quality import GraphicsQuality
         self.graphics_quality = GraphicsQuality()
         self._show_shadows, self._soft_shadows = True, False
@@ -906,6 +908,10 @@ class D3DTerrainView(D3DView):
         return getattr(self, "_hidden_objects", frozenset())
 
     @property
+    def draft_hidden_objects(self) -> frozenset[int]:
+        return getattr(self, "_draft_hidden_objects", frozenset())
+
+    @property
     def locked_objects(self):
         return getattr(self, "_locked_objects", frozenset())
 
@@ -919,13 +925,33 @@ class D3DTerrainView(D3DView):
         if self._objects is not None:
             self._objects.set_hidden_objects(ids)
         if self._particles is not None:
-            self._particles.set_hidden_objects(ids)
+            self._particles.set_hidden_objects(ids | self.draft_hidden_objects)
+        self.request_frame()
+
+    def set_draft_hidden_objects(self, ids: frozenset[int]) -> None:
+        if ids == self.draft_hidden_objects:
+            return
+        self._draft_hidden_objects = ids
+        self._rings_for = None
+        if self._objects is not None:
+            self._objects.set_draft_hidden_objects(ids)
+        if self._particles is not None:
+            self._particles.set_hidden_objects(self.hidden_objects | ids)
         self.request_frame()
 
     def set_object_overlays(self, overlays: ObjectOverlays):
         if overlays != self._object_overlays:
             self._object_overlays = overlays
             self.request_frame()
+
+    def set_overlay_style(self, name: str) -> None:
+        style: OverlayStyleName = validate_overlay_style(name)
+        if style == self._overlay_style:
+            return
+        self._overlay_style = style
+        if self._overlays is not None:
+            self._overlays.set_overlay_style(style)
+        self.request_frame()
 
     def set_feature_overlays(self, overlays: FeatureOverlays):
         """Decal, track and zone gesture overlays (view state, never document state)."""
@@ -995,8 +1021,8 @@ class D3DTerrainView(D3DView):
             self.request_frame()
 
     @property
-    def ghost_draws(self):
-        return self._ghost_scene.draws if self._ghost_scene is not None else []
+    def ghost_draws(self) -> list[tuple[int, ...]]:
+        return self._ghost_scene.preview_draws if self._ghost_scene is not None else []
 
     def warm_ghost_types(self, crcs):
         """Warm the ghost path for ``crcs`` at idle (X5): the GhostScene is
@@ -1011,7 +1037,7 @@ class D3DTerrainView(D3DView):
         self._ghost_warm = tuple((crc, (0.0, 0.0, -1.0e6), 0.0) for crc in crcs)
         self.request_frame()
 
-    def _sync_ghost(self, camera, width, height):
+    def _sync_ghost(self, camera: EditorCamera | LookThroughCamera | TopDownCamera, width: int, height: int) -> None:
         from ..d3d.objects_scene import GhostScene
         from ..d3d.overlays import ghost_list
         ghosts = ghost_list(self._object_overlays)
@@ -1021,10 +1047,14 @@ class D3DTerrainView(D3DView):
             self._ghost_scene = GhostScene(self.renderer, self._effects)
         scene = self._ghost_scene
         if scene is not None:
+            spline = self._object_overlays.spline
+            is_modern_spline: bool = self._overlay_style == "modern" and spline is not None and bool(spline.ghosts)
+            scene.set_opacity(MODERN_STYLE.ghost_opacity_ratio if is_modern_spline else 1.0)
             scene.set_assets(self._object_assets)
             scene.set_lighting(self._objects.lighting if self._objects is not None else None)
             scene.set_ghosts(ghosts)
             scene.sync(camera, width, height)
+            scene.sync_preview(width, height)
 
     def set_selection(self, ids):
         """Selected object ids, highlighted in the editor's way (pass48)."""
@@ -1082,8 +1112,9 @@ class D3DTerrainView(D3DView):
         wanted = None if ids is None else set(ids)
         boxes = self._objects.object_boxes(wanted, select=select) if self._objects is not None else {}
         out = {}
+        hidden: frozenset[int] = self.hidden_objects | self.draft_hidden_objects
         for obj in model.objects or ():
-            if obj.objectid in self.hidden_objects:
+            if obj.objectid in hidden:
                 continue
             if wanted is not None and obj.objectid not in wanted:
                 continue
@@ -1135,7 +1166,8 @@ class D3DTerrainView(D3DView):
         real map otherwise walked every object per move."""
         model, scene = self._model, self._objects
         key = (model, getattr(model, "objects", None), scene, getattr(scene, "boxes_version", None),
-               getattr(scene, "_hidden_objects", None), self.hidden_objects, self.locked_objects)
+               getattr(scene, "_hidden_objects", None), self.hidden_objects, self.draft_hidden_objects,
+               self.locked_objects)
         memo = self._pick_memo
         if (not self._drag_preview and memo is not None
                 and all(a is b or (type(a) is frozenset and a == b) for a, b in zip(key, memo[0]))):
@@ -1300,11 +1332,12 @@ class D3DTerrainView(D3DView):
         model = self._model
         if not self._show_ranges or model is None:
             return ()
-        key = (model, self._object_assets, self._range_ids, self.hidden_objects)
+        hidden: frozenset[int] = self.hidden_objects | self.draft_hidden_objects
+        key = (model, self._object_assets, self._range_ids, hidden)
         if self._rings_for is None or any(a is not b for a, b in zip(self._rings_for[:2], key[:2]))                 or self._rings_for[2:] != key[2:]:
             ids = self._range_ids
             self._rings_for, self._rings = key, object_rings(
-                tuple(o for o in model.objects if o.objectid not in self.hidden_objects
+                tuple(o for o in model.objects if o.objectid not in hidden
                       and (ids is None or o.objectid in ids)), self._types())
         return self._rings
 
@@ -1387,6 +1420,7 @@ class D3DTerrainView(D3DView):
         self._shadows.set_destination_alpha(renderer.back_buffer_alpha)
         self._post = PostScene(renderer, self._effects)
         self._overlays = OverlayScene(renderer, self._effects)
+        self._overlays.set_overlay_style(self._overlay_style)
         self._particles = ParticleScene(renderer, self._effects)
         # The systems step on a worker thread; the frame builds their vertices.
         self._particles.set_worker(True)
@@ -1409,7 +1443,8 @@ class D3DTerrainView(D3DView):
         self._objects.set_visible(self._show_objects)
         self._objects.set_assets(self._object_assets)
         self._objects.set_hidden_objects(self.hidden_objects)
-        self._particles.set_hidden_objects(self.hidden_objects)
+        self._objects.set_draft_hidden_objects(self.draft_hidden_objects)
+        self._particles.set_hidden_objects(self.hidden_objects | self.draft_hidden_objects)
         for scene in (self._scene, self._prims, self._water, self._sky, self._objects, self._overlays,
                       self._particles):
             scene.set_document(self._document)
@@ -1750,6 +1785,12 @@ class D3DTerrainView(D3DView):
             prim_draws = [draw for draw in prim_draws
                           if len(draw) <= DRAW_TOPOLOGY_INDEX or draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_LINES]
             water_track_draws = [draw for draw in water_track_draws if draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_LINES]
+        overlay_draws: list[tuple[int, ...]] = []
+        if overlays is not None:
+            object_draws: list[tuple[int, ...]] = overlays.object_draws
+            world_draws: list[tuple[int, ...]] = [draw for draw in object_draws if draw[DRAW_TOPOLOGY_INDEX] != TOPOLOGY_SCREEN]
+            screen_draws: list[tuple[int, ...]] = [draw for draw in object_draws if draw[DRAW_TOPOLOGY_INDEX] == TOPOLOGY_SCREEN]
+            overlay_draws = overlays.boundary_draws + world_draws + overlays.feature_draws + screen_draws + overlays.compass_draws
         return ((sky.background_draws if sky is not None else [])
                 + (background + [CLEAR_DEPTH_DRAW] if background else [])
                 + (overlay_terrain or self._scene.draws)
@@ -1769,8 +1810,7 @@ class D3DTerrainView(D3DView):
                 + (overlays.selection_draws if overlays is not None else [])
                 + (self._post.draws(heat[0]) if self._post is not None else [])
                 + (self.ghost_draws if editing else [])
-                + (overlays.boundary_draws + overlays.object_draws + overlays.feature_draws
-                   + overlays.compass_draws if overlays is not None else []))
+                + overlay_draws)
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()

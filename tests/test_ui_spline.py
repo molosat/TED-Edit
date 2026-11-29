@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 
 from tededit import document as document_module
@@ -34,6 +34,8 @@ from tededit.templates import TemplateChoice
 from tededit.ui.classic.float_spin import STORED_VALUE_LABEL
 from tededit.ui.classic.pane import ClassicPage, PageRow
 from tededit.ui.main_window import MainWindow
+from tededit.ui.map_view import MapView
+from tededit.ui.viewport_input import ObjectOverlays
 from PySide6.QtWidgets import QApplication
 from editing_helpers import (app, fake_3d, make_window, object_map, fake_provider, fx,  # noqa: F401
                              pad_map, selected_record, settings_map, TerrainPickingD3DView)
@@ -49,6 +51,9 @@ if TYPE_CHECKING:
 crc = kernel.import_kernel_module("crc").eaw_crc32
 NAMES = {crc("PROP_A"): "PROP_A", crc("PROP_B"): "PROP_B"}
 LINE = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
+CLOSE_SPLINE_VIEW_SIZE_PX = (1280, 720)
+CLOSE_SPLINE_CAMERA_PITCH_DEGREES = 30.0
+CLOSE_SPLINE_CAMERA_DISTANCE_WORLD_UNITS = 100.0
 
 
 class LegacySplineMember(TypedDict):
@@ -1574,6 +1579,58 @@ from editing_helpers import flat_map, hub  # noqa: E402,F401
 from test_terrain3d_editing import adapter, recorded_frame  # noqa: E402,F401
 
 
+@pytest.mark.parametrize("shell", ["modern"])
+def test_clicked_spline_point_is_active_without_pointer_motion(spline_window: MainWindow) -> None:
+    for index, (x, y) in enumerate(LINE):
+        click(spline_window, x, y)
+        spline = spline_window.controllers.objects.spline
+        assert len(spline.points) == index + 1
+        assert spline.hover == index
+        assert spline_window.terrain_view._object_overlays.spline.active_index == index
+
+
+@pytest.mark.parametrize("shell", ["modern"])
+def test_added_spline_point_stays_active_in_both_views_until_mouse_moves(
+    spline_window: MainWindow,
+) -> None:
+    from test_viewport_input import mouse_move
+
+    view: TerrainPickingD3DView = spline_window.terrain_view
+    map_view: MapView = spline_window.view
+    focus: tuple[float, float] = LINE[1]
+    view.resize(*CLOSE_SPLINE_VIEW_SIZE_PX)
+    view.camera = EditorCamera(
+        (*focus, 0), CLOSE_SPLINE_CAMERA_PITCH_DEGREES, 0, CLOSE_SPLINE_CAMERA_DISTANCE_WORLD_UNITS
+    )
+
+    click(spline_window, *focus)
+
+    assert len(spline_window.controllers.objects.spline.points) == 1
+    assert view._object_overlays.spline.active_index == 0
+    assert map_view._object_overlays.spline.active_index == 0
+
+    away: QPoint = view.rect().topRight()
+    QApplication.sendEvent(view, mouse_move(away.x(), away.y(), Qt.NoButton))
+
+    assert view._object_overlays.spline.active_index is None
+    assert map_view._object_overlays.spline.active_index is None
+
+
+def test_gl_draws_modern_spline_after_feature_and_cinematic_lines(
+    adapter: "Terrain3DView", monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    view = adapter
+    view.set_overlay_style("modern")
+    view.set_object_overlays(ObjectOverlays(spline=spline_overlay()))
+    order: list[str] = []
+    monkeypatch.setattr(view, "feature_overlay_vertices", lambda: order.append("feature"))
+    monkeypatch.setattr(view, "cinematic_marker_vertices", lambda: order.append("cinematic"))
+    monkeypatch.setattr(view, "_draw_object_lines", lambda vertices, mvp: None)
+    monkeypatch.setattr(view, "_draw_screen_spline", lambda: order.append("spline"))
+    recorded_frame(view, monkeypatch, capture=False)
+    assert order == ["feature", "cinematic", "spline"]
+
+
 def test_gl_capture_draws_no_spline(adapter, monkeypatch, app):
     from tededit.ui.viewport_input import ObjectOverlays
     view = adapter
@@ -1607,11 +1664,13 @@ def test_hover_never_rebuilds_the_preview(spline_window, monkeypatch):
     window, objects = spline_window, spline_window.controllers.objects
     for x, y in LINE:
         click(window, x, y)
+    router = window.terrain_view.input
+    point = pixel(window, 420.0, 380.0)
+    router.move(mouse_move(point.x(), point.y(), Qt.NoButton))
     overlay = objects.spline.overlay()
     built = []
     original = objects.spline._compute
     monkeypatch.setattr(objects.spline, "_compute", lambda doc: (built.append(doc), original(doc))[1])
-    router = window.terrain_view.input
     for x, y in ((200.0, 250.0), (260.0, 300.0), (*LINE[1],), (420.0, 380.0)):
         point = pixel(window, x, y)
         router.move(mouse_move(point.x(), point.y(), Qt.NoButton))

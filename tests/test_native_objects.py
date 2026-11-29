@@ -16,14 +16,20 @@ from time import perf_counter
 import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QImage, QMouseEvent
+from PySide6.QtGui import QColor, QImage, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from tededit import kernel
+from tededit.controllers.object_tools import SplineOverlay
 from tededit.document import MapDocument
 from tededit.d3d.camera import EditorCamera
+from tededit.overlay_style import MODERN_STYLE
 from tededit.tools.hotswap_spike import percentile
+from tededit.ui.main_window import MainWindow
+from tededit.ui.terrain3d import Terrain3DView
+from tededit.ui.d3d_view import D3DTerrainView
+from tededit.ui.viewport_input import ObjectOverlays
 from test_document_save import fx
 from test_native_d3d_lifecycle import make_map  # noqa: F401
 from test_native_ui_modern import (app, game_root, make_window, wait_for, switch,
@@ -436,6 +442,53 @@ def magenta(p):
 
 def yellow(p):
     return (p[..., 0] > 180) & (p[..., 1] > 180) & (p[..., 2] < 90)
+
+
+SPLINE_POINTS_WORLD = ((350.0, 800.0, 2.0), (500.0, 800.0, 2.0), (650.0, 800.0, 2.0),
+                       (800.0, 800.0, 2.0), (950.0, 800.0, 2.0))
+SPLINE_CURVE_SAMPLE_WORLD = (575.0, 800.0, 2.0)
+SPLINE_ACTIVE_POINT_INDEX = 2
+SPLINE_PROBE_RADIUS_PX = 5
+SPLINE_MIN_WHITE_CHANNEL = 245
+SPLINE_MIN_CORE_CONTRAST_RGB_LEVELS = 20
+SPLINE_OUTLINE_TOLERANCE_RGB_LEVELS = 4
+SPLINE_AMBER_RGB = np.array([255, 176, 32])
+SPLINE_COLOUR_TOLERANCE = 5
+
+
+def test_native_modern_spline_overlay_pixels(object_window: tuple[MainWindow, D3DTerrainView | Terrain3DView]) -> None:
+    window, view = object_window
+    assert window.shell.name == "modern"
+    plain, _ratio = frame_image(window, view)
+    spline = SplineOverlay(SPLINE_POINTS_WORLD, SPLINE_POINTS_WORLD, active_index=SPLINE_ACTIVE_POINT_INDEX)
+    view.set_object_overlays(ObjectOverlays(spline=spline))
+    marked, ratio = frame_image(window, view)
+    curve = pixel_for(view, SPLINE_CURVE_SAMPLE_WORLD)
+    active = pixel_for(view, SPLINE_POINTS_WORLD[SPLINE_ACTIVE_POINT_INDEX])
+    assert near(marked, ratio, curve, SPLINE_PROBE_RADIUS_PX,
+                lambda pixels: np.all(pixels >= SPLINE_MIN_WHITE_CHANNEL, axis=-1))
+    curve_x_px: int = round(curve.x() * ratio)
+    curve_y_px: int = round(curve.y() * ratio)
+    radius_px: int = round(SPLINE_PROBE_RADIUS_PX * ratio)
+    curve_rows: slice = slice(max(0, curve_y_px - radius_px), curve_y_px + radius_px + 1)
+    curve_columns: slice = slice(max(0, curve_x_px - radius_px), curve_x_px + radius_px + 1)
+    outline: QColor = QColor.fromRgba(MODERN_STYLE.outline_argb)
+    outline_rgb: np.ndarray = np.array(outline.getRgb()[:3])
+    outline_opacity: float = outline.alphaF()
+    plain_curve: np.ndarray = plain[curve_rows, curve_columns]
+    marked_curve: np.ndarray = marked[curve_rows, curve_columns]
+    expected_outline: np.ndarray = (
+        (1 - outline_opacity) * plain_curve + outline_opacity * outline_rgb
+    )
+    matches_outline: np.ndarray = np.all(
+        abs(marked_curve - expected_outline) <= SPLINE_OUTLINE_TOLERANCE_RGB_LEVELS, axis=-1
+    )
+    darker_than_core: np.ndarray = np.all(
+        marked_curve <= SPLINE_MIN_WHITE_CHANNEL - SPLINE_MIN_CORE_CONTRAST_RGB_LEVELS, axis=-1
+    )
+    assert (matches_outline & darker_than_core).any(), "No pixels near the curve match the expected outline blend"
+    assert near(marked, ratio, active, SPLINE_PROBE_RADIUS_PX,
+                lambda pixels: np.all(abs(pixels - SPLINE_AMBER_RGB) < SPLINE_COLOUR_TOLERANCE, axis=-1))
 
 
 def test_native_object_overlay_pixels(object_window):

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import numpy as np
 from ..original_brushes import TED_EDIT_STYLE
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                            QTransform, QWheelEvent)
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
@@ -15,9 +15,14 @@ from ..replay import ReplayDocument
 from ..d3d.overlays import PLACED_SPLINE_COLOUR
 from ..replay_preview import ReplayPreview
 from ..model import MapModel
+from ..overlay_shapes import Marker, Polyline, ShapeRole, spline_shapes
+from ..overlay_style import MODERN_STYLE, OverlayStyle, OverlayStyleName, apply_opacity, validate_overlay_style
+from ..terrain import CELL_SIZE
+from ..terrain_surface import D3D
 from ..features import PendingTrack
 from ..feature_preview import decal_image, track_image
 from ..raster import RGBA, grid_to_world, world_to_grid
+from .overlay_painter import paint_band, paint_ghost, paint_handle
 from .viewport_input import FeatureOverlays, ObjectOverlays, ViewportInput
 
 
@@ -227,6 +232,8 @@ class MapView(QGraphicsView):
         # copy of marker.data(1), read without crossing into Qt).
         self._marker_objects = []
         self._objects_visibility = None   # (visible, opacity, hidden) last applied to every marker
+        self._draft_hidden_objects: frozenset[int] = frozenset()
+        self._overlay_style: OverlayStyleName = "legacy"
         self.space_grid = None
         self.space_boundary = None
         self.cinematic_items = []
@@ -478,6 +485,13 @@ class MapView(QGraphicsView):
             return None
         return x, y, sample_height(model.heights, x, y)
 
+    def set_overlay_style(self, name: str) -> None:
+        style: OverlayStyleName = validate_overlay_style(name)
+        if style == self._overlay_style:
+            return
+        self._overlay_style = style
+        self.viewport().update()
+
     def set_object_overlays(self, overlays: ObjectOverlays):
         previous, self._object_overlays = self._object_overlays, overlays
         if overlays.ghost is not None:
@@ -635,7 +649,7 @@ class MapView(QGraphicsView):
                 continue        # outside the exposed rect
             painter.drawEllipse(QPointF(cx, cy), r, r)
 
-    def drawForeground(self, painter, rect):
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
         super().drawForeground(painter, rect)
         state = self._object_overlays
         painter.save()
@@ -649,14 +663,15 @@ class MapView(QGraphicsView):
         if state.scatter_ring:
             (x,y,z), radius = state.scatter_ring
             painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
-        if state.placed_splines:
+        is_modern: bool = self._overlay_style == "modern"
+        if state.placed_splines and not is_modern:
             placed_pen: QPen = QPen(pen)
             placed_pen.setColor(QColor.fromRgba(PLACED_SPLINE_COLOUR))
             painter.setPen(placed_pen)
             for placed in state.placed_splines:
                 painter.drawPolyline([self.grid_to_scene(*world_to_grid(x, y)) for x, y in placed.curve])
             painter.setPen(pen)
-        spline = state.spline
+        spline = None if is_modern else state.spline
         for _, (x, y, z), heading in (state.scatter_ghosts + state.mirror_ghosts + state.prefab_ghosts
                                       + state.backdrop_ghost
                                       + (spline.ghosts if spline is not None else ())):
@@ -670,6 +685,8 @@ class MapView(QGraphicsView):
             ring = 5 / max(self.transform().m11(), 1e-6)
             for x, y, _z in spline.points:
                 painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
+        if is_modern and (state.spline is not None or state.placed_splines):
+            self._paint_spline(painter, state)
         field = state.field
         if field is not None:
             # Keep insertion handles smaller so they read differently from corners.
@@ -702,6 +719,32 @@ class MapView(QGraphicsView):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPolygon([QPointF(x, y) for x, y in state.lasso])
         painter.restore()
+
+    def _paint_spline(self, painter: QPainter, state: ObjectOverlays) -> None:
+        shapes: tuple[Polyline | Marker, ...] = spline_shapes(state, None, D3D)
+        # QPainter retains the device ratio after resetting the camera's scene transform.
+        transform: QTransform = painter.worldTransform()
+        painter.save()
+        try:
+            painter.resetTransform()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for shape in sorted(shapes, key=lambda shape: shape.role is ShapeRole.ACTIVE_HANDLE):
+                if isinstance(shape, Polyline):
+                    points_px: list[QPointF] = [
+                        transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE)) for x, y, _height in shape.points_world
+                    ]
+                    opacity: float = MODERN_STYLE.placed_guide_opacity_ratio if shape.role is ShapeRole.PLACED_GUIDE else 1
+                    style: OverlayStyle = replace(MODERN_STYLE, outline_argb=apply_opacity(MODERN_STYLE.outline_argb, opacity))
+                    paint_band(painter, points_px, apply_opacity(style.neutral_argb, opacity), style.spline_line_px, style)
+                    continue
+                x, y, _height = shape.point_world
+                centre_px: QPointF = transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE))
+                if shape.heading_degrees is not None:
+                    paint_ghost(painter, centre_px, shape.heading_degrees, MODERN_STYLE)
+                else:
+                    paint_handle(painter, centre_px, shape.role is ShapeRole.ACTIVE_HANDLE, MODERN_STYLE)
+        finally:
+            painter.restore()
 
     def _draw_bounds_handles(self, painter, handles, scale):
         """The playable-bounds handles (X6): a white 8 px square at each
@@ -1838,7 +1881,8 @@ class MapView(QGraphicsView):
         names = getattr(self, "_type_names", {})
         marker = ObjectMarker(row, model)
         marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
-        marker.setVisible(obj.objectid not in self.hidden_objects and getattr(self, "_objects_visible", True))
+        hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
+        marker.setVisible(obj.objectid not in hidden and getattr(self, "_objects_visible", True))
         marker.setOpacity(getattr(self, "_objects_opacity", 1.0))
         self.scene().addItem(marker)
         if obj.objectid in selected:
@@ -1955,11 +1999,32 @@ class MapView(QGraphicsView):
     def hidden_objects(self):
         return getattr(self, "_hidden_objects", frozenset())
 
-    def set_hidden_objects(self, ids: frozenset[int]):
+    def set_hidden_objects(self, ids: frozenset[int]) -> None:
         self._hidden_objects = frozenset(ids)
+        self._refresh_marker_visibility()
+
+    def set_draft_hidden_objects(self, ids: frozenset[int]) -> None:
+        if ids == self._draft_hidden_objects:
+            return
+        restored: frozenset[int] = self._draft_hidden_objects - ids
+        self._draft_hidden_objects = ids
+        # Qt deselects items when they are hidden, but the Objects controller still owns the selection.
+        with QSignalBlocker(self.scene()):
+            self._refresh_marker_visibility()
+            if not restored or self.object_input is None:
+                return
+            selected: frozenset[int] = restored.intersection(self.object_input.controllers.session.selection)
+            if not selected:
+                return
+            for marker in self.markers:
+                if marker.isVisible() and marker.data(1).objectid in selected:
+                    marker.setSelected(True)
+
+    def _refresh_marker_visibility(self) -> None:
         self._objects_visibility = None
+        hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
         for marker in self.markers:
-            marker.setVisible(marker.data(1).objectid not in ids and getattr(self, "_objects_visible", True))
+            marker.setVisible(marker.data(1).objectid not in hidden and getattr(self, "_objects_visible", True))
         self.viewport().update()
 
     @property
@@ -2057,10 +2122,10 @@ class MapView(QGraphicsView):
         self._objects_opacity = opacity
         # Markers made since are given the current state (_new_marker), so
         # a repeat of the applied state changes nothing.
-        if self._objects_visibility == (visible, opacity, self.hidden_objects):
+        hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
+        if self._objects_visibility == (visible, opacity, hidden):
             return
-        self._objects_visibility = (visible, opacity, self.hidden_objects)
-        hidden = self.hidden_objects
+        self._objects_visibility = (visible, opacity, hidden)
         for marker, obj in zip(self.markers, self._marker_objects):
             marker.setVisible(visible and obj.objectid not in hidden)
             marker.setOpacity(opacity)

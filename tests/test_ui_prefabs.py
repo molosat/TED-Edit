@@ -78,10 +78,12 @@ def test_prefab_ghosts_in_3d(shape_window, seated_map, monkeypatch):
 
     class Scene:
         def __init__(self, renderer, effects): pass
+        def set_opacity(self, opacity): pass
         def set_assets(self, assets): pass
         def set_lighting(self, lighting): pass
         def set_ghosts(self, ghosts): placed.append(tuple(ghosts))
         def sync(self, camera, width, height): pass
+        def sync_preview(self, width, height): pass
         def clear(self): pass
 
     monkeypatch.setattr(objects_scene, "GhostScene", Scene)

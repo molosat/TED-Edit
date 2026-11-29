@@ -75,11 +75,11 @@ class SplineTool:
     def __init__(self, controller: "ObjectsController") -> None:
         self.c = controller
         self.points: list[WorldPoint] = []
-        self.hover = None          # the control point under the cursor (set by the routers)
-        self.dragging = None       # the control point being dragged
+        self.hover: int | None = None
+        self.dragging: int | None = None
         self.gesture = None        # the document gesture number, taken at the first point
         self._document = None      # the document the spline was started on
-        self._overlay = None
+        self._overlay: SplineOverlay | None = None
         self._plan = SplinePlan()
         self._map = None           # (key, MapInputs): terrain, passability, blocked cells, bounds
         self._footprints = {}      # type crc -> raw footprint state (previews only)
@@ -95,6 +95,7 @@ class SplineTool:
         self._stale = False        # inputs changed under a drag; the preview is rebuilt when it ends
         self.applying = False
         self._opened_group: SplineGroup | None = None
+        self.draft_member_ids: frozenset[int] = frozenset()
         self._placed_overlays: tuple[PlacedSplineOverlay, ...] = ()
         self._placed_key: tuple[MapDocument | None, tuple[tuple[str, str], ...], int | None] | None = None
 
@@ -103,7 +104,11 @@ class SplineTool:
     def pending(self):
         return bool(self.points)
 
-    def overlay(self):
+    def overlay(self) -> SplineOverlay | None:
+        active_index: int | None = self.dragging if self.dragging is not None else self.hover
+        if self._overlay is not None and self._overlay.active_index != active_index:
+            # Hover changes the presentation without recomputing the ghost placement plan.
+            return replace(self._overlay, active_index=active_index)
         return self._overlay
 
     def plan(self):
@@ -169,8 +174,20 @@ class SplineTool:
         self._opened_group = group
         self.gesture = group.gesture
         self.points = list(group.points)
+        self._publish_draft_members(doc, group)
         self.update()
         return True
+
+    def _publish_draft_members(self, doc: MapDocument, group: SplineGroup) -> None:
+        matched: frozenset[SplineMember] = spline_groups.matching_members(
+            group.members, doc.objects, doc.preview_bytes
+        )
+        self._set_draft_members(frozenset(member.object_id for member in matched))
+
+    def _set_draft_members(self, ids: frozenset[int]) -> None:
+        if ids != self.draft_member_ids:
+            self.draft_member_ids = ids
+            self.c.draft_members_changed.emit(ids)
 
     def _check_template(self, choice: TemplateChoice, map_kind: str) -> str:
         provider: TemplateProvider | None = self.c.provider
@@ -255,6 +272,10 @@ class SplineTool:
             # Membership-only changes still allow editing the same draft.
             if current is None or replace(current, members=opened.members) != opened:
                 self.cancel(quiet=True)
+            elif current.members != opened.members:
+                doc: MapDocument = self._document
+                self._opened_group = current
+                self._publish_draft_members(doc, current)
         if self.points and not self.applying and self.dragging is None:
             self.update()
         else:
@@ -382,6 +403,7 @@ class SplineTool:
             self.cancel(quiet=True)
             return self.add_point(x, y)
         self.points.append((float(x), float(y)))
+        self.hover = len(self.points) - 1
         self.update()
         return True
 
@@ -431,6 +453,7 @@ class SplineTool:
         self.points = []
         self.hover = self.dragging = self.gesture = self._document = None
         self._opened_group = None
+        self._set_draft_members(frozenset())
         self.c.restore_spline_palette()
         self._plan = SplinePlan()
         self._map = None
@@ -622,7 +645,7 @@ class SplineTool:
         from ..terrain import sample_heights
         return np.asarray(sample_heights(inputs["world"], xy[:, 0], xy[:, 1]), dtype=np.float64)
 
-    def _draw(self, doc, plan):
+    def _draw(self, doc: MapDocument, plan: SplinePlan) -> SplineOverlay:
         inputs = self._inputs(doc)
         points = np.asarray(self.points, dtype=np.float64).reshape(-1, 2)
         curve = splines.catmull_rom(self.points, CURVE_SAMPLES)
