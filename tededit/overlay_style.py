@@ -91,7 +91,8 @@ class OverlayStyle:
     brush_dot_px: float = 2.5
     brush_dash_px: float = 6.0
     brush_dash_gap_px: float = 8.0
-    selection_fill_ratio: float = 0.18
+    # Overlapping rings stack their fills; 8% keeps a large selection's row readable (18% hid it in the spline re-film).
+    selection_fill_ratio: float = 0.08
     outside_dim_ratio: float = 0.38
     neutral_argb: int = 0xFFFFFFFF
     active_argb: int = 0xFFFFB020
