@@ -260,6 +260,23 @@ def test_page_rows_keep_tool_visibility_and_brush_bindings_explicit() -> None:
     assert all(page.land_only for page in PAGES if page.id not in {"environment", "objects", "cinematics"})
 
 
+def test_classic_field_row_displays_fixed_decimals_and_stored_value(
+    make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
+) -> None:
+    document, _ = environment_map
+    name: str = "env.sun_intensity"
+    document.set_field(name, {"env": 0}, 1.0)
+    window: MainWindow = make_window()
+    window.show_document(document)
+    window.shell.tool_pane.select_page("environment")
+    page: ClassicPage = window.shell.tool_pane.pages["environment"]
+    field: ClassicField = next(field for field in page.findChildren(ClassicField) if field.name == name)
+    spin: ClassicFloatSpin = field.editor.spins[0]
+    assert spin.text() == "1.00"
+    assert isinstance(spin, ClassicFloatSpin)
+    assert "Stored value: 1.0" in spin.toolTip()
+
+
 def test_two_decimal_display_never_writes(
     make_window: Callable[[], MainWindow], environment_map: tuple[MapDocument, bytes],
     app: QApplication, monkeypatch: pytest.MonkeyPatch,

@@ -13,9 +13,11 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication,
                               QStyle, QStyleOptionGroupBox, QWidget)
 
 from tededit.tools.ui_font import FontUnavailable, real_ui_font
+from tededit.document import MapDocument
 from tededit.ui.gameplay_panel import GameplayPanel
 from tededit.ui.main_window import MainWindow
 from tededit.ui.shells.right_panel import RightPanel
+from tededit.ui.theme.tokens import RADII
 from tededit.ui.theme.widgets import SegmentedControl, ToggleSwitch, ValueSlider
 
 from editing_helpers import app, fake_3d, make_window, settings_map, land_map  # noqa: F401
@@ -25,6 +27,9 @@ from test_ui_interface_switch import switch
 
 SCALES = ("1", "1.25", "1.5", "2")
 GAMEPLAY_PANEL_WIDTH_PX = 296
+DETAILS_DEFAULT_WIDTH_PX = 296
+DETAILS_MINIMUM_WIDTH_PX = 200
+DETAILS_ALIGNMENT_TOLERANCE_PX = 1
 SHORT_GAMEPLAY_PANEL_HEIGHT_PX = 620
 TALL_GAMEPLAY_PANEL_HEIGHT_PX = 760
 
@@ -176,6 +181,7 @@ def test_minimum_window_at_every_scaling(scale, tmp_path):
         __file__+"::test_minimum_window_child", __file__+"::test_objects_minimum_window_child",
         __file__+"::test_tools_minimum_window_child", __file__+"::test_phase5_controls_minimum_window_child",
         __file__+"::test_gameplay_balance_at_minimum_panel_child",
+        __file__+"::test_numeric_edges_and_shared_wrap",
         "--basetemp", str(tmp_path / "dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if result.returncode == 0 and "FONT_UNAVAILABLE:" in result.stdout:
@@ -190,6 +196,79 @@ def layout_font():
             yield font
     except FontUnavailable as exc:
         pytest.skip(str(exc))
+
+
+@pytest.mark.skipif(os.environ.get("TEDEDIT_SCALING_CHILD") != "1", reason="run by fresh DPI subprocess")
+def test_numeric_edges_and_shared_wrap(
+    make_window: Callable[[], MainWindow], app: QApplication, layout_font: QFont, land_map: MapDocument,
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(land_map)
+    assert switch(window, app, "modern")[0]
+    shell = window.shell
+    shell.activate_entry("Height")
+    shell.hint.close_hint()
+    panel: RightPanel = shell.right_panel
+    panel.focus_details("height")
+    height = window.controllers.height
+    assert height.set("operation", "Set height")
+    radius: ValueSlider = panel.controls["height.radius"]
+    strength: ValueSlider = panel.controls["height.strength"]
+    target: ValueSlider = panel.controls["height.target"]
+    numbers: tuple[ValueSlider, ...] = (radius, strength, target)
+    labels: tuple[QLabel, ...] = tuple(panel.labels["height"][control.objectName()] for control in numbers)
+    assert panel.devicePixelRatioF() == pytest.approx(float(os.environ["QT_SCALE_FACTOR"]))
+    assert height.set("radius", 75000) and height.set("strength", 1.025)
+    stored: tuple[float, ...] = tuple(control.binding_value() for control in numbers)
+    original_fields: tuple[QLineEdit, ...] = tuple(control.draft_focus_widget() for control in numbers)
+    section: QGroupBox = radius.parentWidget().parentWidget()
+
+    for width_px in (DETAILS_DEFAULT_WIDTH_PX, DETAILS_MINIMUM_WIDTH_PX, DETAILS_DEFAULT_WIDTH_PX):
+        panel.setFixedWidth(width_px)
+        app.processEvents()
+        viewport: QWidget = panel.scroll.viewport()
+        left_edges: tuple[int, ...] = tuple(label.mapTo(viewport, QPoint()).x() for label in labels)
+        group_style = QStyleOptionGroupBox()
+        section.initStyleOption(group_style)
+        title_bounds = section.style().subControlRect(QStyle.CC_GroupBox, group_style, QStyle.SC_GroupBoxLabel, section)
+        title_left_px: int = section.mapTo(viewport, title_bounds.topLeft()).x() + RADII["small"]
+        right_edges: tuple[int, ...] = tuple(field.mapTo(viewport, QPoint(field.width(), 0)).x()
+                                             for field in original_fields)
+        assert max(left_edges) - min(left_edges) <= DETAILS_ALIGNMENT_TOLERANCE_PX
+        assert abs(left_edges[0] - title_left_px) <= DETAILS_ALIGNMENT_TOLERANCE_PX
+        assert max(right_edges) - min(right_edges) <= DETAILS_ALIGNMENT_TOLERANCE_PX
+        assert max(right_edges) <= viewport.width() and panel.scroll.horizontalScrollBar().maximum() == 0
+        track_edges: tuple[int, ...] = tuple(control.slider.mapTo(viewport, QPoint()).x()
+                                             for control in (radius, strength))
+        assert max(track_edges) - min(track_edges) <= DETAILS_ALIGNMENT_TOLERANCE_PX
+        for control, label in zip(numbers, labels):
+            label_pos: QPoint = label.mapTo(viewport, QPoint())
+            pair_pos: QPoint = control.mapTo(viewport, QPoint())
+            if width_px == DETAILS_MINIMUM_WIDTH_PX:
+                assert label_pos.y() + label.height() <= pair_pos.y()
+            else:
+                assert label_pos.x() + label.width() <= pair_pos.x()
+                assert label_pos.y() < pair_pos.y() + control.height()
+                assert pair_pos.y() < label_pos.y() + label.height()
+            if control.slider is not None:
+                assert control.slider.geometry().right() < control.inner.geometry().left()
+                assert abs(control.slider.geometry().center().y() - control.inner.geometry().center().y()) <= 1
+        assert tuple(control.binding_value() for control in numbers) == stored
+
+    window.activateWindow()
+    radius.slider.setFocus()
+    app.processEvents()
+    assert app.focusWidget() is radius.slider
+    assert all(field.isVisible() and field.isEnabled() for field in original_fields)
+    falloff: QComboBox = panel.controls["height.falloff"].combo
+    for expected in (radius.inner, strength.slider, strength.inner, falloff, target.inner):
+        QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
+        assert app.focusWidget() is expected, (expected.parentWidget().objectName(),
+                                               app.focusWidget().parentWidget().objectName())
+    QTest.keyClick(target.inner, Qt.Key.Key_Up)
+    assert height.get("target") == .1 and target.slider is None
+    bar_radius: ValueSlider = shell.context_bar.controls["height.radius"]
+    assert bar_radius.slider is None and bar_radius.binding_value() == 75000
 
 
 @pytest.mark.skipif(os.environ.get("TEDEDIT_SCALING_CHILD") != "1", reason="run by fresh DPI subprocess")
@@ -297,9 +376,11 @@ def readable_control_errors(root):
         if not control.isVisibleTo(root):
             continue
         field = control.inner
-        if (not control.rect().contains(field.geometry()) or
-                not control.rect().contains(control.slider.geometry()) or
-                field.geometry().intersects(control.slider.geometry())):
+        slider = control.slider
+        if not control.rect().contains(field.geometry()):
+            errors.append(f"{control.objectName()}: value field escapes the control")
+        if slider is not None and (not control.rect().contains(slider.geometry()) or
+                                   field.geometry().intersects(slider.geometry())):
             errors.append(f"{control.objectName()}: value field and slider overlap or escape the control")
         # SE_LineEditContents includes the effective style's frame and padding;
         # QLineEdit also reserves two pixels per side for its text/cursor.
@@ -309,8 +390,14 @@ def readable_control_errors(root):
         content = field.style().subElementRect(QStyle.SE_LineEditContents, option, field)
         margins = field.textMargins()
         available = content.width() - margins.left() - margins.right() - 4
-        for text in (field.text(), f"{control.minimum:.{control.decimals}f}",
-                     f"{control.maximum:.{control.decimals}f}"):
+        if control.presentation is None:
+            samples = (field.text(), f"{control.minimum:.{control.decimals}f}", f"{control.maximum:.{control.decimals}f}")
+        else:
+            # Exact text scrolls while focused. Legal bounds can also exceed the available column.
+            samples = () if field.hasFocus() else (field.text(),)
+            if control.isEnabled() and field.width() >= control.value_width_hint_px:
+                samples += control.display_width_samples()
+        for text in samples:
             required = field.fontMetrics().horizontalAdvance(text)
             if available < required:
                 errors.append(f"{control.objectName()}: value {text!r}, field width={field.width()}, "

@@ -7,6 +7,7 @@ host hooks the main window provides; without a host they are skipped.
 """
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -22,7 +23,10 @@ from ..features import (HINT_TOKENS, PendingTrack, capability, connection_code, 
 from ..raster import grid_to_world, world_to_grid
 from .base import ToolController
 from .feature_tools import DecalDrag, PointDrag, ZoneStroke
-from .schema import Applicability, Command, CommitPolicy, Setting, StateSource
+from .schema import (ANGLE_PRESENTATION, PERCENT_RATIO_PRESENTATION, Applicability, Command,
+                     CommitPolicy, NumericPresentation, Setting, StateSource)
+
+DECAL_ANGLE_TRACK_RANGE_DEGREES = (-360, 360)
 
 BUTTONS = {
     "decals": {"Place decal": "add", "Place decal at view centre": "place_centre", "Move": "move", "Rotate": "rotate", "Scale": "scale",
@@ -77,15 +81,18 @@ def _connection_choices(controller):
         return ()  # A missing kernel still permits opening the editor.
 
 
-def _field(name, type, default, label, order, *, range=None, choices=None, tool=False, group="Record",
-           surface="details"):
+def _field(name: str, type: type, default: object, label: str, order: int, *,
+           range: tuple[float, float] | None = None, choices: tuple[tuple[object, str], ...] | None = None,
+           tool: bool = False, group: str = "Record", surface: str = "details",
+           presentation: NumericPresentation | None = None) -> Setting:
     return Setting(name, type, default, label, group, order, surface=surface,
                    state_source=StateSource.TOOL if tool else StateSource.RECORDS,
                    # These values are controller drafts. The Apply commands
                    # commit them to the document; the binder must deliver edits
                    # to this buffer rather than keep a second explicit draft.
                    commit_policy=(CommitPolicy.EDITING_FINISHED if type is float else CommitPolicy.IMMEDIATE),
-                   range=range, choices=choices, applicability=lambda c, k=name: c.field_gate(k))
+                   range=range, choices=choices, presentation=presentation,
+                   applicability=lambda c, k=name: c.field_gate(k))
 
 
 def _view(name, label, group, order, editor_id, *, surface="details"):
@@ -174,6 +181,9 @@ class FeatureController(ToolController):
     def select_record(self, index):
         self.record = index if 0 <= index < len(self.records()) else -1
         self.load_record()
+
+    def get_numeric_record_indices(self, name: str) -> tuple[int, ...]:
+        return (self.record,)
 
     # The record list (editor feature_record) reads and sets the selection.
     def get(self, name):
@@ -333,7 +343,8 @@ class DecalsController(FeatureController):
         _field("scale_lock", bool, False, "Scale X and Y Simultaneously", 2, tool=True, group="Decal", surface="bar"),
         _field("scale_x", float, 10.0, "Scale X", 2, range=(1, 100), group="Decal", surface="bar"),
         _field("scale_y", float, 10.0, "Scale Y", 3, range=(1, 100), group="Decal", surface="bar"),
-        _field("angle", float, 0.0, "Angle (degrees)", 4, range=(-1e12, 1e12), group="Decal", surface="bar"),
+        _field("angle", float, 0.0, "Angle (degrees)", 4, range=(-1e12, 1e12), group="Decal", surface="bar",
+               presentation=replace(ANGLE_PRESENTATION, slider_range=DECAL_ANGLE_TRACK_RANGE_DEGREES)),
         _field("intensity", float, 1.0, "Intensity", 5, range=(.1, 1), group="Decal", surface="bar"),
         # The bar shows the chosen cell; Tool Details shows the whole atlas.
         _view("picker", "Decal texture", "Texture", 6, "decal_picker", surface="bar"),
@@ -640,8 +651,9 @@ class TracksController(FeatureController):
         _field("track_type", int, None, "Type", 1, choices=((0, "Shoreline"), (1, "Road"), (2, "River")),
                group="Track", surface="bar"),
         _field("segment_width", float, 1.0, "Segment Width", 2, range=(1, 100), group="Track", surface="bar"),
+        # Track opacities are stored as 0-1 ratios and shown as percent.
         *(_field(key, float, float(min(max(0, low), high)), key.replace("_", " ").title(), 3 + i, range=(low, high),
-                 group="Track")
+                 group="Track", presentation=PERCENT_RATIO_PRESENTATION if key.endswith("opacity") else None)
           for i, (key, (low, high)) in enumerate(TRACK_RANGES.items())),
         _field("clamp_u", int, None, "Clamp U", 12, choices=((0, "Off"), (1, "On")), group="Track"),
         _field("clamp_v", int, None, "Clamp V", 13, choices=((0, "Off"), (1, "On")), group="Track"),
@@ -819,6 +831,11 @@ class TracksController(FeatureController):
         self.load({name: self._fit(name, value) for name, value in self.point_values(record).items()})
         self.request_refresh()
         return record is not None and 0 <= point < len(record.points)
+
+    def get_numeric_record_indices(self, name: str) -> tuple[int, ...]:
+        if name in ("point_width", "track_width"):
+            return self.record, self.point
+        return super().get_numeric_record_indices(name)
 
     # The point list (editor track_points) reads and sets the current point.
     def get(self, name):
@@ -1150,6 +1167,11 @@ class ZonesController(FeatureController):
         self.hint = row
         self.load({name: self._fit(name, value) for name, value in self.hint_values(self.current()).items()})
         self.request_refresh()
+
+    def get_numeric_record_indices(self, name: str) -> tuple[int, ...]:
+        if name == "value":
+            return self.record, self.hint
+        return super().get_numeric_record_indices(name)
 
     # The hint table (editor zone_hints) reads and sets the current hint row.
     def get(self, name: str) -> Any:

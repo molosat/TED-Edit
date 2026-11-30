@@ -171,6 +171,7 @@ def test_original_level_smooth_and_cadence_controls(wave_window: MainWindow, app
     click_terrain(window, app, button=Qt.MouseButton.MiddleButton)
     np.testing.assert_array_equal(document.heights, before)
     edit_number(controls["height.smooth_weight"], 1.0, app)
+    assert window.controllers.height.get("smooth_weight") == 1.0
     click_terrain(window, app, button=Qt.MouseButton.MiddleButton)
     assert document.heights[15, 15] == 0  # diagonal excludes the centre, all eight neighbours zero
 

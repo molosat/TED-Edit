@@ -13,7 +13,8 @@ from .settings_dock import FieldEditor, FloatSpin, MODERN_FLOAT_DECIMAL_PLACES, 
 from .bindings import BoundControl, ChoiceControl, _BindingScope, values_equal
 from .. import fields
 from ..controllers.features import ZonesController
-from ..controllers.schema import Setting
+from ..controllers.base import ToolController
+from ..controllers.schema import NumericPresentation, Setting
 from ..features import ZoneInfo, connection_types
 
 MODERN_SETTING_LABELS: dict[str, str] = {
@@ -21,6 +22,8 @@ MODERN_SETTING_LABELS: dict[str, str] = {
     "decals.angle": "Angle",
     "zones.name": "Name",
     "objects.grid_columns": "Grid columns",
+    "height.target": "Target height (world units)",
+    "objects.raise_offset": "Raise by (world units)",
 }
 
 
@@ -379,13 +382,14 @@ BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_fil
            "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,
            "decal_picker": decal_picker, "feature_record": feature_record, "track_points": track_points,
            "zone_hints": zone_hints, "measure_segments": measure_segments, "palette": palette_editor,
-           "optional_number": optional_number, "passability_codes": passability_codes,
+           "passability_codes": passability_codes,
            "choice_set": choice_set, "mask_polygon": mask_polygon, "protect_regions": protect_regions, "slot_usage": slot_usage,
            "checkpoint_list": checkpoint_list,
            "path_list": path_list, "object_layers": object_layers_editor, "prefab_list": prefab_list,
            "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor", compact=True),
            "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True),
-           "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True)}
+           "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True,
+                                      modern_display=True)}
 
 
 # The context bar's compact form of an editor whose Tool Details form is large.
@@ -393,6 +397,33 @@ BAR_BESPOKE = {"decal_picker": decal_cell}
 # The most segments the context bar shows in a row; a longer segmented
 # setting is a dropdown on the bar.
 BAR_SEGMENTS = 6
+DECIMAL_PRESENTATION = NumericPresentation()
+INTEGER_PRESENTATION = NumericPresentation(display_decimals=0)
+
+
+def build_modern_number(setting: Setting, controller: ToolController, parent: QWidget,
+                        surface: str) -> ValueSlider:
+    is_integer: bool = setting.type is int
+    presentation: NumericPresentation = setting.presentation or (
+        INTEGER_PRESENTATION if is_integer else DECIMAL_PRESENTATION)
+    bounds: tuple[float, float] | None = setting.bounds(controller)
+    minimum, maximum = bounds or (-math.inf, math.inf)
+    has_track: bool = surface != "bar" and presentation.slider_range is not None
+    control: ValueSlider = ValueSlider(minimum, maximum, setting.decimals or 0, parent,
+                                      presentation=presentation, track=has_track, integer=is_integer,
+                                      keyboard_step=surface != "bar")
+    tip: str = setting.tooltip or setting.label
+    if presentation.unit:
+        tip = f"{tip}\nUnits: {presentation.unit}"
+    if has_track:
+        low, high = presentation.slider_range
+        if math.isfinite(low) and math.isfinite(high):
+            tip += (f"\nTrack: {low:g}–{high:g}{presentation.suffix}. "
+                    "Type a value for the full range.")
+        control.slider.setToolTip(tip)
+    control.inner.setToolTip(tip)
+    control.setToolTip(tip)
+    return control
 
 
 @theme_batch()
@@ -414,6 +445,8 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
             control = SearchableChoice(setting.choice_list(controller), parent)
         elif setting.editor_id == "segmented":
             control = SegmentedControl(setting.choice_list(controller), parent)
+        elif setting.editor_id == "scatter_dimension" and modern:
+            control = build_modern_number(setting, controller, parent, surface)
         elif setting.editor_id == "scatter_dimension":
             control = QDoubleSpinBox(parent)
             control.setDecimals(setting.decimals)
@@ -425,6 +458,9 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
         elif setting.editor_id == "colour":
             control = ColourSwatch(parent)
             control.set_preview_source(controller, controller.preview_field(setting.name))
+        elif setting.editor_id == "optional_number":
+            control = optional_number(scope, key, setting, parent, modern=modern)
+            bespoke = True
         elif setting.editor_id in BESPOKE:
             control = BESPOKE[setting.editor_id](scope, key, setting, parent)
             if key == "zones.hints":
@@ -441,6 +477,8 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
         control = ToggleSwitch(parent, caption=label if modern else None, wrap_caption=surface != "bar")
     elif setting.choices is not None:
         control = SearchableChoice(setting.choice_list(controller), parent)
+    elif modern and setting.type in (int, float):
+        control = build_modern_number(setting, controller, parent, surface)
     elif setting.type in (int, float):
         bounds = setting.bounds(controller)
         decimals = 0 if setting.type is int else setting.decimals or 3
@@ -457,7 +495,12 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
         control = QLineEdit(parent)
     control.setObjectName(key)
     control.setAccessibleName(label)
-    if not (bespoke and control.toolTip()):   # a bespoke editor's own tooltip carries its reason
+    has_numeric_help: bool = modern and isinstance(control, ValueSlider)
+    if has_numeric_help:
+        control.inner.setAccessibleName(label)
+        if control.slider is not None:
+            control.slider.setAccessibleName(f"{label} track")
+    if not has_numeric_help and not (bespoke and control.toolTip()):
         control.setToolTip(setting.tooltip or setting.label)
     if not bespoke:
         scope.bind(control, key, signal=control.currentIndexChanged if key == "environment.environment" else None)

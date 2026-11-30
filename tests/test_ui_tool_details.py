@@ -2,7 +2,9 @@
 from time import perf_counter
 
 import pytest
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLineEdit, QPushButton
 
 from editing_helpers import app, fake_3d, flat_map, make_window  # noqa: F401
 from test_features import feature_map, settings_map  # noqa: F401
@@ -10,9 +12,11 @@ from test_ui_interface_switch import switch
 from tededit.ui.cinematics import CinematicsEditor
 from tededit.ui.events_dock import EventsEditor
 from tededit.ui.settings_dock import EnvironmentEditor
+from tededit.ui.theme.widgets import ValueSlider
 
 PAGES = {"cinematics": CinematicsEditor, "events": EventsEditor, "environment": EnvironmentEditor}
 KEYS = {"cinematics": "cinematics.keys", "events": "events.entries", "environment": "environment.fields"}
+CONTEXT_BAR_FRAME = 240
 
 
 @pytest.fixture
@@ -209,9 +213,14 @@ def test_cinematics_and_environment_bars(modern_map, app):
     bar = shell.context_bar
     assert {"cinematics.slot", "cinematics.frame"} <= set(bar.controls)
     assert {"cinematic.add_key", "cinematic.delete_key"} <= {b.objectName() for b in bar.findChildren(QPushButton)}
-    bar.controls["cinematics.frame"].setValue(240)
-    bar.controls["cinematics.frame"].editingFinished.emit()
-    assert window.controllers.session.playback["cinematic"] == 240
+    frame: ValueSlider = bar.controls["cinematics.frame"]
+    assert frame.slider is None
+    frame_field: QLineEdit = frame.lineEdit()
+    frame_field.setFocus()
+    frame_field.selectAll()
+    QTest.keyClicks(frame_field, str(CONTEXT_BAR_FRAME))
+    QTest.keyClick(frame_field, Qt.Key.Key_Return)
+    assert window.controllers.session.playback["cinematic"] == CONTEXT_BAR_FRAME
     assert shell.activate_entry("Environment")
     assert "environment.environment" in bar.controls
     assert {"environment.add", "environment.remove", "environment.mirror_sun"} <= {

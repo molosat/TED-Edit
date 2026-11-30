@@ -1,11 +1,13 @@
 """Token-painted controls used by the Modern editing shell."""
 
 import math
+import re
+from decimal import Decimal, DecimalException
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (QColor, QCursor, QFocusEvent, QFont, QFontMetrics, QKeyEvent, QMouseEvent, QPainter, QPainterPath,
                            QPaintEvent, QPalette, QPen)
-from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox,
+from PySide6.QtWidgets import (QAbstractButton, QComboBox,
                               QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu, QPushButton, QSizePolicy,
                               QSlider, QStyle, QStyleOptionFrame, QTabBar, QToolTip, QVBoxLayout, QWidget, QWidgetAction)
 
@@ -13,6 +15,57 @@ from . import tokens as tk
 from . import THEME_PROPERTY, apply_theme
 from .icons import paint_icon
 from ...budget import UNKNOWN_COUNT
+from ...controllers.schema import NumericPresentation, ValueState
+
+
+DISPLAY_MINUS = "−"
+EDIT_NUMBER_PATTERN = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+EDIT_INTEGER_PATTERN = re.compile(r"[+-]?[0-9]+")
+SLIDER_SAMPLE_COUNT = 1000
+QT_SLIDER_MAXIMUM = 2**31 - 1
+QT_WIDGET_MAX_PX = 2**24 - 1
+NUMERIC_CURSOR_PADDING_PX = 4
+COMPACT_NUMBER_GAP_PX = 4
+COMPACT_TRACK_MIN_PX = 32
+COMPACT_NUMBER_MAX_PX = 172
+COMPACT_NUMBER_TRACK_ALLOWANCE_PX = 36
+DECIMAL_BASE = 10
+STEPPER_DIRECTIONS = {Qt.Key.Key_Up: 1, Qt.Key.Key_Down: -1}
+SLIDER_DIRECTIONS = {**STEPPER_DIRECTIONS, Qt.Key.Key_Right: 1, Qt.Key.Key_Left: -1}
+
+
+def format_display(value: float, presentation: NumericPresentation) -> str:
+    if value == 0 and presentation.zero_label:
+        return presentation.zero_label
+    scaled: Decimal = Decimal(str(value)) * Decimal(str(presentation.display_factor))
+    text: str = format(scaled, f".{presentation.display_decimals}f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text == "-0":
+        text = "0"
+    return text.replace("-", DISPLAY_MINUS) + presentation.suffix
+
+
+def format_edit(value: float, presentation: NumericPresentation) -> str:
+    scaled: Decimal = Decimal(str(value)) * Decimal(str(presentation.display_factor))
+    text: str = format(scaled.normalize(), "f")
+    return text + presentation.suffix
+
+
+def parse_edit(text: str, presentation: NumericPresentation) -> float:
+    text = text.strip()
+    if presentation.zero_label and text.casefold() == presentation.zero_label.casefold():
+        return 0.
+    number: str = text.removesuffix(presentation.suffix).strip().replace(DISPLAY_MINUS, "-")
+    if not EDIT_NUMBER_PATTERN.fullmatch(number):
+        raise ValueError("Expected a number")
+    try:
+        value: float = float(Decimal(number) / Decimal(str(presentation.display_factor)))
+    except DecimalException as exc:
+        raise ValueError("Expected a number") from exc
+    if not math.isfinite(value):
+        raise ValueError("Expected a finite number")
+    return value
 
 
 def _tokens(widget):
@@ -665,70 +718,127 @@ class _SegmentButton(QAbstractButton):
 class ValueSlider(BoundControl):
     def __init__(
         self, minimum: float, maximum: float, decimals: int = 2, parent: QWidget | None = None,
-        *, logarithmic: bool = False,
+        *, logarithmic: bool = False, presentation: NumericPresentation | None = None,
+        track: bool = True, integer: bool = False, keyboard_step: bool = True,
     ) -> None:
         super().__init__(parent)
         self.minimum, self.maximum, self.decimals = minimum, maximum, decimals
-        self._logarithmic = logarithmic
+        self.presentation: NumericPresentation | None = presentation
+        self._is_integer = integer
+        self._can_step = keyboard_step
+        self._is_editing = False
+        self._gesture_value: float | int | None = None
+        self._logarithmic = presentation.response == "log" if presentation else logarithmic
+        self._working_range: tuple[float, float] = (minimum, maximum)
+        self._uses_step_positions = False
+        self.slider: QSlider | None = QSlider(Qt.Orientation.Horizontal, self) if track else None
         self.inner = QLineEdit(self)
         self.inner.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self._wrap_slider = False
-        self.slider = QSlider(Qt.Orientation.Horizontal, self)
-        self.slider.setRange(0, 1000)
-        self.slider.setMinimumWidth(32)
+        self._is_details_pair = False
+        self.value_width_hint_px = 0
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(COMPACT_NUMBER_GAP_PX)
         layout.addWidget(self.inner)
-        layout.addWidget(self.slider)
-        self.inner.installEventFilter(self)
-        self.inner.textEdited.connect(self.edited)
-        self.inner.editingFinished.connect(self.finish)
-        self.slider.valueChanged.connect(self._slide)
-        self.slider.installEventFilter(self)
-        self.slider.sliderReleased.connect(self.finish)
+        if self.slider is not None:
+            self.slider.setRange(0, SLIDER_SAMPLE_COUNT)
+            self.slider.setMinimumWidth(COMPACT_TRACK_MIN_PX)
+            layout.addWidget(self.slider)
+        if presentation is not None:
+            self.inner.setAlignment(Qt.AlignmentFlag.AlignRight)
+            self._sync_working_range()
+        self._register_input_handlers()
         self._size_value_field()
+
+    def _register_input_handlers(self) -> None:
+        self.inner.installEventFilter(self)
+        if self.presentation is None:
+            self.inner.textEdited.connect(self.edited)
+        else:
+            self.inner.textEdited.connect(self._on_field_edited)
+        self.inner.editingFinished.connect(self.finish)
+        if self.slider is not None:
+            self.slider.valueChanged.connect(self._slide)
+            self.slider.installEventFilter(self)
+            self.slider.sliderReleased.connect(self.finish)
 
     def sizeHint(self):
         # Overflow budgeting must let the track shrink before moving the whole
         # setting into More. The numeric field remains at its measured width.
         return QSize(self.minimumSizeHint().width(), super().sizeHint().height())
 
-    def _size_value_field(self):
-        field = self.inner
+    def _size_value_field(self) -> None:
+        if self.presentation is None:
+            samples = tuple(f"{bound:.{self.decimals}f}" for bound in (self.minimum, self.maximum))
+        else:
+            samples = self.display_width_samples()
+        width_px: int = self.measure_value_width(samples)
+        if self._is_details_pair:
+            if self.value_width_hint_px != width_px:
+                self.value_width_hint_px = width_px
+                self.updateGeometry()
+            return
+        self.value_width_hint_px = width_px
+        self.inner.setFixedWidth(width_px)
+        self.setMinimumWidth(width_px)
+        self.setMaximumWidth(max(COMPACT_NUMBER_MAX_PX, width_px + COMPACT_NUMBER_TRACK_ALLOWANCE_PX))
+
+    def measure_value_width(self, samples: tuple[str, ...]) -> int:
+        field: QLineEdit = self.inner
         option = QStyleOptionFrame()
         field.initStyleOption(option)
         margins = field.textMargins()
-        samples = (f"{v:.{self.decimals}f}" for v in (self.minimum, self.maximum))
-        width = max(field.fontMetrics().horizontalAdvance(text) for text in samples)
+        width_px: int = max(field.fontMetrics().horizontalAdvance(text) for text in samples)
         size = field.style().sizeFromContents(QStyle.CT_LineEdit, option,
-            QSize(width + margins.left() + margins.right() + 4, field.fontMetrics().height()), field)
-        field.setFixedWidth(size.width())
-        self.setMinimumWidth(size.width())
-        self.setMaximumWidth(max(172, size.width() + 36))
-        self._arrange_slider()
+            QSize(width_px + margins.left() + margins.right() + NUMERIC_CURSOR_PADDING_PX,
+                  field.fontMetrics().height()), field)
+        return size.width()
 
-    def set_wrapping(self, enabled):
-        self._wrap_slider = enabled
-        self._arrange_slider()
+    def display_width_samples(self) -> tuple[str, ...]:
+        presentation = self.presentation
+        assert presentation is not None
+        fraction: float = DECIMAL_BASE ** -presentation.display_decimals / presentation.display_factor
+        # Just inside a whole-number bound the legal text can have more glyphs.
+        nearby: tuple[float, ...] = (self.minimum, self.minimum + fraction,
+                                     self.maximum - fraction, self.maximum)
+        samples: tuple[str, ...] = tuple(format_display(value, presentation) for value in nearby
+                                         if math.isfinite(value) and self.minimum <= value <= self.maximum)
+        return (*samples, presentation.zero_label, "Mixed", "Unset", format_display(0, presentation))
 
-    def _arrange_slider(self):
-        tight = self.width() < self.inner.width() + self.layout().spacing() + self.slider.sizeHint().width()
-        direction = (QBoxLayout.Direction.TopToBottom if self._wrap_slider and tight
-                     else QBoxLayout.Direction.LeftToRight)
-        self.layout().setDirection(direction)
+    def arrange_details_pair(self) -> None:
+        self._is_details_pair = True
+        self.setMinimumWidth(0)
+        self.setMaximumWidth(QT_WIDGET_MAX_PX)
+        layout: QHBoxLayout = self.layout()
+        layout.setSpacing(tk.PANEL_ROW_GAP_PX)
+        if self.slider is None:
+            layout.insertStretch(0, 1)
+        else:
+            layout.insertWidget(0, self.slider, 1)
+            self.slider.setMinimumWidth(tk.DETAILS_TRACK_MIN_PX)
+        self.inner.setFixedWidth(tk.DETAILS_VALUE_MIN_PX)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._arrange_slider()
-
-    def eventFilter(self, watched, event):
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched is self.inner and event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange,
                                                      QEvent.Type.Polish, QEvent.Type.ContentsRectChange):
             self._size_value_field()
+        if self.presentation is not None:
+            if watched is self.inner and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+                self._is_editing = event.type() == QEvent.Type.FocusIn
+                if not self._draft:
+                    self._show_binding_value()
+            if event.type() == QEvent.Type.KeyPress and self._can_step:
+                directions: dict[Qt.Key, int] = SLIDER_DIRECTIONS if watched is self.slider else STEPPER_DIRECTIONS
+                direction: int = directions.get(event.key(), 0)
+                if direction and self.presentation.step is not None:
+                    self._step_value(direction)
+                    return True
         return super().eventFilter(watched, event)
 
     def _slide(self, position: int) -> None:
+        if self.presentation is not None:
+            self._show_slider_draft(position)
+            return
         ratio: float = position / self.slider.maximum()
         if self._logarithmic:
             value: float = self.minimum * (self.maximum / self.minimum) ** ratio
@@ -739,33 +849,123 @@ class ValueSlider(BoundControl):
         if not self.slider.isSliderDown():
             self.finish()
 
-    def text(self):
-        return self.inner.text()
+    def _show_slider_draft(self, position: int) -> None:
+        slider, presentation = self.slider, self.presentation
+        assert slider is not None and presentation is not None
+        low, high = self._working_range
+        if position == slider.maximum():
+            shown: float = high
+        elif self._uses_step_positions:
+            shown = float(Decimal(str(low)) + position * Decimal(str(presentation.step)))
+        elif self._logarithmic:
+            offset: float = presentation.log_offset
+            shifted_low: float = low + offset
+            shifted_high: float = high + offset
+            shown = shifted_low * (shifted_high / shifted_low) ** (position / slider.maximum()) - offset
+        else:
+            shown = low + (high - low) * position / slider.maximum()
+        value: float = float(Decimal(str(shown)) / Decimal(str(presentation.display_factor)))
+        if self._logarithmic:
+            value = round(value, self.decimals)
+        self._edit_gesture_value(value)
+        if not slider.isSliderDown():
+            self.finish()
 
-    def set_text(self, text):
-        self.inner.setText(text)
+    def _step_value(self, direction: int) -> None:
+        presentation = self.presentation
+        assert presentation is not None and presentation.step is not None
+        try:
+            current: float | None = self.binding_value()
+        except ValueError:
+            return  # An arrow does not overwrite unfinished input.
+        uses_current: bool = self._draft or self._state is ValueState.CONCRETE
+        value: float = current if uses_current and current is not None else 0
+        stored_step: Decimal = Decimal(str(presentation.step)) / Decimal(str(presentation.display_factor))
+        stepped: float = float(Decimal(str(value)) + direction * stored_step)
+        stepped = min(self.maximum, max(self.minimum, stepped))
+        self._edit_gesture_value(stepped)
+        self.finish()
+
+    def _edit_gesture_value(self, value: float) -> None:
+        self._gesture_value = int(value) if self._is_integer else value
+        self.inner.setText(self._format_number(value))
         self.edited.emit()
 
-    def finish(self):
+    def _on_field_edited(self, _text: str) -> None:
+        self._gesture_value = None
+        self.edited.emit()
+
+    def text(self) -> str:
+        return self.inner.text()
+
+    def set_text(self, text: str) -> None:
+        self.inner.setText(text)
+        self._on_field_edited(text)
+
+    def finish(self) -> None:
         if self._draft:
             self.committed.emit()
 
-    def binding_value(self):
+    def binding_value(self) -> float | int | None:
+        if self.presentation is not None:
+            if not self._draft:
+                return self._value
+            if self._gesture_value is not None:
+                return self._gesture_value
+            if self._is_integer:
+                number: str = self.text().strip().removesuffix(self.presentation.suffix).strip()
+                if not EDIT_INTEGER_PATTERN.fullmatch(number):
+                    raise ValueError("Expected a whole number")
+                return int(number)
+            return parse_edit(self.text(), self.presentation)
         value = float(self.text())
         if not math.isfinite(value):
             raise ValueError("Expected a finite number")
         return int(value) if self.decimals == 0 else value
 
-    def set_binding_value(self, value):
+    def set_binding_value(self, value: float | int | None) -> None:
         self._value = value
+        if self.presentation is not None:
+            self._show_binding_value()
+            self._sync_slider(value)
+            return
         self.inner.setText("" if value is None else f"{value:.{self.decimals}f}")
         self._sync_slider(value)
 
-    def set_binding_range(self, minimum, maximum):
+    def lineEdit(self) -> QLineEdit:
+        return self.inner
+
+    def clear_draft(self) -> None:
+        super().clear_draft()
+        if self.presentation is not None:
+            self._gesture_value = None
+            self._show_binding_value()
+
+    def _format_number(self, value: float) -> str:
+        presentation = self.presentation
+        assert presentation is not None
+        formatter = format_edit if self._is_editing else format_display
+        return formatter(value, presentation)
+
+    def _show_binding_value(self) -> None:
+        text = ""
+        if self._state is ValueState.CONCRETE and self._value is not None:
+            text = self._format_number(self._value)
+        if self.inner.text() != text:
+            self.inner.setText(text)
+
+    def set_binding_range(self, minimum: float, maximum: float) -> None:
         # Bindings resynchronise every range on each mount; measuring the
         # field is only needed when the bounds actually change.
         changed = (minimum, maximum) != (self.minimum, self.maximum)
+        if self.presentation is not None and not changed:
+            return
         self.minimum, self.maximum = minimum, maximum
+        if self.presentation is not None:
+            self._sync_working_range()
+            self._size_value_field()
+            self._sync_slider(self._value)
+            return
         if changed:
             self._size_value_field()
         try:
@@ -774,7 +974,34 @@ class ValueSlider(BoundControl):
             value = self._value
         self._sync_slider(value)
 
+    def _sync_working_range(self) -> None:
+        if self.slider is None:
+            return
+        presentation = self.presentation
+        assert presentation is not None and presentation.slider_range is not None
+        work_low, work_high = presentation.slider_range
+        low: float = max(work_low, self.minimum * presentation.display_factor)
+        high: float = min(work_high, self.maximum * presentation.display_factor)
+        self._working_range = low, high
+        can_drag: bool = low < high and (not self._logarithmic or low > 0)
+        self.slider.setEnabled(can_drag)
+        positions: int = SLIDER_SAMPLE_COUNT
+        step: float | None = presentation.step
+        self._uses_step_positions = can_drag and not self._logarithmic and step is not None
+        if self._uses_step_positions and step is not None:
+            span: Decimal = Decimal(str(high)) - Decimal(str(low))
+            positions = math.ceil(span / Decimal(str(step)))
+            if positions > QT_SLIDER_MAXIMUM:
+                self._uses_step_positions = False
+                positions = SLIDER_SAMPLE_COUNT
+        blocked: bool = self.slider.blockSignals(True)
+        self.slider.setRange(0, positions if can_drag else 0)
+        self.slider.blockSignals(blocked)
+
     def _sync_slider(self, value: float | None) -> None:
+        if self.presentation is not None:
+            self._park_thumb(value)
+            return
         if value is None or self.maximum <= self.minimum:
             return
         if self._logarithmic:
@@ -785,13 +1012,40 @@ class ValueSlider(BoundControl):
         self.slider.setValue(round(ratio * self.slider.maximum()))
         self.slider.blockSignals(blocked)
 
-    def set_value_state(self, state):
+    def _park_thumb(self, value: float | None) -> None:
+        if self.slider is None or value is None or not self.slider.maximum():
+            return
+        presentation: NumericPresentation = self.presentation
+        low, high = self._working_range
+        shown: float = min(high, max(low, value * presentation.display_factor))
+        if shown == high:
+            position: int = self.slider.maximum()
+        elif self._uses_step_positions:
+            position = round((shown - low) / presentation.step)
+        elif self._logarithmic:
+            offset: float = presentation.log_offset
+            shifted_low: float = low + offset
+            shifted_high: float = high + offset
+            ratio: float = math.log((shown + offset) / shifted_low, shifted_high / shifted_low)
+            position = round(ratio * self.slider.maximum())
+        else:
+            position = round((shown - low) / (high - low) * self.slider.maximum())
+        blocked: bool = self.slider.blockSignals(True)
+        self.slider.setValue(position)
+        self.slider.blockSignals(blocked)
+
+    def set_value_state(self, state: ValueState) -> None:
         super().set_value_state(state)
+        if self.presentation is not None:
+            self.inner.setPlaceholderText("" if state is ValueState.CONCRETE else state.value.title())
+            if not self._draft:
+                self._show_binding_value()
+            return
         if state.value != "concrete":
             self.inner.clear()
             self.inner.setPlaceholderText(state.value.title())
 
-    def draft_focus_widget(self):
+    def draft_focus_widget(self) -> QLineEdit:
         return self.inner
 
 

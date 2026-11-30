@@ -7,7 +7,13 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ..scatter import CODE_NAMES
+from ..controllers.schema import NumericPresentation, Setting, ValueState, WORLD_POSITION_PRESENTATION
+from .bindings import ControlDraft, _BindingScope
+from .settings_dock import FloatSpin
 from .theme import apply_theme
+
+# Fallback bounds for a scatter height whose setting carries no range.
+SCATTER_HEIGHT_BOUND_WORLD: float = 5000.
 
 
 class _Control:
@@ -25,24 +31,36 @@ class OptionalNumber(_Control, QWidget):
     committed = Signal()
     cancelled = Signal()
 
-    def __init__(self, label, parent=None, *, low=-5000.0, high=5000.0):
+    def __init__(self, label: str, parent: QWidget | None = None, *, low: float = -SCATTER_HEIGHT_BOUND_WORLD,
+                 high: float = SCATTER_HEIGHT_BOUND_WORLD, presentation: NumericPresentation | None = None) -> None:
         super().__init__(parent)
+        self._presented_spin: FloatSpin | None = FloatSpin(self, presentation=presentation) if presentation else None
+        self._value: float | None = None
+        self._check_dirty = False
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         self.check = QCheckBox(label, self)
-        self.spin: QDoubleSpinBox = self.float_spin_class(self)
+        self.spin: QDoubleSpinBox = self._presented_spin or self.float_spin_class(self)
         self.spin.setRange(low, high)
-        if self.float_spin_class is QDoubleSpinBox:
+        if self._presented_spin is None and self.float_spin_class is QDoubleSpinBox:
             self.spin.setDecimals(1)
         self.spin.setKeyboardTracking(False)
         self.spin.setEnabled(False)
         row.addWidget(self.check)
         row.addWidget(self.spin, 1)
-        self.check.toggled.connect(self._toggled)
-        self.spin.valueChanged.connect(self._value_changed)
+        self._register_number_handlers()
 
-    def _toggled(self, on):
+    def _register_number_handlers(self) -> None:
+        self.check.toggled.connect(self._toggled)
+        if self._presented_spin is None:
+            self.spin.valueChanged.connect(self._value_changed)
+        else:
+            self._presented_spin.lineEdit().textEdited.connect(self._on_number_edited)
+            self._presented_spin.editingFinished.connect(self._on_number_finished)
+
+    def _toggled(self, on: bool) -> None:
         self.spin.setEnabled(on)
+        self._check_dirty = True
         self.edited.emit()
         self.committed.emit()
 
@@ -51,16 +69,45 @@ class OptionalNumber(_Control, QWidget):
             self.edited.emit()
             self.committed.emit()
 
-    def binding_value(self):
+    def _on_number_edited(self, _text: str) -> None:
+        self.edited.emit()
+
+    def _on_number_finished(self) -> None:
+        if self.capture_draft("") is not None:
+            self.committed.emit()
+
+    def capture_draft(self, key: str) -> ControlDraft | None:
+        spin = self._presented_spin
+        if spin is None or not (self._check_dirty or spin.has_number_draft()):
+            return None
+        if self.check.isChecked() and not spin.check_number_draft():
+            return ControlDraft(None, ValueState.CONCRETE, "Expected a valid number")
+        return ControlDraft(self.binding_value(), ValueState.CONCRETE, None)
+
+    def clear_draft(self) -> None:
+        self._check_dirty = False
+        if self._presented_spin is not None:
+            self._presented_spin.load_number(self._value or 0.)
+
+    def draft_focus_widget(self) -> QWidget:
+        return self._presented_spin or self
+
+    def binding_value(self) -> float | None:
+        if self._presented_spin is not None and self.check.isChecked():
+            return self._presented_spin.read_number_draft()
         return float(self.spin.value()) if self.check.isChecked() else None
 
-    def set_binding_value(self, value):
+    def set_binding_value(self, value: float | None) -> None:
+        self._value = value
         for widget in (self.check, self.spin):
             widget.blockSignals(True)
         try:
             self.check.setChecked(value is not None)
             self.spin.setEnabled(value is not None)
-            if value is not None:
+            if self._presented_spin is not None:
+                if value is not None:
+                    self._presented_spin.load_number(value)
+            elif value is not None:
                 self.spin.setValue(float(value))
         finally:
             for widget in (self.check, self.spin):
@@ -180,14 +227,16 @@ def _bespoke(make):
     return build
 
 
-def _optional_number(setting, parent):
-    """The setting's own range when it gives one (Fixed height, the mask
-    height bounds), else the scatter's +-5000."""
-    low, high = setting.range if isinstance(setting.range, tuple) else (-5000.0, 5000.0)
-    return OptionalNumber("On", parent, low=low, high=high)
+def optional_number(scope: _BindingScope, key: str, setting: Setting, parent: QWidget,
+                    *, modern: bool = False) -> OptionalNumber:
+    low, high = setting.range if isinstance(setting.range, tuple) else (-SCATTER_HEIGHT_BOUND_WORLD, SCATTER_HEIGHT_BOUND_WORLD)
+    presentation: NumericPresentation | None = WORLD_POSITION_PRESENTATION if modern else None
+    control: OptionalNumber = OptionalNumber("On", parent, low=low, high=high, presentation=presentation)
+    scope.bind(control, key)
+    apply_theme(control)
+    return control
 
 
-optional_number = _bespoke(_optional_number)
 passability_codes = _bespoke(lambda setting, parent: CodeChecklist(parent))
 mask_polygon = _bespoke(lambda setting, parent: PolygonSummary(parent))
 

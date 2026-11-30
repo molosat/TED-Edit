@@ -67,13 +67,14 @@ def test_material_and_environment_rounding_never_commits_display_values(
     panel.focus_details("texture")
     bundle: MaterialBundle = panel.controls["texture.layer_material"]
     material: FieldEditor = bundle.editors["terrain.layer_shininess"]
-    assert material.spins[0].text() == "64.240"
+    rounded_shininess = "64.24"
+    assert material.spins[0].text() == rounded_shininess
     assert bundle.prepare_pending() == []
     material.spins[0].editingFinished.emit()
     panel.focus_details("environment")
     environment: EnvironmentEditor = panel.controls["environment.fields"]
     app.processEvents()
-    assert environment.editors["terrain.layer_shininess"].spins[0].text() == "64.240"
+    assert environment.editors["terrain.layer_shininess"].spins[0].text() == rounded_shininess
     assert environment.prepare_pending() == []
     assert environment.prepare_material_pending() == []
     editor: FieldEditor
@@ -85,7 +86,7 @@ def test_material_and_environment_rounding_never_commits_display_values(
     assert document.preview_bytes == raw
     assert not document.dirty and not document.history.labels
     legacy: FieldEditor = window.settings_dock.editors["terrain.layer_shininess"]
-    assert legacy.spins[0].text() != "64.240"
+    assert legacy.spins[0].text() != rounded_shininess
 
 
 def test_zone_geometry_and_connections_use_display_names(

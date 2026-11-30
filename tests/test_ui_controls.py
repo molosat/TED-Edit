@@ -5,19 +5,24 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QSlider, QWidget
 
 from tededit import fields
-from tededit.controllers.schema import Choice, ValueState
+from tededit.controllers.base import ToolController
+from tededit.controllers.environment import EnvironmentController
+from tededit.controllers.features import DecalsController
+from tededit.controllers.schema import Choice, NumericPresentation, Setting, ValueState
 from tededit.document import MapDocument
 from tededit.ui.bindings import Binder
 from tededit.ui.controls import build_control
 from tededit.ui.main_window import MainWindow
-from tededit.ui.settings_dock import SettingsDock, prepare_material_edit
+from tededit.ui.settings_dock import EnvironmentEditor, FloatSpin, SettingsDock, prepare_material_edit
+from tededit.ui.shells.right_panel import RightPanel
 from tededit.ui.theme import unthemed_widgets
 from tededit.ui.theme.widgets import (ValueSlider, SearchableChoice, SegmentedControl,
-                                      ToggleSwitch, SwatchStrip)
+                                      ToggleSwitch, SwatchStrip, SLIDER_SAMPLE_COUNT)
 from editing_helpers import app, hub, flat_map, land_map, settings_map, material_map, mirror_map  # noqa: F401
+from test_features import feature_map  # noqa: F401
 from test_ui_interface_switch import switch
 from test_ui_shells import fake_3d, make_window, type_pending  # noqa: F401
 
@@ -146,6 +151,156 @@ def type_draft(control, text):
     QTest.keyClicks(editor, text)
 
 
+def test_height_water_table_pending_commit_matches_enter(
+    controls: tuple[QWidget, Binder, Callable[[str], QWidget]], land_map: MapDocument,
+) -> None:
+    _, binder, build = controls
+    control: ValueSlider = build("height.water_table_height")
+    field: str = "terrain.water_table_height"
+    typed: str = "1.234567"
+    type_draft(control, typed)
+    QTest.keyClick(control.draft_focus_widget(), Qt.Key.Key_Return)
+    entered: float = fields.read_value(land_map, field)
+    rounded_height_world: float = 1.235
+    assert entered == pytest.approx(rounded_height_world)
+    land_map.undo()
+    type_draft(control, typed)
+    assert binder.pending_invalid() is None
+    assert binder.commit_pending() == ["height.water_table_height"]
+    assert fields.read_value(land_map, field) == entered
+
+
+def test_compact_environment_refresh_keeps_invalid_water_height_draft(
+    make_window: Callable[[], MainWindow], land_map: MapDocument,
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(land_map)
+    binder: Binder = Binder(window.controllers.registry)
+    dock: EnvironmentEditor = EnvironmentEditor(window, controllers=window.controllers, binder=binder,
+                                                 compact=True, modern_display=True)
+    field: str = "terrain.water_table_height"
+    spin: FloatSpin = dock.editors[field].spins[0]
+    type_draft(spin, "-")
+    assert spin.lineEdit().text() == "-" and not spin.check_number_draft()
+
+    controller: EnvironmentController = window.controllers.environment
+    controller.set_resource_choices({("land", "env.skydome_primary"): ("new_skydome.alo",)})
+
+    assert spin.lineEdit().text() == "-" and not spin.check_number_draft()
+    invalid = binder.pending_invalid()
+    assert invalid is not None and invalid[0] is spin
+    assert not land_map.history.labels
+
+    entered_height_world: float = 1.5
+    type_draft(spin, str(entered_height_world))
+    assert binder.pending_invalid() is None
+    assert binder.commit_pending() == ["water.table_height"]
+    assert not spin.has_number_draft()
+    assert fields.read_value(land_map, field) == entered_height_world
+
+    shininess: FloatSpin = dock.editors["terrain.layer_shininess"].spins[0]
+    type_draft(shininess, "-")
+    assert shininess.has_number_draft()
+    targets: dict[str, dict[str, int]] = dict(controller.get("targets"))
+    targets["Layer materials"] = {"slot": 1}
+    assert controller.set("targets", targets)
+    assert not shininess.has_number_draft()
+    dock.release()
+    binder.release()
+
+
+@pytest.mark.parametrize("state", [ValueState.MIXED, ValueState.UNSET])
+def test_step_uses_the_typed_indeterminate_draft(
+    controls: tuple[QWidget, Binder, Callable[[str], QWidget]], land_map: MapDocument, state: ValueState,
+) -> None:
+    _, binder, build = controls
+    key: str = "water.table_height"
+    controller: ToolController
+    setting: Setting
+    controller, setting = binder.registry.setting(key)
+    control: ValueSlider = build(key)
+    control.set_value_state(state)
+    type_draft(control, "37.2")
+    QTest.keyClick(control.draft_focus_widget(), Qt.Key.Key_Up)
+    stepped_height_world: float = 37.3
+    assert controller.get(setting.name) == pytest.approx(stepped_height_world)
+
+
+def test_scatter_density_track_has_distinct_logarithmic_positions(
+    controls: tuple[QWidget, Binder, Callable[[str], QWidget]], land_map: MapDocument,
+) -> None:
+    _, binder, build = controls
+    key: str = "objects.scatter_density"
+    controller: ToolController
+    setting: Setting
+    controller, setting = binder.registry.setting(key)
+    controller.load({"mode": "Scatter", "scatter_fill": "Density"})
+    control: ValueSlider = build(key)
+    track: QSlider | None = control.slider
+    assert track is not None
+    assert track.maximum() == SLIDER_SAMPLE_COUNT
+    track.setSliderDown(True)
+    track.setValue(track.maximum())
+    visited: list[float] = []
+    for position in range(track.maximum() + 1):
+        track.setValue(position)
+        visited.append(control.binding_value())
+    assert (visited[0], visited[-1]) == setting.bounds(controller)
+    assert all(before < after for before, after in zip(visited, visited[1:]))
+    midpoint: float = visited[len(visited) // 2]
+    assert midpoint < (visited[0] + visited[-1]) / 2
+    track.setValue(len(visited) // 2)
+    track.setSliderDown(False)
+    assert controller.get(setting.name) == midpoint
+    assert track.value() == len(visited) // 2
+
+
+def test_decal_angle_track_has_one_degree_steps_and_full_range_entry(
+    app: QApplication, make_window: Callable[[], MainWindow], feature_map: tuple[MapDocument, bytes],
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(feature_map[0])
+    assert switch(window, app, "modern")[0]
+    assert window.shell.activate_entry("Decals")
+    panel: RightPanel = window.shell.right_panel
+    panel.focus_details("decals")
+    controller: DecalsController = window.controllers.decals
+    assert controller.set("angle", 0)
+    control: ValueSlider = panel.controls["decals.angle"]
+    assert control.isEnabled()
+    track: QSlider | None = control.slider
+    assert track is not None
+    track.setSliderDown(True)
+    track.setValue(track.value() + 1)
+    assert control.binding_value() == 1
+    track_end_degrees: float = 360
+    track.setValue(track.minimum())
+    assert control.binding_value() == -track_end_degrees
+    track.setValue(track.maximum())
+    assert control.binding_value() == track_end_degrees
+    track.setSliderDown(False)
+    exact_degrees: float = 12345.678
+    type_draft(control, str(exact_degrees))
+    QTest.keyClick(control.draft_focus_widget(), Qt.Key.Key_Return)
+    assert controller.get("angle") == exact_degrees
+    assert track.value() == track.maximum()
+
+
+@pytest.mark.parametrize("name", ("bump_scroll_tilt", "bump_scroll_direction",
+                                  "water_scroll_tilt", "water_scroll_direction"))
+def test_water_scrolling_angles_display_degrees(
+    controls: tuple[QWidget, Binder, Callable[[str], QWidget]], land_map: MapDocument, name: str,
+) -> None:
+    _, binder, build = controls
+    key: str = f"water.{name}"
+    controller: ToolController
+    controller, _ = binder.registry.setting(key)
+    stored_angle_degrees: float = 45
+    assert controller.set(name, stored_angle_degrees)
+    control: ValueSlider = build(key)
+    assert control.text() == "45°"
+
+
 def test_composite_drafts_capture_raw_text_and_refuse_all(controls, hub):
     _, binder, build = controls
     radius, strength = build("height.radius"), build("height.strength")
@@ -194,7 +349,7 @@ def test_water_drafts_freeze_both_values_before_refresh(controls, hub, land_map)
     _, binder, build = controls
     a, b = build("water.table_height"), build("water.opacity")
     type_draft(a, "12.5")
-    type_draft(b, "0.6")
+    type_draft(b, "60%")
     assert binder.pending_invalid() is None
     binder.commit_pending()
     assert fields.read_value(land_map, "terrain.water_table_height") == 12.5
@@ -306,7 +461,7 @@ def test_record_float_control_commits_once_on_editing_finished(controls, land_ma
     _, _, build = controls
     control = build("water.table_height")
     type_draft(control, "7")
-    QTest.keyClick(control, Qt.Key.Key_Return)
+    QTest.keyClick(control.draft_focus_widget(), Qt.Key.Key_Return)
     assert fields.read_value(land_map, "terrain.water_table_height") == 7
     assert len(land_map.history.labels) == 1
 
@@ -372,6 +527,80 @@ def test_slider_keyboard_commits_value_once(controls, hub):
     QTest.keyClick(control.slider, Qt.Key.Key_Right)
     assert hub.height.get("radius") == control.binding_value() > 100
     assert calls.count("radius") == 1
+
+
+@pytest.mark.parametrize(("key", "stored", "shown", "typed", "expected"), (
+    ("objects.spline_heading_offset", 45, "45°", "-360°", -360),
+    ("height.terrace_jitter", .25, "25%", "37.50%", .375),
+    ("objects.spline_interval", 0, "Automatic", "75.5", 75.5),
+    ("height.target", -.611, "−0.611", "-0.125", -.125),
+    ("height.strength", 0, "0", "1000000", 1000000),
+    ("height.radius", 100000, "100000", "1", 1),
+    ("height.strength", 1.025, "1.025", "-", None),
+    ("height.target", -.0001, "0", "1e9999999", None),
+))
+def test_numeric_display_and_exact_entry(
+    controls: tuple[QWidget, Binder, Callable[[str], QWidget]], key: str, stored: float,
+    shown: str, typed: str, expected: float | None,
+) -> None:
+    _, binder, build = controls
+    controller, setting = binder.registry.setting(key)
+    control = build(key)
+    control.set_binding_value(stored)
+    assert control.text() == shown
+    control.set_text(typed)
+    if expected is None:
+        assert control.capture_draft(key).error
+    else:
+        parsed: float = control.capture_draft(key).value
+        assert parsed == pytest.approx(expected)
+        assert not setting.check(controller, parsed)
+
+
+@pytest.mark.parametrize(("key", "low", "high", "steps", "step", "exact"), (
+    ("radius", 1, 501, 500, 1, "75000"),
+    ("strength", 0, 10, 1000, .01, "12345.678"),
+))
+def test_brush_working_range(
+    controls: tuple[QWidget, Binder, Callable[[str], QWidget]], key: str, low: float,
+    high: float, steps: int, step: float, exact: str,
+) -> None:
+    _, binder, build = controls
+    qualified: str = f"height.{key}"
+    controller, _ = binder.registry.setting(qualified)
+    control: ValueSlider = build(qualified)
+    assert control.slider.maximum() == steps
+    control.slider.setValue(control.slider.minimum())
+    assert controller.get(key) == low
+    control.slider.setValue(control.slider.maximum())
+    assert controller.get(key) == high
+    control.set_text(exact)
+    control.finish()
+    assert controller.get(key) == float(exact)
+    assert control.slider.value() == control.slider.maximum()
+    QTest.keyClick(control.slider, Qt.Key.Key_Right)
+    assert controller.get(key) == pytest.approx(float(exact) + step)
+    QTest.keyClick(control.slider, Qt.Key.Key_Left)
+    assert controller.get(key) == pytest.approx(float(exact))
+
+
+def test_dynamic_working_range_keeps_distinct_endpoints(app: QApplication) -> None:
+    step = .01
+    low, high = .03, .17
+    presentation = NumericPresentation(display_decimals=2, step=step, slider_range=(0, 1))
+    control = ValueSlider(0, 1, presentation=presentation)
+    control.set_binding_range(low, high)
+    track = control.slider
+    assert track is not None
+    track.setSliderDown(True)
+    track.setValue(track.maximum())
+    visited: list[float] = []
+    for position in range(track.maximum() + 1):
+        track.setValue(position)
+        visited.append(control.binding_value())
+    assert visited[0] == low and visited[-1] == high
+    assert all(before < after for before, after in zip(visited, visited[1:]))
+    control.deleteLater()
 
 
 def test_slider_escape_cancels_drag_before_release(controls, hub):

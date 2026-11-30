@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QDockWidget, QAbstractButton, QAbstractSlider, QA
 from ..controllers.schema import Applicability, CommitPolicy, StateSource, ValueState
 
 if TYPE_CHECKING:
+    from ..document import MapDocument
     from ..raster import RGBA
     from ..controllers.base import ToolController
     from ..controllers.schema import Command
@@ -145,6 +146,10 @@ class PendingEdit:
 
 
 def read_pending(widget, key):
+    if isinstance(widget, QDoubleSpinBox) and getattr(widget, "presentation", None) is not None:
+        if not widget.check_number_draft():
+            raise PendingInputError(widget, key, f"{key}: invalid pending input")
+        return widget.read_number_draft()
     if isinstance(widget, (QLineEdit, QAbstractSpinBox)) and not widget.hasAcceptableInput():
         raise PendingInputError(widget, key, f"{key}: invalid pending input")
     if isinstance(widget, QAbstractSpinBox):
@@ -217,21 +222,22 @@ def pending_value(widget, key, current, *, choices=False):
     return current if display_matches(widget, current, choices=choices) else value
 
 
-def prepare_record_edit(widget, key, controller, value):
+def prepare_record_edit(widget: QWidget, key: str, controller: ToolController, value: object, *,
+                        refresh: Callable[[], None] | None = None) -> PendingEdit:
     name = key.split(".", 1)[1]
     field = controller.field_for(name)
     document = controller.map_document
     value = deepcopy(value)
-    def operation(doc, _):
+    def operation(doc: MapDocument, _row: int | None) -> bool | None:
         if not values_equal(value, fields_read(doc, field)):
             if hasattr(controller, "apply_record_field"):
                 return controller.apply_record_field(doc, field, value)
             return doc.set_field(field, None, value)
-    def fields_read(doc, name):
+    def fields_read(doc: MapDocument, name: str) -> object:
         from .. import fields
         return fields.read_value(doc, name)
     return document_edit(widget, key, controller, document, "map", operation,
-                         identity=PendingIdentity(document, field), value=freeze_value(value))
+                         identity=PendingIdentity(document, field), value=freeze_value(value), refresh=refresh)
 
 
 def document_edit(widget, key, controller, document, kind, operation, *, identity, value, row=None, slot=None, record_key=None,
@@ -373,6 +379,9 @@ class _Binding:
         self.stale = True
         self.choice_signature: _ChoiceSignature | None = None
         self.applied_state: Applicability | None = None
+        self.tracks_numeric_target: bool = (getattr(widget, "presentation", None) is not None
+                                            and setting.state_source is StateSource.RECORDS)
+        self.numeric_target: tuple[object, tuple[int, ...]] | None = None
 
 
 def _matches_committed_display(binding: _Binding, current: object) -> bool:
@@ -382,6 +391,24 @@ def _matches_committed_display(binding: _Binding, current: object) -> bool:
     if is_unset_spin_value and binding.edited:
         return False
     return display_matches(widget, current, choices=binding.setting.choices is not None)
+
+
+def _discard_draft_if_target_changed(binding: _Binding) -> bool:
+    if not binding.tracks_numeric_target:
+        return False
+    controller: ToolController = binding.controller
+    document_kind: str = binding.setting.target_document or "map"
+    target: tuple[object, tuple[int, ...]] = (
+        controller.session.document(document_kind), controller.get_numeric_record_indices(binding.setting.name),
+    )
+    # Direct document/record replacement can skip pending-edits validation.
+    # Input captured for the previous target must never edit its successor.
+    if target == binding.numeric_target:
+        return False
+    binding.numeric_target = target
+    binding.edited = binding.pending = False
+    binding.widget.clear_draft()
+    return True
 
 
 class _BindingScope:
@@ -758,7 +785,9 @@ class Binder(QObject):
             state_changed: bool = binding.value_state is not binding.setting.state_of(binding.controller)
             bounds_changed: bool = (binding.provided_range
                                     and binding.setting.bounds(binding.controller) != binding.shown_bounds)
-            needs_reload: bool = binding.stale or resync or choices_changed or state_changed or bounds_changed
+            target_changed: bool = _discard_draft_if_target_changed(binding)
+            needs_reload: bool = (binding.stale or resync or choices_changed or state_changed
+                                  or bounds_changed or target_changed)
             if needs_reload:
                 self._to_widget(binding)
             self._apply(binding, states)
@@ -894,6 +923,9 @@ class Binder(QObject):
     def _from_widget(self, binding):
         if self._writing or self._suspended:
             return
+        if _discard_draft_if_target_changed(binding):
+            self._to_widget(binding)
+            return
         widget, setting, controller = binding.widget, binding.setting, binding.controller
         if isinstance(widget, (QLineEdit, QAbstractSpinBox)) and not widget.hasAcceptableInput():
             return
@@ -925,6 +957,8 @@ class Binder(QObject):
             widget.clear_draft()
         if setting.commit_policy is CommitPolicy.EXPLICIT:
             binding.pending, binding.pending_value = True, value
+            if getattr(widget, "presentation", None) is not None:
+                self._to_widget(binding)
         elif setting.commit_policy is CommitPolicy.PREVIEW:
             error = setting.check(controller, value)
             if error:
@@ -955,6 +989,7 @@ class Binder(QObject):
 
     def _to_widget(self, binding):
         widget = binding.widget
+        _discard_draft_if_target_changed(binding)
         self._sync_composite_range(binding)
         if hasattr(widget, "capture_draft") and widget.capture_draft(binding.key) is not None:
             return
@@ -1163,6 +1198,9 @@ class Binder(QObject):
             widget, setting, controller = binding.widget, binding.setting, binding.controller
             if not widget.isEnabled():
                 continue
+            if _discard_draft_if_target_changed(binding):
+                self._to_widget(binding)
+                continue
             value = None
             focus = widget
             if hasattr(widget, "capture_draft"):
@@ -1193,10 +1231,11 @@ class Binder(QObject):
                 choice = next((c for c in setting.choice_list(controller) if values_equal(c.value, value)), None)
                 if choice is None or not choice.enabled:
                     return focus, binding.key, (choice.reason if choice else "This choice is no longer available")
-            value = freeze_value(value)
             if setting.state_source is StateSource.RECORDS and hasattr(controller, "field_for"):
-                prepared.append(prepare_record_edit(focus, binding.key, controller, value))
+                record_value: object = freeze_value(setting.coerce(value))
+                prepared.append(prepare_record_edit(focus, binding.key, controller, record_value))
             else:
+                value = freeze_value(value)
                 def commit(b=binding, v=value):
                     # Captured previews commit the captured value, never a sibling-refreshed widget.
                     if b.pending and b.setting.commit_policy is CommitPolicy.PREVIEW:

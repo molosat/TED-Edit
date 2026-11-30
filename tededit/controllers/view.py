@@ -11,7 +11,7 @@ from ..model import MapModel
 from ..overlay_style import MODERN_STYLE
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from .schema import Applicability, Command, Setting, StateSource
+from .schema import Applicability, Command, NumericPresentation, Setting, StateSource
 
 if TYPE_CHECKING:
     from ..ui.viewport_input import ViewportSurface
@@ -99,6 +99,9 @@ OUTSIDE_DIM_SETTING = "outside_dim_visible"
 TRACKS_VISIBLE_SETTING = "tracks_visible"
 OUTSIDE_DIM_ORDER = 108
 FULL_OPACITY_PERCENT = 100
+LAYER_OPACITY_RANGE_PERCENT = (0, FULL_OPACITY_PERCENT)
+LAYER_OPACITY_PRESENTATION = NumericPresentation(display_decimals=0, suffix="%", step=1,
+                                                slider_range=LAYER_OPACITY_RANGE_PERCENT)
 
 
 def _layer_settings() -> tuple[Setting, ...]:
@@ -108,7 +111,8 @@ def _layer_settings() -> tuple[Setting, ...]:
                                 state_source=StateSource.VIEW,
                                 applicability=lambda c, k=key: c.layer_applicability(k, slider=False)))
         settings.append(Setting(f"{key}_opacity", int, DEFAULT_OPACITY.get(key, 100), f"{label} opacity",
-                                "Layers", 2 * order + 1, state_source=StateSource.VIEW, range=(0, 100),
+                                "Layers", 2 * order + 1, state_source=StateSource.VIEW,
+                                range=LAYER_OPACITY_RANGE_PERCENT, presentation=LAYER_OPACITY_PRESENTATION,
                                 applicability=lambda c, k=key: c.layer_applicability(k, slider=True)))
         if key == "ranges":
             # Phase 8 X8: rings of the selected objects only.

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QSignalBlocker
-from PySide6.QtGui import QColor, QIcon, QPixmap, QValidator
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtGui import QColor, QFocusEvent, QIcon, QKeyEvent, QPixmap, QValidator
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDockWidget, QFileDialog,
                               QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                               QLineEdit, QPushButton, QScrollArea, QSpinBox,
@@ -18,17 +20,25 @@ from .. import fields, kernel
 from ..controllers.environment import EnvironmentController, FILL_ANGLE_FIELDS, FILL_ALIGNMENT_REASON
 from .bindings import (THUMBNAIL_ICON, ForwardingDock, Links, PendingEdit, PendingIdentity, _swatch, decoration_generation,
                        dock_context, document_edit, read_pending, display_matches, values_equal, prepare_record_edit)
-from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
+from ..controllers.schema import ANGLE_PRESENTATION, NumericPresentation
+from ..controllers.terrain import WATER_FIELDS, WATER_NAMES, WATER_NUMERIC_PRESENTATION
+from .theme.widgets import format_display, format_edit, parse_edit
 from .timers import call_later
 from .command_dispatch import CommandDispatcher
 
 if TYPE_CHECKING:
     from ..document import MapDocument
     from ..controllers import Controllers
+    from ..controllers.terrain import TextureController
+    from .bindings import Binder
     from .main_window import MainWindow
 
 
 MODERN_FLOAT_DECIMAL_PLACES = 3
+EXACT_FLOAT_DECIMAL_PLACES = 55  # Qt must also keep subnormal f32 values.
+FLOAT_SPIN_BOUND = 2e40
+RGB_CHANNEL_MAX = 255
+FIELD_FLOAT_PRESENTATION = NumericPresentation(display_decimals=MODERN_FLOAT_DECIMAL_PLACES)
 RESOURCE_CHOICE_FIELDS = frozenset(("env.skydome_primary", "env.skydome_secondary", "env.weather_scenario"))
 
 
@@ -67,43 +77,142 @@ class CurrentEnvironmentCombo(QComboBox):
 class FloatSpin(QDoubleSpinBox):
     """Keep tiny f32 values and show enough significant digits to round-trip."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent: QWidget | None = None, *, presentation: NumericPresentation | None = None) -> None:
         super().__init__(parent)
-        self.setDecimals(55)
-        self.setRange(-2e40, 2e40)
+        self.presentation: NumericPresentation | None = presentation
+        self._draft_text: str | None = None
+        self._raw_number = 0.
+        self.setDecimals(EXACT_FLOAT_DECIMAL_PLACES)
+        self.setRange(-FLOAT_SPIN_BOUND, FLOAT_SPIN_BOUND)
         self.setKeyboardTracking(False)
+        if presentation is not None:
+            self.setAlignment(Qt.AlignmentFlag.AlignRight)
+            if presentation.step is not None:
+                self.setSingleStep(presentation.step / presentation.display_factor)
+            self._register_number_handlers()
+
+    def _register_number_handlers(self) -> None:
+        self.lineEdit().textChanged.connect(self._on_number_text_changed)
+        self.valueChanged.connect(self._on_number_changed)
+
+    def _on_number_text_changed(self, text: str) -> None:
+        self._draft_text = text
+
+    def _on_number_changed(self, value: float) -> None:
+        if not self.has_number_draft():
+            presentation = self.presentation
+            assert presentation is not None
+            self._draft_text = format_edit(value, presentation).replace(".", self.locale().decimalPoint())
+            self.editingFinished.emit()
+
+    def has_number_draft(self) -> bool:
+        return self._draft_text is not None
+
+    def load_number(self, value: float, *, preserve_draft: bool = False) -> None:
+        self._raw_number = value
+        if preserve_draft and self.has_number_draft():
+            return
+        self._draft_text = None
+        with QSignalBlocker(self):
+            self.setValue(value)
+        self._show_number()
+
+    def discard_number_draft(self) -> None:
+        if self.has_number_draft():
+            self.load_number(self._raw_number)
+
+    def check_number_draft(self) -> bool:
+        if self._draft_text is None:
+            return True
+        state, _, _ = self.validate(self._draft_text, len(self._draft_text))
+        return state == QValidator.State.Acceptable
+
+    def read_number_draft(self) -> float:
+        if self._draft_text is None:
+            return self._raw_number
+        return self.valueFromText(self._draft_text)
+
+    def _show_number(self) -> None:
+        text: str = self._draft_text if self._draft_text is not None else self.textFromValue(self._raw_number)
+        line: QLineEdit = self.lineEdit()
+        if text != line.text():
+            # Refresh and focus formatting must not turn the displayed number into a draft.
+            with QSignalBlocker(line):
+                line.setText(text)
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        super().focusInEvent(event)
+        if self.presentation is not None:
+            self._show_number()
+            if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+                self.selectAll()
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        super().focusOutEvent(event)
+        if self.presentation is not None:
+            self._show_number()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        super().keyPressEvent(event)
+        if self.presentation is not None and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._show_number()
+
+    def stepBy(self, steps: int) -> None:
+        presentation = self.presentation
+        if presentation is None:
+            super().stepBy(steps)
+            return
+        if not self.check_number_draft():
+            return
+        current: float = self.read_number_draft()
+        delta: Decimal = steps * Decimal(str(self.singleStep()))
+        stepped: float = float(Decimal(str(current)) + delta)
+        stepped = min(self.maximum(), max(self.minimum(), stepped))
+        self._draft_text = format_edit(stepped, presentation).replace(".", self.locale().decimalPoint())
+        with QSignalBlocker(self):
+            self.setValue(stepped)
+        self._show_number()
+        self.editingFinished.emit()
 
     display_decimals = None   # fixed precision for a settings control (controls.build_control)
 
-    def textFromValue(self, value):
+    def textFromValue(self, value: float) -> str:
+        if self.presentation is not None:
+            formatter = format_edit if self.hasFocus() else format_display
+            return formatter(value, self.presentation).replace(".", self.locale().decimalPoint())
         # Fixed precision for ordinary values; the +-2e40 range ends keep the
         # short form, since the spin sizes itself from them.
         if self.display_decimals is not None and abs(value) < 1e6:
             return f"{value:.{self.display_decimals}f}"
         return format(value, ".12g")
 
-    def valueFromText(self, text):
+    def valueFromText(self, text: str) -> float:
+        if self.presentation is not None:
+            return parse_edit(text.replace(self.locale().decimalPoint(), "."), self.presentation)
         return float(text.removesuffix(self.suffix()).strip())
 
-    def validate(self, text, pos):
+    def validate(self, text: str, pos: int) -> tuple[QValidator.State, str, int]:
         try:
             value = self.valueFromText(text)
             valid = math.isfinite(value) and self.minimum() <= value <= self.maximum()
-            state = QValidator.State.Acceptable if valid else QValidator.State.Invalid
+            rejected = QValidator.State.Intermediate if self.presentation else QValidator.State.Invalid
+            state = QValidator.State.Acceptable if valid else rejected
         except ValueError:
             state = QValidator.State.Intermediate
         return state, text, pos
 
 
-def prepare_material_edit(widget, controller, name, value, *, document=None, target=None):
+def prepare_material_edit(widget: QWidget, controller: TextureController, name: str, value: object, *,
+                          document: MapDocument | None = None, target: dict[str, int] | None = None,
+                          refresh: Callable[[], None] | None = None) -> PendingEdit:
     doc = controller.map_document if document is None else document
     target = dict(controller.material_target() if target is None else target)
     value = deepcopy(value)
-    def operation(document, _):
+    def operation(document: MapDocument, _row: int | None) -> bool | None:
         if not values_equal(value, fields.read_value(document, name, target)):
             return document.set_field(name, target, value)
     return document_edit(widget, "texture.layer_material", controller, doc, "map", operation,
-                         identity=PendingIdentity(doc, name, tuple(sorted(target.items()))), value=value)
+                         identity=PendingIdentity(doc, name, tuple(sorted(target.items()))), value=value, refresh=refresh)
 
 
 def field_tooltip(spec: fields.Field) -> str:
@@ -122,6 +231,8 @@ class FieldEditor(QWidget):
     def __init__(self, dock: Any, spec: fields.Field, read: Any) -> None:
         super().__init__()
         self.dock, self.spec = dock, spec
+        self.displayed_document: MapDocument | None = None
+        self.displayed_target: dict[str, int] | None = None
         self.spins = []
         self.line = self.combo = self.unset = self.colour = None
         self.is_resource_choice: bool = spec.name in RESOURCE_CHOICE_FIELDS
@@ -154,14 +265,19 @@ class FieldEditor(QWidget):
                     spin.setDecimals(0)
                     spin.setRange(*spec.constraints.get("range", (0, 0xFFFFFFFF)))
                 else:
-                    spin = getattr(dock, "float_spin_class", FloatSpin)()
-                    if (compact or getattr(dock, "modern_display", False)) and spin.display_decimals is None:
-                        spin.display_decimals = MODERN_FLOAT_DECIMAL_PLACES
+                    if getattr(dock, "modern_display", False):
+                        presentation: NumericPresentation = WATER_NUMERIC_PRESENTATION.get(
+                            spec.name.removeprefix("terrain.water_"), FIELD_FLOAT_PRESENTATION)
+                        if codec in ("f32_degrees", "f32_radians"):
+                            presentation = ANGLE_PRESENTATION
+                        spin = FloatSpin(presentation=presentation)
+                    else:
+                        spin = getattr(dock, "float_spin_class", FloatSpin)()
                     if codec == "vec3_rgb255":
                         spin.setRange(0, 255)
                     elif "range" in spec.constraints:
                         spin.setRange(*spec.constraints["range"])
-                    if codec in ("f32_degrees", "f32_radians"):
+                    if codec in ("f32_degrees", "f32_radians") and spin.presentation is None:
                         spin.setSuffix(" degrees")
                 spin.setKeyboardTracking(False)
                 spin.setObjectName(f"{spec.name}.{index}")
@@ -219,9 +335,12 @@ class FieldEditor(QWidget):
             control.setToolTip(tip)
         self.setObjectName(spec.name)
 
-    def load(self, read: Any) -> None:
-        self.displayed_document = self.dock.document
-        target = self.dock.target(self.spec)
+    def load(self, read: Any, *, preserve_number_drafts: bool = False) -> None:
+        document: MapDocument = self.dock.document
+        target: dict[str, int] | None = self.dock.target(self.spec)
+        has_same_target: bool = self.displayed_document is document and self.displayed_target == target
+        preserve_drafts: bool = preserve_number_drafts and has_same_target
+        self.displayed_document = document
         self.displayed_target = dict(target) if target is not None else None
         available = read.state in ("value", "unset")
         writable: bool = is_field_writable(self.spec, read, self.dock.document)
@@ -255,7 +374,13 @@ class FieldEditor(QWidget):
             value = read.value["value"] if self.scalar else read.value
             values = value if len(self.spins) == 3 else (value,)
             for spin, number in zip(self.spins, values):
-                spin.setValue(number * 255 if self.spec.codec_name == "vec3_rgb255" else number)
+                shown: float = number * RGB_CHANNEL_MAX if self.spec.codec_name == "vec3_rgb255" else number
+                if isinstance(spin, FloatSpin) and spin.presentation is not None:
+                    spin.load_number(shown, preserve_draft=preserve_drafts)
+                else:
+                    spin.setValue(shown)
+        elif not preserve_drafts:
+            self.discard_number_drafts()
         if self.colour and read.state == "value":
             colour = QColor.fromRgbF(*read.value)
             self.colour.setStyleSheet(f"background-color: {colour.name()}")
@@ -268,6 +393,12 @@ class FieldEditor(QWidget):
             rgb = self.spec.codec_name == "vec3_rgb255"
             values = []
             for spin, old in zip(self.spins, previous):
+                if isinstance(spin, FloatSpin) and spin.presentation is not None:
+                    if spin.has_number_draft():
+                        values.append(read_pending(spin, "environment.fields") / (RGB_CHANNEL_MAX if rgb else 1))
+                    else:
+                        values.append(old)
+                    continue
                 shown = old * 255 if rgb else old
                 new = read_pending(spin, "environment.fields")
                 values.append(old if display_matches(spin, shown) else new / (255 if rgb else 1))
@@ -292,12 +423,24 @@ class FieldEditor(QWidget):
     def _on_resource_text_edited(self, name: str) -> None:
         self.unset.setChecked(not name)
 
-    def commit(self, *_):
+    def commit(self, *_: object) -> None:
+        presented: list[FloatSpin] = [spin for spin in self.spins
+                                      if isinstance(spin, FloatSpin) and spin.presentation is not None]
+        if presented and not any(spin.has_number_draft() for spin in presented):
+            return  # An untouched exact field must not rewrite the stored high-precision value.
+        if any(not spin.check_number_draft() for spin in presented):
+            return  # The pending-edits gate still reports the invalid draft.
         if self.isEnabled() and not self.dock._loading:
             if getattr(self, "water_adapter", None) is not None:
                 self.water_adapter.commit()
             else:
                 self.dock.commit(self.spec, self.value())
+            self.discard_number_drafts()
+
+    def discard_number_drafts(self) -> None:
+        for spin in self.spins:
+            if isinstance(spin, FloatSpin) and spin.presentation is not None:
+                spin.discard_number_draft()
 
     def _on_resource_clicked(self, _checked: bool = False) -> None:
         from .resource_dialog import AvailableResourcesDialog, ResourceChoice
@@ -358,17 +501,18 @@ class WaterFieldAdapter:
         scope.register_editor(f"water.{name}", editor, prepare=self.prepare_pending)
         scope._links.connect(controller.changed, self._changed)
 
-    def _changed(self, name):
+    def _changed(self, name: str) -> None:
         if name == self.name:
-            self.refresh()
+            self.refresh(preserve_number_drafts=True)
 
-    def refresh(self):
+    def refresh(self, *, preserve_number_drafts: bool = False) -> None:
         if self.scope._binder._suspended or self.editor.dock._loading:
             return
-        dock = self.editor.dock
+        dock: EnvironmentEditor = self.editor.dock
         dock._loading = True
         try:
-            self.editor.load(fields.read_field(dock.document, self.controller.field_for(self.name)))
+            self.editor.load(fields.read_field(dock.document, self.controller.field_for(self.name)),
+                             preserve_number_drafts=preserve_number_drafts)
         finally:
             dock._loading = False
         self.apply_state()
@@ -396,7 +540,8 @@ class WaterFieldAdapter:
         if values_equal(value, self.controller.get(self.name)):
             return []
         focus = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
-        return [prepare_record_edit(focus, f"water.{self.name}", self.controller, value)]
+        return [prepare_record_edit(focus, f"water.{self.name}", self.controller, value,
+                                    refresh=editor.discard_number_drafts)]
 
     def release(self):
         self.editor.water_adapter = None
@@ -415,7 +560,9 @@ class EnvironmentEditor(QWidget):
     shared by the Legacy Settings dock and Modern Tool Details. The page is
     rebuilt per document inside this widget (self.body)."""
 
-    def __init__(self, parent=None, controllers=None, binder=None, *, follow_map=False, compact=False):
+    def __init__(self, parent: QWidget | None = None, controllers: Controllers | None = None,
+                 binder: Binder | None = None, *, follow_map: bool = False, compact: bool = False,
+                 modern_display: bool | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("environmentEditor")
         self._layout = QVBoxLayout(self)
@@ -443,6 +590,7 @@ class EnvironmentEditor(QWidget):
         # Compact (Modern Tool Details): labels above fields, and the outer
         # panel scrolls instead of a scroll area per field group.
         self._compact = compact
+        self.modern_display: bool = compact if modern_display is None else modern_display
         if follow_map:
             # Modern's Tool Details page has no dock configure to follow maps.
             self._links.connect(self.controllers.session.document_replaced, self._map_replaced)
@@ -764,7 +912,7 @@ class EnvironmentEditor(QWidget):
                     selector.blockSignals(blocked)
             for editor in self.editors.values():
                 read = current.get(editor.spec.name, self.target(editor.spec))
-                editor.load(read)
+                editor.load(read, preserve_number_drafts=self.modern_display)
                 adapter = getattr(editor, "water_adapter", None)
                 if adapter is not None:
                     adapter.apply_state()
@@ -911,9 +1059,13 @@ class EnvironmentEditor(QWidget):
                 if not values_equal(v, fields.read_value(d, n, t)):
                     return self.controller.apply_field(d, n, t, v)
 
+            def refresh_after_commit(field_editor: FieldEditor = editor) -> None:
+                field_editor.discard_number_drafts()
+                self.refresh()
+
             edits.append(document_edit(focus, "environment.fields", self.controller, doc, "map",
                                        operation, identity=PendingIdentity(doc, name, tuple(sorted((target or {}).items()))),
-                                       value=value, refresh=self.refresh))
+                                       value=value, refresh=refresh_after_commit))
         return edits
 
     def prepare_material_pending(self):
@@ -928,5 +1080,5 @@ class EnvironmentEditor(QWidget):
             if not values_equal(value, fields.read_value(doc, name, target)):
                 focus = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
                 edits.append(prepare_material_edit(focus, self.controllers.texture, name, value,
-                                                  document=doc, target=target))
+                                                  document=doc, target=target, refresh=editor.discard_number_drafts))
         return edits

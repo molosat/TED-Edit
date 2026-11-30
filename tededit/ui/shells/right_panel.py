@@ -2,11 +2,11 @@
 from functools import partial
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtWidgets import (QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..bindings import Binder, Links
-from ..controls import RowCaptions, build_control, configure_modern_form
+from ..controls import RowCaptions, build_control, configure_modern_form, explicitly_hidden
 from ..palette_editor import PaletteEditor
 from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
@@ -16,14 +16,15 @@ from ..console_panel import ConsolePanel
 from ..game_log import GameLogPanel
 from ..gameplay_panel import GameplayPanel
 from ..theme import apply_theme, retag, theme_batch
-from ..theme.tokens import (PANEL_HEADER_MIN_HEIGHT_PX, PANEL_INSET_PX, PANEL_LABEL_HELP_GAP_PX, PANEL_ROW_GAP_PX,
-                            PANEL_SECTION_GAP_PX)
+from ..theme.tokens import (DETAILS_LABEL_MIN_PX, DETAILS_TRACK_MIN_PX, DETAILS_VALUE_MIN_PX,
+                            PANEL_HEADER_MIN_HEIGHT_PX, PANEL_INSET_PX, PANEL_LABEL_HELP_GAP_PX,
+                            PANEL_ROW_GAP_PX, PANEL_SECTION_GAP_PX)
 from ..theme.widgets import IconTabBar, SegmentedControl, ToggleSwitch, ValueSlider
+from ..scatter_editors import OptionalNumber
 from ..timers import call_later
 from .detail_scroll import DetailContentHeight
 
 from ...controllers.features import ZONE_MODES
-from ...controllers.density_tool import RECTANGLE_DIMENSIONS, RING_DIMENSIONS
 from ...controllers.objects import MAX_SCATTER_SPACING_WORLD, SCATTER_SPACING_DECIMALS, ObjectsController
 from ...controllers.schema import Registry, Setting
 from ...controllers.terrain import WaterController
@@ -147,18 +148,120 @@ def layer_setting(key):
                                                 "view.ranges_selection", "view.grid", "view.compass")))
 
 
+class DetailsNumberRow(QWidget):
+    """Caption and number pair that mirrors the control's visibility through eventFilter,
+    so callers hide only the control."""
+
+    def __init__(self, control: ValueSlider | OptionalNumber, caption: str, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.control: ValueSlider | OptionalNumber = control
+        self.caption = QLabel(caption, self)
+        self.caption.setWordWrap(True)
+        self.caption.setBuddy(control.draft_focus_widget())
+        self.row = QHBoxLayout(self)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(PANEL_ROW_GAP_PX)
+        self.row.addWidget(self.caption)
+        was_hidden: bool = explicitly_hidden(control)
+        self.row.addWidget(control, 1)
+        if isinstance(control, ValueSlider):
+            control.arrange_details_pair()
+            self.field: QWidget = control.inner
+        else:
+            self.field = control.spin
+        if was_hidden:
+            self.hide()
+        control.installEventFilter(self)
+
+    def minimumSizeHint(self) -> QSize:
+        # The current wide layout must let the scroll viewport shrink far
+        # enough to reach the stacked layout.
+        return QSize(0, super().minimumSizeHint().height())
+
+    def measure_value_width(self) -> int:
+        if isinstance(self.control, ValueSlider):
+            if self.control.isEnabled():
+                return self.control.value_width_hint_px
+            # Disabled fields only need room for their readout. Their legal
+            # input bounds reserve space when they become editable.
+            return self.control.measure_value_width((self.control.text(),))
+        return self.field.sizeHint().width()
+
+    def place_columns(self, stacked: bool, label_width_px: int, value_width_px: int) -> None:
+        direction = QHBoxLayout.Direction.TopToBottom if stacked else QHBoxLayout.Direction.LeftToRight
+        if self.row.direction() != direction:
+            self.row.setDirection(direction)
+        if self.caption.minimumWidth() != label_width_px:
+            self.caption.setFixedWidth(label_width_px)
+        if self.field.minimumWidth() != value_width_px or self.field.maximumWidth() != value_width_px:
+            self.field.setFixedWidth(value_width_px)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.control and event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent):
+            self.setVisible(not explicitly_hidden(self.control))
+        if watched is self.control and event.type() == QEvent.Type.EnabledChange:
+            self.updateGeometry()
+        return super().eventFilter(watched, event)
+
+
+class DetailsForm(QFormLayout):
+    """One label and value width and one wrap decision per section."""
+
+    def __init__(self, box: QGroupBox) -> None:
+        super().__init__(box)
+        self.number_rows: dict[QWidget, DetailsNumberRow] = {}
+        configure_modern_form(self)
+        self.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        self.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+    def add_setting(self, control: QWidget, caption: str = "") -> QLabel | None:
+        if caption and isinstance(control, (ValueSlider, OptionalNumber)):
+            row = DetailsNumberRow(control, caption, self.parentWidget())
+            self.number_rows[control] = row
+            self.addRow(row)
+            return row.caption
+        if caption:
+            self.addRow(caption, control)
+        else:
+            self.addRow(control)
+        return self.labelForField(control)
+
+    def setting_row(self, control: QWidget) -> QWidget:
+        return self.number_rows.get(control, control)
+
+    def setGeometry(self, rect: QRect) -> None:
+        if self.number_rows:
+            self._place_number_columns(rect.marginsRemoved(self.contentsMargins()).width())
+        super().setGeometry(rect)
+
+    def _place_number_columns(self, width_px: int) -> None:
+        rows: list[DetailsNumberRow] = [row for row in self.number_rows.values() if not row.isHidden()]
+        if not rows or width_px <= 0:
+            return
+        label_width_px: int = max(DETAILS_LABEL_MIN_PX, *(row.caption.minimumSizeHint().width() for row in rows))
+        value_width_px: int = max(DETAILS_VALUE_MIN_PX, *(row.measure_value_width() for row in rows))
+        pair_overhead_px: int = DETAILS_TRACK_MIN_PX + PANEL_ROW_GAP_PX
+        required_width_px: int = label_width_px + PANEL_ROW_GAP_PX + pair_overhead_px + value_width_px
+        stacked: bool = width_px < required_width_px
+        has_pair: bool = any(isinstance(row.control, OptionalNumber) or row.control.slider is not None for row in rows)
+        available_value_px: int = width_px - pair_overhead_px if has_pair else width_px
+        for row in rows:
+            row.place_columns(stacked, width_px if stacked else label_width_px,
+                              min(value_width_px, max(1, available_value_px)))
+
+
 class ScatterDetails:
     """Visibility and guidance for the Scatter rows of the shared Objects page."""
 
     def __init__(
-        self, controller: ObjectsController, groups: dict[str, QFormLayout], controls: dict[str, QWidget],
+        self, controller: ObjectsController, groups: dict[str, DetailsForm], controls: dict[str, QWidget],
         buttons: dict[str, QPushButton],
     ) -> None:
         self.controller = controller
         self.groups = groups
         self.controls = controls
         self.buttons = buttons
-        scatter_form: QFormLayout = groups["Scatter"]
+        scatter_form: DetailsForm = groups["Scatter"]
         self.hint = QLabel(scatter_form.parentWidget())
         self.hint.setWordWrap(True)
         scatter_form.insertRow(0, self.hint)
@@ -174,7 +277,7 @@ class ScatterDetails:
         self.spacing.hide()
         spacing_row: int
         _role: QFormLayout.ItemRole
-        spacing_row, _role = scatter_form.getWidgetPosition(controls["objects.scatter_spacing"])
+        spacing_row, _role = scatter_form.getWidgetPosition(scatter_form.setting_row(controls["objects.scatter_spacing"]))
         scatter_form.insertRow(spacing_row + 1, self.spacing)
         self._suggested_spacing_world = 0.0
 
@@ -215,9 +318,7 @@ class ScatterDetails:
 
     def _set_row_visible(self, key: str, visible: bool) -> None:
         control: QWidget = self.controls[key]
-        label: QLabel = self.groups["Scatter"].labelForField(control)
         control.setVisible(visible)
-        label.setVisible(visible)
 
     def _schedule_spacing_suggestion(self) -> None:
         if self.controller.density.active():
@@ -540,7 +641,8 @@ class RightPanel(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(PANEL_SECTION_GAP_PX)
-        controls, groups = {}, {}
+        controls: dict[str, QWidget] = {}
+        groups: dict[str, DetailsForm] = {}
         labels = self.labels.setdefault(controller_id, {})
         controller = self.registry.controller(controller_id)
         entries: list[tuple[str, Setting]] = [
@@ -564,29 +666,21 @@ class RightPanel(QWidget):
                 continue
             if isinstance(control, SegmentedControl):
                 control.set_wrapping()
-            elif isinstance(control, ValueSlider):
-                control.set_wrapping(True)
             group_name: str = "Scatter" if key in SCATTER_PRIMARY_ROWS else setting.group
             if group_name not in groups:
                 box: QGroupBox = QGroupBox("Contents" if group_name == "Palette" else group_name, page)
-                groups[group_name] = QFormLayout(box)
-                configure_modern_form(groups[group_name])
-                groups[group_name].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-                groups[group_name].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+                groups[group_name] = DetailsForm(box)
                 layout.addWidget(box)
             caption: str = control.accessibleName()
             row_control: QWidget = control
-            if controller_id == "water":
+            if controller_id == "water" and not isinstance(control, ValueSlider):
                 # _sync_water_rows hides this wrapper, so the control keeps its own visibility.
                 row_control = QWidget(page)
                 row_layout: QVBoxLayout = QVBoxLayout(row_control)
                 row_layout.setContentsMargins(0, 0, 0, 0)
                 row_layout.addWidget(control)
-            if isinstance(control, ToggleSwitch) or caption.casefold() == group_name.casefold():
-                groups[group_name].addRow(row_control)
-            else:
-                groups[group_name].addRow(caption, row_control)
-            labels[key] = groups[group_name].labelForField(row_control)
+            has_caption: bool = not isinstance(control, ToggleSwitch) and caption.casefold() != group_name.casefold()
+            labels[key] = groups[group_name].add_setting(row_control, caption if has_caption else "")
         if controller_id == "height":
             from ..classic.height_preview import HeightPreview
             preview: HeightPreview = HeightPreview(None, page, self.window.controllers)
@@ -644,12 +738,6 @@ class RightPanel(QWidget):
             RowCaptions(groups["Palette"].parentWidget(), [
                 (labels[key], controls[key]) for key in ("objects.palette_preset", "objects.palette_saved")
             ], lambda: None).sync()
-            dimension_keys: tuple[str, ...] = tuple(
-                f"objects.{name}" for name in (*RING_DIMENSIONS, *RECTANGLE_DIMENSIONS)
-            )
-            RowCaptions(groups["Scatter"].parentWidget(), [
-                (labels[key], controls[key]) for key in dimension_keys
-            ], lambda: None).sync()
         if controller_id == "water":
             self._sync_water_rows()
         if controller_id != "cinematics":
@@ -680,19 +768,13 @@ class RightPanel(QWidget):
                 or not LAZY_GROUPS[(controller_id, group)](controller)):
             return
         box = QGroupBox(group, page)
-        form = QFormLayout(box)
-        configure_modern_form(form)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form = DetailsForm(box)
         labels = self.labels.setdefault(controller_id, {})
         for key, setting in members:
             control = build_control(self.scope, key, setting, box)
             controls[key] = control
-            if isinstance(control, ToggleSwitch):
-                form.addRow(control)
-            else:
-                form.addRow(control.accessibleName(), control)
-            labels[key] = form.labelForField(control)
+            caption: str = "" if isinstance(control, ToggleSwitch) else control.accessibleName()
+            labels[key] = form.add_setting(control, caption)
         layout = page.layout()
         layout.insertWidget(layout.indexOf(after) + 1 if after is not None else 0, box)
         apply_theme(box)

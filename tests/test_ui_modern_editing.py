@@ -447,7 +447,8 @@ def test_post_commit_failure_retains_water_drafts_once(modern_window, land_map, 
         assert switch(window, app, source, workspace="3d") == (True, "")
     else:
         window.shell.activate_entry("Water")
-    for name, text in (("table_height", "12.5"), ("opacity", "0.6")):
+    opacity_text: str = "60%" if source == "modern" else "0.6"
+    for name, text in (("table_height", "12.5"), ("opacity", opacity_text)):
         if source == "modern":
             control = window.shell.right_panel.controls["water."+name]
             editor = control.draft_focus_widget() if hasattr(control, "draft_focus_widget") else control.lineEdit()

@@ -19,7 +19,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
 from PySide6.QtGui import QFocusEvent, QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QGroupBox, QPushButton, QSpinBox, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QGroupBox, QLineEdit, QPushButton, QSpinBox, QWidget
 
 from tededit import scatter, symmetry, terrain_surface
 from tededit.controllers.density_tool import FIELD_PREVIEW_INTERVAL_MS, LABEL, DensityTool, Stroke, WorldPoint
@@ -32,6 +32,8 @@ from tededit.object_layers import UserLayer
 from tededit.palette import Palette
 from tededit.terrain import sample_height
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.right_panel import DetailsForm
+from tededit.ui.theme.widgets import ValueSlider
 from editing_helpers import (app, fake_3d, make_window, object_map, fake_provider, bumpy_map,  # noqa: F401
                              event_pixel, layered, TerrainPickingD3DView)
 from gameplay_helpers import crc, record, space_catalogue, space_gameplay_map
@@ -251,11 +253,12 @@ def test_ring_two_clicks_preview_then_enter(make_window, monkeypatch, app, shell
     assert objects.get("mode") == "Scatter"
 
 
-def edit_dimension(spin: QDoubleSpinBox | QSpinBox, value: float) -> None:
-    spin.setFocus()
-    spin.selectAll()
-    QTest.keyClicks(spin, f"{value:g}")
-    QTest.keyClick(spin, Qt.Key_Return)
+def edit_dimension(control: ValueSlider | QDoubleSpinBox | QSpinBox, value: float) -> None:
+    editor: QLineEdit | QDoubleSpinBox | QSpinBox = control.inner if isinstance(control, ValueSlider) else control
+    editor.setFocus()
+    editor.selectAll()
+    QTest.keyClicks(editor, f"{value:g}")
+    QTest.keyClick(editor, Qt.Key_Return)
 
 
 @pytest.mark.parametrize("shape", ["Ring", "Polygon", "Rectangle"])
@@ -290,13 +293,15 @@ def test_ring_radius_fields_and_inner_handle(
     drive.click(*edge)
     idle(app)
     controls: dict[str, QWidget] = window.shell.right_panel.controls
-    outer: QDoubleSpinBox = controls["objects.scatter_ring_outer_radius"]
-    inner: QDoubleSpinBox = controls["objects.scatter_ring_inner_radius"]
-    assert outer.value() == pytest.approx(ring_of(objects).outer, abs=MAP_DIMENSION_PRECISION_WORLD)
-    assert inner.value() == pytest.approx(ring_of(objects).inner, abs=MAP_DIMENSION_PRECISION_WORLD)
+    outer: ValueSlider = controls["objects.scatter_ring_outer_radius"]
+    inner: ValueSlider = controls["objects.scatter_ring_inner_radius"]
+    assert outer.binding_value() == pytest.approx(ring_of(objects).outer, abs=MAP_DIMENSION_PRECISION_WORLD)
+    assert inner.binding_value() == pytest.approx(ring_of(objects).inner, abs=MAP_DIMENSION_PRECISION_WORLD)
     edit_dimension(outer, TEST_OUTER_RADIUS_WORLD)
     edit_dimension(inner, TEST_INNER_RADIUS_WORLD)
     idle(app)
+    assert objects.get("scatter_ring_outer_radius") == TEST_OUTER_RADIUS_WORLD
+    assert objects.get("scatter_ring_inner_radius") == TEST_INNER_RADIUS_WORLD
     assert ring_of(objects).outer == pytest.approx(TEST_OUTER_RADIUS_WORLD)
     assert ring_of(objects).inner == pytest.approx(TEST_INNER_RADIUS_WORLD)
     overlay: FieldOverlay = shown(window, view).field
@@ -310,10 +315,10 @@ def test_ring_radius_fields_and_inner_handle(
     assert ring_of(objects).inner == pytest.approx(
         TEST_INNER_RADIUS_WORLD + DRAG_DISTANCE_WORLD, abs=MAP_PICK_TOLERANCE_WORLD,
     )
-    assert inner.value() == pytest.approx(ring_of(objects).inner, abs=MAP_DIMENSION_PRECISION_WORLD)
+    assert inner.binding_value() == pytest.approx(ring_of(objects).inner, abs=MAP_DIMENSION_PRECISION_WORLD)
     edit_dimension(outer, TEST_INNER_RADIUS_WORLD)
     idle(app)
-    assert 0 < inner.value() < outer.value() and 0 < ring_of(objects).inner < ring_of(objects).outer
+    assert 0 < inner.binding_value() < outer.binding_value() and 0 < ring_of(objects).inner < ring_of(objects).outer
     edit_dimension(inner, 0)
     idle(app)
     assert ring_of(objects).inner == 0 and len(shown(window, view).field.outlines) == 1
@@ -365,8 +370,8 @@ def test_new_ring_centre_resets_the_radius_fields(
     window, objects, drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
     close_views.append(window)
     window.shell.right_panel.focus_details("objects")
-    outer: QDoubleSpinBox = window.shell.right_panel.controls["objects.scatter_ring_outer_radius"]
-    inner: QDoubleSpinBox = window.shell.right_panel.controls["objects.scatter_ring_inner_radius"]
+    outer: ValueSlider = window.shell.right_panel.controls["objects.scatter_ring_outer_radius"]
+    inner: ValueSlider = window.shell.right_panel.controls["objects.scatter_ring_inner_radius"]
     centre: WorldPoint
     edge: WorldPoint
     centre, edge = RINGS["space"]
@@ -378,10 +383,10 @@ def test_new_ring_centre_resets_the_radius_fields(
 
     drive.click(*centre)
     idle(app)
-    assert outer.isEnabled() and outer.value() == 0
-    assert inner.value() == 0
-    inner.setFocus()
-    QTest.keyClick(inner, Qt.Key_Return)
+    assert outer.isEnabled() and outer.binding_value() == 0
+    assert inner.binding_value() is None
+    inner.inner.setFocus()
+    QTest.keyClick(inner.inner, Qt.Key_Return)
     edit_dimension(outer, TEST_OUTER_RADIUS_WORLD)
     idle(app)
     assert ring_of(objects).outer == pytest.approx(TEST_OUTER_RADIUS_WORLD)
@@ -404,9 +409,10 @@ def test_modern_ring_keeps_zero_committed_before_the_outer_edge(
     centre, edge = RINGS["space"]
     drive.click(*centre)
     idle(app)
-    inner: QDoubleSpinBox = window.shell.right_panel.controls["objects.scatter_ring_inner_radius"]
-    assert inner.isEnabled() and inner.value() == 0
+    inner: ValueSlider = window.shell.right_panel.controls["objects.scatter_ring_inner_radius"]
+    assert inner.isEnabled() and inner.binding_value() is None
     edit_dimension(inner, 0)
+    assert objects.get("scatter_ring_inner_radius") == 0
     drive.click(*edge)
     idle(app)
     assert ring_of(objects).inner == 0
@@ -623,22 +629,24 @@ def test_rectangle_drag_dimensions_and_commit(
     drive.release(*opposite)
     idle(app)
     controls: dict[str, QWidget] = window.shell.right_panel.controls
-    width: QDoubleSpinBox = controls["objects.scatter_rectangle_width"]
-    height: QDoubleSpinBox = controls["objects.scatter_rectangle_height"]
+    width: ValueSlider = controls["objects.scatter_rectangle_width"]
+    height: ValueSlider = controls["objects.scatter_rectangle_height"]
     handles: tuple[tuple[float, float], ...] = shown(window, view).field.handles
     assert len(handles) == len(CORNERS["space"])
-    assert width.value() == pytest.approx(opposite[0] - first[0], abs=MAP_PICK_TOLERANCE_WORLD)
-    assert height.value() == pytest.approx(opposite[1] - first[1], abs=MAP_PICK_TOLERANCE_WORLD)
+    assert width.binding_value() == pytest.approx(opposite[0] - first[0], abs=MAP_PICK_TOLERANCE_WORLD)
+    assert height.binding_value() == pytest.approx(opposite[1] - first[1], abs=MAP_PICK_TOLERANCE_WORLD)
     drive.press(*handles[1])
     drive.move(handles[1][0] + DRAG_DISTANCE_WORLD, handles[1][1])
     drive.release(handles[1][0] + DRAG_DISTANCE_WORLD, handles[1][1])
     idle(app)
-    assert width.value() == pytest.approx(
+    assert width.binding_value() == pytest.approx(
         opposite[0] - first[0] + DRAG_DISTANCE_WORLD, abs=MAP_PICK_TOLERANCE_WORLD,
     )
     edit_dimension(width, TEST_RECTANGLE_WIDTH_WORLD)
     edit_dimension(height, TEST_RECTANGLE_HEIGHT_WORLD)
     idle(app)
+    assert objects.get("scatter_rectangle_width") == TEST_RECTANGLE_WIDTH_WORLD
+    assert objects.get("scatter_rectangle_height") == TEST_RECTANGLE_HEIGHT_WORLD
     shape: scatter.PolygonShape = objects.density.stroke.shape
     left, bottom, right, top = shape.bbox
     assert right - left == pytest.approx(TEST_RECTANGLE_WIDTH_WORLD)
@@ -1030,7 +1038,6 @@ def test_field_rows_follow_each_shells_layout(
     make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,
     shell: str, close_views: list[MainWindow],
 ) -> None:
-    from PySide6.QtWidgets import QFormLayout
     from test_ui_scatter_zspread import field_box
     window, objects, drive = open_field(make_window, monkeypatch, app, shell, "2d", "space")
     close_views.append(window)
@@ -1042,8 +1049,8 @@ def test_field_rows_follow_each_shells_layout(
                                            "objects.scatter_ring_inner_radius")
         scatter_group: QGroupBox = controls["objects.scatter_shape"].parentWidget()
         assert scatter_group.title() == "Scatter"
-        layout: QFormLayout = scatter_group.layout()
-        rows: list[int] = [layout.getWidgetPosition(controls[key])[0] for key in dimension_keys]
+        layout: DetailsForm = scatter_group.layout()
+        rows: list[int] = [layout.getWidgetPosition(layout.setting_row(controls[key]))[0] for key in dimension_keys]
         assert all(row >= 0 for row in rows) and rows == sorted(rows)
         assert controls["objects.palette_preset"].parentWidget().title() == "Contents"
         return

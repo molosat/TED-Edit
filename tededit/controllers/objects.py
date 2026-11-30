@@ -30,7 +30,8 @@ from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
 from ..templates import TemplateChoice
 from .base import ToolController
-from .schema import Applicability, Choice, Command, CommitPolicy, Setting, StateSource, Visibility
+from .schema import (ANGLE_PRESENTATION, WORLD_POSITION_PRESENTATION, Applicability, Choice,
+                     Command, CommitPolicy, NumericPresentation, Setting, StateSource, Visibility)
 
 OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate")
@@ -171,6 +172,15 @@ def _palette_clear(c):
 FILLS = ("Rate", "Density")
 DENSITY_RANGE_PER_AREA_UNIT = (0.01, 50.0)
 DENSITY_DECIMAL_PLACES = 2
+DENSITY_STEP_PER_AREA_UNIT = .01
+# A shifted log keeps the first thumb increment above the stored density step.
+DENSITY_TRACK_LOG_OFFSET_PER_AREA_UNIT = 5.0
+SCATTER_RATE_RANGE_PER_SECOND = (.5, 10.)
+SCATTER_RATE_STEP_PER_SECOND = .05
+SCATTER_RADIUS_RANGE_WORLD = (1., 200.)
+PLACEMENT_SPACING_RANGE_WORLD = (0., 100.)
+SPLINE_INTERVAL_WORKING_RANGE_WORLD = (0., 500.)
+GRID_COLUMN_RANGE_COUNT = (1, 1000)
 DEFAULT_RING_OUTER_RADIUS_WORLD = 100.0
 MAX_SCATTER_SPACING_WORLD = 10_000.0
 SCATTER_SPACING_DECIMALS = 1
@@ -431,19 +441,29 @@ class ObjectsController(ToolController):
                 editor_id="segmented",
                 tooltip="Rate: the current type at a rate while held. Density: fill the brush to a density "
                         "with the palette, filters and spacing (Ctrl erases)"),
-        Setting("scatter_rate", float, 1.25, "Objects per second", "Scatter", 7, range=(0.5, 10.), surface="bar"),
+        Setting("scatter_rate", float, 1.25, "Objects per second", "Scatter", 7,
+                range=SCATTER_RATE_RANGE_PER_SECOND, surface="bar", presentation=NumericPresentation(
+                    display_decimals=2, step=SCATTER_RATE_STEP_PER_SECOND,
+                    slider_range=SCATTER_RATE_RANGE_PER_SECOND)),
         Setting("scatter_density", float, 2.0, "Density", "Density", 7,
                 range=DENSITY_RANGE_PER_AREA_UNIT, decimals=DENSITY_DECIMAL_PLACES,
                 applicability=_density, surface="bar", commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=NumericPresentation(display_decimals=DENSITY_DECIMAL_PLACES,
+                    step=DENSITY_STEP_PER_AREA_UNIT, slider_range=DENSITY_RANGE_PER_AREA_UNIT,
+                    response="log", log_offset=DENSITY_TRACK_LOG_OFFSET_PER_AREA_UNIT),
                 tooltip="Objects per 10,000 square units (a radius-100 brush covers 31,416); "
                         "palette objects already there count"),
-        Setting("scatter_radius", float, 100., "Radius", "Scatter", 8, range=(1., 200.), surface="bar"),
+        Setting("scatter_radius", float, 100., "Radius", "Scatter", 8,
+                range=SCATTER_RADIUS_RANGE_WORLD, surface="bar", presentation=NumericPresentation(
+                    display_decimals=2, step=1, slider_range=SCATTER_RADIUS_RANGE_WORLD, unit="world units")),
         Setting("type_search", str, "", "Search types", "Place", 0, applicability=_placing,
                 legacy_alias="Search available type names"),
         Setting("placement_type", object, None, "Place type", "Place", 1, editor_id="type_picker", surface="bar",
                 applicability=_placing),
         Setting("cell_snap", bool, False, "Cell Snap", "Place", 2, surface="bar"),
-        Setting("spacing", float, 0.0, "Spacing", "Place", 3, surface="bar", range=(0.0, 100.0), decimals=2),
+        Setting("spacing", float, 0.0, "Spacing", "Place", 3, surface="bar",
+                range=PLACEMENT_SPACING_RANGE_WORLD, decimals=2, presentation=NumericPresentation(
+                    display_decimals=2, step=1, slider_range=PLACEMENT_SPACING_RANGE_WORLD, unit="world units")),
         Setting("relative_edit", bool, False, "± mode", "Properties", 3, editor_id="relative_toggle",
                 applicability=_relative,
                 tooltip="Typed numbers add to each selected object's own value: x, y, z, angles, Vertical "
@@ -456,6 +476,8 @@ class ObjectsController(ToolController):
                 tooltip="Place the current type, or types drawn from the weighted palette"),
         Setting("spline_interval", float, 0.0, "Interval", "Spline", 10, range=(0.0, 5000.0), decimals=1,
                 applicability=_spline, surface="bar", commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=NumericPresentation(display_decimals=1, step=1,
+                    slider_range=SPLINE_INTERVAL_WORKING_RANGE_WORLD, zero_label="Automatic", unit="world units"),
                 tooltip="World units between objects along the curve (0 = the line tool's step: "
                         "Spacing + the model's X extent)"),
         Setting("spline_jitter_along", float, 0.0, "Jitter along", "Spline", 11, range=(0.0, 500.0), decimals=1,
@@ -469,6 +491,7 @@ class ObjectsController(ToolController):
                 tooltip="Face along the curve plus the angle, a seeded random heading, or the angle itself"),
         Setting("spline_heading_offset", float, 0.0, "Angle", "Spline", 14, range=(-360.0, 360.0), decimals=1,
                 applicability=_spline, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=ANGLE_PRESENTATION,
                 tooltip="Along tangent: degrees added to the curve's heading; Fixed: the heading"),
         Setting("spline_skip_occupied", bool, True, "Skip occupied", "Spline", 15, applicability=_spline,
                 tooltip="Skip positions that fail Cell Snap's free-cell test; earlier objects block later ones"),
@@ -495,6 +518,7 @@ class ObjectsController(ToolController):
                 tooltip="A seeded random heading for each object (off: heading 0)"),
         Setting("scatter_max_slope", float, 0.0, "Maximum slope", "Density", 21, range=(0.0, 90.0), decimals=1,
                 applicability=_density_terrain, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=ANGLE_PRESENTATION,
                 tooltip="Degrees from the editor's terrain normal, as the readout's slope (0 = off)"),
         Setting("scatter_height_min", float, None, "Minimum height", "Density", 22, editor_id="optional_number",
                 applicability=_density_terrain, validation=_height_bound,
@@ -573,12 +597,15 @@ class ObjectsController(ToolController):
                 tooltip="Arrange on circle: world units from the selection's centre"),
         Setting("circle_start", float, 0.0, "Start angle", ARRANGE, 31, range=(-360.0, 360.0), decimals=1,
                 applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=ANGLE_PRESENTATION,
                 tooltip="Arrange on circle: degrees counter-clockwise from +x of the first object"),
         Setting("circle_facing", str, "Face centre", "Facing", ARRANGE, 32,
                 choices=("Face centre", "Face outward", "Keep heading"), applicability=_arrange,
                 tooltip="Arrange on circle: the headings the objects get"),
-        Setting("grid_columns", int, 4, "Columns", ARRANGE, 33, range=(1, 1000), applicability=_arrange,
-                commit_policy=CommitPolicy.EDITING_FINISHED, tooltip="Arrange on grid: objects per row"),
+        Setting("grid_columns", int, 4, "Columns", ARRANGE, 33, range=GRID_COLUMN_RANGE_COUNT,
+                applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Arrange on grid: objects per row", presentation=NumericPresentation(
+                    display_decimals=0, step=1, slider_range=GRID_COLUMN_RANGE_COUNT)),
         Setting("grid_spacing", float, 40.0, "Spacing", ARRANGE, 34, range=(1.0, 100000.0), decimals=1,
                 applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="Arrange on grid: world units between rows and columns"),
@@ -586,6 +613,7 @@ class ObjectsController(ToolController):
                 applicability=_arrange, tooltip="Snap headings to multiples of this angle"),
         Setting("raise_offset", float, 10.0, "Raise by", ARRANGE, 36, range=(-100000.0, 100000.0), decimals=1,
                 applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=WORLD_POSITION_PRESENTATION,
                 tooltip="World units Raise by adds to each object's z (negative lowers)"),
     )
     COMMANDS = (

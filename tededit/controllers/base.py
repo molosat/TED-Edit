@@ -171,6 +171,10 @@ class ToolController(QObject):
     def setting(self, name):
         return self._settings[name]
 
+    def get_numeric_record_indices(self, name: str) -> tuple[int, ...]:
+        """Empty indices mean the document alone identifies this setting's record."""
+        return ()
+
     def label_for(self, name):
         """The label a shell shows for a setting now; the schema label unless
         a subclass relabels (water fields per Render Mode, Decision 11)."""

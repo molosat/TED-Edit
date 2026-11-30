@@ -4,6 +4,7 @@ the per-tool brush memory of §3.1 survives tool changes."""
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -25,7 +26,9 @@ from ..document import RESET_SLOPES
 from ..raster import grid_to_world
 from ..protection import protection_confirm
 from .base import ToolController
-from .schema import Applicability, Choice, Command, CommitPolicy, Parameter, Setting, StateSource, ValueState, Visibility
+from .schema import (ANGLE_PRESENTATION, PERCENT_RATIO_PRESENTATION, WORLD_POSITION_PRESENTATION,
+                     Applicability, Choice, Command, CommitPolicy, NumericPresentation, Parameter,
+                     Setting, StateSource, ValueState, Visibility)
 
 # Ramp and Plateau (W1): gesture tools beside the height brushes, with no brush.
 SHAPE_CONTROLLER_TOOLS = ("Ramp", "Plateau", "Protect")    # Protect (X1): Plateau's polygon, kept in the sidecar
@@ -39,6 +42,18 @@ TOOL_NAMES = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set hei
 LEGACY_BUTTON_TOOLS = TOOL_NAMES
 SESSION_TOOLS = (*LEGACY_BUTTON_TOOLS, "Water", "Environment", "Cinematics")
 BRUSH_SETTINGS = ("shape", "radius", "strength", "falloff", "target", "seed")
+RADIUS_WORKING_RANGE_WORLD = (1, 501)
+STRENGTH_WORKING_RANGE = (0, 10)
+STRENGTH_STEP = .01
+SMOOTH_WEIGHT_RANGE_RATIO = (0.0, 1.0)
+SMOOTH_WEIGHT_STEP_RATIO = .01
+SMOOTH_WEIGHT_PRESENTATION: NumericPresentation = NumericPresentation(
+    display_decimals=2, unit="ratio", step=SMOOTH_WEIGHT_STEP_RATIO, slider_range=SMOOTH_WEIGHT_RANGE_RATIO,
+)
+# An infinite slider_range is a sentinel: ui/controls.py replaces it with the map's resolved height bounds.
+HEIGHT_MAP_RANGE_PRESENTATION: NumericPresentation = replace(
+    WORLD_POSITION_PRESENTATION, slider_range=(-math.inf, math.inf),
+)
 HEIGHT_TOOLS = ("Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", "Terrace")
 FAMILIES = {"height": HEIGHT_TOOLS, "texture": ("Paint texture",),
             "passability": ("Paint passability",)}
@@ -338,9 +353,11 @@ def mask_settings(family):
                 tooltip="Change only vertices at most this high, in world units" + tip),
         Setting("mask_slope_min", float, 0.0, "Slope at least", "Mask", 42, range=(0.0, 90.0), decimals=1,
                 applicability=applies, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=ANGLE_PRESENTATION,
                 tooltip="Degrees from the editor's terrain normal (0 = off)" + tip),
         Setting("mask_slope_max", float, 90.0, "Slope at most", "Mask", 43, range=(0.0, 90.0), decimals=1,
                 applicability=applies, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=ANGLE_PRESENTATION,
                 tooltip="Degrees from the editor's terrain normal (90 = off)" + tip),
         Setting("mask_slots", object, frozenset(), "Texture slots", "Mask", 44, editor_id="choice_set",
                 choices=_slot_choices, applicability=applies, validation=_int_set,
@@ -630,20 +647,24 @@ class HeightController(TerrainController):
                 applicability=lambda c: Applicability.when(uses_original_passability(c.hub), "Select Passability Code Brush")),
         Setting("water_table_height", float, None, "Water Table Height", "Water Settings", 10,
                 state_source=StateSource.RECORDS, commit_policy=CommitPolicy.EDITING_FINISHED,
-                range=(-2e40, 2e40), decimals=3, applicability=_height_water_table),
-        Setting("smooth_weight", float, 1.0, "Smooth Weight", "Brush", 8, range=(0.0, 1.0), decimals=2,
-                applicability=_brush_control),
+                range=(-2e40, 2e40), decimals=3, applicability=_height_water_table,
+                presentation=WORLD_POSITION_PRESENTATION),
+        Setting("smooth_weight", float, 1.0, "Smooth Weight", "Brush", 8,
+                range=SMOOTH_WEIGHT_RANGE_RATIO, decimals=2,
+                applicability=_brush_control, presentation=SMOOTH_WEIGHT_PRESENTATION),
         Setting("shape", str, "circle", "Shape", "Brush", 0, choices=(("circle", "circle"), ("square", "square")),
                 applicability=_brush_control),
         Setting("radius", float, 100.0, "Radius", "Brush", 1, range=(1.0, 100000.0), decimals=2,
-                applicability=_brush_control, key_hint="[ ]"),
+                applicability=_brush_control, key_hint="[ ]", presentation=NumericPresentation(
+                    display_decimals=2, step=1, slider_range=RADIUS_WORKING_RANGE_WORLD, unit="world units")),
         Setting("strength", float, 1.0, "Strength", "Brush", 2, range=(0.0, 1000000.0), decimals=3,
-                applicability=_brush_control),
+                applicability=_brush_control, presentation=NumericPresentation(
+                    step=STRENGTH_STEP, slider_range=STRENGTH_WORKING_RANGE)),
         Setting("falloff", str, "smooth", "Falloff", "Brush", 3,
                 choices=tuple((name, name) for name in ("smooth", "linear", "constant", "spherical")),
                 applicability=_brush_control),
         Setting("target", float, 0.0, "Target height", "Brush", 4, range=(-100000.0, 100000.0), decimals=3,
-                applicability=_for_tool("Set height")),
+                applicability=_for_tool("Set height"), presentation=WORLD_POSITION_PRESENTATION),
         Setting("seed", int, 0, "Noise seed", "Brush", 5, range=(-2147483647, 2147483647),
                 applicability=_for_tool("Noise")),
         Setting("build_up", bool, False, "Build up while held", "Brush", 6, applicability=_brush_control),
@@ -653,9 +674,11 @@ class HeightController(TerrainController):
                 tooltip="World units between terrace levels"),
         Setting("terrace_jitter", float, 0.0, "Jitter", "Terrace", 21, range=(0.0, 1.0), decimals=2,
                 applicability=_for_tool("Terrace"), commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=PERCENT_RATIO_PRESENTATION,
                 tooltip="Moves each level by up to half this fraction of a step (seeded; 0 = even levels)"),
         Setting("terrace_corner", float, 0.0, "Corner", "Terrace", 22, range=(0.0, 1.0), decimals=2,
                 applicability=_for_tool("Terrace"), commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=PERCENT_RATIO_PRESENTATION,
                 tooltip="0 = sharp steps; toward 1 the outer part of each step slopes back to the terrain"),
         Setting("terrace_seed", int, 1, "Terrace seed", "Terrace", 23, range=(0, 2**31 - 1),
                 applicability=_for_tool("Terrace"), commit_policy=CommitPolicy.EDITING_FINISHED,
@@ -683,14 +706,17 @@ class HeightController(TerrainController):
                         "scaled by the radius, turned by the angle, times the strength"),
         Setting("tip_angle", float, 0.0, "Image angle", "Brush image", 29, range=(-360.0, 360.0), decimals=1,
                 state_source=StateSource.SESSION, applicability=_tip_control,
+                presentation=ANGLE_PRESENTATION,
                 tooltip="Turns the brush image counter-clockwise, in degrees"),
         Setting("tip_once", bool, False, "One stamp per click", "Brush image", 30,
                 state_source=StateSource.SESSION, applicability=_tip_control,
                 tooltip="A click stamps the image once: no stamps while dragging or holding (the image stamp)"),
         Setting("height_min", float, 0.0, "Min", "Height Map", 6, range=_height_bounds, decimals=3,
-                applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
+                applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=HEIGHT_MAP_RANGE_PRESENTATION),
         Setting("height_max", float, 0.0, "Max", "Height Map", 7, range=_height_bounds, decimals=3,
-                applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
+                applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED,
+                presentation=HEIGHT_MAP_RANGE_PRESENTATION),
         *mask_settings("height"),
         preset_setting("height"),
     )
@@ -1391,7 +1417,21 @@ def _water_bounds(controller, name):
     return registry[WATER_FIELDS[name]].constraints.get("range")
 
 
-def _water_setting(name, order):
+WATER_SCROLL_ANGLE_PRESENTATION = replace(ANGLE_PRESENTATION, slider_range=None)
+WATER_NUMERIC_PRESENTATION: dict[str, NumericPresentation] = {
+    "table_height": WORLD_POSITION_PRESENTATION,
+    "edge_fade_depth": WORLD_POSITION_PRESENTATION,
+    "opacity": PERCENT_RATIO_PRESENTATION,
+    "fallback_opacity": PERCENT_RATIO_PRESENTATION,
+    "edge_fade_opacity": PERCENT_RATIO_PRESENTATION,
+    "bump_scroll_tilt": WATER_SCROLL_ANGLE_PRESENTATION,
+    "bump_scroll_direction": WATER_SCROLL_ANGLE_PRESENTATION,
+    "water_scroll_tilt": WATER_SCROLL_ANGLE_PRESENTATION,
+    "water_scroll_direction": WATER_SCROLL_ANGLE_PRESENTATION,
+}
+
+
+def _water_setting(name: str, order: int) -> Setting:
     colour = name.startswith("color_")
     text = name in ("render_mode", "bump_high", "bump_low", "texture_2")
     return Setting(name, tuple if colour else str if text else float, None,
@@ -1401,7 +1441,7 @@ def _water_setting(name, order):
         choices=tuple((v, v) for v in ("None", "Water", "Lava", "Ice")) if name == "render_mode" else None,
         range=lambda c, n=name: _water_bounds(c, n), value_state=lambda c, n=name: c.record_state(n),
         applicability=lambda c, n=name: c.record_applicability(n),
-        surface="bar" if order < 3 else "details")
+        surface="bar" if order < 3 else "details", presentation=WATER_NUMERIC_PRESENTATION.get(name))
 
 
 class WaterController(TerrainController):

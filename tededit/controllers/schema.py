@@ -9,7 +9,7 @@ so both shells show the same state and the same reasons.
 from dataclasses import dataclass
 from enum import Enum
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from itertools import combinations
 
 
@@ -86,6 +86,32 @@ _GENERATED = {bool: "bool", int: "int", float: "float", str: "text", "segmented"
 
 
 @dataclass(frozen=True)
+class NumericPresentation:
+    """Modern number formatting and gestures, in displayed units."""
+
+    display_decimals: int = 3
+    suffix: str = ""
+    display_factor: float = 1
+    step: float | None = None
+    slider_range: tuple[float, float] | None = None
+    response: Literal["linear", "log"] = "linear"
+    zero_label: str = ""
+    unit: str = ""
+    log_offset: float = 0
+
+
+PERCENT_PER_RATIO = 100
+PERCENT_RATIO_PRESENTATION = NumericPresentation(
+    display_decimals=1, suffix="%", display_factor=PERCENT_PER_RATIO, step=1,
+    slider_range=(0, PERCENT_PER_RATIO),
+)
+ANGLE_PRESENTATION = NumericPresentation(
+    display_decimals=1, suffix="°", step=1, slider_range=(-math.inf, math.inf),
+)
+WORLD_POSITION_PRESENTATION = NumericPresentation(step=.1, unit="world units")
+
+
+@dataclass(frozen=True)
 class Setting:
     name: str
     type: type
@@ -115,6 +141,7 @@ class Setting:
     # tests/test_controller_locality.py walks every registered provider and
     # fails when one reads another controller's local setting.
     local: bool = False
+    presentation: NumericPresentation | None = None
 
     @property
     def editor(self):
