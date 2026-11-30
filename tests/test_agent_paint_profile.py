@@ -726,6 +726,7 @@ def _own_carrier_contrast(carrier_contrast: dict[str, float]) -> float:
 # The first seed pays the Endor routes setup (369 s serially) and the novelty null over every shipped map (49 s); two
 # xdist workers each paying both ran past the default 600 s guard.
 @pytest.mark.hang_timeout(ENDOR_ROUTES_HANG_LIMIT_SECONDS)
+@pytest.mark.xdist_group("endor_paint_seeds")
 @pytest.mark.parametrize("seed", NOVELTY_SEEDS)
 def test_paint_from_reference_on_endor_after_routes(endor_session: AgentContext, seed: int) -> None:
     document: MapDocument = endor_session.document

@@ -186,6 +186,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 import select_natives  # noqa: E402  (tools/select_natives.py: --select and --write-evidence)
+from native_gate_junit import NativeJUnit  # noqa: E402
 
 TIERS = {"behaviour": "not native_timing", "timing": "native_timing"}
 # The pytest options of every run process and of the --collect-only that takes its inventory.
@@ -956,9 +957,10 @@ def describe(accounting):
 
 class Run:
     def __init__(self, log: str | Path, timeout: int, extra: list[str], partial: bool = False, evidence: bool = False,
-                 stop_on_failure: bool = False) -> None:
+                 stop_on_failure: bool = False, junit: NativeJUnit | None = None) -> None:
         self.log, self.timeout, self.extra, self.partial = Path(log), timeout, extra, partial
         self.stop_on_failure = stop_on_failure
+        self.junit = junit
         # --write-evidence: every process is traced and counted (select_natives.Census)
         self.evidence, self.traced, self.censuses, self.seconds = evidence, [], {}, {}
         self.failed, self.started = False, time.monotonic()
@@ -1014,7 +1016,9 @@ class Run:
         native = self.seconds.setdefault(path.split("::")[0], {})
         native[kind] = round(native.get(kind, 0.0) + seconds, 1)
 
-    def flag(self, label, problems):
+    def flag(self, label: str, problems: list[str]) -> None:
+        if self.junit is not None:
+            self.junit.record(label, problems)
         for problem in problems[:20]:
             self.write(f"   NOT GREEN: {problem}")
         if len(problems) > 20:
@@ -1116,8 +1120,11 @@ class Run:
         self.write(f"   {describe(accounting)}")
         for node, reason, condition in skips:
             self.write(f"   skipped {node}: {reason}" + (f" (allowed: {condition})" if condition else ""))
+        label: str = f"{Path(path.split('::')[0]).stem} [{tier}]"
         if problems:
-            self.flag(f"{Path(path.split('::')[0]).stem} [{tier}]", problems)
+            self.flag(label, problems)
+        elif self.junit is not None:
+            self.junit.record(label, [])
         text = self.output_path(tier, path).read_text(encoding="utf-8", errors="replace")
         self.write(f"   pytest: {last_line(text)}")
 
@@ -1275,13 +1282,14 @@ class Run:
             self.finish(*running.pop(0))
 
 
-def parser():
+def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=f"{__doc__.splitlines()[0]}\n\n--select {select_natives.SCOPE}",
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", help="native files to run (default: all of them)")
     parser.add_argument("--tier", choices=("all", "behaviour", "timing"), default="all")
     parser.add_argument("--jobs", type=int, default=1, help="behaviour-tier files at once (default 1)")
     parser.add_argument("--log", default=str(Path(tempfile.gettempdir()) / "tededit-natives" / "natives.log"))
+    parser.add_argument("--junitxml", type=Path, help="write native file and tier verdicts as JUnit XML")
     parser.add_argument("--timeout", type=int, default=3600, help="seconds per process")
     parser.add_argument("--stop-on-failure", action="store_true",
                         help="stop after the first NOT GREEN process (default: run everything)")
@@ -1332,7 +1340,7 @@ def parse(argv):
     return args, extra
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     args, extra = parse(sys.argv[1:] if argv is None else argv)
     if args.write_config_snapshot:
         roles = write_config_snapshot()
@@ -1347,8 +1355,9 @@ def main(argv=None):
     selection = select_natives.select(args.evidence, args.changed_from, ROOT) if args.select else None
     files = selection.files if selection is not None else (args.files or every)
     log.unlink(missing_ok=True)
+    junit: NativeJUnit | None = NativeJUnit(args.junitxml) if args.junitxml else None
     run = Run(log, args.timeout, extra, args.partial, evidence=args.write_evidence,
-              stop_on_failure=args.stop_on_failure)
+              stop_on_failure=args.stop_on_failure, junit=junit)
     kernel_override: str | None = os.environ.get("TEDEDIT_FORMAT_DIR")
     # Without the override the kernel is kernel/ in this checkout, so the head already names it.
     kernel_label: str = git_head(kernel_override) if kernel_override else "in-repo"
@@ -1393,6 +1402,11 @@ def main(argv=None):
         status = "GREEN" + (" (the selector chose every native file)" if selection is not None else "")
     run.write(f"total {status}: {passed} of {nodes} nodes passed or allowed in {elapsed:.0f} s "
               f"({elapsed / 60:.1f} min)")
+    if junit is not None:
+        accounting: dict[str, int] = {"inventory": 0, "passed": 0, "allowed skips": 0}
+        for totals in run.tiers.values():
+            add_counts(accounting, totals)
+        junit.write(accounting, elapsed)
     if args.write_evidence:
         if not finish_evidence(run, status, evidence_start, args.evidence):
             return 1
