@@ -19,8 +19,13 @@ from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
+from tededit import drop_zones, space_guides
+from tededit.model import MapModel
+from tededit.overlay_style import HALF_RATIO
+from tededit.terrain import CELL_SIZE
 from tededit.tools.hotswap_spike import percentile
 from tededit.ui.main_window import MainWindow
+from tededit.ui.viewport_input import FeatureOverlays
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for  # noqa: F401
 
 pytestmark = pytest.mark.native_windows
@@ -30,6 +35,14 @@ CLASSIC_FIRST_VISIT_LIMIT_MS = 150.0
 CLASSIC_LATER_VISIT_LIMIT_MS = 30.0
 MILLISECONDS_PER_SECOND = 1000.0
 CLASSIC_SETTLE_TIMEOUT_MS = 60000
+DECAL_PROBE_RADIUS_PX = 3
+TRACK_HANDLE_PROBE_RADIUS_PX = 4
+GAMEPLAY_PROBE_RADIUS_PX = 5
+ARRIVAL_HALF_LENGTH_WORLD = 160.0
+GAMEPLAY_RADIUS_WORLD = 50.0
+GAMEPLAY_LAYER_OFFSET_WORLD = 150.0
+GAMEPLAY_RGB_TOLERANCE = 12
+RGB_CHANNELS = 3
 L, N = Qt.LeftButton, Qt.NoButton
 
 
@@ -386,8 +399,10 @@ def test_phase4_viewport_edits(make_window, renderer, game_root, tmp_path, monke
     look_at(x, y)
 
     def point_drag(i):
-        px, py = doc.tracks[0].points[1][:2]
-        start, sign = pixel(px, py), (1 if i % 2 == 0 else -1)
+        # Modern draws (and picks) a track handle at the ribbon's height, which on a
+        # water-clamped or raised track sits above the ground under the point.
+        handle_x, handle_y = view.input._project_track_handles(hub.tracks.records()[0])[1]
+        start, sign = QPointF(float(handle_x), float(handle_y)), (1 if i % 2 == 0 else -1)
         gesture([start, start+QPointF(4*sign, 2*sign), start+QPointF(10*sign, 6*sign)])
     results["point_drag_ms"] = timed(point_drag)
     undo(RUNS)
@@ -675,16 +690,14 @@ def white(p):
     return (p[..., 0] > 225) & (p[..., 1] > 225) & (p[..., 2] > 225)
 
 
-def green(p):
-    return (p[..., 1] > 200) & (p[..., 0] < 90) & (p[..., 2] < 90)
-
-
-def test_native_feature_overlay_pixels(make_window, renderer, game_root, tmp_path):
+def test_native_feature_overlay_pixels(
+    make_window: Callable[..., MainWindow], renderer: str, game_root: Path, tmp_path: Path,
+) -> None:
     """H21 on each renderer, by pixel predicates as Phase 3 does: the selected
-    zone's magenta tint, the white brush footprint, a selected decal's magenta
-    outline and the pending track's green markers each appear in the frame
+    zone's magenta tint, the white brush footprint, a selected decal's amber
+    outline and the pending track's white handles each appear in the frame
     only once their state is set."""
-    from test_native_objects import frame_image, magenta, near, send as send_view
+    from test_native_objects import _is_amber, frame_image, near, send as send_view
     window, view = tools_window(make_window, renderer, game_root, tmp_path)
     doc, hub = window.document, window.controllers
     results = RESULTS.setdefault(f"m4_{renderer}", {})
@@ -725,7 +738,7 @@ def test_native_feature_overlay_pixels(make_window, renderer, game_root, tmp_pat
     results["footprint_white"] = (near(before, ratio, edge, 3, white), near(after, ratio, edge, 3, white))
     assert results["footprint_white"][1] > results["footprint_white"][0], results
 
-    # Decal outline: Shift-place one; its selection ring's edge turns magenta.
+    # Shift-place a decal to distinguish its selection outline from the placement guide.
     use_tool(window, "Decals")
     model = doc.to_model()
     middle = (model.width*10., model.height*10.)
@@ -736,11 +749,12 @@ def test_native_feature_overlay_pixels(make_window, renderer, game_root, tmp_pat
     corners = overlays().decal_selection[0]
     edge = ground_pixel(view, (corners[0][0]+corners[1][0])/2, (corners[0][1]+corners[1][1])/2)
     after, _ = frame_image(window, view)
-    results["decal_outline_magenta"] = (near(before, ratio, edge, 3, magenta), near(after, ratio, edge, 3, magenta))
-    assert results["decal_outline_magenta"][1] > 0 == results["decal_outline_magenta"][0], results
+    results["decal_outline_amber"] = (near(before, ratio, edge, DECAL_PROBE_RADIUS_PX, _is_amber),
+                                      near(after, ratio, edge, DECAL_PROBE_RADIUS_PX, _is_amber))
+    assert results["decal_outline_amber"][1] > 0 == results["decal_outline_amber"][0], results
     assert doc.undo(); settled(window)
 
-    # Track markers: a pending track's first point draws a green cross.
+    # A pending track's first handle uses the neutral core.
     use_tool(window, "Tracks")
     marker = (middle[0]-60, middle[1]+60)
     before, _ = frame_image(window, view)
@@ -749,7 +763,49 @@ def test_native_feature_overlay_pixels(make_window, renderer, game_root, tmp_pat
     assert len(overlays().pending_track) == 2
     after, _ = frame_image(window, view)
     spot = ground_pixel(view, *marker)
-    results["track_marker_green"] = (near(before, ratio, spot, 4, green), near(after, ratio, spot, 4, green))
-    assert results["track_marker_green"][1] > 0 == results["track_marker_green"][0], results
+    track_before: int = near(before, ratio, spot, TRACK_HANDLE_PROBE_RADIUS_PX, white)
+    track_after: int = near(after, ratio, spot, TRACK_HANDLE_PROBE_RADIUS_PX, white)
+    results["track_handle_white"] = (track_before, track_after)
+    assert track_after > track_before, results
     window.command_dispatcher.dispatch("tracks.cancel_track")
     assert not hub.tracks.pending.points
+
+
+def test_native_arrival_and_drop_zone_colours(
+    make_window: Callable[..., MainWindow], renderer: str, game_root: Path, tmp_path: Path,
+) -> None:
+    from PySide6.QtGui import QColor
+    from test_native_objects import frame_image, near
+
+    window, view = tools_window(make_window, renderer, game_root, tmp_path)
+    model: MapModel = window.model
+    middle_x, middle_y = model.width * CELL_SIZE * HALF_RATIO, model.height * CELL_SIZE * HALF_RATIO
+    assert window.controllers.camera.centre_on(middle_x, middle_y)
+    settled(window)
+    start: tuple[float, float] = (middle_x - ARRIVAL_HALF_LENGTH_WORLD, middle_y)
+    end: tuple[float, float] = (middle_x + ARRIVAL_HALF_LENGTH_WORLD, middle_y)
+    hazard = space_guides.Hazard(1, "Asteroids", middle_x, middle_y, GAMEPLAY_RADIUS_WORLD, space_guides.BLOCKING)
+    guide = space_guides.Guide(1, start, end, blocking=(hazard.objectid,))
+    zone = drop_zones.Zone(
+        1, "Drop point", middle_x, middle_y + GAMEPLAY_LAYER_OFFSET_WORLD, GAMEPLAY_RADIUS_WORLD, drop_zones.DROP,
+    )
+    plain, ratio = frame_image(window, view)
+    view.set_feature_overlays(FeatureOverlays(
+        arrival=space_guides.ArrivalOverlay((guide,), (hazard,)),
+        drop_zones=drop_zones.ZoneOverlay((zone,)),
+    ))
+    marked, _ratio = frame_image(window, view)
+    for probe, colour in (
+        ((middle_x - HALF_RATIO * ARRIVAL_HALF_LENGTH_WORLD, middle_y), space_guides.COLOURS[guide.state]),
+        ((hazard.x, hazard.y + hazard.radius), space_guides.COLOURS[hazard.kind]),
+        ((zone.x + zone.radius, zone.y), drop_zones.COLOURS[zone.kind]),
+    ):
+        point: QPointF = ground_pixel(view, *probe)
+        rgb: np.ndarray = np.asarray(QColor(colour).getRgb()[:RGB_CHANNELS])
+
+        def matches(pixels: np.ndarray) -> np.ndarray:
+            return (np.abs(pixels - rgb) <= GAMEPLAY_RGB_TOLERANCE).all(axis=-1)
+
+        assert near(marked, ratio, point, GAMEPLAY_PROBE_RADIUS_PX, matches) > near(
+            plain, ratio, point, GAMEPLAY_PROBE_RADIUS_PX, matches,
+        )

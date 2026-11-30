@@ -49,6 +49,7 @@ ROUND_CAP_SINES: np.ndarray = np.sin(ROUND_CAP_ANGLES)[:, None]
 SHORT_DASH_CAP_COSINES: np.ndarray = np.cos(SHORT_DASH_CAP_ANGLES)[:, None]
 SHORT_DASH_CAP_SINES: np.ndarray = np.sin(SHORT_DASH_CAP_ANGLES)[:, None]
 DISC_SEGMENTS = ROUND_CAP_SEGMENTS * 2
+SMALL_MARK_DISC_SEGMENTS = 8
 DISC_ANGLES: np.ndarray = np.linspace(0, FULL_CIRCLE_RADIANS, DISC_SEGMENTS + 1)
 DISC_DIRECTIONS: np.ndarray = np.column_stack((np.cos(DISC_ANGLES), np.sin(DISC_ANGLES)))
 for _geometry_template in (
@@ -97,6 +98,7 @@ class OverlayStyle:
     neutral_argb: int = 0xFFFFFFFF
     active_argb: int = 0xFFFFB020
     error_argb: int = 0xFFFF4040
+    zone_paint_argb: int = 0xFF40FF40
 
 
 MODERN_STYLE = OverlayStyle()
@@ -225,8 +227,8 @@ def clip_polyline_runs(
             clipped_starts: np.ndarray
             clipped_ends: np.ndarray
             is_projectable: np.ndarray
-            clipped_starts, clipped_ends, is_projectable = _clip_segments_to_depth(
-                clip[:-1][needs_clipping], clip[1:][needs_clipping], width_px, height_px
+            clipped_starts, clipped_ends, is_projectable = _clip_segments_to_frustum(
+                clip[:-1][needs_clipping], clip[1:][needs_clipping], width_px, height_px, margin_px
             )
             starts[needs_clipping] = clipped_starts
             ends[needs_clipping] = clipped_ends
@@ -278,47 +280,39 @@ def _clip_segments_to_viewport(
     return enter, leave, visible
 
 
-def _clip_segments_to_depth(
+def _clip_segments_to_frustum(
     starts: np.ndarray,
     ends: np.ndarray,
     width_px: int,
     height_px: int,
+    margin_px: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    # Both renderers use D3D clip depth, so a point must satisfy 0 <= z <= w.
-    start_depth: np.ndarray = starts[:, CLIP_DEPTH_COLUMN]
-    end_depth: np.ndarray = ends[:, CLIP_DEPTH_COLUMN]
-    start_far_distance: np.ndarray = starts[:, CLIP_W_COLUMN] - start_depth
-    end_far_distance: np.ndarray = ends[:, CLIP_W_COLUMN] - end_depth
-    enter: np.ndarray = np.zeros(len(starts))
-    leave: np.ndarray = np.ones(len(starts))
+    # Both renderers use 0 <= z <= w. Pad the side planes for the band outline.
+    side_x: float = 1 + margin_px / (width_px * HALF_RATIO)
+    side_y: float = 1 + margin_px / (height_px * HALF_RATIO)
+    endpoints: np.ndarray = np.stack((starts, ends), axis=1)
     visible: np.ndarray = np.ones(len(starts), dtype=bool)
-    start_distance: np.ndarray
-    end_distance: np.ndarray
-    for start_distance, end_distance in (
-        (start_depth, end_depth),
-        (start_far_distance, end_far_distance),
+    for axis, sign, w_factor in (
+        (CLIP_DEPTH_COLUMN, 1, 0.0), (CLIP_DEPTH_COLUMN, -1, 1.0),
+        (0, 1, side_x), (0, -1, side_x), (1, 1, side_y), (1, -1, side_y),
     ):
-        is_start_outside: np.ndarray = start_distance < 0
-        is_end_outside: np.ndarray = end_distance < 0
-        visible &= ~(is_start_outside & is_end_outside)
-        crosses_plane: np.ndarray = is_start_outside != is_end_outside
-        fraction: np.ndarray = np.zeros(len(starts))
-        np.divide(
-            start_distance,
-            start_distance - end_distance,
-            out=fraction,
-            where=crosses_plane,
+        scale: float = 1 + w_factor
+        distances: np.ndarray = (
+            (sign / scale) * endpoints[:, :, axis] + (w_factor / scale) * endpoints[:, :, CLIP_W_COLUMN]
         )
-        enters_plane: np.ndarray = crosses_plane & is_start_outside
-        leaves_plane: np.ndarray = crosses_plane & is_end_outside
-        enter[enters_plane] = np.maximum(enter[enters_plane], fraction[enters_plane])
-        leave[leaves_plane] = np.minimum(leave[leaves_plane], fraction[leaves_plane])
-    visible &= enter < leave
+        outside: np.ndarray = distances < 0
+        visible &= ~outside.all(axis=1)
+        crosses: np.ndarray = visible & (outside[:, 0] != outside[:, 1])
+        if not crosses.any():
+            continue
+        # Keep weights for both ends to avoid losing the smaller one to rounding.
+        weights: np.ndarray = np.abs(distances[crosses, ::-1])
+        weights /= weights.max(axis=1, keepdims=True)
+        weights /= weights.sum(axis=1, keepdims=True)
+        intersection: np.ndarray = (endpoints[crosses] * weights[:, :, None]).sum(axis=1)
+        intersection[:, axis] = -sign * w_factor * intersection[:, CLIP_W_COLUMN]
+        endpoints[crosses, outside[crosses, 1].astype(np.intp)] = intersection
 
-    fractions: np.ndarray = np.column_stack((enter, leave))[:, :, None]
-    endpoints: np.ndarray = (
-        starts[:, None, :] * (1 - fractions) + ends[:, None, :] * fractions
-    )
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         clip_w: np.ndarray = endpoints[:, :, CLIP_W_COLUMN]
         ndc: np.ndarray = endpoints[:, :, :PIXEL_AXES] / clip_w[:, :, None]
@@ -397,12 +391,16 @@ def polygon_fill_triangles(pixels: np.ndarray, argb: int) -> np.ndarray:
     return rows.reshape(-1, VERTEX_COLUMNS)
 
 
-def dash_runs(pixels: np.ndarray, dash_px: float, gap_px: float) -> list[np.ndarray]:
+def dash_runs(pixels: np.ndarray, dash_px: float, gap_px: float, *, phase_px: float = 0.0) -> list[np.ndarray]:
     lengths: np.ndarray = np.hypot(*(np.diff(pixels[:, :PIXEL_AXES], axis=0).T))
     distances: np.ndarray = np.r_[0, np.cumsum(lengths)]
     runs: list[np.ndarray] = []
-    for start_px in np.arange(0, distances[-1], dash_px + gap_px):
-        end_px: float = min(start_px + dash_px, distances[-1])
+    period_px: float = dash_px + gap_px
+    for unclipped_start_px in np.arange(-(phase_px % period_px), distances[-1], period_px):
+        end_px: float = min(unclipped_start_px + dash_px, distances[-1])
+        if end_px <= 0:
+            continue
+        start_px: float = max(0.0, unclipped_start_px)
         first, last = np.searchsorted(distances, (start_px, end_px))
         edges: np.ndarray = np.column_stack(
             [np.interp((start_px, end_px), distances, axis) for axis in pixels.T]

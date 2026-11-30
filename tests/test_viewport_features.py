@@ -15,6 +15,7 @@ from tededit import kernel
 from tededit.controllers import Controllers
 from tededit.controllers.base import Prompts
 from tededit.d3d.camera import EditorCamera
+from tededit.overlay_style import OverlayStyleName
 from tededit.session import Session
 from tededit.ui.viewport_input import FeatureOverlays, ViewportInput
 from test_features import feature_map, settings_map, zone_geometry_map  # noqa: F401
@@ -37,6 +38,11 @@ class FeatureSurface(QObject):
         self.hover = None
 
     effective_camera = property(lambda self: self.camera)
+
+    @property
+    def overlay_style(self) -> OverlayStyleName:
+        return "legacy"
+
     def view_size(self): return (800, 600)
     def pick_terrain(self, pos): return (pos.x() / 20, pos.y() / 20)
     def pick_ground(self, pos): return (pos.x(), pos.y(), 0.)
@@ -110,6 +116,20 @@ def test_zone_shift_drag_one_entry(zone_router, monkeypatch):
     assert doc.history.labels == ("Paint zone cells",)
     assert {(2, 0), (3, 0), (3, 1)} <= {tuple(c[:2]) for c in doc.zones[0].cells}
     assert surface.overlays[-1].zone_preview == frozenset()
+
+
+@pytest.mark.parametrize("style", ["legacy", "modern"])
+def test_zone_footprint_off_terrain_follows_shell_style(
+    zone_router: tuple, monkeypatch: pytest.MonkeyPatch, style: OverlayStyleName,
+) -> None:
+    _hub, surface, router, _document, _raw = zone_router
+    monkeypatch.setattr(FeatureSurface, "overlay_style", property(lambda _surface: style))
+    router.move(move(10, 10, Qt.NoButton, Qt.ShiftModifier))
+    footprint = surface.overlays[-1].zone_footprint
+    assert footprint
+    monkeypatch.setattr(surface, "pick_ground", lambda _position: None)
+    router.move(move(20, 20, Qt.NoButton, Qt.ShiftModifier))
+    assert surface.overlays[-1].zone_footprint == (footprint if style == "legacy" else frozenset())
 
 
 def test_zone_mode_rows(zone_router):

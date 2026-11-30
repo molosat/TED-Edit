@@ -42,6 +42,7 @@ from ..gamedata import find_game_roots
 from ..kernel import error_message
 from ..feature_preview import composite_features, decal_image, feature_previews
 from ..model import MapModel
+from ..overlay_style import OverlayStyleName
 from ..preview import export_preview, preview_path, render_preview
 from ..map_preview import export_map_preview, map_preview_path, render_map_preview
 from ..rendered_preview import RenderedPreviewUnavailable, render_rendered_preview
@@ -53,7 +54,7 @@ from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
 from ..controllers.tactical import RENDERER_SWITCH
 from ..controllers.view import OUTSIDE_DIM_LABEL, OUTSIDE_DIM_SETTING
-from ..overlay_shapes import WorldBounds
+from ..overlay_shapes import RangeRing, WorldBounds
 from .shells import shell_class
 from .view_host import WORKSPACE_2D, WORKSPACE_3D, WORKSPACE_ORDER, WORKSPACE_TITLES, ViewHost, workspace_at
 from .activity import InputWatch
@@ -2248,6 +2249,10 @@ class MainWindow(QMainWindow):
         self.view.set_feature_model(self.model)
         self._model_settings_revision = getattr(document, "settings_revision", None)
         if change.families:
+            if "tracks" in change.families:
+                tracks_available: bool = self.model.tracks is not None and not self.model.errors.get("tracks")
+                if tracks_available != self.controllers.view.layer_available("tracks"):
+                    self._configure_layers(self.model)
             self.view.sync_features(self.model, families=change.families)
             for family in change.families:
                 self.view.set_features_visible(family, *self._layer_state(family))
@@ -3063,13 +3068,14 @@ class MainWindow(QMainWindow):
 
     # -- Object ranges in 2D (Phase 8 X8) ----------------------------------
 
-    def _push_ranges(self, *_):
-        """The Object ranges rings to the 2D map, and the "Selection only"
-        ids to the 3D view: the radii the cache holds (the missing ones
-        resolve on a worker, whose arrival pushes again)."""
+    def _push_ranges(self, *_ignored: object) -> None:
+        """Send resolved rings to the map and OpenGL, and selection ids to D3D9."""
         from .. import range_rings
+        from ..d3d.terrain_lighting import _read
+
         document, model = self.document, self.model
         view = self.terrain_view
+        set_range_rings: Callable[[tuple[RangeRing, ...], float], None] | None = getattr(view, "set_range_rings", None)
         hub = self.controllers
         selection_only = bool(hub.view.get("ranges_selection"))
         ids = frozenset(self.session.selection) if selection_only else None
@@ -3077,11 +3083,17 @@ class MainWindow(QMainWindow):
             view.set_range_ids(ids)
         if document is None or model is None or not self._layer_state("ranges")[0]:
             self.view.set_range_rings(())
+            if set_range_rings is not None:
+                set_range_rings((), 0.0)
             return
         objects = document.objects
         radii, unknown = self.cached_range_radii({o.type_crc for o in objects if o.type_crc is not None})
         hidden: frozenset[int] = hub.objects.hidden_ids() | hub.objects.spline.draft_member_ids
-        self.view.set_range_rings(range_rings.rings(objects, radii, hidden=hidden, ids=ids))
+        rings: tuple[RangeRing, ...] = range_rings.rings(objects, radii, hidden=hidden, ids=ids)
+        self.view.set_range_rings(rings)
+        if set_range_rings is not None:
+            water_world: float = float(_read(document, "terrain.water_table_height", None, 0.0)) if model.heights is not None else 0.0
+            set_range_rings(rings, water_world)
         if unknown and self._ranges_reported is not document:
             self._ranges_reported = document
             self.statusBar().showMessage(f"{unknown} types' ranges unknown (no game data)")
@@ -4864,6 +4876,7 @@ class MainWindow(QMainWindow):
                 self._connect_terrain_view(view)
                 self.terrain_view = view
                 self._push_bounds()
+                self._push_ranges()
                 self._sync_outside_dim()
                 self._set_selection_assets(self.view.selection_assets)
                 self._grid_dirty = self._reference_dirty = True
@@ -5865,8 +5878,12 @@ class MainWindow(QMainWindow):
     def _sync_shell_panels(self) -> None:
         """Fill a newly mounted shell's unbound panels from the live session;
         no controller is reconfigured."""
+        previous_style: OverlayStyleName = self.view.overlay_style
         self._set_view_overlay_style(self.view, self.shell.name)
         self._set_view_overlay_style(self.terrain_view, self.shell.name)
+        if self.model is not None and self.view.overlay_style != previous_style:
+            self.view.set_features_visible("tracks", *self._layer_state("tracks"))
+            self._rebuild_terrain_features()
         self._sync_outside_dim()
         if self.shell.name == "modern" and self.session.selection:
             self._request_object_assets()

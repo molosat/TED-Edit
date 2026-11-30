@@ -118,7 +118,8 @@ class PrimScene:
         self._model = self._document = None
         self._decals, self._decal_state = (), (True, 1.)
         self._tracks, self._track_state = (), (True, 1.)
-        self._track_tool = None    # (current track, selected point) while the Tracks tool is active
+        # While the Tracks tool is active: current track, selected point, draw guides.
+        self._track_tool: tuple[int, int, bool] | None = None
         self._texture_bytes = {}
         # Geometry depends on the heights and the water level only; both caches
         # survive document, layer, texture and opacity changes.
@@ -190,11 +191,13 @@ class PrimScene:
             self._tracks, self._track_state = state
             self._dirty = True
 
-    def set_track_tool(self, active, current=-1, point=-1):
+    def set_track_tool(
+        self, active: bool, current: int = -1, point: int = -1, *, draw_guides: bool = True,
+    ) -> None:
         """The Tracks tool's display: the current track with markers and
         spline, its selected point yellow, the others ribbon only (pass48).
         TED-Edit shows this without writing the flags into the map (D4)."""
-        state = (int(current), int(point)) if active else None
+        state: tuple[int, int, bool] | None = (int(current), int(point), draw_guides) if active else None
         if state != self._track_tool:
             self._track_tool = state
             self._dirty = True
@@ -381,9 +384,9 @@ class PrimScene:
                 try:
                     point = -1
                     if self._track_tool is not None:
-                        current, point = self._track_tool
-                        track = with_display_flags(track, TOOL_CURRENT_FLAGS if number == current
-                                                   else TOOL_OTHER_FLAGS)
+                        current, point, draw_guides = self._track_tool
+                        show_track_guides: bool = draw_guides and number == current
+                        track = with_display_flags(track, TOOL_CURRENT_FLAGS if show_track_guides else TOOL_OTHER_FLAGS)
                         point = point if number == current else -1
                     built = self._track_prims(sampler, track)
                     if point >= 0 and len(built.markers):

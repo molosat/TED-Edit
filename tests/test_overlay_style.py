@@ -36,6 +36,7 @@ VIEWPORT_CORNERS = 2
 CAMERA_HEIGHT_WORLD = 100.0
 CLIP_MARGIN_PX = 10.0
 CAMERA_FOV_RADIANS: float = np.pi * 0.5
+EXTREME_CLIP_X = 1e16
 
 
 
@@ -183,6 +184,19 @@ def test_clip_polyline_runs_drops_unprojectable_and_offscreen_segments() -> None
     assert not clip_polyline_runs(
         projected, VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX, CLIP_MARGIN_PX
     )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_clip_polyline_runs_keeps_visible_band_to_an_extreme_side_endpoint(reverse: bool) -> None:
+    points: np.ndarray = np.array([[0.0, 0.0, 0.5], [EXTREME_CLIP_X, 0.0, 0.5]])
+    expected: np.ndarray = np.array([[400.0, 300.0], [810.0, 300.0]])
+    if reverse:
+        points = points[::-1]
+        expected = expected[::-1]
+    identity: np.ndarray = np.eye(MATRIX_DIMENSION)
+    projected: ProjectedPoints = project_points(points, identity, identity, VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX)
+    (run,) = clip_polyline_runs(projected, VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX, CLIP_MARGIN_PX)
+    np.testing.assert_allclose(run, expected, atol=PIXEL_TOLERANCE_PX)
 
 
 def test_disc_has_rim_and_fill() -> None:

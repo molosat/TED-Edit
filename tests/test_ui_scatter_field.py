@@ -64,6 +64,8 @@ TEST_FOOTPRINT_HEIGHT_WORLD = 40.0
 DRAG_STEP_WORLD = 40.0
 DRAG_MOVE_COUNT = 5
 FINAL_DRAG_DISTANCE_WORLD = 400.0
+RING_CENTRE_HANDLE = 0
+RING_INNER_HANDLE = 2
 
 
 @pytest.fixture(params=["2d", "3d"])
@@ -409,6 +411,32 @@ def test_modern_ring_keeps_zero_committed_before_the_outer_edge(
     idle(app)
     assert ring_of(objects).inner == 0
     assert len(shown(window, "2d").field.outlines) == 1
+
+
+def test_modern_ring_release_highlights_the_inner_handle(
+    make_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, app: QApplication,  # noqa: F811
+    close_views: list[MainWindow],
+) -> None:
+    window, objects, drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
+    close_views.append(window)
+    centre, outer_edge = RINGS["space"]
+    drive.click(*centre)
+    drive.click(*outer_edge)
+    assert objects.set("scatter_ring_inner_radius", 0.0)
+    idle(app)
+    density: DensityTool = objects.density
+    drive.move(*centre, held=Qt.NoButton)
+    assert density.field_hover == RING_CENTRE_HANDLE
+    drive.press(*centre)
+    assert density.field_dragging == RING_INNER_HANDLE
+    inner_edge: WorldPoint = (centre[0] + DRAG_DISTANCE_WORLD, centre[1])
+    drive.move(*inner_edge)
+    drive.release(*inner_edge)
+
+    assert density.field_dragging is None
+    assert density.field_hover == RING_INNER_HANDLE
+    field: FieldOverlay | None = shown(window, "2d").field
+    assert field is not None and field.active_index == RING_INNER_HANDLE
 
 
 def test_modern_ring_keeps_map_unit_precision_when_the_edge_moves(

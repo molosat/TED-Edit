@@ -176,6 +176,7 @@ class D3DView(CameraSurface, QWidget):
         self.initialize_renderer = None
         self.before_render = None
         self._camera = EditorCamera((0, 0, 0), 55, -90, 500)
+        self._overlay_style: OverlayStyleName = "legacy"
         # A cinematic look-through camera that overrides the orbit view.
         self.look_through = None
         from ..controllers import Controllers
@@ -283,6 +284,10 @@ class D3DView(CameraSurface, QWidget):
         camera = self.effective_camera
         _, view, projection = camera.matrices(*self._pixel_size())
         return camera.eye, view, projection
+
+    @property
+    def overlay_style(self) -> OverlayStyleName:
+        return self._overlay_style
 
     def pick_terrain(self, position): return None
     def pick_object(self, position, additive): pass
@@ -651,7 +656,6 @@ class D3DTerrainView(D3DView):
         self._show_water = True
         self._show_fog = True
         self._show_objects = True
-        self._overlay_style: OverlayStyleName = "legacy"
         self._outside_dim_visible = False
         from ..d3d.quality import GraphicsQuality
         self.graphics_quality = GraphicsQuality()
@@ -835,6 +839,11 @@ class D3DTerrainView(D3DView):
         if self._prims is not None:
             self._prims.set_tracks(*self._tracks)
 
+    @property
+    def tracks_visible(self) -> bool:
+        _tracks, visible, opacity = self._tracks
+        return visible and opacity > 0
+
     def set_show_water(self, show):
         """The Layers dock's Water toggle (the editor's View Water)."""
         self._show_water = bool(show)
@@ -952,6 +961,7 @@ class D3DTerrainView(D3DView):
         self._overlay_style = style
         if self._overlays is not None:
             self._overlays.set_overlay_style(style)
+        self._push_tracks()
         self._push_brush()
         self.request_frame()
 
@@ -969,8 +979,9 @@ class D3DTerrainView(D3DView):
                 self._push_brush()     # the brush outline's mirrored images (W4)
             self.request_frame()
 
-    def set_cinematic_overlays(self, overlays: CinematicOverlays):
+    def set_cinematic_overlays(self, overlays: CinematicOverlays) -> None:
         """The cinematic paths, markers and the dragged marker (Phase 5 M1)."""
+        overlays = self.input.refresh_cinematic_hover_overlay(overlays)
         if overlays != self._cinematic_overlays:
             self._cinematic_overlays = overlays
             self.request_frame()
@@ -1054,9 +1065,11 @@ class D3DTerrainView(D3DView):
             self._ghost_scene = GhostScene(self.renderer, self._effects)
         scene = self._ghost_scene
         if scene is not None:
-            spline = self._object_overlays.spline
-            is_modern_spline: bool = self._overlay_style == "modern" and spline is not None and bool(spline.ghosts)
-            scene.set_opacity(MODERN_STYLE.ghost_opacity_ratio if is_modern_spline else 1.0)
+            state: ObjectOverlays = self._object_overlays
+            has_spline_ghosts: bool = state.spline is not None and bool(state.spline.ghosts)
+            has_placement_ghosts: bool = state.ghost is not None or bool(state.mirror_ghosts)
+            uses_ghost_opacity: bool = self._overlay_style == "modern" and (has_spline_ghosts or has_placement_ghosts)
+            scene.set_opacity(MODERN_STYLE.ghost_opacity_ratio if uses_ghost_opacity else 1.0)
             scene.set_assets(self._object_assets)
             scene.set_lighting(self._objects.lighting if self._objects is not None else None)
             scene.set_ghosts(ghosts)
@@ -1067,13 +1080,16 @@ class D3DTerrainView(D3DView):
         """Selected object ids, highlighted in the editor's way (pass48)."""
         self._selection = tuple(ids or ())
 
-    def set_track_selection(self, index=-1, point=-1):
+    def set_track_selection(self, index: int = -1, point: int = -1) -> None:
         self._track_selection = (int(index), int(point))
+        self.input.sync_track_guides()
         self._push_tracks()
 
-    def _push_tracks(self):
+    def _push_tracks(self) -> None:
         if self._prims is not None:
-            self._prims.set_track_tool(self._tool == "Tracks", *self._track_selection)
+            self._prims.set_track_tool(
+                self._tool == "Tracks", *self._track_selection, draw_guides=self._overlay_style == "legacy",
+            )
 
     def _push_brush(self) -> None:
         if self._overlay_style == "modern":
@@ -1670,7 +1686,10 @@ class D3DTerrainView(D3DView):
                                                ghost_marker=not bool(self.ghost_draws))
             self._overlays.set_modern_brush(self._hover, self._brush, self._feature_overlays.mirror)
             self._overlays.set_outside_dim_visible(self._outside_dim_visible)
-            self._overlays.set_feature_overlays(self._feature_overlays)
+            features: FeatureOverlays = self._feature_overlays
+            if self.overlay_style == "modern" and not self.tracks_visible:
+                features = replace(features, selected_track=None, track_active_index=None, track_drag=None)
+            self._overlays.set_feature_overlays(features)
             self._overlays.set_cinematic_overlays(self._cinematic_overlays)
             self._overlays.set_zones(*self._zones)
             self._overlays.set_slope(getattr(self, "_slope_overlay", None))

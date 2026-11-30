@@ -10,10 +10,14 @@ from dataclasses import dataclass
 import functools
 import math
 import struct
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .terrain_passes import editor_normals
+
+if TYPE_CHECKING:
+    from ..features import TrackInfo
 
 F = np.float32
 _0, _HALF, _1, _2, _4 = F(0), F(.5), F(1), F(2), F(4)
@@ -86,14 +90,22 @@ def _normalize(x, y, z):
 
 
 class TerrainSampler:
-    """Heights and quantized vertex normals as the editor reads them."""
+    """Heights and quantized normals as the editor reads them.
 
-    def __init__(self, heights, normals=None, water=None):
+    Height-only guides can skip building the normal grid.
+    """
+
+    def __init__(
+        self, heights: np.ndarray, normals: np.ndarray | None = None, water: float | None = None,
+        *, sample_normals: bool = True,
+    ) -> None:
         self.heights = np.ascontiguousarray(heights, dtype=np.float32)
         if self.heights.ndim != 2 or min(self.heights.shape) < 2:
             raise ValueError("Expected a land heightfield with at least two rows and columns")
-        self.normals = (editor_normals(self.heights) if normals is None
-                        else np.ascontiguousarray(normals, dtype=np.float32))
+        self.normals: np.ndarray | None = None
+        if sample_normals:
+            self.normals = (editor_normals(self.heights) if normals is None
+                            else np.ascontiguousarray(normals, dtype=np.float32))
         self.rows, self.columns = self.heights.shape
         # Water level, or None when the map has no water (FUN_1400b7730 reads
         # terrain +0x200; +0x204 says whether water is on).
@@ -125,6 +137,8 @@ class TerrainSampler:
         h00, h01, h10, h11 = h(ix, iy), h(ix, iy + 1), h(ix + 1, iy), h(ix + 1, iy + 1)
         left = (h01 - h00) * fy + h00
         z = (((h11 - h10) * fy + h10) - left) * fx + left
+        if self.normals is None:
+            return z, (_0, _0, _1)
         n00, n01, n10, n11 = n(ix, iy), n(ix, iy + 1), n(ix + 1, iy), n(ix + 1, iy + 1)
         a = [(n01[k] - n00[k]) * fy + n00[k] for k in range(3)]
         normal = [(((n11[k] - n10[k]) * fy + n10[k]) - a[k]) * fx + a[k] for k in range(3)]
@@ -664,6 +678,7 @@ def track_ribbon(sampler, track):
 MARKER_COLOUR, SELECTED_MARKER_COLOUR = 0xFFFF00FF, 0xFFFFFF00
 SPLINE_WIDTH_COLOURS = (0xFFFF0000, 0xFF0000FF)
 SPLINE_COLOUR = 0xFF00FF00
+TRACK_WIDTH_LINE_VERTICES = 4
 
 
 def track_markers(sampler, track, selected=-1):
@@ -681,14 +696,18 @@ def track_markers(sampler, track, selected=-1):
     return np.array(out, dtype=LINE_VERTEX)
 
 
-def track_spline(sampler, track):
+def track_spline(sampler: TerrainSampler, track: "TrackInfo", *, stable_widths: bool = False) -> np.ndarray:
     """FUN_1400d9ae0: width lines at each sample, then the sampled centre line."""
     props = _track_properties(track)
     samples, _ = track_samples(track)
     out = []
     for centre, tangent, _arc, width in samples:
         x, y = centre[0], centre[1]
-        inverse, slope = _perpendicular(tangent)
+        if stable_widths and tangent[1] == 0:
+            # The slope formula divides by zero on a horizontal tangent.
+            inverse, slope = _0, -np.sign(tangent[0])
+        else:
+            inverse, slope = _perpendicular(tangent)
         w = width * _HALF
         dx, dy = w * inverse, w * slope
         if tangent[1] < 0:

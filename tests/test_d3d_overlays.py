@@ -478,7 +478,10 @@ def test_d3d_draws_guides_after_post_processing_in_editor_order(
         SPLINE_POINTS_WORLD, SPLINE_POINTS_WORLD, active_index=1
     )
     state: ObjectOverlays = ObjectOverlays(spline=spline, ruler=SPLINE_POINTS_WORLD[:2])
-    scene.set_object_overlays(state)
+    if style == "modern":
+        # The ruler now draws on screen. A prefab fallback still exercises the world-line pass.
+        state = replace(state, prefab_ghosts=((1, SPLINE_POINTS_WORLD[0], 0.0),))
+    scene.set_object_overlays(state, ghost_marker=style == "modern")
     scene.set_overlay_style(style)
     scene.sync(CAMERA, *SPLINE_VIEWPORT_PX)
     scene._feature_meshes = [(1, 1)]

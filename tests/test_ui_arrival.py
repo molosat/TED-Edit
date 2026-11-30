@@ -13,10 +13,14 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 from tededit import gameplay, space_guides
 from tededit.d3d import overlays as ov
 from tededit.object_layers import UserLayer
+from tededit.overlay_shapes import Polyline
+from tededit.overlay_style import COLOUR_COLUMN, MODERN_STYLE
+from tededit.ui.main_window import MainWindow
 from tededit.ui.viewport_input import FeatureOverlays
 from editing_helpers import app, fake_3d, layered, make_window  # noqa: F401
 from gameplay_helpers import (catalogue, gameplay_map, record, space_catalogue, space_gameplay_map,
@@ -207,7 +211,7 @@ def d3d_arrival_window(make_window, app, shell, monkeypatch):
         window.terrain_view.cleanup()
 
 
-def test_drawn_in_2d_and_3d(d3d_arrival_window, app):
+def test_drawn_in_2d_and_3d(d3d_arrival_window, app, monkeypatch):
     from tededit.ui.terrain3d import Terrain3DView
     window, panel = d3d_arrival_window
     controller = window.controllers.gameplay
@@ -221,6 +225,9 @@ def test_drawn_in_2d_and_3d(d3d_arrival_window, app):
     window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
+    if window.view.overlay_style == "modern":
+        assert_modern_arrival_draws(window, app, monkeypatch)
+        return
     cached = window.view._arrival_paths
     assert cached[0] is overlay and set(cached[1]) == {space_guides.COLOURS["blocking"]}
     assert set(cached[2]) == {space_guides.COLOURS["blocking"]}
@@ -247,6 +254,50 @@ def test_drawn_in_2d_and_3d(d3d_arrival_window, app):
     finally:
         view.cleanup()
         view.deleteLater()
+        app.processEvents()
+
+
+def assert_modern_arrival_draws(window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_d3d_overlays import overlay_scene
+    from test_ui_overlay_style import _d3d_object_rows
+    from tededit.ui.d3d_view import D3DTerrainView
+    from tededit.ui.terrain3d import Terrain3DView
+
+    guide, *hazards = window.view._gameplay_shapes
+    assert isinstance(guide, Polyline)
+    assert tuple(tuple(map(float, point[:2])) for point in guide.points_world) == ((-1800.0, 0.0), (0.0, 0.0))
+    assert guide.stroke_argb == 0xFFFF4040
+    assert len(hazards) == 2
+    for hazard in hazards:
+        assert isinstance(hazard, Polyline) and hazard.stroke_argb == guide.stroke_argb
+        assert len(hazard.points_world) == space_guides.CIRCLE_SEGMENTS + 1
+        assert tuple(hazard.points_world[0]) == tuple(hazard.points_world[-1])
+
+    d3d = window.terrain_view
+    assert isinstance(d3d, D3DTerrainView) and d3d.overlay_style == "modern"
+    scene, renderer, _loaded = overlay_scene(monkeypatch, model=window.document.to_model())
+    scene.set_document(window.document)
+    scene.set_overlay_style(d3d.overlay_style)
+    monkeypatch.setattr(d3d, "_overlays", scene)
+    window.view_host.show_workspace("3d")
+    app.processEvents()
+    gl = Terrain3DView()
+    try:
+        assert d3d._sync_overlays() == []
+        assert not scene.feature_draws
+        gl.resize(*d3d.view_size())
+        gl.set_model(window.document.to_model())
+        gl.set_document(window.document)
+        gl.camera = d3d.camera
+        gl.set_overlay_style("modern")
+        gl.set_feature_overlays(d3d._feature_overlays)
+        assert not len(gl.feature_overlay_vertices())
+        for rows in (_d3d_object_rows(scene, renderer), gl.object_overlay_screen_rows(*gl.view_size(), 1.0)):
+            assert {guide.stroke_argb, MODERN_STYLE.outline_argb} <= set(rows[:, COLOUR_COLUMN].view(np.uint32))
+    finally:
+        scene.clear()
+        gl.cleanup()
+        gl.deleteLater()
         app.processEvents()
 
 
@@ -309,6 +360,11 @@ def assert_drawn_unknown(window, app):
     window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
+    if window.view.overlay_style == "modern":
+        (shape,) = window.view._gameplay_shapes
+        assert isinstance(shape, Polyline) and len(shape.points_world) == 2
+        assert shape.stroke_argb == 0xFFA0A0A0
+        return
     cached = window.view._arrival_paths
     assert cached[0] is overlay and set(cached[1]) == {space_guides.COLOURS["unknown"]} == {"#a0a0a0"}
     assert space_guides.COLOURS["clear"] not in cached[1]
@@ -318,6 +374,9 @@ def assert_drawn_unknown(window, app):
 
 def test_toggle_never_touches_the_document(arrival_window, app):
     window, panel = arrival_window
+    if window.view.overlay_style == "modern":
+        clear_map = space_gameplay_map([OBJECTS[0]()])
+        panel = open_space(window, app, clear_map, window.view.overlay_style)
     doc = window.document
     before = (hashlib.sha256(doc.preview_bytes).hexdigest(), doc.history.entries(), doc.dirty,
               [(o.objectid, tuple(o.position)) for o in doc.objects])
@@ -326,12 +385,19 @@ def test_toggle_never_touches_the_document(arrival_window, app):
     window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
-    assert window.view._arrival_paths is not None
+    if window.view.overlay_style == "modern":
+        (shape,) = window.view._gameplay_shapes
+        assert isinstance(shape, Polyline) and shape.stroke_argb == 0xFF60C0FF
+    else:
+        assert window.view._arrival_paths is not None
     click_box(panel.arrival_check)
     idle(app)
     assert window.controllers.view.get("arrival_visible") is False
     assert window.view._feature_overlays.arrival is None
-    assert window.view._arrival_paths is None             # no cached paths kept while off
+    if window.view.overlay_style == "modern":
+        assert not window.view._gameplay_shapes
+    else:
+        assert window.view._arrival_paths is None             # no cached paths kept while off
     after = (hashlib.sha256(doc.preview_bytes).hexdigest(), doc.history.entries(), doc.dirty,
              [(o.objectid, tuple(o.position)) for o in doc.objects])
     assert after == before

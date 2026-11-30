@@ -16,7 +16,7 @@ from dataclasses import fields, replace
 from PySide6.QtCore import Signal
 
 from .. import kernel
-from ..paths import (CLIFF_NOTE, GRADES, KINDS, PRESETS, SIDES, TRACKS, Recipe, StoredPath, distinct_points,
+from ..paths import (CLIFF_NOTE, GRADES, KINDS, PRESETS, SIDES, TRACKS, PathOverlay, Recipe, StoredPath, distinct_points,
                      overlay as path_overlay)
 from ..sidecar import paths_unreadable
 from .base import ToolController
@@ -165,6 +165,7 @@ class PathController(ToolController):
         self._selected = None       # the list's row: view state
         self._overlay = (None, None)
         self._shown = None
+        self._shown_draft_point: tuple[float, float] | None = None
         self._shown_paths = None
         self._loading = False
         self._tool = None
@@ -467,10 +468,13 @@ class PathController(ToolController):
             self._overlay = (key, path_overlay(points, key[1], pending))
         return self._overlay[1]
 
-    def _push(self):
-        shown = self.overlay()
-        if shown is not self._shown:
+    def _push(self) -> None:
+        shown: PathOverlay | None = self.overlay()
+        points: tuple[tuple[float, float], ...] = self.handle_points() if shown is None else ()
+        draft_point: tuple[float, float] | None = points[0] if len(points) == 1 else None
+        if shown is not self._shown or draft_point != self._shown_draft_point:
             self._shown = shown
+            self._shown_draft_point = draft_point
             self.preview_changed.emit()
 
     # -- signals -------------------------------------------------------------

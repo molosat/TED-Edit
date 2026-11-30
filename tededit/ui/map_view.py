@@ -1,13 +1,14 @@
 """World +y-up raster view; emitted coordinates stay in the stored grid frame."""
 
 import math
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 from ..original_brushes import TED_EDIT_STYLE
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+from PySide6.QtGui import (QBrush, QColor, QImage, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                            QTransform, QWheelEvent)
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
@@ -15,24 +16,38 @@ from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmap
 
 from ..replay import ReplayDocument
 from ..d3d.overlays import PLACED_SPLINE_COLOUR
+from ..controllers.cinematic_tools import CinematicOverlays
 from ..replay_preview import ReplayPreview
 from ..model import MapModel
 from ..overlay_shapes import (
+    CinematicGuideCache,
+    GameplayGuideCache,
     Marker,
     PointWorld,
+    PointXY,
     Polyline,
+    RangeRing,
     SelectionBox,
     ShapeRole,
     WorldBounds,
+    ZoneCell,
+    balance_path_shapes,
     boundary_shapes,
     brush_overlay_shapes,
+    feature_tool_guide_key,
+    feature_tool_shapes,
+    gameplay_guide_key,
     ground_shape_colours,
+    object_tool_shapes,
     ordered_bounds,
+    placement_ghost_shapes,
     selection_box_for_object,
     selection_shapes,
+    selection_paths_px,
     spline_shapes,
 )
-from ..overlay_style import MODERN_STYLE, OverlayStyle, OverlayStyleName, apply_opacity, validate_overlay_style
+from ..overlay_style import HALF_RATIO, MODERN_STYLE, OverlayStyle, OverlayStyleName, apply_opacity, validate_overlay_style
+from ..symmetry import MirrorOverlay
 from ..terrain import CELL_SIZE
 from ..terrain_surface import D3D
 from ..features import PendingTrack
@@ -43,12 +58,21 @@ from .overlay_painter import (
     paint_brush_dot,
     paint_ghost,
     paint_ground_path,
+    paint_guide_mark,
     paint_handle,
+    visible_axis_dashes,
 )
 from .viewport_input import FeatureOverlays, ObjectOverlays, ViewportInput
 
 if TYPE_CHECKING:
+    from ..balance import BalanceOverlay
+    from ..controllers.bounds import BoundsOverlay
     from ..d3d.objects import ObjectAssets
+    from ..drop_zones import ZoneOverlay
+    from ..paths import PathOverlay
+    from ..shaping import ShapeOverlay
+    from ..space_guides import ArrivalOverlay
+    from ..symmetry import MirrorOverlay
 
 
 class FeaturePixmapItem(QGraphicsPixmapItem):
@@ -71,8 +95,13 @@ REPLAY_OVERLAY_Z = 16
 # map's marker build (2000 markers: 62 -> 17 ms).
 MARKER_PEN = QPen(QColor("#20252d"), 1.5)
 PROTECT_COLOUR = "#ffb000"     # protect region outlines (X1)
+TRACK_OUTLINE_COLOUR = "#5bddf6"
 MASK_POLYGON_COLOUR = "#40a0ff"   # the active family's mask polygon (row 1.7)
 FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells (X3)
+DECAL_OUTLINE_COLOUR = "#f8a866"
+DECAL_SELECTED_PEN_WIDTH_PX = 3.0
+DECAL_PEN_WIDTH_PX = 1.5
+LEGACY_GESTURE_REPAINT_MARGIN_PX = 3
 FIELD_MIDPOINT_RADIUS_PX = 3
 FIELD_HANDLE_RADIUS_PX = 5
 FIELD_MIN_VIEW_SCALE = 1e-6
@@ -170,6 +199,8 @@ FEATURE_FAMILIES = ("decals", "tracks", "zones")
 # Equal Z values stack by insertion order: a small step per family keeps the
 # full rebuild's order (decals, tracks, zones) when one family is rebuilt.
 FAMILY_Z = {"decals": 0.0, "tracks": 1e-4, "zones": 2e-4}
+FEATURE_PICK_DATA = 2
+FEATURE_KIND_DATA = 3
 # Zone items stack by zone index within their layer (a full rebuild's
 # insertion order), so a zone rebuilt alone after an edit is not drawn over
 # the zones after it.
@@ -252,6 +283,9 @@ class MapView(QGraphicsView):
         self._gesture_button = None     # the button that owns the held gesture (one at a time)
         self._wheel_rest = 0            # Alt+wheel angleDelta short of a whole notch (X8)
         self._range_rings = ()          # ((x, y, z), radius) Object ranges rings (X8)
+        self._range_ring_paths: tuple[tuple[QRectF, QPainterPath], ...] = ()
+        self._visible_range_key: tuple[QRectF, QTransform] | None = None
+        self._visible_range_path = QPainterPath()
         self._grid_step = None          # View > Grid's step in world units, or None (X8)
         self._reference_item = None     # the reference image's pixmap item (X8), z 0.4
         self._reference_image = None    # the QImage it shows
@@ -279,6 +313,7 @@ class MapView(QGraphicsView):
         self._object_drag = False
         self._placement_drag = None
         self._placement_preview = None
+        self._placement_marks: tuple[tuple[PointXY, ...], float] | None = None
         self.markers: list[ObjectMarker] = []
         # The object each marker shows, in self.markers order (a Python-side
         # copy of marker.data(1), read without crossing into Qt).
@@ -292,6 +327,7 @@ class MapView(QGraphicsView):
         self.cinematic_key_markers = []
         self._cinematic_eye = None   # (marker, sight line or None) of the current eye
         self._cinematic_signature = None   # what the path and key items were built from
+        self._cinematic_drag_item: QGraphicsPathItem | None = None
         self.replay_items = []
         self.replay_state_items: list[QGraphicsSimpleTextItem] = []
         self.replay_markers = []
@@ -306,6 +342,25 @@ class MapView(QGraphicsView):
         self.scene().selectionChanged.connect(self._selection_changed)
         self._object_overlays = ObjectOverlays()
         self._feature_overlays = FeatureOverlays()
+        self._object_tool_shapes: tuple[Polyline | Marker, ...] = ()
+        self._feature_tool_shapes: tuple[Polyline | Marker, ...] = ()
+        self._balance_shapes: tuple[Polyline, ...] = ()
+        self._balance_shapes_for: BalanceOverlay | None = None
+        self._gameplay_guides = GameplayGuideCache(D3D)
+        self._gameplay_shapes: tuple[Polyline | Marker, ...] = ()
+        self._projected_tool_sources: tuple[tuple[Polyline | Marker, ...], ...] = ()
+        self._projected_tool_transform: QTransform | None = None
+        self._projected_tool_polygons: dict[int, QPolygonF] = {}
+        self._cinematic_guides = CinematicGuideCache(D3D, is_map=True)
+        self._cinematic_overlays = CinematicOverlays()
+        self._cinematic_path_shapes: tuple[Polyline, ...] = ()
+        self._cinematic_moving_lines: tuple[Polyline, ...] = ()
+        self._cinematic_key_shapes: tuple[Polyline | Marker, ...] = ()
+        self._cinematic_marker_shapes: tuple[Marker, ...] = ()
+        self._cinematic_band_paths: dict[int, QPainterPath] = {}
+        self._mirror_dash_key: tuple[object, ...] | None = None
+        self._mirror_dashes: dict[tuple[PointWorld, ...], tuple[QPolygonF, ...]] = {}
+        self._selection_gesture_paths_px: tuple[tuple[PointXY, ...], ...] = ()
         self._drag_preview = {}
         self.object_input = None
 
@@ -327,10 +382,15 @@ class MapView(QGraphicsView):
         return getattr(self, "_object_tool", "Select")
 
     @object_tool.setter
-    def object_tool(self, tool):
+    def object_tool(self, tool: str) -> None:
+        previous: str = self.object_tool
         self._object_tool = tool
         if getattr(self, "object_input", None) is not None:
             self.object_input.set_effective_tool(tool)
+            if self._overlay_style == "modern" and "Decals" in (previous, tool):
+                self.set_decal_selection(self.decal_selection)
+            if self._overlay_style == "modern" and "Tracks" in (previous, tool):
+                self._sync_track_guide_items()
 
     def _objects_active(self):
         return self.object_input is not None and self.object_tool in ("Select", "Place")
@@ -490,14 +550,38 @@ class MapView(QGraphicsView):
             return False
         return self._brush.original_style != TED_EDIT_STYLE or self.object_input.controllers.by_id(family).get("cadence") == "Original"
 
-    def _routed(self):
-        return self._objects_active() or self._cinematics_active() or self._gestures_active()
+    def _routed(self) -> bool:
+        return self._objects_active() or self._cinematics_active() or self._gestures_active() or self._routes_tracks()
 
-    def set_feature_overlays(self, overlays):
+    def _routes_tracks(self) -> bool:
+        is_modern_tracks: bool = self._overlay_style == "modern" and self.object_tool == "Tracks"
+        return is_modern_tracks and self.object_input is not None
+
+    def set_feature_overlays(self, overlays: FeatureOverlays) -> None:
         """The router's gesture overlays; 2D draws the shape preview (its
         decals, tracks and zones are scene items)."""
         old = self._feature_overlays
+        if self.overlay_style == "modern" and self._zone_drag is not None:
+            drag = self._zone_drag
+            mode: str = "erase" if drag["mode"] == "erase_cells" else "paint"
+            owners: dict[ZoneCell, int] = self._zone_owners
+            if mode == "erase":
+                index: int = drag["index"]
+                _items, _groups, shared = self._zone_groups
+                preview: frozenset[ZoneCell] = frozenset(
+                    cell for cell in drag["cells"] if owners.get(cell) == index or index in shared.get(cell, ())
+                )
+            else:
+                preview = frozenset(cell for cell in drag["cells"] if cell not in owners)
+            overlays = replace(overlays, zone_preview=preview, zone_preview_mode=mode)
         self._feature_overlays = overlays
+        if self._overlay_style == "modern" and feature_tool_guide_key(overlays) != feature_tool_guide_key(old):
+            self._cache_feature_tool_shapes()
+            self.viewport().update()
+        if self.overlay_style == "modern" and gameplay_guide_key(overlays) != gameplay_guide_key(old):
+            self._gameplay_shapes = tuple(shape for part in self._gameplay_guides.parts(overlays, None) for shape in part)
+        if self._routes_tracks() and old.selected_track is not overlays.selected_track:
+            self._sync_track_guide_items()
         if overlays.arrival is None:
             self._arrival_paths = None      # no paths kept for a hidden or absent layer
         if overlays.drop_zones is None:
@@ -512,10 +596,20 @@ class MapView(QGraphicsView):
                 or overlays.arrival is not old.arrival or overlays.drop_zones is not old.drop_zones):
             self.viewport().update()
 
-    def set_cinematic_overlays(self, state):
-        """The dragged marker (a white ring); the rest comes from set_cinematic."""
-        item = getattr(self, "_cinematic_drag_item", None)
-        if state.drag is None:
+    def set_cinematic_overlays(self, state: CinematicOverlays) -> None:
+        if self.object_input is not None:
+            state = self.object_input.refresh_cinematic_hover_overlay(state)
+        if state != self._cinematic_overlays:
+            self._cinematic_overlays = state
+            if self.overlay_style == "modern":
+                self._cache_cinematic_guides()
+                self.viewport().update()
+        if self.overlay_style == "legacy":
+            self._set_legacy_cinematic_drag(state.drag)
+
+    def _set_legacy_cinematic_drag(self, drag: PointWorld | None) -> None:
+        item: QGraphicsPathItem | None = self._cinematic_drag_item
+        if drag is None:
             if item is not None and item.scene() is not None:
                 self.scene().removeItem(item)
             self._cinematic_drag_item = None
@@ -530,7 +624,22 @@ class MapView(QGraphicsView):
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
             self._cinematic_drag_item = item
-        item.setPos(self.grid_to_scene(*world_to_grid(*state.drag[:2])))
+        item.setPos(self._cinematic_point(drag))
+
+    def _cache_cinematic_guides(self) -> None:
+        paths, lines, keys, markers = self._cinematic_guides.shapes(self._cinematic_overlays, None)
+        self._cinematic_moving_lines = lines
+        self._cinematic_key_shapes = keys
+        self._cinematic_marker_shapes = markers
+        if paths is self._cinematic_path_shapes:
+            return
+        self._cinematic_path_shapes = paths
+        self._cinematic_band_paths.clear()
+        for shape in paths:
+            assert shape.stroke_argb is not None, "A cinematic path needs its track colour"
+            path: QPainterPath = self._cinematic_band_paths.setdefault(shape.stroke_argb, QPainterPath())
+            points: QPolygonF = QPolygonF([self._cinematic_point(point) for point in shape.points_world])
+            path.addPolygon(points)
 
     @property
     def mouse_capture_target(self):
@@ -552,7 +661,11 @@ class MapView(QGraphicsView):
         marker = self._nearest_marker(pos)
         return marker.data(1).objectid if marker is not None else None
 
-    def project(self, points):
+    def project(self, points: Iterable[PointWorld], *, fractional: bool = False) -> np.ndarray:
+        if fractional:
+            transform: QTransform = self.viewportTransform()
+            pixels: list[QPointF] = [transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE)) for x, y, _z in points]
+            return np.array([(point.x(), point.y()) for point in pixels], dtype=float).reshape(-1, 2)
         return np.array([(p.x(), p.y()) for p in (self.mapFromScene(QPointF(x/20, -y/20))
                          for x, y, z in points)], dtype=float).reshape(-1, 2)
 
@@ -584,13 +697,39 @@ class MapView(QGraphicsView):
             return None
         return x, y, sample_height(model.heights, x, y)
 
+    @property
+    def overlay_style(self) -> OverlayStyleName:
+        return self._overlay_style
+
     def set_overlay_style(self, name: str) -> None:
         style: OverlayStyleName = validate_overlay_style(name)
         if style == self._overlay_style:
             return
         self._overlay_style = style
+        if style == "modern":
+            self._cache_object_tool_shapes(self._object_overlays)
+            self._cache_feature_tool_shapes()
+            self._gameplay_shapes = tuple(
+                shape for part in self._gameplay_guides.parts(self._feature_overlays, None) for shape in part
+            )
+            self._cache_range_ring_paths()
+            self._cache_cinematic_guides()
+            if self._placement_preview is not None:
+                self.scene().removeItem(self._placement_preview)
+                self._placement_preview = None
+        elif self._placement_marks is not None:
+            self.preview_placement(*self._placement_marks)
+        self.set_decal_selection(self.decal_selection)
+        if self.track_placement:
+            self.sync_pending_track()
+        self._sync_track_guide_items()
         for marker in self.markers:
             marker.set_legacy_selection(style == "legacy")
+        for item in self.cinematic_items:
+            item.setVisible(style == "legacy")
+        for item in self.cinematic_key_markers:
+            self._set_cinematic_key_style(item)
+        self._set_legacy_cinematic_drag(self._cinematic_overlays.drag if style == "legacy" else None)
         if self._bounds_item is not None:
             self._bounds_item.setVisible(
                 style == "legacy" and self._bounds_shown is not None
@@ -599,17 +738,20 @@ class MapView(QGraphicsView):
         self.set_brush(self._brush)
         self.viewport().update()
 
-    def set_object_overlays(self, overlays: ObjectOverlays):
+    def set_object_overlays(self, overlays: ObjectOverlays) -> None:
         previous, self._object_overlays = self._object_overlays, overlays
         if overlays.ghost is not None:
             _, point, heading = overlays.ghost
             self.preview_placement(overlays.line_preview or (point,), heading)
-        elif self._placement_preview is not None:
+        elif self._placement_marks is not None:
             self.clear_placement_preview()
         # A hover that changes no overlay repaints nothing; the ghost's scene
         # item repaints itself. drawForeground draws the rest.
         if overlays == previous:
             return
+        is_modern: bool = self._overlay_style == "modern"
+        if is_modern:
+            self._cache_object_tool_shapes(overlays)
         if (replace(overlays, marquee=None, lasso=(), prefab_ghosts=())
                 == replace(previous, marquee=None, lasso=(), prefab_ghosts=())):
             # Only the marquee, the lasso (X3) or the prefab ghost (X5)
@@ -620,8 +762,12 @@ class MapView(QGraphicsView):
                 if lasso:
                     xs, ys = [p[0] for p in lasso], [p[1] for p in lasso]
                     boxes.append((min(xs), min(ys), max(xs), max(ys)))
+            margin_px: float = (MODERN_STYLE.line_px + MODERN_STYLE.outline_px + MODERN_STYLE.feather_px
+                                if is_modern else LEGACY_GESTURE_REPAINT_MARGIN_PX)
             for x0, y0, x1, y1 in boxes:
-                box = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)).adjusted(-3, -3, 3, 3)
+                box = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)).adjusted(
+                    -margin_px, -margin_px, margin_px, margin_px
+                )
                 region = box if region is None else region.united(box)
             if overlays.prefab_ghosts != previous.prefab_ghosts:
                 for ghosts in (overlays.prefab_ghosts, previous.prefab_ghosts):
@@ -632,6 +778,23 @@ class MapView(QGraphicsView):
                 self.viewport().update(region.toAlignedRect())
             return
         self.viewport().update()
+
+    def _cache_object_tool_shapes(self, overlays: ObjectOverlays) -> None:
+        state: ObjectOverlays = replace(overlays, line_preview=(), ghost=None) if overlays.ghost is not None else overlays
+        self._object_tool_shapes = (*object_tool_shapes(state, None, D3D), *placement_ghost_shapes(state))
+        self._selection_gesture_paths_px = selection_paths_px(overlays)
+
+    def _cache_feature_tool_shapes(self) -> None:
+        state: FeatureOverlays = self._feature_overlays
+        are_decals_visible, _opacity = self._feature_states.get("decals", (True, 1.0))
+        if not are_decals_visible:
+            state = replace(state, decal_footprint=(), decal_selection=())
+        if not self.tracks_visible:
+            state = replace(state, selected_track=None, track_active_index=None, track_drag=None)
+        if state.balance is not self._balance_shapes_for:
+            self._balance_shapes = balance_path_shapes(state.balance, None, D3D)
+            self._balance_shapes_for = state.balance
+        self._feature_tool_shapes = (*feature_tool_shapes(replace(state, balance=None), None, D3D), *self._balance_shapes)
 
     def _ghost_box(self, ghosts):
         """The view-pixel box of ``ghosts`` (each drawn as a dot and a
@@ -663,13 +826,24 @@ class MapView(QGraphicsView):
                     point = positions.get(obj.objectid, obj.position)
                     marker.setPos(point[0]/20, -point[1]/20)
 
-    def set_range_rings(self, rings):
-        """The Object ranges rings (X8): ((x, y, z), radius) in world units,
-        drawn as cosmetic 1 px yellow circles; () draws none."""
+    def set_range_rings(self, rings: Iterable[RangeRing]) -> None:
         rings = tuple(rings)
         if rings != self._range_rings:
             self._range_rings = rings
+            if self.overlay_style == "modern":
+                self._cache_range_ring_paths()
             self.viewport().update()
+
+    def _cache_range_ring_paths(self) -> None:
+        paths: list[tuple[QRectF, QPainterPath]] = []
+        for (world_x, world_y, _height), radius_world in self._range_rings:
+            if radius_world > 0 and all(map(math.isfinite, (world_x, world_y, radius_world))):
+                radius: float = radius_world / CELL_SIZE
+                path = QPainterPath()
+                path.addEllipse(QPointF(world_x / CELL_SIZE, -world_y / CELL_SIZE), radius, radius)
+                paths.append((path.controlPointRect(), path))
+        self._range_ring_paths = tuple(paths)
+        self._visible_range_key = None
 
     def range_rings(self):
         return self._range_rings
@@ -761,18 +935,20 @@ class MapView(QGraphicsView):
         state = self._object_overlays
         painter.save()
         self._draw_grid(painter, rect)
-        self._draw_range_rings(painter, rect)
-        if self._overlay_style == "modern":
+        is_modern: bool = self.overlay_style == "modern"
+        if is_modern:
+            self._paint_range_rings(painter, rect)
             self._paint_ground_guides(painter)
+        else:
+            self._draw_range_rings(painter, rect)
         pen = QPen(QColor("#ffff00"), 2); pen.setCosmetic(True)
         painter.setPen(pen)
-        if state.ruler:
+        if not is_modern and state.ruler:
             a, b = state.ruler
             painter.drawLine(QPointF(a[0]/20, -a[1]/20), QPointF(b[0]/20, -b[1]/20))
-        if state.scatter_ring:
+        if not is_modern and state.scatter_ring:
             (x,y,z), radius = state.scatter_ring
             painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
-        is_modern: bool = self._overlay_style == "modern"
         if state.placed_splines and not is_modern:
             placed_pen: QPen = QPen(pen)
             placed_pen.setColor(QColor.fromRgba(PLACED_SPLINE_COLOUR))
@@ -781,7 +957,7 @@ class MapView(QGraphicsView):
                 painter.drawPolyline([self.grid_to_scene(*world_to_grid(x, y)) for x, y in placed.curve])
             painter.setPen(pen)
         spline = None if is_modern else state.spline
-        for _, (x, y, z), heading in (state.scatter_ghosts + state.mirror_ghosts + state.prefab_ghosts
+        for _, (x, y, z), heading in (state.scatter_ghosts + (() if is_modern else state.mirror_ghosts) + state.prefab_ghosts
                                       + state.backdrop_ghost
                                       + (spline.ghosts if spline is not None else ())):
             point = QPointF(x/20, -y/20)
@@ -797,7 +973,7 @@ class MapView(QGraphicsView):
         if is_modern and (state.spline is not None or state.placed_splines):
             self._paint_spline(painter, state)
         field = state.field
-        if field is not None:
+        if not is_modern and field is not None:
             # Keep insertion handles smaller so they read differently from corners.
             field_pen = QPen(QColor("#80ff40"), 2)
             field_pen.setCosmetic(True)
@@ -815,19 +991,156 @@ class MapView(QGraphicsView):
                 midpoint: QPointF = self.grid_to_scene(*world_to_grid(midpoint_x, midpoint_y))
                 painter.drawEllipse(midpoint, midpoint_radius, midpoint_radius)
         self._draw_gesture_overlays(painter)
-        if state.marquee:
+        if is_modern:
+            self._paint_object_tool_guides(painter)
+            self._paint_cinematic_guides(painter)
+        if not is_modern and state.marquee:
             painter.resetTransform()
             pen.setColor(QColor(255, 0, 255)); painter.setPen(pen)
             painter.setBrush(QColor(255, 0, 255, 26))
             x0,y0,x1,y1 = state.marquee
             painter.drawRect(QRectF(x0,y0,x1-x0,y1-y0))
-        if state.lasso:
+        if not is_modern and state.lasso:
             # The object lasso (X3): its closed outline, as the marquee is drawn.
             painter.resetTransform()
             pen.setColor(QColor(255, 0, 255)); painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPolygon([QPointF(x, y) for x, y in state.lasso])
         painter.restore()
+
+    def _paint_object_tool_guides(self, painter: QPainter) -> None:
+        placement: tuple[tuple[PointXY, ...], float] | None = self._placement_marks
+        sources: tuple[tuple[Polyline | Marker, ...], ...] = (
+            self._object_tool_shapes, self._feature_tool_shapes, self._gameplay_shapes,
+        )
+        if not (any(sources) or placement or self._selection_gesture_paths_px):
+            self._projected_tool_sources = ()
+            self._projected_tool_polygons.clear()
+            return
+        transform: QTransform = painter.worldTransform()
+        self._sync_projected_tool_polygons(sources, transform)
+        painter.save()
+        painter.resetTransform()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            for family in sources:
+                for shape in family:
+                    self._paint_tool_shape(painter, shape, transform)
+            if placement is not None:
+                self._paint_placement_marks(painter, transform, *placement)
+            for path in self._selection_gesture_paths_px:
+                paint_band(painter, [QPointF(x, y) for x, y in path], MODERN_STYLE.active_argb,
+                           MODERN_STYLE.line_px, MODERN_STYLE)
+        finally:
+            painter.restore()
+
+    def _sync_projected_tool_polygons(
+        self, sources: tuple[tuple[Polyline | Marker, ...], ...], transform: QTransform,
+    ) -> None:
+        if transform != self._projected_tool_transform:
+            self._projected_tool_polygons.clear()
+            self._projected_tool_transform = transform
+        elif any(current is not old for current, old in zip(sources, self._projected_tool_sources)):
+            active_ids: set[int] = {id(shape) for family in sources for shape in family}
+            self._projected_tool_polygons = {
+                key: polygon for key, polygon in self._projected_tool_polygons.items() if key in active_ids
+            }
+        self._projected_tool_sources = sources
+
+    def _paint_placement_marks(
+        self, painter: QPainter, transform: QTransform, points: tuple[PointXY, ...], heading_degrees: float,
+    ) -> None:
+        is_line_placement: bool = bool(self._object_overlays.line_preview)
+        for world_x, world_y in points:
+            centre_px: QPointF = transform.map(QPointF(world_x / CELL_SIZE, -world_y / CELL_SIZE))
+            if is_line_placement:
+                paint_guide_mark(painter, centre_px, MODERN_STYLE, heading_degrees)
+            else:
+                paint_ghost(painter, centre_px, heading_degrees, MODERN_STYLE)
+
+    def _paint_tool_shape(self, painter: QPainter, shape: Polyline | Marker, transform: QTransform) -> None:
+        if isinstance(shape, Marker):
+            world_x, world_y, _height = shape.point_world
+            centre_px: QPointF = transform.map(QPointF(world_x / CELL_SIZE, -world_y / CELL_SIZE))
+            if shape.role in (ShapeRole.GUIDE_MARK, ShapeRole.MASKED_MARK):
+                paint_guide_mark(painter, centre_px, MODERN_STYLE)
+            elif shape.role is ShapeRole.ERROR:
+                paint_guide_mark(painter, centre_px, MODERN_STYLE, fill_argb=MODERN_STYLE.error_argb)
+            elif shape.role is ShapeRole.GHOST:
+                assert shape.heading_degrees is not None, "A placement preview needs its heading"
+                paint_ghost(painter, centre_px, shape.heading_degrees, MODERN_STYLE)
+            else:
+                paint_handle(painter, centre_px, shape.role is ShapeRole.ACTIVE_HANDLE, MODERN_STYLE)
+            return
+        stroke_argb, fill_argb = ground_shape_colours(shape.role, MODERN_STYLE)
+        if shape.stroke_argb is not None:
+            stroke_argb = shape.stroke_argb
+        if shape.role is ShapeRole.MIRROR_REFERENCE:
+            self._paint_mirror_axis(painter, shape, transform, stroke_argb)
+            return
+        shape_id: int = id(shape)
+        points_px: QPolygonF | None = self._projected_tool_polygons.get(shape_id)
+        if points_px is None:
+            points_px = QPolygonF([transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE))
+                                   for x, y, _height in shape.points_world])
+            self._projected_tool_polygons[shape_id] = points_px
+        paint_ground_path(painter, points_px, stroke_argb, fill_argb, MODERN_STYLE, is_dashed=False)
+
+    def _paint_range_rings(self, painter: QPainter, exposed: QRectF) -> None:
+        if not self._range_ring_paths:
+            return
+        transform: QTransform = painter.worldTransform()
+        key: tuple[QRectF, QTransform] = exposed, transform
+        if key != self._visible_range_key:
+            outset_px: float = MODERN_STYLE.line_px * HALF_RATIO + MODERN_STYLE.outline_px + MODERN_STYLE.feather_px
+            outset: float = outset_px / transform.m11()
+            visible: QRectF = exposed.adjusted(-outset, -outset, outset, outset)
+            path = QPainterPath()
+            for bounds, ring in self._range_ring_paths:
+                if visible.intersects(bounds):
+                    path.addPath(ring)
+            self._visible_range_path = transform.map(path)
+            self._visible_range_key = key
+        if self._visible_range_path.isEmpty():
+            return
+        painter.save()
+        try:
+            painter.resetTransform()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            paint_band(painter, self._visible_range_path, MODERN_STYLE.neutral_argb, MODERN_STYLE.line_px, MODERN_STYLE)
+        finally:
+            painter.restore()
+
+    def _paint_cinematic_guides(self, painter: QPainter) -> None:
+        if not (self._cinematic_band_paths or self._cinematic_moving_lines
+                or self._cinematic_key_shapes or self._cinematic_marker_shapes):
+            return
+        transform: QTransform = painter.worldTransform()
+        painter.save()
+        try:
+            painter.resetTransform()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for argb, path in self._cinematic_band_paths.items():
+                paint_band(painter, transform.map(path), argb, MODERN_STYLE.line_px, MODERN_STYLE)
+            for shape in (*self._cinematic_moving_lines, *self._cinematic_key_shapes, *self._cinematic_marker_shapes):
+                self._paint_tool_shape(painter, shape, transform)
+        finally:
+            painter.restore()
+
+    def _paint_mirror_axis(self, painter: QPainter, shape: Polyline, transform: QTransform, stroke_argb: int) -> None:
+        mirror: MirrorOverlay | None = self._feature_overlays.mirror
+        assert mirror is not None, "A mirror reference axis needs a mirror overlay"
+        width_px, height_px = self.view_size()
+        key: tuple[object, ...] = (mirror.bounds_axes, transform, width_px, height_px)
+        if key != self._mirror_dash_key:
+            self._mirror_dashes.clear()
+            self._mirror_dash_key = key
+        axis: tuple[PointWorld, ...] = tuple((x, y, z) for x, y, z in shape.points_world)
+        if axis not in self._mirror_dashes:
+            points_px: list[QPointF] = [transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE)) for x, y, _z in axis]
+            self._mirror_dashes[axis] = visible_axis_dashes(points_px, width_px, height_px, MODERN_STYLE)
+        for dash in self._mirror_dashes[axis]:
+            paint_band(painter, dash, stroke_argb, MODERN_STYLE.line_px, MODERN_STYLE)
 
     def _paint_ground_guides(self, painter: QPainter) -> None:
         selected: list[SelectionBox] = []
@@ -966,18 +1279,22 @@ class MapView(QGraphicsView):
                 painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-    def _draw_gesture_overlays(self, painter):
+    def _draw_gesture_overlays(self, painter: QPainter) -> None:
         """The pending Ramp or Plateau: outline, end handles and the vertices
         Steep by the editor's slope rule (cosmetic pens, scene units)."""
-        shape, measured = self._feature_overlays.shape, self._feature_overlays.measure
-        mirror, paths = self._feature_overlays.mirror, self._feature_overlays.balance
-        protect, masked = self._feature_overlays.protect, self._feature_overlays.masked
-        polygon = self._feature_overlays.mask_polygon
+        is_legacy: bool = self._overlay_style == "legacy"
+        shape: ShapeOverlay | None = self._feature_overlays.shape if is_legacy else None
+        paths: BalanceOverlay | None = self._feature_overlays.balance if is_legacy else None
+        protect: tuple[tuple[PointXY, ...], ...] = self._feature_overlays.protect if is_legacy else ()
+        masked: tuple[PointXY, ...] = self._feature_overlays.masked if is_legacy else ()
+        polygon: tuple[tuple[PointXY, ...], ...] = self._feature_overlays.mask_polygon if is_legacy else ()
+        measured: tuple[PointXY, ...] = self._feature_overlays.measure
+        mirror: MirrorOverlay | None = self._feature_overlays.mirror
         selected = self._feature_overlays.footprint_selection
-        curve = self._feature_overlays.path
-        handles = self._feature_overlays.bounds
-        arrival = self._feature_overlays.arrival
-        drop_zones = self._feature_overlays.drop_zones
+        curve: PathOverlay | None = self._feature_overlays.path if is_legacy else None
+        handles: BoundsOverlay | None = self._feature_overlays.bounds if is_legacy else None
+        arrival: ArrivalOverlay | None = self._feature_overlays.arrival if is_legacy else None
+        drop_zones: ZoneOverlay | None = self._feature_overlays.drop_zones if is_legacy else None
         if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
                 and not polygon and not selected and curve is None and handles is None and arrival is None
                 and drop_zones is None):
@@ -986,7 +1303,7 @@ class MapView(QGraphicsView):
         scale = max(self.transform().m11(), 1e-6)
         if handles is not None:
             self._draw_bounds_handles(painter, handles, scale)
-        if selected:
+        if self._overlay_style == "legacy" and selected:
             # The selected objects' footprint cells (X3): yellow squares of one
             # cell, one cached path per highlight.
             cached = self._footprint_squares
@@ -1042,7 +1359,7 @@ class MapView(QGraphicsView):
             self._draw_zones(painter, drop_zones)
         if arrival is not None:
             self._draw_arrival(painter, arrival)
-        if mirror is not None:
+        if self._overlay_style == "legacy" and mirror is not None:
             # Live mirror (W4): the axes, and the playable bounds' own centre
             # beside them when the bounds are not symmetric.
             for lines, colour, style in ((mirror.axes, "#ff9020", Qt.PenStyle.DashLine),
@@ -1052,7 +1369,7 @@ class MapView(QGraphicsView):
                 painter.setPen(pen)
                 for (x0, y0), (x1, y1) in lines:
                     painter.drawLine(QPointF(x0 / 20, -y0 / 20), QPointF(x1 / 20, -y1 / 20))
-        if measured:
+        if self._overlay_style == "legacy" and measured:
             pen = QPen(QColor("#ffff00"), 2)
             pen.setCosmetic(True)
             painter.setPen(pen)
@@ -1204,7 +1521,7 @@ class MapView(QGraphicsView):
         """The controllers closed the stroke or object drag (end_stroke):
         drop this view's stroke state, and the owner once nothing is held."""
         self._drawing = False
-        self._zone_drag = None
+        self._clear_zone_stroke()
         self._object_drag = False
         if not self._holding():
             self._gesture_button = None
@@ -1239,9 +1556,10 @@ class MapView(QGraphicsView):
         self.pending_track_points.append(grid_to_world(point.x(), point.y()))
         self._pending_track_edited()
 
-    def sync_pending_track(self):
+    def sync_pending_track(self) -> None:
         """Draw the Tracks controller's pending track (shared PendingTrack)."""
-        if not self.track_placement or not self.pending_track_points:
+        has_draft: bool = self.track_placement and bool(self.pending_track_points)
+        if not has_draft or self._overlay_style == "modern":
             if self._pending_track_item is not None:
                 self.scene().removeItem(self._pending_track_item)
                 self._pending_track_item = None
@@ -1268,15 +1586,26 @@ class MapView(QGraphicsView):
             self._pending_track_item.setPath(path)
         self.track_placement_changed.emit(True, len(self.pending_track_points))
 
-    def clear_placement_preview(self):
+    def clear_placement_preview(self) -> None:
+        if self._placement_marks is not None and self._overlay_style == "modern":
+            self.viewport().update()
+        self._placement_marks = None
         if self._placement_preview is not None:
             self.scene().removeItem(self._placement_preview)
             self._placement_preview = None
 
-    def preview_placement(self, positions, heading):
+    def preview_placement(self, positions: Iterable[PointXY | PointWorld], heading: float) -> None:
+        points: tuple[PointXY, ...] = tuple((point[0], point[1]) for point in positions)
+        marks: tuple[tuple[PointXY, ...], float] = (points, heading)
+        if self._overlay_style == "modern":
+            if marks != self._placement_marks:
+                self._placement_marks = marks
+                self.viewport().update()
+            return
         self.clear_placement_preview()
+        self._placement_marks = marks
         path = QPainterPath()
-        for x, y, *_ in positions:
+        for x, y in points:
             gx, gy = world_to_grid(x, y)
             point = QPointF(gx, -gy)
             path.addEllipse(point, .3, .3)
@@ -1288,7 +1617,10 @@ class MapView(QGraphicsView):
         self._placement_preview.setZValue(30)
         self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
-    def keyPressEvent(self, event):
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key_Shift:
+            self._update_decal_footprint(self._cursor_point, is_shift_held=True)
+            self._update_zone_footprint(self._cursor_point, is_shift_held=True)
         if self.object_input is not None and self.object_input.escape_previews(event):
             return
         if self._routed() and self.object_input.gesture_key(event):
@@ -1320,6 +1652,31 @@ class MapView(QGraphicsView):
             return
         super().keyPressEvent(event)
 
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key_Shift:
+            self._update_decal_footprint(self._cursor_point, is_shift_held=False)
+            self._update_zone_footprint(self._cursor_point, is_shift_held=False)
+        super().keyReleaseEvent(event)
+
+    def _update_decal_footprint(self, cursor: QPointF | None, *, is_shift_held: bool) -> None:
+        is_modern_decal_tool: bool = self._overlay_style == "modern" and self.object_tool == "Decals"
+        if not is_modern_decal_tool or self.object_input is None:
+            return
+        is_placing: bool = self.decal_placement or is_shift_held
+        ground: PointWorld | None = (
+            self.pick_ground(QPointF(self.mapFromScene(cursor))) if cursor is not None and is_placing else None
+        )
+        self.object_input.update_decal_footprint(None if ground is None else ground[:2], is_placing)
+
+    def _update_zone_footprint(self, cursor: QPointF | None, *, is_shift_held: bool) -> None:
+        is_modern_zone_tool: bool = self._overlay_style == "modern" and self.object_tool == "AI Zones"
+        if not is_modern_zone_tool or self.object_input is None:
+            return
+        ground: PointWorld | None = (
+            self.pick_ground(QPointF(self.mapFromScene(cursor))) if cursor is not None else None
+        )
+        self.object_input.update_zone_footprint(None if ground is None else ground[:2], shift=is_shift_held)
+
     def cancel_gestures(self):
         """Drop uncommitted pointer gestures and their previews (§2.4 step 2).
         A running document stroke is closed by the controllers, not here."""
@@ -1330,7 +1687,7 @@ class MapView(QGraphicsView):
         self._placement_drag = None
         self.clear_placement_preview()
         self._decal_drag = None
-        self._zone_drag = None
+        self._clear_zone_stroke()
         self._drawing = False
         self._object_drag = False
         if self._pan_position is not None:
@@ -1357,7 +1714,7 @@ class MapView(QGraphicsView):
         self._placement_drag = None
         self.clear_placement_preview()
         self._decal_drag = None
-        self._zone_drag = None
+        self._clear_zone_stroke()
         self.zone_mode = ""
         self.zone_index = -1
         self.decal_placement = False
@@ -1507,7 +1864,7 @@ class MapView(QGraphicsView):
             pen.setCosmetic(True)
             item = self.scene().addPath(path, pen)
             item.setZValue(zone_z(5, index) if family == "zones" else 5 + FAMILY_Z[family])
-            item.setData(2, (family, index, control))
+            item.setData(FEATURE_PICK_DATA, (family, index, control))
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             item.setToolTip(f"{family.title()} {index}" + (f", point {control}" if control >= 0 else ""))
             if position is not None:
@@ -1539,8 +1896,8 @@ class MapView(QGraphicsView):
             item.setTransform(QTransform.fromScale(step/20, -step/20))
             item.setZValue(4.9 + FAMILY_Z[family])
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            item.setData(2, (family, index, -1))
-            item.setData(3, "preview")
+            item.setData(FEATURE_PICK_DATA, (family, index, -1))
+            item.setData(FEATURE_KIND_DATA, "preview")
             self.feature_items[family].append(item)
 
         for index, decal in enumerate(model.decals or () if "decals" in families else ()):
@@ -1551,7 +1908,7 @@ class MapView(QGraphicsView):
             sx, sy = (abs(v) / 40 for v in decal.scale)
             path = QPainterPath()
             path.addRect(-sx, -sy, 2*sx, 2*sy)
-            item = add("decals", index, path, "#f8a866", decal.position)
+            item = add("decals", index, path, DECAL_OUTLINE_COLOUR, decal.position)
             item.setRotation(-math.degrees(decal.angle))
             preview("decals", index, self._cached_preview(
                 ("decals", decal), lambda: decal_image(self._feature_atlas, decal)), decal.render_mode)
@@ -1569,10 +1926,10 @@ class MapView(QGraphicsView):
                 previous = True
                 marker = QPainterPath()
                 marker.addEllipse(-3, -3, 6, 6)
-                item = add("tracks", index, marker, "#5bddf6", position, control)
+                item = add("tracks", index, marker, TRACK_OUTLINE_COLOUR, position, control)
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 item.setZValue(6 + FAMILY_Z["tracks"])
-            add("tracks", index, path, "#5bddf6")
+            add("tracks", index, path, TRACK_OUTLINE_COLOUR)
             preview("tracks", index, self._cached_preview(
                 ("tracks", track), lambda: track_image(self._track_textures.get(track.texture.lower()), track)))
         if "zones" in families:
@@ -1717,7 +2074,7 @@ class MapView(QGraphicsView):
             for x, y, _ in zone.cells:
                 path.addRect(x, -y-1, 1, 1)
             item = add("zones", index, path, colour, into=items)
-            item.setData(3, "cells")
+            item.setData(FEATURE_KIND_DATA, "cells")
             item.setData(4, colour)
             item.setBrush(colour)
             item.setPen(QPen(Qt.PenStyle.NoPen))
@@ -1731,14 +2088,44 @@ class MapView(QGraphicsView):
                     path.lineTo(point(centre))
             if not path.isEmpty():
                 item = add("zones", index, path, colour, into=items)
-                item.setData(3, "connections")
+                item.setData(FEATURE_KIND_DATA, "connections")
         return items
 
-    def set_features_visible(self, family, visible, opacity):
+    @property
+    def tracks_visible(self) -> bool:
+        visible, opacity = self._feature_states.get("tracks", (True, 1.0))
+        return visible and opacity > 0
+
+    def set_features_visible(self, family: str, visible: bool, opacity: float) -> None:
         self._feature_states[family] = (visible, opacity)
         for item in self.feature_items[family]:
             item.setVisible(visible)
             item.setOpacity(opacity)
+        if family == "decals" and self._overlay_style == "modern":
+            self._cache_feature_tool_shapes()
+            self.viewport().update()
+        if family == "tracks":
+            self._sync_track_guide_items()
+            if self._overlay_style == "modern":
+                self._cache_feature_tool_shapes()
+                self.viewport().update()
+
+    def _sync_track_guide_items(self) -> None:
+        track_index: int | None = (
+            self.object_input.controllers.tracks.record
+            if self._routes_tracks() and self._feature_overlays.selected_track is not None else None
+        )
+        legacy_colour = QColor(TRACK_OUTLINE_COLOUR)
+        transparent = QColor(Qt.GlobalColor.transparent)
+        for item in self.feature_items["tracks"]:
+            if item.data(FEATURE_KIND_DATA) == "preview":
+                continue
+            pen: QPen = item.pen()
+            _family, index, _point = item.data(FEATURE_PICK_DATA)
+            colour: QColor = transparent if index == track_index else legacy_colour
+            if pen.color() != colour:
+                pen.setColor(colour)
+                item.setPen(pen)
 
     def select_feature(self, family, index, control=-1, *, center=True):
         self._feature_selection = (family, index, control)
@@ -1747,11 +2134,11 @@ class MapView(QGraphicsView):
         selected = None
         for name, items in self.feature_items.items():
             for item in items:
-                if item.data(3) == "preview":
+                if item.data(FEATURE_KIND_DATA) == "preview":
                     continue
-                _, row, point = item.data(2)
+                _, row, point = item.data(FEATURE_PICK_DATA)
                 active = name == family and row == index and (control < 0 or point in (-1, control))
-                if item.data(3) == "cells":
+                if item.data(FEATURE_KIND_DATA) == "cells":
                     colour = item.data(4)
                     item.setBrush(colour.lighter(160) if active else colour)
                     item.setZValue(zone_z(4.5 if active else 4, row))
@@ -1759,10 +2146,14 @@ class MapView(QGraphicsView):
                     pen = item.pen()
                     pen.setWidthF(3 if active else 1.5)
                     item.setPen(pen)
-                if active and item.data(3) is None and (selected is None or point == control):
+                if active and item.data(FEATURE_KIND_DATA) is None and (selected is None or point == control):
                     selected = item
         if selected is not None and center:
             self.centerOn(selected.mapToScene(selected.boundingRect().center()))
+        if family == "tracks":
+            self._sync_track_guide_items()
+            if self.object_input is not None:
+                self.object_input.sync_track_guides()
 
     def _decal_press(self, event, point, selected):
         # H4/H5: Shift (or the armed Place decal command) places; Ctrl toggles;
@@ -1783,13 +2174,20 @@ class MapView(QGraphicsView):
             # Commit once at release; the kernel validates before history.
             self._decal_drag = (index, point.x(), point.y())
 
-    def set_decal_selection(self, selection):
+    def set_decal_selection(self, selection: tuple[int, ...]) -> None:
         self.decal_selection = tuple(selection)
+        uses_modern_outline: bool = self._overlay_style == "modern" and self.object_tool == "Decals"
         for item in self.feature_items["decals"]:
-            if item.data(3) is not None:
+            if item.data(FEATURE_KIND_DATA) is not None:
                 continue
             pen = item.pen()
-            pen.setWidthF(3 if item.data(2)[1] in self.decal_selection else 1.5)
+            is_selected: bool = item.data(FEATURE_PICK_DATA)[1] in self.decal_selection
+            pen.setWidthF(DECAL_SELECTED_PEN_WIDTH_PX if is_selected else DECAL_PEN_WIDTH_PX)
+            # The scene item still supplies the pick shape while the foreground supplies the outline.
+            colour: Qt.GlobalColor | str = (
+                Qt.GlobalColor.transparent if uses_modern_outline and is_selected else DECAL_OUTLINE_COLOUR
+            )
+            pen.setColor(QColor(colour))
             item.setPen(pen)
 
     def _pick_feature(self, family, position):
@@ -1800,15 +2198,26 @@ class MapView(QGraphicsView):
                 return family, row, -1
             # Centre markers also let authors select new zones with no cells.
             for item in self.feature_items[family]:
-                if item.data(3) is None and item.isVisible():
+                if item.data(FEATURE_KIND_DATA) is None and item.isVisible():
                     centre = self.mapFromScene(item.pos())
                     if math.hypot(centre.x()-position.x(), centre.y()-position.y()) <= 9:
-                        return item.data(2)
+                        return item.data(FEATURE_PICK_DATA)
             return None
         candidates = self.items(position.toPoint())
-        return next((item.data(2) for item in candidates
+        return next((item.data(FEATURE_PICK_DATA) for item in candidates
                      if item in self.feature_items[family] and item.isVisible()
-                     and item.data(3) != "preview"), None)
+                     and item.data(FEATURE_KIND_DATA) != "preview"), None)
+
+    def select_track_at(self, position: QPointF, handle: tuple[int, int] | None) -> None:
+        if handle is not None:
+            selected: tuple[str, int, int] | None = ("tracks", *handle)
+        else:
+            selected = self._pick_feature("tracks", position)
+            if selected is not None and selected[-1] >= 0:
+                return
+        if selected is not None:
+            self.select_feature(*selected, center=False)
+            self.feature_selected.emit(*selected)
 
     def _shift_zone_stroke(self, event, mode):
         # H15: Shift+LMB paints and Shift+MMB erases the selected zone without a
@@ -1825,11 +2234,18 @@ class MapView(QGraphicsView):
         event.accept()
         return True
 
-    def set_zone_mode(self, mode):
+    def set_zone_mode(self, mode: str) -> None:
         self.zone_mode = mode
-        self._zone_drag = None
+        self._clear_zone_stroke()
 
-    def _accumulate_zone_cells(self, point):
+    def _clear_zone_stroke(self) -> None:
+        if self._zone_drag is None:
+            return
+        self._zone_drag = None
+        if self._feature_overlays.zone_preview_mode:
+            self.set_feature_overlays(replace(self._feature_overlays, zone_preview=frozenset(), zone_preview_mode=""))
+
+    def _accumulate_zone_cells(self, point: QPointF) -> None:
         from ..features import zone_brush_cells
         drag = self._zone_drag
         start = drag["last"]
@@ -1839,6 +2255,8 @@ class MapView(QGraphicsView):
             gy = start.y() + (point.y()-start.y()) * step/steps
             drag["cells"].update(zone_brush_cells(gx, gy, drag["shape"], drag["radius"], *self._zone_grid))
         drag["last"] = point
+        if self._overlay_style == "modern":
+            self.set_feature_overlays(self._feature_overlays)
 
     def set_brush(self, brush) -> None:
         self._brush = brush
@@ -1927,13 +2345,14 @@ class MapView(QGraphicsView):
         sample = evaluate(document, frame, resolver)
         self._set_cinematic_eye(sample.camera, sample.target)
 
-    def _cinematic_point(self, position):
+    def _cinematic_point(self, position: PointWorld) -> QPointF:
         return self.grid_to_scene(*world_to_grid(*position[:2]))
 
-    def _add_cinematic_item(self, path, colour):
+    def _add_cinematic_item(self, path: QPainterPath, colour: str) -> QGraphicsPathItem:
         pen = QPen(QColor(colour), 2)
         pen.setCosmetic(True)
         item = self.scene().addPath(path, pen)
+        item.setVisible(self.overlay_style == "legacy")
         item.setZValue(15)
         item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.cinematic_items.append(item)
@@ -1969,7 +2388,13 @@ class MapView(QGraphicsView):
                 item = self._add_cinematic_item(marker, colour)
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 item.setToolTip(f"{'Camera' if slot == 0 else 'Target'} key at frame {key.frame}")
+                self._set_cinematic_key_style(item)
                 self.cinematic_key_markers.append(item)
+
+    def _set_cinematic_key_style(self, item: QGraphicsPathItem) -> None:
+        # Keep Qt's tooltip hit area while the Modern foreground paints the handle.
+        item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemHasNoContents, self.overlay_style == "modern")
+        item.setVisible(True)
 
     def _set_cinematic_eye(self, camera, target):
         """The current eye's marker and its sight line to the target, kept
@@ -2397,7 +2822,7 @@ class MapView(QGraphicsView):
         self._centring = False
         self._placement_drag = None
         self.clear_placement_preview()
-        self._zone_drag = None
+        self._clear_zone_stroke()
         self._decal_drag = None
         if self._drawing:
             self._drawing = False
@@ -2477,7 +2902,7 @@ class MapView(QGraphicsView):
                 return
         if event.button() == Qt.LeftButton and self._routed() and self._brush is None:
             self.setFocus()
-            self._gesture_button = Qt.LeftButton        # the object tools' own press-to-release gesture
+            self._gesture_button = Qt.LeftButton
             self.object_input.press(event)
             return
         if (event.button() == Qt.MouseButton.MiddleButton and self._zone_drag is None
@@ -2488,7 +2913,7 @@ class MapView(QGraphicsView):
                 self.object_input.cancel()
             self._placement_drag = None
             self.clear_placement_preview()
-            self._zone_drag = None
+            self._clear_zone_stroke()
             self._pan_position = event.position()
             self.viewport().unsetCursor()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -2595,6 +3020,9 @@ class MapView(QGraphicsView):
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - round(delta.y()))
         point = self.mapToScene(event.position().toPoint())
         self._cursor_point = point
+        if self._pan_position is None:
+            self._update_decal_footprint(point, is_shift_held=bool(event.modifiers() & Qt.ShiftModifier))
+            self._update_zone_footprint(point, is_shift_held=bool(event.modifiers() & Qt.ShiftModifier))
         if self._overlay_style == "modern" and self._brush is not None:
             self.viewport().update()
         elif self._outline is not None:
@@ -2646,7 +3074,7 @@ class MapView(QGraphicsView):
         elif self._zone_drag is not None and event.button() == self._zone_drag["button"]:
             self._accumulate_zone_cells(self._event_grid(event))
             drag = self._zone_drag
-            self._zone_drag = None
+            self._clear_zone_stroke()
             self.zone_cells_requested.emit(drag["index"], drag["mode"], tuple(sorted(drag["cells"])))
             event.accept()
         elif event.button() == Qt.MouseButton.LeftButton and self._decal_drag is not None:
@@ -2677,10 +3105,11 @@ class MapView(QGraphicsView):
         else:
             super().mouseReleaseEvent(event)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, event: QEvent) -> None:
         if self.object_input is not None:
             self.object_input.leave()
         self._cursor_point = None
+        self._update_decal_footprint(None, is_shift_held=False)
         if self._overlay_style == "modern" and self._brush is not None:
             self.viewport().update()
         if self._outline is not None:

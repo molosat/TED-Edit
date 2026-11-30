@@ -1,6 +1,6 @@
 # Architecture map
 
-- **Overlay style and shapes** (`tededit/overlay_style.py`, `tededit/overlay_shapes.py`) own the Modern viewport's logical-pixel tokens and the shapes for spline previews, brushes, selections, and playable bounds. Direct3D 9 and OpenGL draw projected triangles. `tededit/ui/overlay_painter.py` paints the same roles in the 2D map.
+- **Overlay style and shapes** (`tededit/overlay_style.py`, `tededit/overlay_shapes.py`) own the Modern viewport's logical-pixel tokens and guide shapes. Direct3D 9 and OpenGL cache projected triangles by guide family and projection. The 2D map caches guide polygons by source shape and view transform. Modern shows tracks by default, and both styles honor an explicit Tracks layer preference.
 - **Outside playable bounds** (`tededit/controllers/view.py`) persists `view/outside_dim_visible`, off by default. The Modern Layers drop-down and View menu set the same controller value. Its existing `changed` signal tells MainWindow to update the three views, which dim terrain outside the playable rectangle by 38%.
 
 - **Format kernel** (`kernel/eaw_formats/`, tests in `kernel/tests/`) owns parsing, editing and byte-exact writing of `.ted`/`.tec` maps and the other game file formats (MEG, DAT, MTD, LUP, REC, ALA, XML). `tededit/kernel.py` is the only seam: `locate_kernel()` takes the frozen bundle's copy, and modules load lazily through `import_kernel_module()`. `packaging/build.py` stages `kernel/eaw_formats` into the bundle with `KERNEL_VERSION` (the last commit that changed `kernel/`). No events.

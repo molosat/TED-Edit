@@ -9,6 +9,7 @@ from PySide6.QtTest import QTest
 
 from editing_helpers import app, hub, flat_map, bumpy_map, roughness, fake_3d, make_window  # noqa: F401
 from tededit.d3d.camera import EditorCamera
+from tededit.overlay_style import OverlayStyleName
 from tededit.ui.viewport_input import ViewportInput
 
 
@@ -29,6 +30,11 @@ class FakeSurface(QObject):
         self.picks = []
 
     effective_camera = property(lambda self: self.camera)
+
+    @property
+    def overlay_style(self) -> OverlayStyleName:
+        return "legacy"
+
     def view_size(self): return (800, 600)
     def pick_terrain(self, pos): return self.pick
     def pick_object(self, pos, additive): self.picks.append(additive)

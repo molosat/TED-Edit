@@ -13,6 +13,7 @@ from tededit.ui.d3d_view import D3DTerrainView
 from tededit.ui.viewport_input import ObjectOverlays
 from tededit.d3d import overlays, objects_scene
 from tededit.d3d.objects import object_request
+from tededit.overlay_style import MODERN_STYLE
 
 
 def filtered_hidden(doc=None):
@@ -48,6 +49,39 @@ def test_ghost_draws_are_separate(d3d):
     assert not d3d.ghost_draws
     # Fake renderer is owned here; the QWidget's lifecycle has no native device.
     d3d.renderer = None
+
+
+@pytest.mark.parametrize("with_primary", [True, False])
+def test_modern_placement_models_and_mirrors_use_ghost_opacity(
+    d3d: D3DTerrainView, with_primary: bool,
+) -> None:
+    assets = assets_for(names=("HOUSE",))
+    scene, renderer = make_scene([obj(11, "HOUSE")], assets)
+    renderer.back_buffer_alpha = True
+    d3d._objects = scene
+    d3d.renderer = renderer
+    d3d._effects = scene.effects
+    d3d.set_object_assets(assets)
+    crc: int = next(iter(assets.types))
+    primary = (crc, (40.0, 60.0, 0.0), 90.0)
+    mirror = (crc, (100.0, 80.0, 0.0), 45.0)
+    d3d.set_object_overlays(ObjectOverlays(ghost=primary if with_primary else None, mirror_ghosts=(mirror,)))
+    d3d._sync_ghost(camera(), *d3d.view_size())
+    legacy_draws: list[tuple[int, ...]] = d3d.ghost_draws
+    assert legacy_draws
+
+    d3d.set_overlay_style("modern")
+    d3d._sync_ghost(camera(), *d3d.view_size())
+    ghosts = d3d._ghost_scene
+    assert ghosts is not None
+    expected = (primary, mirror) if with_primary else (mirror,)
+    assert [model.position for model in ghosts._objects.values()] == [entry[1] for entry in expected]
+    assert ghosts._opacity_ratio == MODERN_STYLE.ghost_opacity_ratio
+    assert d3d.ghost_draws != legacy_draws
+
+    d3d.set_overlay_style("legacy")
+    d3d._sync_ghost(camera(), *d3d.view_size())
+    assert d3d.ghost_draws == legacy_draws
 
 
 def test_ghost_not_pickable(d3d):

@@ -10,6 +10,7 @@ from test_ui_shells import make_window, fake_3d, FakeTerrainView
 from tededit.controllers import Controllers
 from tededit.session import Session
 from tededit.document import MapDocument
+from tededit.overlay_style import OverlayStyleName, validate_overlay_style
 from tededit.ui.viewport_input import ViewportInput, ObjectOverlays
 
 
@@ -218,9 +219,18 @@ class WindowObjectView(FakeTerrainView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
+        self._overlay_style: OverlayStyleName = "legacy"
         self.hit = self.member_company = None; self.overlays = ObjectOverlays()
         self._hub = Controllers(Session())
         self.input = ViewportInput(self, self._hub)
+
+    @property
+    def overlay_style(self) -> OverlayStyleName:
+        return self._overlay_style
+
+    def set_overlay_style(self, name: str) -> None:
+        self._overlay_style = validate_overlay_style(name)
+
     def set_tool(self, tool):
         self.tool = tool; self.input.set_effective_tool(tool)
     def cancel_gestures(self): self.input.cancel()

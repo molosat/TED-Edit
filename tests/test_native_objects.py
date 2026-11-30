@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import struct
 from collections.abc import Callable
+from dataclasses import replace
 from time import perf_counter
 
 import numpy as np
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import QApplication
 from tededit import kernel
 from tededit.alo import AloModel, model_box
 from tededit.brush_outline import OUTLINE_LIFT
+from tededit.controllers.bounds import BoundsOverlay
 from tededit.controllers.object_tools import SplineOverlay
 from tededit.controllers.view import OUTSIDE_DIM_SETTING
 from tededit.document import MapDocument
@@ -31,13 +33,14 @@ from tededit.d3d.camera import EditorCamera
 from tededit.d3d.objects import ObjectAssets, ObjectType, model_key, object_box, object_matrix
 from tededit.d3d.overlays import pick_terrain, selection_size, view_ray
 from tededit.model import ObjectInfo
-from tededit.overlay_style import HALF_RATIO, MODERN_STYLE
+from tededit.overlay_shapes import WorldBounds
+from tededit.overlay_style import ALPHA_MAX, HALF_RATIO, MODERN_STYLE
 from tededit.terrain import HeightfieldGeometry
 from tededit.tools.hotswap_spike import percentile
 from tededit.ui.main_window import MainWindow
 from tededit.ui.terrain3d import Terrain3DView
 from tededit.ui.d3d_view import D3DTerrainView
-from tededit.ui.viewport_input import ObjectOverlays
+from tededit.ui.viewport_input import FeatureOverlays, ObjectOverlays
 from test_document_save import fx
 from test_native_d3d_lifecycle import make_map  # noqa: F401
 from test_native_ui_modern import (
@@ -63,6 +66,13 @@ CENTRE = (SIZE*10, SIZE*10)
 LAYOUT = {11: (480., 650., 0.), 12: (650., 650., 0.), 13: (1000., 650., 0.)}
 OWNERS = {12: 1}
 L, N = Qt.LeftButton, Qt.NoButton
+GAMEPLAY_DRAFT_BOUNDS: WorldBounds = ((400.0, 520.0), (850.0, 780.0))
+GAMEPLAY_DRAFT_EDGE_WORLD = (660.0, 520.0, 0.0)
+GAMEPLAY_ACTIVE_EDGE_WORLD = (850.0, 650.0, 0.0)
+GAMEPLAY_OUTSIDE_WORLD = LAYOUT[13]
+GAMEPLAY_RANGE_RADIUS_WORLD = 100.0
+GAMEPLAY_RANGE_PROBE_WORLD = (LAYOUT[11][0], LAYOUT[11][1] + GAMEPLAY_RANGE_RADIUS_WORLD, 0.0)
+GAMEPLAY_OBJECT_PROBE_RADIUS_PX = 4
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -451,10 +461,6 @@ def near(pixels, ratio, point, radius, predicate):
     return int(predicate(patch).sum())
 
 
-def magenta(p):
-    return (p[..., 0] > 180) & (p[..., 2] > 180) & (p[..., 1] < 90)
-
-
 def yellow(p):
     return (p[..., 0] > 180) & (p[..., 1] > 180) & (p[..., 2] < 90)
 
@@ -468,6 +474,9 @@ SPLINE_MIN_WHITE_CHANNEL = 245
 SPLINE_MIN_CORE_CONTRAST_RGB_LEVELS = 20
 SPLINE_OUTLINE_TOLERANCE_RGB_LEVELS = 4
 SPLINE_AMBER_RGB = np.array([255, 176, 32])
+MARQUEE_PROBE_RADIUS_PX = 2
+PLACEMENT_MARKER_PROBE_RADIUS_PX = 14
+PLACEMENT_MARKER_MIN_CHANNEL = round(ALPHA_MAX * MODERN_STYLE.ghost_opacity_ratio) - 1
 SPLINE_COLOUR_TOLERANCE = 5
 DIM_VIEW_CAMERA = EditorCamera((650.0, 420.0, 0.0), 18.0, 0.0, 1250.0)
 DIM_PLAYABLE_BOUNDS = ((280.0, 240.0), (1000.0, 990.0))
@@ -582,6 +591,44 @@ def _is_amber(pixels: np.ndarray) -> np.ndarray:
     return (np.abs(pixels - SPLINE_AMBER_RGB) <= SPLINE_COLOUR_TOLERANCE).all(axis=-1)
 
 
+def test_native_bounds_marks_and_range_rings(
+    object_window: tuple[MainWindow, D3DTerrainView | Terrain3DView],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window, view = object_window
+    plain, ratio = frame_image(window, view)
+    for obj in window.document.objects:
+        window._range_radii[window._range_key(obj.type_crc)] = GAMEPLAY_RANGE_RADIUS_WORLD
+    if isinstance(view, D3DTerrainView):
+        assets: ObjectAssets | None = view._object_assets
+        assert assets is not None
+        for type_crc in {obj.type_crc for obj in window.document.objects}:
+            object_type: ObjectType | None = assets.types.get(type_crc)
+            assert object_type is not None, f"Missing object type {type_crc} for the range ring"
+            monkeypatch.setitem(assets.types, type_crc, replace(object_type, range_radius=GAMEPLAY_RANGE_RADIUS_WORLD))
+    assert window.controllers.view.set("ranges_visible", True)
+    view.set_feature_overlays(FeatureOverlays(bounds=BoundsOverlay(
+        GAMEPLAY_DRAFT_BOUNDS, GAMEPLAY_DRAFT_BOUNDS, "right", (GAMEPLAY_OUTSIDE_WORLD[:2],),
+    )))
+    rings = view._range_rings() if isinstance(view, D3DTerrainView) else view._range_rings
+    assert (LAYOUT[11], GAMEPLAY_RANGE_RADIUS_WORLD) in rings
+    marked, _ratio = frame_image(window, view)
+    red: np.ndarray = np.asarray(QColor.fromRgba(MODERN_STYLE.error_argb).getRgb()[:-1])
+    white: np.ndarray = np.asarray(QColor.fromRgba(MODERN_STYLE.neutral_argb).getRgb()[:-1])
+    for probe, rgb in (
+        (GAMEPLAY_DRAFT_EDGE_WORLD, white), (GAMEPLAY_ACTIVE_EDGE_WORLD, SPLINE_AMBER_RGB),
+        (GAMEPLAY_OUTSIDE_WORLD, red), (GAMEPLAY_RANGE_PROBE_WORLD, white),
+    ):
+        point: QPoint = pixel_for(view, probe)
+
+        def matches(pixels: np.ndarray) -> np.ndarray:
+            return (np.abs(pixels - rgb) <= SPLINE_COLOUR_TOLERANCE).all(axis=-1)
+
+        assert near(marked, ratio, point, GAMEPLAY_OBJECT_PROBE_RADIUS_PX, matches) > near(
+            plain, ratio, point, GAMEPLAY_OBJECT_PROBE_RADIUS_PX, matches,
+        )
+
+
 def test_native_object_overlay_pixels(
     object_window: tuple[MainWindow, D3DTerrainView | Terrain3DView],
 ) -> None:
@@ -601,13 +648,11 @@ def test_native_object_overlay_pixels(
     send(view, QEvent.MouseButtonRelease, bottom_right, L, N)
     QApplication.processEvents()
     results = RESULTS.setdefault(renderer, {})
-    # Both renderers outline the rectangle in opaque magenta (Direct3D9 also
-    # fills it at 10 percent): the edge midpoint turns magenta, and only then.
-    edge = QPoint((top_left.x()+bottom_right.x())//2, bottom_right.y())
+    edge = QPoint(round((top_left.x() + bottom_right.x()) * HALF_RATIO), bottom_right.y())
     results["frame_mean_rgb"] = [round(float(v), 1) for v in plain.mean(axis=(0, 1))]
-    results["marquee_edge_pixels"] = near(marked, ratio, edge, 2, magenta)
+    results["marquee_edge_pixels"] = near(marked, ratio, edge, MARQUEE_PROBE_RADIUS_PX, _is_amber)
     assert results["marquee_edge_pixels"] > 0, results
-    assert near(plain, ratio, edge, 2, magenta) == 0
+    assert near(plain, ratio, edge, MARQUEE_PROBE_RADIUS_PX, _is_amber) == 0
     if isinstance(view, Terrain3DView):
         assert selection(window) == {11, 12}
         assert wait_for(lambda: view._selection_assets is not None, SELECTION_ASSETS_TIMEOUT_MS)
@@ -622,6 +667,7 @@ def test_native_object_overlay_pixels(
     # Ghost: Place mode hover.
     mode(window, "Place")
     point = empty_ground(view)
+    before_ghost, _ = frame_image(window, view)
     hover(view, point)
     assert wait_for(lambda: view._object_overlays.ghost is not None)
     ghosted, _ = frame_image(window, view)
@@ -629,8 +675,11 @@ def test_native_object_overlay_pixels(
         results["ghost_draws"] = len(view.ghost_draws)
         assert view.ghost_draws
     else:
-        ghost = view._object_overlays.ghost[1]
-        results["ghost_marker_pixels"] = near(ghosted, ratio, pixel_for(view, ghost), 14, yellow)
+        ghost: QPoint = pixel_for(view, view._object_overlays.ghost[1])
+        is_pale: np.ndarray = (ghosted >= PLACEMENT_MARKER_MIN_CHANNEL).all(axis=-1)
+        is_brighter: np.ndarray = (ghosted > before_ghost).any(axis=-1)
+        marker_pixels: np.ndarray = is_pale & is_brighter
+        results["ghost_marker_pixels"] = near(marker_pixels, ratio, ghost, PLACEMENT_MARKER_PROBE_RADIUS_PX, np.asarray)
         assert results["ghost_marker_pixels"] > 0
     mode(window, "Select")
     assert (map_bytes(doc), doc.history.labels) == before

@@ -11,6 +11,7 @@ at idle (``prepare``) so a press reads no field; they are read again only
 after a settings change that idle has not caught up with."""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import Signal
@@ -18,6 +19,9 @@ from PySide6.QtCore import Signal
 from .. import bounds_edit, kernel
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
+
+if TYPE_CHECKING:
+    from ..overlay_shapes import PointXY, WorldBounds
 
 TOOLTIP = ("In the Select tool, drag an edge of the playable bounds in 2D or 3D (one undo entry per drag); "
            "objects outside the bounds are ringed while this is on")
@@ -31,10 +35,11 @@ class BoundsOverlay:
     """What the views draw for the handles: the committed rectangle, the
     draft of an open drag, the hovered edge and the outside objects' world
     positions (from the draft while dragging)."""
-    rect: tuple
-    draft: tuple | None
+    rect: "WorldBounds"
+    draft: "WorldBounds | None"
     hover_edge: str | None
-    outside: tuple
+    outside: "tuple[PointXY, ...]"
+    drag_edge: str | None = None
 
 
 def _bounds_editable(controller):
@@ -332,7 +337,7 @@ class BoundsController(ToolController):
         if rect is None:
             return None
         shown = self.draft if self.draft is not None else rect
-        return BoundsOverlay(rect, self.draft, self.hover_edge, self.outside_positions(shown))
+        return BoundsOverlay(rect, self.draft, self.hover_edge, self.outside_positions(shown), self.edge)
 
     def _push(self):
         overlay = self.overlay()

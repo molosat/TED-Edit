@@ -70,3 +70,4 @@ class FieldOverlay:
     outlines: tuple[tuple[tuple[float, float], ...], ...] = ()
     handles: tuple[tuple[float, float], ...] = ()
     midpoints: tuple[tuple[float, float], ...] = ()
+    active_index: int | None = None

@@ -3,8 +3,14 @@ get a ring, in the editor's order (its object list, last first)."""
 
 from collections import namedtuple
 
+import numpy as np
+import pytest
+
 from tededit import range_rings
-from tededit.d3d import overlay_scene
+from tededit.d3d import overlay_scene, overlays
+from tededit.overlay_shapes import GameplayGuideCache, Polyline
+from tededit.terrain import HeightfieldGeometry
+from tededit.terrain_surface import D3D, GL, Surface
 
 Obj = namedtuple("Obj", "objectid type_crc position")
 Type = namedtuple("Type", "range_radius")
@@ -30,3 +36,17 @@ def test_d3d_rings_unchanged():
     types = {0xA: Type(100.0), 0xB: Type(250.0), 0xC: Type(0.0), 0xD: None}
     assert overlay_scene.object_rings(OBJECTS, types) == (((50.0, 60.0, 3.0), 100.0), ((30.0, 40.0, 2.0), 250.0),
                                                           ((10.0, 20.0, 1.0), 100.0))
+
+
+@pytest.mark.parametrize("surface", [D3D, GL], ids=["d3d", "opengl"])
+@pytest.mark.parametrize(("water_world", "expected_z"), [(0.0, 26.0), (40.0, 41.0)])
+def test_modern_range_ring_matches_editor_height_on_uneven_land(
+    surface: Surface, water_world: float, expected_z: float,
+) -> None:
+    heights: np.ndarray = np.array([[0.0, 0.0], [0.0, 100.0]])
+    rings = (((5.0, 10.0, 0.0), 5.0),)
+    *_other_families, (shape,) = GameplayGuideCache(surface).parts(None, HeightfieldGeometry(heights), rings, water_world)
+    assert isinstance(shape, Polyline)
+    first_legacy_point: np.ndarray = overlays.range_rings(rings, heights, water_world)["position"][0]
+    np.testing.assert_array_equal(shape.points_world[0], first_legacy_point)
+    assert shape.points_world[0][-1] == expected_z

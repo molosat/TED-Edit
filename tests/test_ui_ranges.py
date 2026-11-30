@@ -4,6 +4,7 @@ hidden objects and committed moves, and unknown ranges are counted, not drawn.""
 
 import os
 import threading
+from typing import TYPE_CHECKING
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -18,14 +19,20 @@ from PySide6.QtTest import QTest
 
 from tededit import kernel
 from tededit.d3d import objects as d3d_objects
+from tededit.overlay_style import MODERN_STYLE, RGB_MASK
 from editing_helpers import app, fake_3d, make_window, object_map, fake_provider  # noqa: F401
 from test_ui_interface_switch import switch
 from test_ui_objects_2d import event, click as click_2d
+
+if TYPE_CHECKING:
+    from tededit.ui.map_view import MapView
 
 Type = namedtuple("Type", "range_radius")
 crc = kernel.import_kernel_module("crc").eaw_crc32
 PROP_A, PROP_B = crc("PROP_A"), crc("PROP_B")
 RADII = {PROP_A: 100.0, PROP_B: 40.0}
+RING_EXPOSURE_HALF_CELLS = 1.0
+OFF_MAP_SCENE_CELL = 1000.0
 
 
 class Catalogue:
@@ -121,6 +128,9 @@ def test_2d_rings_are_drawn_in_the_exposed_rect(stubbed, app):
     from PySide6.QtGui import QImage, QPainter
     window, doc, hub, view = stubbed
     toggle(window, app, "ranges_visible", True)
+    if view.overlay_style == "modern":
+        _assert_modern_rings_in_exposed_rect(view, doc.objects[0].position)
+        return
     drawn = []
     image = QImage(64, 64, QImage.Format_ARGB32)
 
@@ -140,6 +150,33 @@ def test_2d_rings_are_drawn_in_the_exposed_rect(stubbed, app):
     view.drawForeground(painter, far)
     painter.end()
     assert not [a for a in drawn if len(a) == 3]
+
+
+def _assert_modern_rings_in_exposed_rect(view: "MapView", position: tuple[float, float, float]) -> None:
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QImage, QPainter, QPainterPath, QPen
+    from tededit.terrain import CELL_SIZE
+
+    colours: set[int] = set()
+    image = QImage(view.viewport().size(), QImage.Format.Format_ARGB32)
+
+    class Recorder(QPainter):
+        def strokePath(self, path: QPainterPath, pen: QPen) -> None:
+            colours.add(pen.color().rgb() & RGB_MASK)
+            super().strokePath(path, pen)
+
+    half: float = RING_EXPOSURE_HALF_CELLS
+    diameter: float = half + half
+    exposed = QRectF(position[0] / CELL_SIZE - half, -position[1] / CELL_SIZE - half, diameter, diameter)
+    painter = Recorder(image)
+    view.drawForeground(painter, exposed)
+    painter.end()
+    assert {MODERN_STYLE.neutral_argb & RGB_MASK, MODERN_STYLE.outline_argb & RGB_MASK} <= colours
+    colours.clear()
+    painter = Recorder(image)
+    view.drawForeground(painter, QRectF(OFF_MAP_SCENE_CELL, OFF_MAP_SCENE_CELL, diameter, diameter))
+    painter.end()
+    assert not colours
 
 
 def test_radii_resolve_on_a_worker(rig, app, monkeypatch):

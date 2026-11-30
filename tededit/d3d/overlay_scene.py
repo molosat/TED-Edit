@@ -18,22 +18,37 @@ their own small meshes; the terrain overlay re-uploads only chunks whose
 vertices (heights, normals or colours) changed.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .. import reference_image, terrain_surface, tint_drape
 from ..brushes import Brush
+from ..controllers.cinematic_tools import CinematicOverlays
 from ..overlay_shapes import (
+    CinematicGuideCache,
+    EMPTY_GAMEPLAY_GUIDES,
+    GameplayGuideCache,
+    Marker,
     PointWorld,
+    Polyline,
     WorldBounds,
     boundary_shapes,
     brush_overlay_shapes,
+    feature_tool_guide_key,
+    feature_tool_shapes,
     ground_screen_triangles,
+    has_object_tool_guides,
+    object_tool_shapes,
     ordered_bounds,
+    placement_ghost_shapes,
+    selection_gesture_screen_triangles,
     selection_shapes,
     spline_screen_triangles,
     spline_shapes,
+    without_feature_tool_lines,
+    without_object_tool_lines,
 )
 from ..overlay_style import (
     ALPHA_MAX,
@@ -44,12 +59,13 @@ from ..overlay_style import (
 from ..symmetry import MirrorOverlay
 from . import overlays
 from .camera import EditorCamera, LookThroughCamera, TopDownCamera, prim_projection
-from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE
+from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE, water_level
 from .prims import (
     FVF_LINE,
     FVF_PRIM,
     LINE_VERTEX,
     MODE_EFFECTS,
+    TerrainSampler,
     d3d_material,
     prim_lights,
 )
@@ -63,6 +79,10 @@ from .renderer import (
 from .scene import WHOLE_CHUNK, solid_texture
 from .terrain_lighting import terrain_lighting
 from .terrain_passes import editor_normals
+
+if TYPE_CHECKING:
+    from ..terrain import HeightfieldGeometry
+    from ..ui.viewport_input import FeatureOverlays, ObjectOverlays
 
 # Phase 8 X6, X8 and X10 (the auto-paint preview), drawn after the slope and the footprints.
 TINT_KEYS = ("openness", "symmetry", "checkpoint", "autopaint")
@@ -139,6 +159,14 @@ def _same_revision(built, document):
     return len(built) == len(current) and all(a is b for a, b in zip(built, current))
 
 
+@dataclass
+class _ScreenPart:
+    shapes: tuple[Polyline | Marker, ...] = ()
+    key: tuple[object, ...] | None = None
+    meshes: list[tuple[int, int, int]] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+
+
 class OverlayScene:
     def __init__(self, renderer, effects):
         self.renderer, self.effects = renderer, effects
@@ -188,18 +216,30 @@ class OverlayScene:
         self._texture_dirty = True
         self._presets_for = None
         self._needed = []
-        self._object_state = None
+        self._object_state: ObjectOverlays | None = None
         self._object_ratio = 1.
         self._object_meshes = []
         self._object_key = None
         self._object_failures = []
+        self._selection_gesture_meshes: list[tuple[int, int, int]] = []
+        self._selection_gesture_key: tuple[object, ...] | None = None
+        self._selection_gesture_failures: list[str] = []
         self._object_white = None
         self._object_geometry = None
         self._ghost_marker = False
         self._overlay_style: OverlayStyleName = "legacy"
         # Phase 4: AI zone tint and the decal, track and zone gesture lines.
         self._feature_state = None
+        self._feature_line_state: FeatureOverlays | None = None
         self._cinematic_state = None   # Phase 5: the cinematic paths and markers
+        self._cinematic_guides = CinematicGuideCache(terrain_surface.D3D)
+        self._gameplay_guides = GameplayGuideCache(terrain_surface.D3D)
+        self._feature_screen = _ScreenPart()
+        self._gameplay_screen: tuple[_ScreenPart, ...] = tuple(_ScreenPart() for _ in EMPTY_GAMEPLAY_GUIDES)
+        self._cinematic_paths = _ScreenPart()
+        self._cinematic_lines = _ScreenPart()
+        self._cinematic_keys = _ScreenPart()
+        self._cinematic_markers = _ScreenPart()
         self._zones, self._zone_selected, self._zones_visible = (), None, False
         self._feature_meshes, self._feature_key = [], None
         self._marker_meshes, self._marker_key = [], None   # the per-frame cinematic markers
@@ -239,7 +279,7 @@ class OverlayScene:
 
     # --- inputs -------------------------------------------------------------
 
-    def set_object_overlays(self, state, ratio=1., *, ghost_marker=False):
+    def set_object_overlays(self, state: "ObjectOverlays | None", ratio: float = 1.0, *, ghost_marker: bool = False) -> None:
         self._object_state, self._object_ratio = state, ratio
         self._ghost_marker = ghost_marker
 
@@ -247,15 +287,19 @@ class OverlayScene:
         style: OverlayStyleName = validate_overlay_style(name)
         if style != self._overlay_style:
             self._overlay_style = style
+            self.set_feature_overlays(self._feature_state)
             self._boundary_dirty = True
 
     def set_outside_dim_visible(self, visible: bool) -> None:
         self._outside_dim_visible = visible
 
-    def set_feature_overlays(self, state):
+    def set_feature_overlays(self, state: "FeatureOverlays | None") -> None:
         self._feature_state = state
+        self._feature_line_state = (
+            without_feature_tool_lines(state) if state is not None and self._overlay_style == "modern" else state
+        )
 
-    def set_cinematic_overlays(self, state):
+    def set_cinematic_overlays(self, state: CinematicOverlays) -> None:
         self._cinematic_state = state
 
     def set_zones(self, zones, selected=None, visible=False):
@@ -574,7 +618,8 @@ class OverlayScene:
             self._line_failures = [f"Shape preview not drawn: {exc}"]
 
     def _sync_feature_lines(self):
-        state, cinematic = self._feature_state, self._cinematic_state
+        state = self._feature_line_state
+        cinematic: CinematicOverlays | None = self._cinematic_state if self._overlay_style == "legacy" else None
         zones = tuple(id(z) for z in self._zones) if self._zones_visible else ()
         # The cinematic paths and keys follow the document; the per-frame
         # markers are a second mesh so playback never rebuilds the paths.
@@ -654,22 +699,27 @@ class OverlayScene:
     def _sync_object_overlays(
         self, camera: EditorCamera | LookThroughCamera | TopDownCamera, width: int, height: int
     ) -> None:
-        state = self._object_state
+        state: ObjectOverlays | None = self._object_state
+        is_modern: bool = self._overlay_style == "modern"
+        self._sync_selection_gesture(state if is_modern else None, width, height)
+        if is_modern and state is not None and (state.marquee or state.lasso):
+            state = replace(state, marquee=None, lasso=())
         _, view, projection = camera.matrices(width, height)
-        key = (state, self._overlay_style, self._object_ratio, self._ghost_marker, id(self._object_geometry), width, height,
-               view.tobytes(), projection.tobytes())
+        screen_key: tuple[object, ...] = (width, height, self._object_ratio, view.tobytes(), projection.tobytes())
+        self._sync_cinematic_screen(view, projection, width, height, screen_key)
+        self._sync_feature_screen(view, projection, width, height, screen_key)
+        key: tuple[object, ...] = (state, self._overlay_style, self._ghost_marker, id(self._object_geometry),
+                                   screen_key)
         if key == self._object_key:
             return
         for mesh, _, _ in self._object_meshes: self.renderer.release_mesh(mesh)
         self._object_meshes = []
-        self._object_failures = []
+        arrays: list[tuple[np.ndarray, np.ndarray | None, int]] = []
         if state is not None:
-            arrays: list[tuple[np.ndarray, np.ndarray | None, int]] = []
-            has_modern_spline: bool = self._overlay_style == "modern" and bool(state.spline or state.placed_splines)
-            line_state = replace(state, spline=None, placed_splines=()) if has_modern_spline else state
+            line_state = without_object_tool_lines(state) if is_modern else state
             lines = overlays.object_overlay_lines(line_state, self._object_geometry, ghost_marker=self._ghost_marker)
             if len(lines): arrays.append((lines, None, TOPOLOGY_LINES))
-            if state.marquee is not None:
+            if not is_modern and state.marquee is not None:
                 quad, indices = overlays.marquee_quad(tuple(v*self._object_ratio for v in state.marquee))
                 # Convert near-plane pixels back to world positions. This uses
                 # the same camera transforms as the frame, including DPI.
@@ -680,7 +730,7 @@ class OverlayScene:
                 border = quad[[0, 1, 1, 2, 2, 3, 3, 0]].copy()
                 border[:, 3] = np.array([0xFFFF00FF], np.uint32).view(np.float32)[0]
                 arrays.append((border, None, TOPOLOGY_LINES))
-            if getattr(state, "lasso", ()):
+            if not is_modern and getattr(state, "lasso", ()):
                 # The object lasso (X3): its outline on the near plane, as the
                 # marquee border is drawn.
                 outline = overlays.lasso_lines([(x*self._object_ratio, y*self._object_ratio) for x, y in state.lasso])
@@ -690,30 +740,124 @@ class OverlayScene:
                     world = clip @ np.linalg.inv(view @ projection)
                     outline[:, :3] = world[:, :3]/world[:, 3, None]
                     arrays.append((outline, None, TOPOLOGY_LINES))
-            if has_modern_spline:
-                shapes = spline_shapes(state, self._object_geometry, terrain_surface.D3D)
+            if is_modern and has_object_tool_guides(state):
+                shapes: tuple[Polyline | Marker, ...] = (
+                    *spline_shapes(state, self._object_geometry, terrain_surface.D3D),
+                    *placement_ghost_shapes(state),
+                )
                 screen = spline_screen_triangles(shapes, view, projection, width, height, self._object_ratio,
                                                  ghost_headings=self._ghost_marker)
                 if len(screen):
                     arrays.append((screen, None, TOPOLOGY_SCREEN))
-            try:
-                for vertices, indices, topology in arrays:
-                    # The geometry helpers build float rows shared with the
-                    # OpenGL view; the device takes the same bytes as LINE_VERTEX.
-                    world_rows: np.ndarray = vertices
-                    vertices_per_primitive: int = LINE_VERTICES if topology == TOPOLOGY_LINES else TRIANGLE_VERTICES
-                    count: int = (len(indices) if indices is not None else len(world_rows)) // vertices_per_primitive
-                    mesh_rows: np.ndarray = (
-                        np.ascontiguousarray(world_rows, np.float32)
-                        .view(LINE_VERTEX)
-                        .reshape(-1)
-                    )
-                    mesh = self.renderer.set_prim_mesh(mesh_rows, FVF_LINE, indices)
-                    self._object_meshes.append((mesh, count, topology))
-            except Exception as exc:
-                if not _recoverable(exc): raise
-                self._object_failures = [f"Object overlays not drawn: {exc}"]
+                geometry: HeightfieldGeometry | None = self._object_geometry
+                ground: np.ndarray = ground_screen_triangles(
+                    object_tool_shapes(state, geometry if geometry is not None and geometry.valid else None,
+                                       terrain_surface.D3D),
+                    view, projection, width, height, self._object_ratio,
+                )
+                if len(ground):
+                    arrays.append((ground, None, TOPOLOGY_SCREEN))
+        self._object_failures = self._upload_object_overlays(arrays, self._object_meshes)
         self._object_key = key
+
+    def _sync_selection_gesture(self, state: "ObjectOverlays | None", width_px: int, height_px: int) -> None:
+        key: tuple[object, ...] | None = None
+        if state is not None and (state.marquee or state.lasso):
+            key = (state.marquee, state.lasso, width_px, height_px, self._object_ratio)
+        if key == self._selection_gesture_key:
+            return
+        for mesh, _, _ in self._selection_gesture_meshes:
+            self.renderer.release_mesh(mesh)
+        self._selection_gesture_meshes.clear()
+        self._selection_gesture_failures = []
+        if key is not None and state is not None:
+            rows: np.ndarray = selection_gesture_screen_triangles(state, width_px, height_px, self._object_ratio)
+            if len(rows):
+                self._selection_gesture_failures = self._upload_object_overlays(
+                    [(rows, None, TOPOLOGY_SCREEN)], self._selection_gesture_meshes,
+                )
+        self._selection_gesture_key = key
+
+    def _sync_feature_screen(
+        self, view: np.ndarray, projection: np.ndarray, width_px: int, height_px: int, screen_key: tuple[object, ...],
+    ) -> None:
+        is_modern: bool = self._overlay_style == "modern"
+        state: FeatureOverlays | None = self._feature_state if is_modern else None
+        geometry: HeightfieldGeometry | None = self._object_geometry
+        if not is_modern or (geometry is not None and not geometry.valid):
+            geometry = None
+        heights: np.ndarray | None = geometry.heights if geometry is not None else None
+        feature_key: tuple[object, ...] = feature_tool_guide_key(state)
+        has_track: bool = state is not None and state.selected_track is not None
+        track_water: float | None = water_level(self._document) if has_track else None
+        key: tuple[object, ...] | None = (screen_key, geometry, feature_key, track_water) if any(feature_key) else None
+        if key != self._feature_screen.key:
+            sampler: TerrainSampler | None = (
+                TerrainSampler(heights, water=track_water, sample_normals=False)
+                if heights is not None and has_track else None
+            )
+            shapes: tuple[Polyline | Marker, ...] = feature_tool_shapes(
+                state, heights, terrain_surface.D3D, track_sampler=sampler,
+            ) if key is not None else ()
+            self._upload_screen_part(self._feature_screen, shapes, key, view, projection, width_px, height_px)
+
+        rings = self._ranges if is_modern and self._boundary_visible and self._model is not None else ()
+        gameplay: tuple[tuple[Polyline | Marker, ...], ...] = self._gameplay_guides.parts(
+            state, geometry, rings, self._water() if rings and heights is not None else 0.0,
+        )
+        self._sync_screen_parts(gameplay, self._gameplay_screen, view, projection, width_px, height_px, screen_key)
+
+    def _sync_cinematic_screen(
+        self, view: np.ndarray, projection: np.ndarray, width_px: int, height_px: int, screen_key: tuple[object, ...],
+    ) -> None:
+        state: CinematicOverlays | None = self._cinematic_state if self._overlay_style == "modern" else None
+        shapes: tuple[tuple[Polyline | Marker, ...], ...] = ((), (), (), ())
+        if state is not None and state.has_guides():
+            geometry: HeightfieldGeometry | None = self._object_geometry
+            shapes = self._cinematic_guides.shapes(state, geometry if geometry is not None and geometry.valid else None)
+        self._sync_screen_parts(
+            shapes, (self._cinematic_paths, self._cinematic_lines, self._cinematic_keys, self._cinematic_markers),
+            view, projection, width_px, height_px, screen_key,
+        )
+
+    def _sync_screen_parts(
+        self, shapes: tuple[tuple[Polyline | Marker, ...], ...], parts: tuple[_ScreenPart, ...],
+        view: np.ndarray, projection: np.ndarray, width_px: int, height_px: int, screen_key: tuple[object, ...],
+    ) -> None:
+        for part, cached in zip(shapes, parts):
+            key: tuple[object, ...] | None = screen_key if part else None
+            if key != cached.key or part is not cached.shapes:
+                self._upload_screen_part(cached, part, key, view, projection, width_px, height_px)
+
+    def _upload_screen_part(
+        self, cached: _ScreenPart, shapes: tuple[Polyline | Marker, ...], key: tuple[object, ...] | None,
+        view: np.ndarray, projection: np.ndarray, width_px: int, height_px: int,
+    ) -> None:
+        for mesh, _, _ in cached.meshes:
+            self.renderer.release_mesh(mesh)
+        cached.meshes.clear()
+        cached.failures = []
+        if shapes:
+            rows: np.ndarray = ground_screen_triangles(shapes, view, projection, width_px, height_px, self._object_ratio)
+            if len(rows):
+                cached.failures = self._upload_object_overlays([(rows, None, TOPOLOGY_SCREEN)], cached.meshes)
+        cached.shapes, cached.key = shapes, key
+
+    def _upload_object_overlays(
+        self, arrays: list[tuple[np.ndarray, np.ndarray | None, int]], meshes: list[tuple[int, int, int]],
+    ) -> list[str]:
+        try:
+            for vertices, indices, topology in arrays:
+                vertices_per_primitive: int = LINE_VERTICES if topology == TOPOLOGY_LINES else TRIANGLE_VERTICES
+                count: int = (len(indices) if indices is not None else len(vertices)) // vertices_per_primitive
+                mesh_rows: np.ndarray = np.ascontiguousarray(vertices, np.float32).view(LINE_VERTEX).reshape(-1)
+                mesh: int = self.renderer.set_prim_mesh(mesh_rows, FVF_LINE, indices)
+                meshes.append((mesh, count, topology))
+        except Exception as error:
+            if not _recoverable(error):
+                raise
+            return [f"Object overlays not drawn: {error}"]
+        return []
 
     @property
     def object_draws(self):
@@ -723,7 +867,11 @@ class OverlayScene:
             return []
         return [(effect, mesh, 0, count, -1, PRESET_SELECTION,
                  PRESET_SHAPE_XRAY_AFTER if topology == TOPOLOGY_SCREEN else PRESET_BLOB_AFTER, texture, topology, -1)
-                for mesh, count, topology in self._object_meshes]
+                for mesh, count, topology in (*self._object_meshes, *self._feature_screen.meshes,
+                                              *(mesh for part in self._gameplay_screen for mesh in part.meshes),
+                                              *self._selection_gesture_meshes,
+                                              *self._cinematic_paths.meshes, *self._cinematic_lines.meshes,
+                                              *self._cinematic_keys.meshes, *self._cinematic_markers.meshes)]
 
     def set_model(self, model):
         heights = None if model is None else model.heights
@@ -827,7 +975,11 @@ class OverlayScene:
             out += self._selection_failures
             if self._selection_mesh is not None and HIGHLIGHT_TEXTURE_KEY in self._texture_failures:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
-        return (out + self._object_failures + self._zone_failures + self._slope_failures
+        return (out + self._object_failures + self._selection_gesture_failures
+                + self._feature_screen.failures + [failure for part in self._gameplay_screen for failure in part.failures]
+                + self._cinematic_paths.failures + self._cinematic_lines.failures
+                + self._cinematic_keys.failures + self._cinematic_markers.failures
+                + self._zone_failures + self._slope_failures
                 + self._footprint_failures + [f for key in TINT_KEYS for f in self._tint_failures.get(key, ())]
                 + self._drape_failures
                 + self._generator_failures + self._line_failures
@@ -1080,7 +1232,10 @@ class OverlayScene:
         self._textures, self._texture_failures = {}, {}
 
     def _sync_texture(self):
-        if not self._texture_dirty or (self._brush is None and not self._selection and not self._object_meshes):
+        has_overlays: bool = self._brush is not None or bool(
+            self._selection or self._object_meshes or self._selection_gesture_meshes
+        )
+        if not self._texture_dirty or not has_overlays:
             return
         self._release_textures()
         for key, name in _TEXTURES.items():
@@ -1288,7 +1443,7 @@ class OverlayScene:
     def _sync_rings(self):
         model = self._model
         heights = None if model is None else model.heights
-        key = self._ranges if self._ranges and model is not None else None
+        key = self._ranges if self._overlay_style == "legacy" and self._ranges and model is not None else None
         # The model and document by identity, not value: the water level is a
         # document read (milliseconds), and an edit replaces the model.
         built = self._rings_for
@@ -1344,7 +1499,12 @@ class OverlayScene:
                     or self._shape_surface is not None or self._generator is not None
                     or self._slope is not None or self._footprints is not None
                     or any(part is not None for part in self._tints.values()))
-        needs_alpha: bool = bool(self._object_meshes or features or self._ground_screen_mesh is not None)
+        needs_alpha: bool = bool(self._object_meshes or self._selection_gesture_meshes
+                                 or self._feature_screen.meshes or any(part.meshes for part in self._gameplay_screen)
+                                 or self._cinematic_paths.meshes or self._cinematic_lines.meshes
+                                 or self._cinematic_keys.meshes
+                                 or self._cinematic_markers.meshes
+                                 or features or self._ground_screen_mesh is not None)
         if needs_alpha and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
@@ -1438,8 +1598,21 @@ class OverlayScene:
         if self._object_white is not None:
             self.renderer.release_texture(self._object_white)
             self._object_white = None
-        for mesh, _, _ in self._object_meshes: self.renderer.release_mesh(mesh)
+        for mesh, _, _ in (*self._object_meshes, *self._feature_screen.meshes,
+                           *(mesh for part in self._gameplay_screen for mesh in part.meshes),
+                           *self._selection_gesture_meshes,
+                           *self._cinematic_paths.meshes, *self._cinematic_lines.meshes,
+                           *self._cinematic_keys.meshes, *self._cinematic_markers.meshes):
+            self.renderer.release_mesh(mesh)
+        self._feature_screen = _ScreenPart()
+        self._gameplay_screen = tuple(_ScreenPart() for _ in EMPTY_GAMEPLAY_GUIDES)
+        self._cinematic_paths = _ScreenPart()
+        self._cinematic_lines = _ScreenPart()
+        self._cinematic_keys = _ScreenPart()
+        self._cinematic_markers = _ScreenPart()
         self._object_meshes, self._object_key = [], None
+        self._selection_gesture_meshes, self._selection_gesture_key = [], None
+        self._selection_gesture_failures = []
         for mesh, _ in (*self._feature_meshes, *self._marker_meshes): self.renderer.release_mesh(mesh)
         self._feature_meshes, self._feature_key = [], None
         self._marker_meshes, self._marker_key = [], None

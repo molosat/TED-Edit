@@ -390,10 +390,19 @@ def test_overlay_paths_in_2d_and_3d(d3d_balance_window, app, monkeypatch):
     window.view_host.show_workspace("2d")
     app.processEvents()
     window.view.viewport().repaint()
-    cached = window.view._balance_paths
-    assert cached[0] is paths and cached[1].elementCount() > 1 and cached[2].elementCount() > 1
-    window.view.viewport().repaint()
-    assert window.view._balance_paths is cached
+    if window.shell.name == "modern":
+        from tededit.overlay_shapes import Polyline
+
+        guides: tuple[Polyline, ...] = window.view._feature_tool_shapes
+        assert len(guides) == len(paths.starts) + len(paths.pads)
+        assert all(isinstance(guide, Polyline) for guide in guides)
+        window.view.viewport().repaint()
+        assert window.view._feature_tool_shapes is guides
+    else:
+        cached = window.view._balance_paths
+        assert cached[0] is paths and cached[1].elementCount() > 1 and cached[2].elementCount() > 1
+        window.view.viewport().repaint()
+        assert window.view._balance_paths is cached
     # 3D rows: draped, in the path colours.
     heights = np.zeros((33, 33), np.float32)
     rows = ov.feature_overlay_lines(FeatureOverlays(balance=paths), HeightfieldGeometry(heights))

@@ -21,7 +21,9 @@ from ..overlay_style import (
     POLYLINE_MIN_POINTS,
     RGB_MASK,
     OverlayStyle,
+    ProjectedPoints,
     apply_opacity,
+    clip_polyline_runs,
     dash_runs,
 )
 
@@ -32,7 +34,7 @@ FEATHER_STROKE_COVERAGE = ((1.0, 0.25), (HALF_RATIO, 0.75), (0.0, 1.0))
 
 def paint_ground_path(
     painter: QPainter,
-    points_px: list[QPointF],
+    points_px: list[QPointF] | QPolygonF,
     stroke_argb: int,
     fill_argb: int,
     style: OverlayStyle,
@@ -41,7 +43,7 @@ def paint_ground_path(
 ) -> None:
     if fill_argb:
         path = QPainterPath()
-        path.addPolygon(QPolygonF(points_px))
+        path.addPolygon(points_px if isinstance(points_px, QPolygonF) else QPolygonF(points_px))
         painter.fillPath(path, QColor.fromRgba(fill_argb))
     if is_dashed:
         pixels: np.ndarray = np.array([(point.x(), point.y()) for point in points_px])
@@ -57,6 +59,22 @@ def paint_ground_path(
     paint_band(painter, points_px, stroke_argb, style.line_px, style)
 
 
+def visible_axis_dashes(
+    points_px: list[QPointF], width_px: int, height_px: int, style: OverlayStyle,
+) -> tuple[QPolygonF, ...]:
+    pixels: np.ndarray = np.array([(point.x(), point.y()) for point in points_px])
+    margin_px: float = style.line_px * HALF_RATIO + style.outline_px + style.feather_px
+    projected: ProjectedPoints = ProjectedPoints(pixels, np.ones(len(pixels), dtype=bool))
+    visible: tuple[np.ndarray, ...] = clip_polyline_runs(projected, width_px, height_px, margin_px)
+    if not visible:
+        return ()
+    (axis,) = visible
+    # Start the dash pattern at the world axis endpoint, even when it is offscreen.
+    phase_px: float = math.dist(pixels[0], axis[0])
+    runs: list[np.ndarray] = dash_runs(axis, style.brush_dash_px, style.brush_dash_gap_px, phase_px=phase_px)
+    return tuple(QPolygonF([QPointF(x, y) for x, y in run]) for run in runs)
+
+
 def paint_brush_dot(painter: QPainter, centre_px: QPointF, style: OverlayStyle) -> None:
     radius_px: float = style.brush_dot_px * HALF_RATIO
     painter.setPen(Qt.PenStyle.NoPen)
@@ -66,14 +84,19 @@ def paint_brush_dot(painter: QPainter, centre_px: QPointF, style: OverlayStyle) 
 
 def paint_band(
     painter: QPainter,
-    points_px: Sequence[QPointF],
+    points_px: Sequence[QPointF] | QPolygonF | QPainterPath,
     argb: int,
     width_px: float,
     style: OverlayStyle,
 ) -> None:
-    if len(points_px) < POLYLINE_MIN_POINTS:
-        return
-    path = QPolygonF(points_px)
+    if isinstance(points_px, QPainterPath):
+        if points_px.isEmpty():
+            return
+        path: QPolygonF | QPainterPath = points_px
+    else:
+        if len(points_px) < POLYLINE_MIN_POINTS:
+            return
+        path = points_px if isinstance(points_px, QPolygonF) else QPolygonF(points_px)
     _paint_feathered_stroke(
         painter,
         path,
@@ -85,7 +108,7 @@ def paint_band(
 
 
 def _paint_feathered_stroke(
-    painter: QPainter, path: QPolygonF, argb: int, width_px: float, feather_px: float
+    painter: QPainter, path: QPolygonF | QPainterPath, argb: int, width_px: float, feather_px: float
 ) -> None:
     colour = QColor.fromRgba(argb)
     opacity: float = colour.alphaF()
@@ -99,7 +122,10 @@ def _paint_feathered_stroke(
         pen.setColor(colour)
         pen.setWidthF(width_px + STROKE_SIDES * (feather_px * feather_ratio))
         painter.setPen(pen)
-        painter.drawPolyline(path)
+        if isinstance(path, QPainterPath):
+            painter.strokePath(path, pen)
+        else:
+            painter.drawPolyline(path)
         previous_alpha = alpha
 
 
@@ -123,16 +149,32 @@ def paint_handle(
     )
 
 
+def paint_guide_mark(
+    painter: QPainter, centre_px: QPointF, style: OverlayStyle, heading_degrees: float | None = None,
+    *, fill_argb: int | None = None,
+) -> None:
+    colour: int = style.neutral_argb if fill_argb is None else fill_argb
+    _paint_disc(painter, centre_px, style.ghost_radius_px, colour, style.outline_argb, style)
+    if heading_degrees is not None:
+        _paint_heading_tick(painter, centre_px, heading_degrees, style.neutral_argb, style)
+
+
 def paint_ghost(
     painter: QPainter, centre_px: QPointF, heading_degrees: float, style: OverlayStyle
 ) -> None:
     fill_argb: int = apply_opacity(style.neutral_argb, style.ghost_opacity_ratio)
     rim_argb: int = apply_opacity(style.outline_argb, style.ghost_opacity_ratio)
     _paint_disc(painter, centre_px, style.ghost_radius_px, fill_argb, rim_argb, style)
+    _paint_heading_tick(painter, centre_px, heading_degrees, fill_argb, style)
+
+
+def _paint_heading_tick(
+    painter: QPainter, centre_px: QPointF, heading_degrees: float, argb: int, style: OverlayStyle,
+) -> None:
     # Map y points down, while heading zero points north in world space.
     angle: float = math.radians(heading_degrees)
     direction = QPointF(-math.sin(angle), -math.cos(angle))
-    tick = QPen(QColor.fromRgba(fill_argb))
+    tick = QPen(QColor.fromRgba(argb))
     tick.setWidthF(style.line_px)
     tick.setCapStyle(Qt.PenCapStyle.FlatCap)
     painter.setPen(tick)

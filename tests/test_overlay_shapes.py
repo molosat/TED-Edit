@@ -1,4 +1,4 @@
-"""Verify the viewport-independent roles and terrain drape of spline shapes."""
+"""Verify viewport-independent guide roles and terrain draping."""
 
 from types import SimpleNamespace
 
@@ -7,6 +7,7 @@ import pytest
 
 from tededit import terrain_surface
 from tededit.alo import AloModel
+from tededit.balance import BalanceOverlay
 from tededit.brush_outline import OUTLINE_LIFT, brush_outline, outline_unit
 from tededit.brushes import Brush, BrushTip, weights
 from tededit.controllers.object_tools import PlacedSplineOverlay, SplineOverlay
@@ -14,15 +15,19 @@ from tededit.d3d.objects import ObjectAssets, ObjectRequest, ObjectType
 from tededit.d3d.overlays import object_overlay_lines, selection_size
 from tededit.model import ObjectInfo
 from tededit.overlay_shapes import (
+    TOOL_GUIDE_LIFT_WORLD,
     Marker,
     Polyline,
     SelectionBox,
     ShapeRole,
+    ZoneCell,
+    balance_path_shapes,
     brush_shapes,
     ground_screen_triangles,
     selection_box_for_object,
     selection_shapes,
     spline_shapes,
+    zone_cell_shapes,
 )
 from tededit.overlay_style import COLOUR_COLUMN, MODERN_STYLE, apply_opacity
 from tededit.ui.viewport_input import ObjectOverlays
@@ -59,6 +64,41 @@ NEAR_PLANE_RING = (
     (-0.5, 0.5, -0.5), (-0.5, -0.5, -0.5),
 )
 BOUNDLESS_MODEL_SCALE = 4.0
+ZONE_RING_CELLS = frozenset({
+    (0, 0), (1, 0), (2, 0),
+    (0, 1),         (2, 1),
+    (0, 2), (1, 2), (2, 2),
+})
+DIAGONAL_ZONE_CELLS = frozenset({(0, 0), (1, 1)})
+ZONE_RING_POINT_COUNTS = (5, 13)
+DIAGONAL_ZONE_POINT_COUNTS = (5, 5)
+
+
+@pytest.mark.parametrize(
+    ("cells", "point_counts"),
+    [(ZONE_RING_CELLS, ZONE_RING_POINT_COUNTS), (DIAGONAL_ZONE_CELLS, DIAGONAL_ZONE_POINT_COUNTS)],
+)
+def test_zone_outlines_keep_holes_and_diagonal_contacts(cells: frozenset[ZoneCell], point_counts: tuple[int, ...]) -> None:
+    outlines: tuple[Polyline, ...] = zone_cell_shapes(cells, ShapeRole.ZONE_PAINT, None, terrain_surface.D3D)
+    assert tuple(sorted(len(outline.points_world) for outline in outlines)) == point_counts
+    for outline in outlines:
+        np.testing.assert_array_equal(outline.points_world[0], outline.points_world[-1])
+
+
+def test_balance_guides_without_heights_keep_the_lifted_path_points() -> None:
+    start: np.ndarray = np.array([(20.0, 40.0), (30.25, 45.0), (40.0, 60.0)])
+    pad: np.ndarray = np.array([(40.0, 60.0), (-10.5, 50.0)], dtype=np.float32)
+    empty: np.ndarray = np.empty((0, 2))
+    paths: tuple[np.ndarray, ...] = (start, pad, empty)
+    guides: tuple[Polyline, ...] = balance_path_shapes(
+        BalanceOverlay(starts=(start,), pads=(pad, empty)), None, terrain_surface.D3D,
+    )
+    assert len(guides) == len(paths)
+    for guide, path in zip(guides, paths):
+        assert guide.role is ShapeRole.GUIDE
+        assert isinstance(guide.points_world, np.ndarray)
+        expected: np.ndarray = np.array([(x, y, TOOL_GUIDE_LIFT_WORLD) for x, y in path]).reshape(-1, 3)
+        np.testing.assert_array_equal(guide.points_world, expected)
 
 
 def test_pending_spline_yields_curve_and_one_handle_per_point() -> None:

@@ -7,6 +7,10 @@ computes it and the router replaces ``drag`` while a marker moves.
 """
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..overlay_shapes import PointWorld
 
 
 @dataclass(frozen=True)
@@ -46,11 +50,21 @@ class CinematicOverlays:
     the sampled paths (one polyline per continuous run; cuts break them), the
     typed key markers, the selected key, the dragged marker and the selected
     Move event's destination. View state, never document state."""
-    camera: tuple | None = None
-    target: tuple | None = None
-    camera_path: tuple = ()      # tuple of polylines; each a tuple of (x, y, z)
-    target_path: tuple = ()
-    keys: tuple = ()             # ((slot, row, (x, y, z)), ...)
-    selected: tuple | None = None   # (slot, row)
-    drag: tuple | None = None       # (x, y, z) of the dragged marker
-    event: tuple | None = None      # (x, y, z) of the selected Move destination
+    camera: "PointWorld | None" = None
+    target: "PointWorld | None" = None
+    camera_path: "tuple[tuple[PointWorld, ...], ...]" = ()  # tuple of polylines; each a tuple of (x, y, z)
+    target_path: "tuple[tuple[PointWorld, ...], ...]" = ()
+    keys: "tuple[tuple[int, int, PointWorld], ...]" = ()   # ((slot, row, (x, y, z)), ...)
+    selected: tuple[int, int] | None = None         # (slot, row)
+    drag: "PointWorld | None" = None                # (x, y, z) of the dragged marker
+    event: "PointWorld | None" = None               # (x, y, z) of the selected Move destination
+    hover_key: tuple[int, int] | None = None
+    hover_marker: "PointWorld | None" = None
+
+    def has_guides(self) -> bool:
+        return any((self.camera, self.target, self.camera_path, self.target_path, self.keys, self.drag, self.event))
+
+    def active_key(self) -> tuple[int, int] | None:
+        if self.drag is not None or self.hover_marker is not None:
+            return None
+        return self.hover_key or self.selected

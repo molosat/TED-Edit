@@ -4,6 +4,8 @@
 drag, the clamp, and every way a drag ends without a write."""
 
 import os
+from collections.abc import Iterator
+from dataclasses import replace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -17,12 +19,17 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QToolBar
 
-from tededit import bounds_edit, fields
+from tededit import bounds_edit, fields, overlay_style, terrain_surface
 from tededit.controllers import Controllers
 from tededit.d3d import overlays as d3d_overlays
+from tededit.d3d.camera import EditorCamera
+from tededit.model import MapModel
 from tededit.object_layers import UserLayer
+from tededit.overlay_shapes import TOOL_GUIDE_LIFT_WORLD, bounds_handle_points
 from tededit.session import Session
+from tededit.ui import viewport_input
 from tededit.ui.main_window import MainWindow
+from tededit.ui.terrain3d import Terrain3DView
 from tededit.ui.viewport_input import ViewportInput
 from editing_helpers import app, fake_3d, layered, make_window, mirror_map, object_map  # noqa: F401
 from toolbar_assertions import assert_modern_has_no_toolbars
@@ -112,6 +119,112 @@ def test_drag_left_edge_one_entry_gl(rig):
     assert doc.history.entries()[0] == ("Playable bounds",)
     assert doc.playable_bounds() == ((160.0, 100.0), (500.0, 500.0))
     assert hub.bounds.draft is None and not hub.bounds.dragging()
+
+
+def test_modern_bounds_release_outside_clears_hover(rig: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    doc, hub, surface, router = rig
+    monkeypatch.setattr(ObjectSurface, "overlay_style", "modern")
+    monkeypatch.setattr(surface, "view_size", lambda: (114, 600))
+    handles_on(hub)
+    drag(rig, (100, 220), (120, 220))
+    assert doc.playable_bounds() == ((120.0, 100.0), (500.0, 500.0))
+    assert hub.bounds.draft is None and router._bounds_action is None
+    assert hub.bounds.hover_edge is None
+
+
+@pytest.fixture
+def modern_bounds_view(rig: tuple) -> Iterator[Terrain3DView]:
+    doc, hub, _surface, _router = rig
+    view = Terrain3DView()
+    view.resize(800, 600)
+    view.set_model(doc.to_model())
+    view.set_overlay_style("modern")
+    view.input.bind_controllers(hub)
+    view.input.set_effective_tool("Select")
+    handles_on(hub)
+    try:
+        yield view
+    finally:
+        view.close()
+
+
+def test_modern_bounds_whole_edge_is_pickable_only_within_clip_depth(modern_bounds_view: Terrain3DView) -> None:
+    view = modern_bounds_view
+    edge_x, sample_y = 100.0, 220.0
+    camera = EditorCamera((edge_x, sample_y, 0), 89, 0, 700, far=1000)
+    view.camera = camera
+    pointer = QPointF(*view.project([(edge_x, sample_y, view.ground_height_at(edge_x, sample_y))])[0])
+    assert view.input._bounds_hover(pointer) == "left"
+    view.camera = replace(camera, far=200)
+    assert not len(view.object_overlay_screen_rows(*view.view_size(), 1.0))
+    assert view.input._bounds_hover(pointer) is None
+
+
+def test_modern_bounds_hover_batches_projection_and_depth_crossings(
+    modern_bounds_view: Terrain3DView, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    view = modern_bounds_view
+    view.camera = EditorCamera((300, 300, 0), 45, 0, 700, far=700)
+    sampled: list[int] = []
+    projected: list[np.ndarray] = []
+    clipped: list[int] = []
+    heights_at = terrain_surface.Surface.heights_at
+    project_points = viewport_input.project_points
+    clip_segments = overlay_style._clip_segments_to_frustum
+
+    def sample(surface: terrain_surface.Surface, heights: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        sampled.append(len(x))
+        return heights_at(surface, heights, x, y)
+
+    def project(world: np.ndarray, view_matrix: np.ndarray, projection: np.ndarray,
+                width: int, height: int) -> overlay_style.ProjectedPoints:
+        projected.append(world)
+        return project_points(world, view_matrix, projection, width, height)
+
+    def clip(starts: np.ndarray, ends: np.ndarray, width: int, height: int,
+             margin: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        depth = overlay_style.CLIP_DEPTH_COLUMN
+        w = overlay_style.CLIP_W_COLUMN
+        start_inside: np.ndarray = (starts[:, w] > 0) & (starts[:, depth] >= 0) & (starts[:, depth] <= starts[:, w])
+        end_inside: np.ndarray = (ends[:, w] > 0) & (ends[:, depth] >= 0) & (ends[:, depth] <= ends[:, w])
+        assert (start_inside ^ end_inside).all()
+        clipped.append(len(starts))
+        return clip_segments(starts, ends, width, height, margin)
+
+    monkeypatch.setattr(terrain_surface.Surface, "heights_at", sample)
+    monkeypatch.setattr(viewport_input, "project_points", project)
+    monkeypatch.setattr(overlay_style, "_clip_segments_to_frustum", clip)
+
+    pointer = QPointF()
+    assert view.input._bounds_hover(pointer) is None
+    assert len(projected) == 1
+    assert sampled == [len(projected[0])]
+    assert set(bounds_handle_points(RECT)) <= {tuple(point[:2]) for point in projected[0]}
+    crossing_count, = clipped
+    assert crossing_count > 1
+    assert view.input._bounds_hover(pointer) is None
+    assert len(projected) == 2 and projected[1] is projected[0]
+    assert sampled == [len(projected[0])]
+    assert clipped == [crossing_count, crossing_count]
+
+
+def test_modern_bounds_hover_follows_in_place_height_edit(modern_bounds_view: Terrain3DView) -> None:
+    view = modern_bounds_view
+    model: MapModel = view._model
+    edge_x, sample_y = 100.0, 200.0
+    view.camera = EditorCamera((edge_x, sample_y, 0), 45, 0, 700)
+
+    def edge_pixel() -> QPointF:
+        height: float = view.ground_height_at(edge_x, sample_y) + TOOL_GUIDE_LIFT_WORLD
+        return QPointF(*view.project([(edge_x, sample_y, height)])[0])
+
+    before: QPointF = edge_pixel()
+    assert view.input._bounds_hover(before) == "left"
+    edge_column: int = int(edge_x / terrain_surface.CELL)
+    model.heights[:, edge_column] += 180
+    view.set_model(model)
+    assert view.input._bounds_hover(before) is None
+    assert view.input._bounds_hover(edge_pixel()) == "left"
 
 
 def test_drag_left_edge_one_entry_2d(make_window, app, tmp_path):

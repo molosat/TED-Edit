@@ -10,7 +10,11 @@ from ..d3d.quality import (DETAIL_CHOICES, DETAIL_POST_EFFECTS_MIN, SHADER_LEVEL
 from ..model import MapModel
 from ..overlay_style import MODERN_STYLE
 from dataclasses import replace
+from typing import TYPE_CHECKING
 from .schema import Applicability, Command, Setting, StateSource
+
+if TYPE_CHECKING:
+    from ..ui.viewport_input import ViewportSurface
 
 LAYER_LABELS = {
     "height": "Height", "light": "Baked light", "texture": "Texture layer",
@@ -92,6 +96,7 @@ DEFAULT_OPACITY = {"height": 100, "light": 25, "texture": 35, "passability": 35,
 SETTINGS_GROUP = "view/"
 OUTSIDE_DIM_LABEL = "Dim outside playable bounds"
 OUTSIDE_DIM_SETTING = "outside_dim_visible"
+TRACKS_VISIBLE_SETTING = "tracks_visible"
 OUTSIDE_DIM_ORDER = 108
 FULL_OPACITY_PERCENT = 100
 
@@ -189,6 +194,8 @@ class ViewController(ToolController):
 
     def __init__(self, hub):
         super().__init__(hub)
+        # An unset track preference follows the viewport style until the user chooses.
+        self._values.pop(TRACKS_VISIBLE_SETTING)
         self.model = None
         self.notice = ""
         self.graphics_quality = GraphicsQuality()
@@ -230,6 +237,12 @@ class ViewController(ToolController):
     def _session_changed(self, name):
         if name == "mirror":       # the Symmetry differences layer needs a live mirror mode
             self.request_refresh()
+
+    def get(self, name: str) -> object:
+        if name == TRACKS_VISIBLE_SETTING and name not in self._values:
+            surface: ViewportSurface | None = getattr(self.host, "view", None)
+            return surface is not None and surface.overlay_style == "modern"
+        return super().get(name)
 
     def set(self, name, value, *, force=False):
         if name == "faction_filter":

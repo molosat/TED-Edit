@@ -2,7 +2,8 @@
 import math
 from dataclasses import dataclass, replace
 from time import monotonic
-from typing import Protocol, TYPE_CHECKING, Sequence, Mapping
+from typing import Callable, Protocol, TYPE_CHECKING, Sequence, Mapping
+from weakref import ref
 
 import numpy as np
 from ..original_brushes import LEVELING_STYLE
@@ -10,25 +11,40 @@ from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 
 from .timers import call_later
-from .. import camera_math, kernel
+from .. import camera_math, kernel, overlay_style
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from .. import terrain_surface
 from ..controllers.object_tools import FieldOverlay, PlacedSplineOverlay, SplineOverlay
-from ..overlay_shapes import spline_handle_points
+from ..overlay_shapes import (
+    TOOL_GUIDE_LIFT_WORLD, PointWorld, PointXY, TrackPoint, WorldBounds, ZoneCell, bounds_handle_points, ground_guide_points,
+    spline_handle_points, track_guide_points,
+)
+from ..overlay_style import MODERN_STYLE, PIXEL_AXES, WORLD_AXES, OverlayStyleName, ProjectedPoints, project_points
 from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
+from ..terrain import CELL_SIZE
 
 if TYPE_CHECKING:
+    from ..balance import BalanceOverlay
     from .interface_switch import InterfaceSwitcher
     from .shells import Shell
     from ..brushes import Brush
+    from ..controllers.bounds import BoundsController, BoundsOverlay
+    from ..controllers.cinematic_tools import Marker as CinematicMarker
     from ..controllers.density_tool import DensityTool, WorldPoint
+    from ..controllers.features import TracksController, ZonesController
     from ..controllers.objects import ObjectsController
+    from ..controllers.paths import PathController
+    from ..controllers.shaping import ShapeController
     from ..controllers.spline_tool import SplineTool
     from ..document import MapDocument
+    from ..drop_zones import ZoneOverlay
+    from ..features import TrackInfo
     from ..model import MapModel
+    from ..paths import PathOverlay
+    from ..space_guides import ArrivalOverlay
     from ..terrain import HeightfieldGeometry
     from ..cinematic_eval import CinematicSample
 
@@ -36,9 +52,9 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class ObjectOverlays:
     ghost: tuple[int, tuple[float, float, float], float] | None = None
-    line_preview: tuple = ()
+    line_preview: tuple[PointWorld, ...] = ()
     marquee: tuple[int, int, int, int] | None = None
-    ruler: tuple | None = None
+    ruler: tuple[PointWorld, PointWorld] | None = None
     scatter_ring: tuple[tuple[float, float, float], float] | None = None
     scatter_ghosts: tuple[tuple[int, tuple[float, float, float], float], ...] = ()
     spline: SplineOverlay | None = None      # the pending spline (W3): points, curve and ghosts
@@ -53,31 +69,37 @@ class ObjectOverlays:
 @dataclass(frozen=True)
 class FeatureOverlays:
     """Decal, track and AI zone gesture overlays; view state, never document state."""
-    decal_footprint: tuple = ()          # world (x, y) corners of the Shift placement outline
-    decal_selection: tuple = ()          # one corner tuple per selected decal, moved while dragging
-    zone_footprint: frozenset = frozenset()   # brush cells under the cursor
-    zone_preview: frozenset = frozenset()     # cells gathered by the open stroke
+    decal_footprint: tuple[PointXY, ...] = ()  # world corners of the Shift-placement preview
+    decal_selection: tuple[tuple[PointXY, ...], ...] = ()  # selected decal corners, translated during a drag
+    zone_footprint: frozenset[ZoneCell] = frozenset()   # brush cells under the cursor
+    zone_preview: frozenset[ZoneCell] = frozenset()     # cells gathered by the open stroke
     zone_preview_mode: str = ""
-    pending_track: tuple = ()            # world (x, y, z) points of the pending track
-    track_drag: tuple | None = None      # world (x, y, z) of the dragged control point
+    pending_track: tuple[TrackPoint, ...] = ()            # world (x, y, z) points of the pending track
+    track_drag: TrackPoint | None = None      # world (x, y, z) of the dragged control point
+    selected_track: "TrackInfo | None" = None
+    track_active_index: int | None = None
     shape: ShapeOverlay | None = None    # the pending Ramp or Plateau (W1)
-    measure: tuple = ()                  # world (x, y) points of the Measure polyline (W2)
+    shape_active_index: int | None = None
+    measure: tuple[PointXY, ...] = ()     # world-space measurement vertices
     mirror: MirrorOverlay | None = None  # the live mirror's axes (W4); the brush outline's images follow it
-    balance: object = None               # the balance report's BalanceOverlay (W6), equal by identity
-    protect: tuple = ()                  # closed world outlines of the protect regions (X1)
-    masked: tuple = ()                   # world (x, y) of brush vertices the mask or a region keeps (X1)
-    mask_polygon: tuple = ()             # the active family's closed mask polygon outline (row 1.7)
-    footprint_selection: tuple = ()      # world (x, y) centres of the selected objects' footprint cells (X3)
-    path: object = None                  # the Path tool's PathOverlay (X4), equal by identity
-    bounds: object = None                # the playable-bounds handles' BoundsOverlay (X6)
-    arrival: object = None               # the space arrival lines' ArrivalOverlay (M9), equal by identity
-    drop_zones: object = None            # the reinforcement zones' ZoneOverlay (E4, E12), equal by identity
+    balance: "BalanceOverlay | None" = None               # the balance report's BalanceOverlay (W6), equal by identity
+    protect: tuple[tuple[PointXY, ...], ...] = ()                  # closed world outlines of the protect regions (X1)
+    masked: tuple[PointXY, ...] = ()                   # world (x, y) of brush vertices the mask or a region keeps (X1)
+    mask_polygon: tuple[tuple[PointXY, ...], ...] = ()             # the active family's closed mask polygon outline (row 1.7)
+    footprint_selection: tuple[PointXY, ...] = ()  # world centres of selected footprint cells
+    path: "PathOverlay | None" = None                  # the Path tool's PathOverlay (X4), equal by identity
+    path_draft_point: PointXY | None = None
+    path_active_index: int | None = None
+    bounds: "BoundsOverlay | None" = None    # the playable-bounds handles' BoundsOverlay (X6)
+    arrival: "ArrivalOverlay | None" = None  # the space arrival lines' ArrivalOverlay (M9), equal by identity
+    drop_zones: "ZoneOverlay | None" = None  # the reinforcement zones' ZoneOverlay (E4, E12), equal by identity
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
 LASSO_POINTS = 512       # the object lasso keeps every other point past this (the first kept)
 LASSO_STEP = 4           # pixels between kept lasso points
 CINEMATIC_TOOLS = ("Cinematics",)
+CINEMATIC_MARKER_PRIORITY = {"key": 0, "camera": 1, "target": 1, "event": 2}
 TRACK_PICK_PIXELS = 12
 BOUNDS_HANDLE_PIXELS = 10   # a playable-bounds edge within this of the cursor is hovered (X6)
 BOUNDS_SAMPLE_STEP = 100.0  # world units between the edge samples projected for the hover
@@ -133,6 +155,10 @@ def eyedropper_cursor(*, empty):
 
 class ViewportSurface(Protocol):
     camera: EditorCamera
+    @property
+    def overlay_style(self) -> OverlayStyleName: ...
+    @property
+    def tracks_visible(self) -> bool: ...
     @property
     def effective_camera(self) -> EditorCamera | LookThroughCamera: ...
     @property
@@ -455,13 +481,16 @@ class ViewportInput(QObject):
         self._hover_hit = None
         self._feature_action = None
         self._feature_hover_cell = None
+        self._track_hover: int | None = None
         self._feature_overlays = FeatureOverlays()
         self._cinematic_action = None
+        self._cinematic_hover: CinematicMarker | None = None
         self._cinematic_base = None     # the overlay state at the press; the drag replaces ``drag``
         self._shape_action = None       # "handle" or "lasso" while the button is down
         self._lasso = []                # the object lasso's pixel points while dragging (X3)
         self._path_action = None        # "handle" while a path point is dragged (X4)
         self._bounds_action = None      # the dragged playable-bounds edge (X6)
+        self._bounds_hover_samples: tuple[tuple[object, ...], np.ndarray, np.ndarray] | None = None
         self._cinematic_last = None
         self.scatter_timer = QTimer(self)
         self.scatter_timer.setTimerType(Qt.PreciseTimer)
@@ -497,6 +526,7 @@ class ViewportInput(QObject):
             self.controllers.objects.transients_cleared.disconnect(self._clear_objects)
             self.controllers.zones.changed.disconnect(self._zones_changed)
             self.controllers.tracks.pending_changed.disconnect(self._push_pending_track)
+            self.controllers.tracks.record_loaded.disconnect(self.sync_track_guides)
             self.controllers.decals.selection_changed.disconnect(self._push_decal_rings)
             self.controllers.decals.record_loaded.disconnect(self._push_decal_rings)
             self.controllers.cinematics.gesture_cancelled.disconnect(self.cancel_cinematic_gestures)
@@ -527,6 +557,7 @@ class ViewportInput(QObject):
         controllers.objects.transients_cleared.connect(self._clear_objects)
         controllers.zones.changed.connect(self._zones_changed)
         controllers.tracks.pending_changed.connect(self._push_pending_track)
+        controllers.tracks.record_loaded.connect(self.sync_track_guides)
         # The rings follow the selection however it changes: a Shift-place,
         # the record list, Delete, undo and redo.
         controllers.decals.selection_changed.connect(self._push_decal_rings)
@@ -570,6 +601,7 @@ class ViewportInput(QObject):
             self._effective_tool = tool
             self.surface.set_hover(None)
             self._push_decal_rings()
+            self.sync_track_guides()
             last: ObjectOverlays | None = getattr(self, "_pushed_objects", None)
             if last is not None and self.controllers is not None:
                 has_spline_overlays: bool = bool(last.placed_splines) or self._spline_mode()
@@ -730,6 +762,19 @@ class ViewportInput(QObject):
             if pending.active else ()
         self._push_features(pending_track=points)
 
+    def sync_track_guides(self) -> None:
+        if self.controllers is None:
+            return
+        track: TracksController = self.controllers.tracks
+        current: TrackInfo | None = track.current() if self.effective_tool == "Tracks" else None
+        shown: FeatureOverlays = self._feature_overlays
+        if current != shown.selected_track:
+            self._track_hover = None
+        index: int = track.point if self._track_hover is None else self._track_hover
+        active: int | None = index if current is not None and 0 <= index < len(current.points) else None
+        if current != shown.selected_track or active != shown.track_active_index:
+            self._push_features(selected_track=current, track_active_index=active)
+
     def _ground_xy(self, pos):
         hit = self.surface.pick_ground(pos)
         return None if hit is None else (float(hit[0]), float(hit[1]))
@@ -758,21 +803,66 @@ class ViewportInput(QObject):
                                  for px, py in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))))
         return tuple(corners)
 
-    def _pick_track_point(self, pos):
-        """The control point nearest the cursor on screen, within TRACK_PICK_PIXELS."""
-        best = None
-        for track, record in enumerate(self.controllers.tracks.records()):
-            points = np.array([(tuple(p[:3]) + (0., 0., 0.))[:3] for p in record.points], dtype=float).reshape(-1, 3)
-            if not len(points):
+    def _pick_track_point(self, pos: QPointF) -> tuple[int, int] | None:
+        """Pick the nearest control point within the current style's handle radius."""
+        surface: ViewportSurface = self.surface
+        is_modern: bool = surface.overlay_style == "modern"
+        if is_modern and not surface.tracks_visible:
+            return None
+        best: tuple[float, int, int] | None = None
+        tracks: TracksController = self.controllers.tracks
+        for track, record in enumerate(tracks.records()):
+            if not record.points:
                 continue
-            screen = self.surface.project(points)
-            for point, (x, y) in enumerate(screen):
-                distance = math.hypot(x - pos.x(), y - pos.y())
-                if distance <= TRACK_PICK_PIXELS and (best is None or distance < best[0]):
+            if is_modern:
+                screen: np.ndarray = self._project_track_handles(record)
+            else:
+                points: np.ndarray = np.array(
+                    [(tuple(point[:WORLD_AXES]) + (0.0,) * WORLD_AXES)[:WORLD_AXES] for point in record.points],
+                    dtype=float,
+                ).reshape(-1, WORLD_AXES)
+                screen = surface.project(points)
+            for point, (screen_x, screen_y) in enumerate(screen):
+                distance: float = math.hypot(screen_x - pos.x(), screen_y - pos.y())
+                is_active: bool = track == tracks.record and point == self._feature_overlays.track_active_index
+                radius_px: float = TRACK_PICK_PIXELS
+                if is_modern:
+                    radius_px = MODERN_STYLE.active_radius_px if is_active else MODERN_STYLE.handle_radius_px
+                if distance <= radius_px and (best is None or distance < best[0]):
                     best = (distance, track, point)
         return None if best is None else best[1:]
 
-    def _feature_press(self, event, operation):
+    def _project_track_handles(self, track: "TrackInfo") -> np.ndarray:
+        from ..d3d.prim_scene import water_level
+        from ..d3d.prims import TerrainSampler
+        from .d3d_view import D3DTerrainView
+
+        heights: np.ndarray | None = None
+        sampler: TerrainSampler | None = None
+        if isinstance(self.surface, CameraSurface):
+            geometry: HeightfieldGeometry = self.surface._heightfield_geometry()
+            heights = geometry.heights if geometry.valid else None
+        if heights is not None and isinstance(self.surface, D3DTerrainView):
+            sampler = TerrainSampler(heights, water=water_level(self.surface._document), sample_normals=False)
+        world_points: tuple[PointWorld, ...] = track_guide_points(
+            track.points, heights, terrain_surface.of(self.surface), track, sampler,
+        )
+        return self._project_visible_handles(world_points)
+
+    def _update_track_hover(self, position: QPointF) -> None:
+        shown: FeatureOverlays = self._feature_overlays
+        track: TrackInfo | None = shown.selected_track
+        if track is None or not track.points:
+            return
+        projected: np.ndarray = self._project_track_handles(track)
+        hovered: int | None = self._nearest_handle(
+            position, projected, shown.track_active_index, MODERN_STYLE.handle_radius_px, MODERN_STYLE.active_radius_px,
+        )
+        if hovered != self._track_hover:
+            self._track_hover = hovered
+            self.sync_track_guides()
+
+    def _feature_press(self, event: QMouseEvent, operation: str) -> bool:
         """Run one feature gesture's press; return True when it handled the event."""
         family = operation.split(".")[0]
         pos = event.position()
@@ -799,14 +889,7 @@ class ViewportInput(QObject):
         elif operation in ("tracks.start", "tracks.extend"):
             (tracks.start_at if operation == "tracks.start" else tracks.extend_at)(*world)
         elif operation == "tracks.pick":
-            hit = self._pick_track_point(pos)
-            if hit is not None:
-                signal = getattr(self.surface, "feature_picked", None)
-                if signal is not None:
-                    signal.emit("tracks", *hit)
-                if tracks.begin_point_drag(*hit):
-                    self._feature_action = "point_pending"
-                    self._capture()
+            self._press_track_point(pos, world)
         elif operation == "zones.click":
             zones.click_cell(world[0] / 20, world[1] / 20)
         elif operation == "zones.ctrl_click":
@@ -821,6 +904,26 @@ class ViewportInput(QObject):
             return False
         return True
 
+    def _press_track_point(self, position: QPointF, world: PointXY | None) -> None:
+        tracks: TracksController = self.controllers.tracks
+        is_map: bool = getattr(self.surface, "is_2d", False)
+        extends_draft: bool = is_map and tracks.pending.active
+        if extends_draft and world is not None:
+            tracks.extend_at(*world)
+            return
+        hit: tuple[int, int] | None = self._pick_track_point(position)
+        if is_map:
+            self.surface.select_track_at(position, hit)
+        elif hit is not None:
+            signal = getattr(self.surface, "feature_picked", None)
+            if signal is not None:
+                signal.emit("tracks", *hit)
+        if hit is not None and tracks.begin_point_drag(*hit):
+            self._track_hover = None
+            self.sync_track_guides()
+            self._feature_action = "point_pending"
+            self._capture()
+
     def _emit_cursor(self, world):
         """The status readout follows the cursor's ground point (grid units);
         the 2D view emits its own before it routes the move."""
@@ -828,13 +931,19 @@ class ViewportInput(QObject):
         if world is not None and signal is not None and not getattr(self.surface, "is_2d", False):
             signal.emit(world[0] / 20, world[1] / 20)
 
-    def _feature_move(self, event):
+    def _feature_move(self, event: QMouseEvent) -> PointXY | None:
         pos, action = event.position(), self._feature_action
         self._pointer = pos
         world = self._ground_xy(pos)
         if action in ("decal_pending", "point_pending") and (pos - self._start).manhattanLength() > 4:
             action = self._feature_action = action.replace("pending", "drag")
+        if action is None and self.effective_tool == "Tracks":
+            if self.surface.overlay_style == "modern":
+                self._update_track_hover(pos)
         if world is None:
+            modern_zone_hover: bool = self.surface.overlay_style == "modern" and self.effective_tool == "AI Zones"
+            if action is None and modern_zone_hover:
+                self.update_zone_footprint(None, shift=False)
             return None
         if action == "zone_stroke":
             zones = self.controllers.zones
@@ -859,15 +968,32 @@ class ViewportInput(QObject):
             if self._feature_overlays.decal_footprint or self._feature_overlays.zone_footprint:
                 self._push_features(decal_footprint=(), zone_footprint=frozenset())
         elif tool == "Decals":
-            corners = tuple(self.controllers.decals.footprint(*world)) if shift else ()
-            if corners != self._feature_overlays.decal_footprint:
-                self._push_features(decal_footprint=corners)
+            self.update_decal_footprint(world, shift)
         elif tool == "AI Zones":
-            cell = (math.floor(world[0] / 20), math.floor(world[1] / 20), shift)
-            if cell != self._feature_hover_cell:   # recompute only when the hovered cell changes
-                self._feature_hover_cell = cell
-                cells = self.controllers.zones.footprint(world[0] / 20, world[1] / 20, shift=shift)
-                self._push_features(zone_footprint=cells or frozenset())
+            self.update_zone_footprint(world, shift=shift)
+
+    def update_zone_footprint(self, world: PointXY | None, *, shift: bool) -> None:
+        if world is None:
+            self._feature_hover_cell = None
+            if self._feature_overlays.zone_footprint:
+                self._push_features(zone_footprint=frozenset())
+            return
+        grid_x, grid_y = world[0] / CELL_SIZE, world[1] / CELL_SIZE
+        zones: ZonesController = self.controllers.zones
+        settings: tuple[object, ...] = (zones.record, zones.get("zone_mode"), zones.get("brush"), zones.get("cell_radius"))
+        cell: tuple[object, ...] = (math.floor(grid_x), math.floor(grid_y), shift, *settings)
+        if cell == self._feature_hover_cell:
+            return
+        self._feature_hover_cell = cell
+        cells: frozenset[ZoneCell] | None = zones.footprint(grid_x, grid_y, shift=shift)
+        self._push_features(zone_footprint=cells or frozenset())
+
+    def update_decal_footprint(self, world: PointXY | None, is_placing: bool) -> None:
+        corners: tuple[PointXY, ...] = ()
+        if world is not None and is_placing:
+            corners = tuple(self.controllers.decals.footprint(*world))
+        if corners != self._feature_overlays.decal_footprint:
+            self._push_features(decal_footprint=corners)
 
     def _feature_release(self, event):
         action, self._feature_action = self._feature_action, None
@@ -913,6 +1039,9 @@ class ViewportInput(QObject):
             self._button = self._start = self._last = None
         self._feature_action = None
         self._feature_hover_cell = None
+        if self._track_hover is not None:
+            self._track_hover = None
+            self.sync_track_guides()
         self._release_capture()
         # The selection rings stay: they show state, not a gesture.
         rest = FeatureOverlays(pending_track=self._feature_overlays.pending_track, decal_selection=self._decal_rings())
@@ -965,24 +1094,20 @@ class ViewportInput(QObject):
         if points != self._feature_overlays.measure:
             self._push_features(measure=points)
 
-    def _push_shape(self):
-        shape = self.controllers.shape.preview()
-        if shape != self._feature_overlays.shape:
-            self._push_features(shape=shape)
+    def _push_shape(self) -> None:
+        controller: ShapeController = self.controllers.shape
+        shape: ShapeOverlay | None = controller.preview()
+        active: int | None = controller.dragging if controller.dragging is not None else controller.hover_handle
+        if shape != self._feature_overlays.shape or active != self._feature_overlays.shape_active_index:
+            self._push_features(shape=shape, shape_active_index=active)
 
-    def _shape_hover(self, pos):
-        """The ramp end within HANDLE_PIXELS of the cursor, for shape.handle."""
-        from ..controllers.shaping import HANDLE_PIXELS
-        shape = self.controllers.shape
-        best = None
-        handles = shape.handle_points()
-        if handles:
-            points = np.array([(x, y, self.surface.ground_height_at(x, y)) for x, y in handles], dtype=float)
-            for index, (x, y) in enumerate(self.surface.project(points)):
-                distance = math.hypot(x - pos.x(), y - pos.y())
-                if math.isfinite(distance) and distance <= HANDLE_PIXELS and (best is None or distance < best[0]):
-                    best = (distance, index)
-        shape.hover_handle = None if best is None else best[1]
+    def _shape_hover(self, pos: QPointF) -> int | None:
+        """Set the ramp end used by the shape handle gesture."""
+        shape: ShapeController = self.controllers.shape
+        is_modern: bool = self.surface.overlay_style == "modern"
+        shape.hover_handle = self._pick_ground_handle(pos, shape.handle_points(), shape.hover_handle, is_modern)
+        if is_modern:
+            self._push_shape()
         return shape.hover_handle
 
     def _shape_press(self, event, operation):
@@ -1025,7 +1150,7 @@ class ViewportInput(QObject):
             shape.extend_lasso(*point)
         return world
 
-    def _shape_release(self, event):
+    def _shape_release(self, event: QMouseEvent) -> None:
         shape, action = self.controllers.shape, self._shape_action
         self._shape_action = None
         self._release_capture()
@@ -1034,13 +1159,15 @@ class ViewportInput(QObject):
             if world is not None:
                 shape.drag_handle(*world)
             shape.end_handle()
+            if self.surface.overlay_style == "modern":
+                self._shape_hover(event.position())
         elif action == "lasso":
             if world is not None:
                 shape.end_lasso(*world)
             else:
                 shape.end_lasso()
 
-    def cancel_shape_gestures(self):
+    def cancel_shape_gestures(self) -> None:
         """Drop a handle drag or an open lasso; the pending shape stays (as a
         pending track does) until Esc or a tool, shell or map change."""
         if self._shape_action is not None:
@@ -1048,7 +1175,11 @@ class ViewportInput(QObject):
             self._button = self._start = self._last = None
             self._release_capture()
         if self.controllers is not None:
-            self.controllers.shape.cancel_drag()
+            shape: ShapeController = self.controllers.shape
+            shape.cancel_drag()
+            if self.surface.overlay_style == "modern" and shape.hover_handle is not None:
+                shape.hover_handle = None
+                self._push_shape()
 
     # The Path tool (X4): the controller owns the pending points, the selected
     # path and the drag's copy; the router feeds it world points and runs the
@@ -1056,25 +1187,48 @@ class ViewportInput(QObject):
     def _path_tools(self):
         return self.effective_tool == PATH_TOOL and self.controllers is not None
 
-    def _push_path(self):
-        path = self.controllers.paths.overlay()
-        if path is not self._feature_overlays.path:
-            self._push_features(path=path)
+    def _push_path(self) -> None:
+        controller: PathController = self.controllers.paths
+        path: PathOverlay | None = controller.overlay()
+        active: int | None = controller.dragging if controller.dragging is not None else controller.hover_handle
+        points: tuple[PointXY, ...] = controller.handle_points() if path is None else ()
+        draft_point: PointXY | None = points[0] if len(points) == 1 else None
+        shown: FeatureOverlays = self._feature_overlays
+        if (path, draft_point, active) != (shown.path, shown.path_draft_point, shown.path_active_index):
+            self._push_features(path=path, path_draft_point=draft_point, path_active_index=active)
 
-    def _path_hover(self, pos):
-        """The path point within HANDLE_PIXELS of the cursor, for path.handle and path.remove."""
-        from ..controllers.shaping import HANDLE_PIXELS
-        paths = self.controllers.paths
-        best = None
-        handles = paths.handle_points()
-        if handles:
-            points = np.array([(x, y, self.surface.ground_height_at(x, y)) for x, y in handles], dtype=float)
-            for index, (x, y) in enumerate(self.surface.project(points)):
-                distance = math.hypot(x - pos.x(), y - pos.y())
-                if math.isfinite(distance) and distance <= HANDLE_PIXELS and (best is None or distance < best[0]):
-                    best = (distance, index)
-        paths.hover_handle = None if best is None else best[1]
+    def _path_hover(self, pos: QPointF) -> int | None:
+        """Set the point used by the path handle and remove gestures."""
+        paths: PathController = self.controllers.paths
+        is_modern: bool = self.surface.overlay_style == "modern"
+        paths.hover_handle = self._pick_ground_handle(pos, paths.handle_points(), paths.hover_handle, is_modern)
+        if is_modern:
+            self._push_path()
         return paths.hover_handle
+
+    def _pick_ground_handle(
+        self, pos: QPointF, handles: tuple[PointXY, ...], active_index: int | None, is_modern: bool,
+    ) -> int | None:
+        from ..controllers.shaping import HANDLE_PIXELS
+
+        if not handles:
+            return None
+        normal_radius_px: float = MODERN_STYLE.handle_radius_px if is_modern else HANDLE_PIXELS
+        active_radius_px: float = MODERN_STYLE.active_radius_px if is_modern else HANDLE_PIXELS
+        projected: np.ndarray = self._project_field_handles(handles, is_modern)
+        return self._nearest_handle(pos, projected, active_index, normal_radius_px, active_radius_px)
+
+    def _nearest_handle(
+        self, pos: QPointF, projected: np.ndarray, active_index: int | None,
+        normal_radius_px: float, active_radius_px: float,
+    ) -> int | None:
+        nearest: tuple[float, int] | None = None
+        for index, (screen_x, screen_y) in enumerate(projected):
+            distance: float = math.hypot(screen_x - pos.x(), screen_y - pos.y())
+            radius_px: float = active_radius_px if index == active_index else normal_radius_px
+            if distance <= radius_px and (nearest is None or distance < nearest[0]):
+                nearest = (distance, index)
+        return nearest[1] if nearest is not None else None
 
     def _path_press(self, event, operation):
         paths = self.controllers.paths
@@ -1106,7 +1260,7 @@ class ViewportInput(QObject):
             paths.drag_handle(*point)
         return world
 
-    def _path_release(self, event):
+    def _path_release(self, event: QMouseEvent) -> None:
         paths = self.controllers.paths
         self._path_action = None
         self._release_capture()
@@ -1114,15 +1268,21 @@ class ViewportInput(QObject):
         if world is not None:
             paths.drag_handle(*world)
         paths.end_handle()
+        if self.surface.overlay_style == "modern":
+            self._path_hover(event.position())
 
-    def cancel_path_gestures(self):
+    def cancel_path_gestures(self) -> None:
         """Drop a path point drag: the stored or pending points stand."""
         if self._path_action is not None:
             self._path_action = None
             self._button = self._start = self._last = None
             self._release_capture()
         if self.controllers is not None:
-            self.controllers.paths.cancel_drag()
+            paths: PathController = self.controllers.paths
+            paths.cancel_drag()
+            if self.surface.overlay_style == "modern" and paths.hover_handle is not None:
+                paths.hover_handle = None
+                self._push_path()
 
     # Playable-bounds edge handles (X6): Select tool, Select mode, the mode on.
 
@@ -1135,32 +1295,108 @@ class ViewportInput(QObject):
         if overlay != self._feature_overlays.bounds:
             self._push_features(bounds=overlay)
 
-    def _bounds_hover(self, pos):
-        """The edge within BOUNDS_HANDLE_PIXELS of the cursor (its samples
-        every BOUNDS_SAMPLE_STEP units, on the ground in 3D), or None."""
+    def _bounds_hover(self, pos: QPointF) -> str | None:
+        """Pick a Modern handle first, then the closest sampled edge."""
         from .. import bounds_edit
-        bounds = self.controllers.bounds
-        best = None
-        rect = bounds.rect() if self._bounds_mode() else None
-        frame = bounds.frame() if rect is not None else None
-        samples = ([bounds_edit.edge_points(rect, edge, BOUNDS_SAMPLE_STEP, frame) for edge in bounds_edit.EDGES]
-                   if frame is not None else [])
-        if samples and sum(len(s) for s in samples):
-            # Every move: the four edges' samples (clipped to the map, at
-            # most MAX_EDGE_SAMPLES each) lifted onto the ground and
-            # projected in one call each, never a Python loop per sample.
-            flat = np.concatenate(samples)
-            heights = getattr(self.surface, "ground_heights_at", None)
-            z = (heights(flat[:, 0], flat[:, 1]) if heights is not None else
-                 [self.surface.ground_height_at(x, y) for x, y in flat])
-            projected = self.surface.project(np.c_[flat, np.asarray(z, dtype=float)])
-            start = 0
-            for edge, edge_samples in zip(bounds_edit.EDGES, samples):
-                end = start + len(edge_samples)
-                distance = bounds_edit.edge_distance(projected[start:end], (pos.x(), pos.y()))
-                start = end
-                if distance <= BOUNDS_HANDLE_PIXELS and (best is None or distance < best[0]):
-                    best = (distance, edge)
+        bounds: BoundsController = self.controllers.bounds
+        rect: WorldBounds | None = bounds.rect() if self._bounds_mode() else None
+        frame: tuple[float, float, float, float] | None = bounds.frame() if rect is not None else None
+        if rect is None or frame is None:
+            bounds.set_hover(None)
+            return None
+
+        surface: ViewportSurface = self.surface
+        is_modern: bool = surface.overlay_style == "modern"
+        active_index: int | None = (
+            bounds_edit.EDGES.index(bounds.hover_edge) if is_modern and bounds.hover_edge else None
+        )
+        clipped_edges: tuple[np.ndarray, np.ndarray] | None = None
+        if is_modern and isinstance(surface, CameraSurface):
+            width_px, height_px = surface.view_size()
+            _, view, projection = surface.effective_camera.matrices(width_px, height_px)
+            geometry: HeightfieldGeometry = surface._heightfield_geometry()
+            # A model refresh replaces the geometry even if it reuses the heights array.
+            # A weak reference lets the previous terrain go even when hovering stops.
+            key: tuple[object, ...] = (
+                rect, frame, ref(geometry) if geometry.valid else None,
+                width_px, height_px, view.tobytes(), projection.tobytes(),
+            )
+            cached = self._bounds_hover_samples
+            if cached is None or cached[0] != key:
+                samples: list[np.ndarray] = [
+                    bounds_edit.edge_points(rect, edge, BOUNDS_SAMPLE_STEP, frame) for edge in bounds_edit.EDGES
+                ]
+                offsets: np.ndarray = np.cumsum((0, *(len(edge) for edge in samples)))
+                xy: np.ndarray = np.concatenate((*samples, bounds_handle_points(rect)))
+                ground: np.ndarray | float = (
+                    terrain_surface.of(surface).heights_at(geometry.heights, xy[:, 0], xy[:, 1])
+                    if geometry.valid else 0.0
+                )
+                lifted: np.ndarray = np.broadcast_to(ground + TOOL_GUIDE_LIFT_WORLD, len(xy))
+                world: np.ndarray = np.column_stack((xy, lifted))
+                cached = self._bounds_hover_samples = key, world, offsets
+            _, world, offsets = cached
+            projected: ProjectedPoints = project_points(world, view, projection, width_px, height_px)
+            pixels: np.ndarray = projected.pixels
+            in_depth: np.ndarray = projected.is_within_clip_depth
+            pixels[~in_depth] = np.nan
+            edge_end: int = int(offsets[-1])
+            handle: int | None = self._nearest_handle(
+                pos, pixels[edge_end:], active_index, MODERN_STYLE.handle_radius_px, MODERN_STYLE.active_radius_px,
+            )
+            if handle is not None:
+                bounds.set_hover(bounds_edit.EDGES[handle])
+                return bounds.hover_edge
+
+            # The cursor can use raw pixels for whole segments. Recover the visible
+            # portion of depth crossings, excluding joins between different edges.
+            edge_depth: np.ndarray = in_depth[:edge_end]
+            crosses: np.ndarray = edge_depth[:-1] ^ edge_depth[1:]
+            crosses[offsets[1:-1] - 1] = False
+            crossing_indices: np.ndarray = np.flatnonzero(crosses)
+            if len(crossing_indices):
+                clip: np.ndarray | None = projected.clip_positions
+                assert clip is not None, "A 3D bounds edge needs homogeneous clip positions"
+                starts, ends, visible = overlay_style._clip_segments_to_frustum(
+                    clip[crossing_indices], clip[crossing_indices + 1], width_px, height_px, BOUNDS_HANDLE_PIXELS,
+                )
+                clipped_offsets: np.ndarray = np.searchsorted(crossing_indices[visible], offsets)
+                # NaN separators let edge_distance measure each clipped pair independently.
+                visible_starts: np.ndarray = starts[visible]
+                clipped_runs: np.ndarray = np.stack(
+                    (np.full_like(visible_starts, np.nan), visible_starts, ends[visible]), axis=1,
+                )
+                clipped_edges = clipped_offsets, clipped_runs
+        else:
+            if is_modern:
+                handle = self._pick_ground_handle(pos, bounds_handle_points(rect), active_index, True)
+                if handle is not None:
+                    bounds.set_hover(bounds_edit.EDGES[handle])
+                    return bounds.hover_edge
+            samples = [bounds_edit.edge_points(rect, edge, BOUNDS_SAMPLE_STEP, frame) for edge in bounds_edit.EDGES]
+            offsets = np.cumsum((0, *(len(edge) for edge in samples)))
+            flat: np.ndarray = np.concatenate(samples)
+            sample_ground_heights: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = getattr(
+                surface, "ground_heights_at", None,
+            )
+            ground_z: np.ndarray | list[float] = (
+                sample_ground_heights(flat[:, 0], flat[:, 1]) if sample_ground_heights is not None
+                else [surface.ground_height_at(x, y) for x, y in flat]
+            )
+            pixels = surface.project(np.c_[flat, np.asarray(ground_z, dtype=float)])
+
+        best: tuple[float, str] | None = None
+        cursor: PointXY = pos.x(), pos.y()
+        for index, edge in enumerate(bounds_edit.EDGES):
+            points: np.ndarray = pixels[offsets[index]:offsets[index + 1]]
+            if clipped_edges is not None:
+                clipped_offsets, clipped_runs = clipped_edges
+                start, end = clipped_offsets[index:index + 2]
+                if start < end:
+                    points = np.concatenate((points, clipped_runs[start:end].reshape(-1, PIXEL_AXES)))
+            distance: float = bounds_edit.edge_distance(points, cursor)
+            if distance <= BOUNDS_HANDLE_PIXELS and (best is None or distance < best[0]):
+                best = (distance, edge)
         bounds.set_hover(None if best is None else best[1])
         return bounds.hover_edge
 
@@ -1186,15 +1422,21 @@ class ViewportInput(QObject):
             self.controllers.bounds.drag(*world)     # off the ground (the sky): the last draft stands
         return world
 
-    def _bounds_release(self, event):
+    def _bounds_release(self, event: QMouseEvent) -> None:
         self._bounds_action = None
         self._release_capture()
-        world = self._gesture_xy(event.position())
-        bounds = self.controllers.bounds
-        if world is not None and bounds.dragging() and self._bounds_travelled(event.position()):
+        pos: QPointF = event.position()
+        world: PointXY | None = self._gesture_xy(pos)
+        bounds: BoundsController = self.controllers.bounds
+        if world is not None and bounds.dragging() and self._bounds_travelled(pos):
             bounds.drag(*world)
         bounds.end()
-        self._bounds_hover(event.position())
+        if self.surface.overlay_style == "modern":
+            width_px, height_px = self.surface.view_size()
+            if not (0 <= pos.x() < width_px and 0 <= pos.y() < height_px):
+                bounds.set_hover(None)
+                return
+        self._bounds_hover(pos)
 
     def cancel_bounds_gestures(self):
         """Drop a bounds drag: nothing is written."""
@@ -1300,26 +1542,71 @@ class ViewportInput(QObject):
     def _cinematic_tools(self):
         return self.effective_tool in CINEMATIC_TOOLS
 
-    def _push_cinematic(self, drag=None):
+    def _cinematics_active_pointer(self) -> bool:
+        is_idle: bool = self._button is None and not self._keys
+        return is_idle and self._cinematic_tools() and self.surface.overlay_style == "modern"
+
+    def _push_cinematic(self, drag: PointWorld | None = None) -> None:
         setter = getattr(self.surface, "set_cinematic_overlays", None)
         if not callable(setter):
             return
         base = self._cinematic_base if self._cinematic_base is not None else self.controllers.cinematics.overlay_state()
         setter(replace(base, drag=drag))
 
-    def _pick_cinematic_marker(self, pos):
-        """The marker nearest the cursor within TRACK_PICK_PIXELS: key markers
-        first, then the current camera and target, the event destination last."""
-        markers = self.controllers.cinematics.markers()
+    def refresh_cinematic_hover_overlay(self, state: CinematicOverlays) -> CinematicOverlays:
+        hover: CinematicMarker | None = self._cinematic_hover
+        if hover is None or self.surface.overlay_style == "legacy" or state.drag is not None:
+            return state
+        if hover.kind == "key":
+            assert hover.row is not None, "A cinematic key has a document row"
+            return replace(state, hover_key=(hover.slot, hover.row))
+        point: PointWorld | None = {"camera": state.camera, "target": state.target, "event": state.event}[hover.kind]
+        if point == hover.position:
+            return replace(state, hover_marker=point)
+        if point is not None and self._pointer is not None:
+            projected: np.ndarray = self._project_visible_handles((point,))
+            radius_px: float = MODERN_STYLE.active_radius_px
+            if self._nearest_handle(self._pointer, projected, 0, radius_px, radius_px) is not None:
+                self._cinematic_hover = replace(hover, position=point)
+                return replace(state, hover_marker=point)
+        self._cinematic_hover = None
+        return state
+
+    def _set_cinematic_hover(self, marker: "CinematicMarker | None") -> None:
+        if marker != self._cinematic_hover:
+            self._cinematic_hover = marker
+            if self._cinematic_action is None:
+                self._push_cinematic()
+
+    def _pick_cinematic_marker(self, pos: QPointF) -> "CinematicMarker | None":
+        """Pick the nearest key, camera or target, or event in priority order.
+
+        Modern uses the visible handle radius. Legacy uses TRACK_PICK_PIXELS.
+        """
+        cinematics = self.controllers.cinematics
+        markers: tuple[CinematicMarker, ...] = cinematics.markers()
         if not markers:
             return None
-        screen = self.surface.project(np.array([m.position for m in markers], dtype=float))
-        best = {}
+        points: tuple[PointWorld, ...] = tuple(marker.position for marker in markers)
+        is_modern: bool = self.surface.overlay_style == "modern"
+        screen: np.ndarray = (
+            self._project_visible_handles(points) if is_modern else self.surface.project(np.asarray(points))
+        )
+        hovered: CinematicMarker | None = self._cinematic_hover
+        selected: tuple[int, int | None] | None = (
+            (cinematics.get("slot"), cinematics.session.record("cinematic.row")) if is_modern else None
+        )
+        best: dict[int, tuple[float, CinematicMarker]] = {}
         for marker, (x, y) in zip(markers, screen):
-            distance = math.hypot(x - pos.x(), y - pos.y())
-            if not math.isfinite(distance) or distance > TRACK_PICK_PIXELS:
+            radius_px: float = TRACK_PICK_PIXELS
+            if is_modern:
+                is_selected: bool = marker.kind == "key" and (marker.slot, marker.row) == selected
+                is_active: bool = marker == hovered or (hovered is None and is_selected)
+                radius_px = MODERN_STYLE.active_radius_px if is_active else MODERN_STYLE.handle_radius_px
+            distance: float = math.hypot(x - pos.x(), y - pos.y())
+            if not math.isfinite(distance) or distance > radius_px:
                 continue
-            rank = {"key": 0, "camera": 1, "target": 1, "event": 2}[marker.kind]
+            rank: int = CINEMATIC_MARKER_PRIORITY[marker.kind]
             if rank not in best or distance < best[rank][0]:
                 best[rank] = (distance, marker)
         return best[min(best)][1] if best else None
@@ -1453,9 +1740,7 @@ class ViewportInput(QObject):
         spline.hover = None
         if not spline.points:
             return
-        is_modern_camera: bool = isinstance(self.surface, CameraSurface) and getattr(
-            self.surface, "_overlay_style", "legacy"
-        ) == "modern"
+        is_modern_camera: bool = isinstance(self.surface, CameraSurface) and self.surface.overlay_style == "modern"
         if is_modern_camera:
             pending: SplineOverlay | None = spline.overlay()
             assert pending is not None, "A pending spline has no handle positions"
@@ -1516,7 +1801,7 @@ class ViewportInput(QObject):
                 objects.report("warning", "Point at the terrain")
                 return
             added: bool = objects.spline_add_point(*world)
-            is_modern: bool = getattr(self.surface, "_overlay_style", "legacy") == "modern"
+            is_modern: bool = self.surface.overlay_style == "modern"
             if added and is_modern:
                 self.refresh_cursor()
 
@@ -1527,27 +1812,65 @@ class ViewportInput(QObject):
     def _field_mode(self):
         return self._object_tools() and self.controllers.objects.density.field_shape_name() is not None
 
-    def _field_overlay(self):
-        return self.controllers.objects.density.field_overlay() if self._object_tools() else None
+    def _field_overlay(self) -> FieldOverlay | None:
+        if not self._object_tools():
+            return None
+        density: DensityTool = self.controllers.objects.density
+        field: FieldOverlay | None = density.field_overlay()
+        if field is None or self.surface.overlay_style != "modern":
+            return field
+        active: int | None = (
+            density.field_dragging if density.field_dragging is not None else density.field_hover
+        )
+        return replace(field, active_index=active)
 
-    def _field_hover(self, pos: QPointF) -> int | None:
-        """The field handle within FIELD_HANDLE_PIXELS of the cursor, for
-        objects.field_drag and objects.field_remove."""
+    def _update_field_hover(self, pos: QPointF) -> int | None:
         from ..controllers.density_tool import FIELD_HANDLE_PIXELS
         density: DensityTool = self.controllers.objects.density
         best: tuple[float, int] | None = None
         handles: tuple[tuple[float, float], ...] = density.field_hit_points()
+        is_modern: bool = self.surface.overlay_style == "modern"
+        normal_radius_px: float = MODERN_STYLE.handle_radius_px if is_modern else FIELD_HANDLE_PIXELS
+        active: int | None = density.field_hover if is_modern else None
         if handles:
-            points: np.ndarray = np.array(
-                [(x, y, self.surface.ground_height_at(x, y)) for x, y in handles], dtype=float,
-            )
-            for index, (screen_x, screen_y) in enumerate(self.surface.project(points)):
+            projected: np.ndarray = self._project_field_handles(handles, is_modern)
+            for index, (screen_x, screen_y) in enumerate(projected):
                 distance: float = math.hypot(screen_x - pos.x(), screen_y - pos.y())
-                in_reach: bool = math.isfinite(distance) and distance <= FIELD_HANDLE_PIXELS
-                if in_reach and (best is None or distance < best[0]):
+                # The active disc remains pickable at its drawn radius as the pointer leaves it.
+                radius_px: float = MODERN_STYLE.active_radius_px if index == active else normal_radius_px
+                is_nearest: bool = best is None or distance < best[0]
+                if distance <= radius_px and is_nearest:
                     best = (distance, index)
         density.field_hover = None if best is None else best[1]
         return density.field_hover
+
+    def _project_field_handles(self, handles: tuple[PointXY, ...], is_modern: bool) -> np.ndarray:
+        from .map_view import MapView
+
+        surface: ViewportSurface = self.surface
+        if is_modern and isinstance(surface, MapView):
+            return surface.project(np.asarray([(x, y, 0.0) for x, y in handles]), fractional=True)
+        if not is_modern or not isinstance(surface, CameraSurface):
+            points: np.ndarray = np.asarray([(x, y, surface.ground_height_at(x, y)) for x, y in handles])
+            return surface.project(points)
+        geometry: HeightfieldGeometry = surface._heightfield_geometry()
+        heights: np.ndarray | None = geometry.heights if geometry.valid else None
+        world: tuple[PointWorld, ...] = ground_guide_points(handles, heights, terrain_surface.of(surface))
+        return self._project_visible_handles(world)
+
+    def _project_visible_handles(self, points: tuple[PointWorld, ...]) -> np.ndarray:
+        from .map_view import MapView
+
+        surface: ViewportSurface = self.surface
+        if isinstance(surface, MapView):
+            return surface.project(points, fractional=True)
+        if not isinstance(surface, CameraSurface):
+            return surface.project(points)
+        width_px, height_px = surface.view_size()
+        _world, view, projection = surface.effective_camera.matrices(width_px, height_px)
+        projected: ProjectedPoints = project_points(np.asarray(points), view, projection, width_px, height_px)
+        projected.pixels[~projected.is_within_clip_depth] = np.nan
+        return projected.pixels
 
     def _field_press(self, event: QMouseEvent, operation: str) -> None:
         from ..controllers.density_tool import OPPOSITE_RECTANGLE_CORNER
@@ -1886,7 +2209,7 @@ class ViewportInput(QObject):
         if button == Qt.LeftButton and self._spline_mode():
             self._update_spline_hover(event.position())    # objects.spline_drag / _remove over a point
         if button == Qt.LeftButton and self._field_mode():
-            self._field_hover(event.position())     # objects.field_drag / _remove over a handle (M9)
+            self._update_field_hover(event.position())
         if button == Qt.LeftButton and self._bounds_mode():
             self._bounds_hover(event.position())    # bounds.edge over an edge (X6)
         entry = self._lookup(event, button=button)
@@ -2046,7 +2369,7 @@ class ViewportInput(QObject):
                 if world is not None:
                     self.controllers.objects.field_drag_to(*world)
             elif self._object_action is None and self._field_mode():
-                self._field_hover(event.position())
+                self._update_field_hover(event.position())
             # The readout first (W2), so a mode's own message (the Ruler) follows it, as in 2D.
             point = self._object_ground(event.position())
             self._emit_cursor(point)
@@ -2056,9 +2379,11 @@ class ViewportInput(QObject):
             self._last = event.position()
             event.accept()
             return
-        if self._feature_tools() and (self._feature_action is not None or self._button is None) and not self._keys:
+        is_map: bool = getattr(self.surface, "is_2d", False)
+        is_feature_pointer: bool = self._feature_action is not None or self._button is None or is_map
+        if self._feature_tools() and is_feature_pointer and not self._keys:
             world = self._feature_move(event)
-            if self._feature_action is not None:
+            if self._feature_action is not None or is_map:
                 self._emit_cursor(world)
                 self._last = event.position()
                 event.accept()
@@ -2069,6 +2394,12 @@ class ViewportInput(QObject):
             self._last = event.position()
             event.accept()
             return
+        if self._cinematics_active_pointer():
+            self._pointer = event.position()
+            self._set_cinematic_hover(self._pick_cinematic_marker(self._pointer))
+            if getattr(self.surface, "is_2d", False):
+                event.accept()
+                return
         if self._shape_tools() and self._button in (None, Qt.LeftButton) and not self._keys:
             self._emit_cursor(self._shape_move(event))
             self._last = event.position()
@@ -2171,6 +2502,8 @@ class ViewportInput(QObject):
             elif action == "field_drag":
                 self._move_field_handle_on_release(event.position())
                 c.field_end_drag()
+                if self.surface.overlay_style == "modern":
+                    self._update_field_hover(event.position())
             elif action == "ruler" and point is not None:
                 c.ruler_click(point)
                 c.report("info", c.ruler_text())
@@ -2439,9 +2772,26 @@ class ViewportInput(QObject):
     def leave(self) -> None:
         if self.controllers is not None:
             self.controllers.objects.set_hovered(None)
+            self._set_cinematic_hover(None)
+            if self._bounds_mode() and self.surface.overlay_style == "modern" and self._bounds_action is None:
+                self.controllers.bounds.set_hover(None)
+        if self.surface.overlay_style == "modern" and not self.active():
+            if self._shape_tools():
+                self.controllers.shape.hover_handle = None
+                self._push_shape()
+            if self._path_tools():
+                self.controllers.paths.hover_handle = None
+                self._push_path()
+            if self.effective_tool == "AI Zones":
+                self._feature_hover(None, Qt.NoModifier)
+            if self.effective_tool == "Tracks" and self._track_hover is not None:
+                self._track_hover = None
+                self.sync_track_guides()
         if self._object_tools() and not self.active():
             c: ObjectsController = self.controllers.objects
             c.spline.hover = None
+            if self.surface.overlay_style == "modern":
+                c.density.field_hover = None
             c.ghost_at(None)
             ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
             field = self._field_overlay()
@@ -2450,6 +2800,7 @@ class ViewportInput(QObject):
             self._pointer = None
 
     def focus_out(self):
+        self._set_cinematic_hover(None)
         if self.controllers is not None and self._object_tools():
             self.controllers.objects.cancel_transients()
         self.cancel_feature_gestures()

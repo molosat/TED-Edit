@@ -21,7 +21,7 @@ from tededit.tga import read_tga
 from tededit.tools.hotswap_spike import percentile
 from tededit.ui.key_strip import TRACK_COLOURS
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for, presents_again  # noqa: F401
-from test_native_objects import frame_image, near, yellow, _thread_cycles, _cycles_per_ms, send as send_view
+from test_native_objects import _is_amber, frame_image, near, _thread_cycles, _cycles_per_ms, send as send_view
 from test_native_tools import (RENDERERS, ground_pixel, press_release, settled,   # noqa: F401
                                tools_window, use_tool)
 
@@ -39,11 +39,12 @@ STRIP_WARMUP = 3
 STRIP_SAMPLES = 21
 CAPTURE_FRAMES_PER_SECOND = 2.0      # at 1024 x 768 on Direct3D9
 PLAYBACK_FRAMES = 300
-# A marker cross is one 8-connected blob of yellow pixels at least this big:
-# its arms span 16 world units, tens of pixels in the view and at 320 x 200
-# from a camera 70 units off its target; the real map's sand and ochre
-# texels pass the yellow predicate as single pixels or a blob of 3.
-CROSS_BLOB = 6
+# The active handle's amber fill can be distinguished from scattered terrain texels.
+HANDLE_BLOB_MIN_PIXELS = 6
+HANDLE_PROBE_RADIUS_PX = 5
+HANDLE_BLOB_PROBE_RADIUS_PX = 24
+PATH_PROBE_RADIUS_PX = 3
+TARGET_TRACK_SLOT = 1
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -267,10 +268,9 @@ def flat_fraction(rgb):
     return counts.max() / flat.shape[0]
 
 
-def largest_yellow_blob(rgb):
-    """The pixel count of the largest 8-connected group of yellow pixels: a
-    cross (arms joined at its centre) is one group; scattered texels are not."""
-    points = {(int(y), int(x)) for y, x in zip(*np.nonzero(yellow(np.asarray(rgb))))}
+def largest_amber_blob(rgb: np.ndarray) -> int:
+    """Count pixels in the largest 8-connected amber component."""
+    points: set[tuple[int, int]] = {(int(y), int(x)) for y, x in zip(*np.nonzero(_is_amber(rgb)))}
     largest = 0
     while points:
         stack, size = [points.pop()], 0
@@ -297,8 +297,7 @@ def around(pixels, ratio, point, radius):
 def test_native_capture_frames(make_window, renderer, game_root, tmp_path, monkeypatch):
     """I9 on each renderer: a 320 x 200 capture of frames 100..200 (End keeps
     a 100-frame span, I17) writes numbered TGAs that are not one flat colour,
-    carry the terrain and no marker cross (no yellow blob of CROSS_BLOB
-    pixels; the overlay test shows the view's cross is one), with no device
+    carry the terrain without the active editing handle, with no device
     reset and every document unchanged; on Direct3D9 a 1024 x 768 run
     reaches Decision 18's 2 frames per second."""
     window, view, tec, middle = cinematic_window(make_window, renderer, game_root, tmp_path, monkeypatch)
@@ -327,10 +326,10 @@ def test_native_capture_frames(make_window, renderer, game_root, tmp_path, monke
         image = read_tga(folder / name)
         assert image.shape == (200, 320, 4)
         rgb = image[..., :3].astype(int)
-        summary.append((round(float(rgb.std()), 1), round(flat_fraction(rgb), 3), largest_yellow_blob(rgb)))
+        summary.append((round(float(rgb.std()), 1), round(flat_fraction(rgb), 3), largest_amber_blob(rgb)))
     results["capture_frames"] = summary
     for deviation, flat, blob in summary:
-        assert deviation > 4. and flat < .5 and blob < CROSS_BLOB, summary
+        assert deviation > 4. and flat < .5 and blob < HANDLE_BLOB_MIN_PIXELS, summary
     assert c.get("frame") == 100 and tec.tec.to_bytes() == tec_bytes and tec.dirty == dirty   # back at the first frame, unchanged
     assert map_state(window) == before and window.document is before[0]
     results["capture_device_resets"] = (resets, device_resets(view))
@@ -365,8 +364,8 @@ def white(p):
 
 @pytest.mark.native_timing
 def test_native_overlay_pixels_look_through_and_strip(make_window, renderer, game_root, tmp_path, monkeypatch):
-    """I3, I6 and I2 pixels and timing on each renderer: the current camera
-    marker's yellow cross and the dark-blue camera path appear in the frame
+    """I3, I6 and I2 pixels and timing on each renderer: the white target
+    handle, active amber camera key and dark-blue camera path appear in the frame
     only once the path exists; look-through at frame 0 renders the terrain,
     never a white frame; the key strip repaints 200 keys within 2 ms of
     GUI-thread CPU at the median."""
@@ -382,20 +381,22 @@ def test_native_overlay_pixels_look_through_and_strip(make_window, renderer, gam
     settled(window)
     assert c.set("frame", 0)
     QApplication.processEvents()
-    _marker, cross = marker_point(view, c, "camera")
+    _marker, handle = marker_point(view, c, "target", slot=TARGET_TRACK_SLOT)
+    _key, active_handle = marker_point(view, c, "key")
     first = tec.key(0, 0).position
     mid = view.project(np.array([((first[0] + far[0]) / 2, (first[1] + far[1]) / 2, first[2])], dtype=float))[0]
     path_point = QPointF(float(mid[0]), float(mid[1]))
     drawn, _ = frame_image(window, view)
-    results["camera_cross_yellow"] = (near(plain, ratio, cross, 5, yellow), near(drawn, ratio, cross, 5, yellow))
-    results["camera_path_blue"] = (near(plain, ratio, path_point, 3, dark_blue), near(drawn, ratio, path_point, 3, dark_blue))
-    assert results["camera_cross_yellow"][1] > 0 == results["camera_cross_yellow"][0], results
-    # The positive control for the capture test's shape predicate: the drawn
-    # cross is one yellow blob of CROSS_BLOB pixels or more; the terrain
-    # around the same point without it is not.
-    results["camera_cross_blob"] = (largest_yellow_blob(around(plain, ratio, cross, 24)),
-                                    largest_yellow_blob(around(drawn, ratio, cross, 24)))
-    assert results["camera_cross_blob"][1] >= CROSS_BLOB > results["camera_cross_blob"][0], results
+    results["target_handle_white"] = (near(plain, ratio, handle, HANDLE_PROBE_RADIUS_PX, white),
+                                      near(drawn, ratio, handle, HANDLE_PROBE_RADIUS_PX, white))
+    results["camera_path_blue"] = (near(plain, ratio, path_point, PATH_PROBE_RADIUS_PX, dark_blue),
+                                   near(drawn, ratio, path_point, PATH_PROBE_RADIUS_PX, dark_blue))
+    assert results["target_handle_white"][1] > results["target_handle_white"][0], results
+    results["active_handle_amber_blob"] = (
+        largest_amber_blob(around(plain, ratio, active_handle, HANDLE_BLOB_PROBE_RADIUS_PX)),
+        largest_amber_blob(around(drawn, ratio, active_handle, HANDLE_BLOB_PROBE_RADIUS_PX)),
+    )
+    assert results["active_handle_amber_blob"][1] >= HANDLE_BLOB_MIN_PIXELS > results["active_handle_amber_blob"][0], results
     assert results["camera_path_blue"][1] > 0 == results["camera_path_blue"][0], results
 
     # Look-through at frame 0: the terrain, not a white frame.

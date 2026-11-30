@@ -104,6 +104,30 @@ def test_2d_clicks_handle_drag_and_esc(shape_window, flat_map, app):
     assert paths.pending == [] and doc.history.labels == ("Apply path", "Edit path")
 
 
+@pytest.mark.parametrize("shell", ["modern"])
+def test_path_release_over_sky_clears_handle_hover(shape_window: MainWindow, flat_map: MapDocument) -> None:
+    window: MainWindow = shape_window
+    view = window.terrain_view
+    paths = window.controllers.paths
+    use(window, "Path")
+    view.camera = EditorCamera((320, 320, 0), 10, 0, 650)
+    for point in POINTS:
+        assert paths.add_point(*point)
+    start: QPoint = pixel(window, *POINTS[1])
+    sky: QPoint = QPoint(start.x(), 0)
+    assert view.input._gesture_xy(sky) is None
+    view.input.move(mouse_move(start.x(), start.y(), Qt.NoButton))
+    assert paths.hover_handle == 1
+    QTest.mousePress(view, Qt.LeftButton, pos=start)
+    assert paths.dragging == 1
+    QTest.mouseRelease(view, Qt.LeftButton, pos=sky)
+    assert paths.dragging is None
+    assert paths.pending[1] == pytest.approx(POINTS[1], abs=3)
+    assert paths.hover_handle is None
+    assert view._feature_overlays.path_active_index is None
+    assert flat_map.history.labels == ()
+
+
 @pytest.fixture
 def gl_window(make_window, monkeypatch, flat_map, app):
     from tededit.ui import main_window

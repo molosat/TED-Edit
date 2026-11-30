@@ -371,6 +371,32 @@ def test_lengthened_handle_is_picked_and_dragged_where_drawn(shape_window, cliff
     assert shape.points[0] == pytest.approx((shown[0][0], 360), abs=3)
 
 
+@pytest.mark.parametrize("shell", ["modern"])
+def test_ramp_release_repicks_the_lengthened_handle(shape_window: MainWindow, cliff_map: MapDocument) -> None:
+    window: MainWindow = shape_window
+    shape = window.controllers.shape
+    use(window, "Ramp")
+    shape.set("keep_walkable", "Lengthen")
+    click(window, 240, 320)
+    click(window, 400, 320)
+    window.view_host.show_workspace("2d")
+    QApplication.processEvents()
+    view = window.view
+    start = shape.handle_points()[0]
+    target = (240, 320)
+    send_2d(view, QEvent.Type.MouseMove, *start, Qt.NoButton, Qt.NoButton)
+    assert shape.hover_handle == 0
+    send_2d(view, QEvent.Type.MouseButtonPress, *start, Qt.LeftButton, Qt.LeftButton)
+    send_2d(view, QEvent.Type.MouseMove, *target, Qt.NoButton, Qt.LeftButton)
+    assert shape.dragging == 0
+    send_2d(view, QEvent.Type.MouseButtonRelease, *target, Qt.LeftButton, Qt.NoButton)
+    assert shape.dragging is None
+    assert shape.handle_points()[0][0] < target[0] - 19
+    assert shape.hover_handle is None
+    assert view._feature_overlays.shape_active_index is None
+    assert cliff_map.history.labels == ()
+
+
 @pytest.mark.parametrize("shell", ["legacy"])
 @pytest.mark.parametrize("tool", ["Ramp", "Plateau"])
 def test_3d_predicted_surface_until_apply_or_cancel(shape_window, bumpy_map, tool):
