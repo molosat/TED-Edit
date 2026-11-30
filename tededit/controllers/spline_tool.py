@@ -611,9 +611,10 @@ class SplineTool:
             palette=self.c.get("spline_types") == "Palette", interval=interval,
             fallback=fallback, missing=missing)
 
-    def update(self):
-        doc = self._document if self._document is self.c.session.map_document else None
-        overlay = None
+    def update(self) -> None:
+        doc: MapDocument | None = self._document if self._document is self.c.session.map_document else None
+        overlay: SplineOverlay | None = None
+        previous_status: str = self.status_text()
         previous_refusal: str = self._plan.refusal
         self._stale = False
         if self.points and doc is not None:
@@ -625,7 +626,7 @@ class SplineTool:
         is_palette_refusal: bool = bool(refusal) and refusal == self._palette_error
         if is_palette_refusal and refusal != previous_refusal:
             self.c.report("warning", refusal)
-        if overlay != self._overlay:
+        if overlay != self._overlay or self.status_text() != previous_status:
             self._overlay = overlay
             self.c.spline_changed.emit()
         if self.dragging is None:
@@ -660,8 +661,8 @@ class SplineTool:
                              curve=tuple((float(x), float(y), float(z)) for (x, y), z in zip(curve, z_curve)),
                              ghosts=ghosts, lift=LIFT)
 
-    def status_text(self):
-        plan = self._plan
+    def status_text(self) -> str:
+        plan: SplinePlan = self._plan
         if not self.points:
             return ""
         if len(set(self.points)) < 2:

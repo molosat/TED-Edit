@@ -16,6 +16,8 @@ only for the models already loaded."""
 from dataclasses import dataclass
 
 KINDS = ("objects", "decals", "zones", "tracks", "lights")
+# Budget.text writes an unknown count as "<UNKNOWN_COUNT> <kind>" (e.g. "? lights").
+UNKNOWN_COUNT = "?"
 LABELS = {"objects": "Objects", "decals": "Decals", "zones": "AI zones", "tracks": "Tracks", "lights": "Lights"}
 # The largest count of each kind in any shipped map, from
 # `py -3.12 -m tededit.tools.budget_scan` on 2026-10-28 (269 FoC maps, none
@@ -72,7 +74,7 @@ class Budget:
         parts = []
         for c in self.counts:
             if c.value is None:
-                value = "?"
+                value = UNKNOWN_COUNT
             else:
                 value = f"{c.value:,}" + ("+" if c.partial else "") + ("!" if self._over(c) else "")
             parts.append(f"{value} {c.kind}")
@@ -85,7 +87,7 @@ class Budget:
         lines = []
         for c in self.counts:
             reference = REFERENCE.get(c.kind)
-            value = "?" if c.value is None else f"{c.value:,}" + ("+" if c.partial else "")
+            value = UNKNOWN_COUNT if c.value is None else f"{c.value:,}" + ("+" if c.partial else "")
             against = "(no reference)" if reference is None else f"(largest shipped map: {reference:,})"
             line = f"{LABELS[c.kind]}: {value} {against}"
             measured = MEASURED if self.land else MEASURED_SPACE

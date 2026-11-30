@@ -1,12 +1,12 @@
 """Generated QSS for the Modern shell. Every rule is scoped to tedTheme="modern"
 so Legacy widgets never match, even if a sheet reached them."""
 
-from .tokens import Tokens
+from .tokens import DESTINATION_ROW_PADDING_PX, FOCUS_RING_WIDTH_PX, FONT_WEIGHT_SEMIBOLD, PANEL_ROW_GAP_PX, Tokens
 
 SCOPE = '[tedTheme="modern"]'
 
 
-def stylesheet(tokens):
+def stylesheet(tokens: Tokens) -> str:
     p, s, r, t = tokens.palette, tokens.spacing, tokens.radii, tokens.type_scale
     return "\n".join((
         f'QWidget{SCOPE} {{ background-color: {p.window}; color: {p.text}; '
@@ -15,8 +15,15 @@ def stylesheet(tokens):
         f'QFrame#modernContextBar{SCOPE} {{ background-color: {tokens.surface("flat")}; '
         f'border-bottom: 1px solid {p.border}; }}',
         f'QFrame#modernViewport{SCOPE} {{ background-color: {p.window}; border: none; }}',
+        f'QFrame#emptyCanvas{SCOPE} {{ background-color: {p.surface}; border: 1px solid {p.border}; '
+        f'border-radius: {r["small"]}px; }}',
+        f'QLabel#emptyCanvasTitle{SCOPE} {{ background: transparent; font-size: {t["heading"]}px; '
+        f'font-weight: {FONT_WEIGHT_SEMIBOLD}; }}',
         f'QLabel{SCOPE}[role="muted"] {{ color: {p.text_muted}; font-size: {t["caption"]}px; }}',
-        f'QLabel{SCOPE}[role="title"] {{ font-size: {t["title"]}px; }}',
+        f'QLabel{SCOPE}[role="title"], QGroupBox{SCOPE} {{ font-size: {t["title"]}px; '
+        f'font-weight: {FONT_WEIGHT_SEMIBOLD}; }}',
+        f'QLabel#switchCaption{SCOPE} {{ background: transparent; }}',
+        f'QLabel{SCOPE}:disabled {{ color: {p.text_muted}; }}',
         f'QPushButton{SCOPE} {{ background-color: {tokens.surface("raised")}; color: {p.text}; '
         f'border: 1px solid {p.border}; border-radius: {r["medium"]}px; padding: {s[2]}px {s[4]}px; }}',
         f'QPushButton{SCOPE}:hover {{ border-color: {p.accent}; }}',
@@ -24,11 +31,28 @@ def stylesheet(tokens):
         f'QPushButton{SCOPE}:disabled {{ color: {p.text_muted}; }}',
         f'QPushButton{SCOPE}[role="primary"] {{ background-color: {p.accent}; color: {p.accent_text}; '
         f'border-color: {p.accent}; }}',
+        f'QPushButton#toolDetailsPin{SCOPE} {{ border-width: {FOCUS_RING_WIDTH_PX}px; background: {p.surface}; }}',
+        f'QPushButton#toolDetailsPin{SCOPE}:hover {{ background: {p.surface_raised}; }}',
+        f'QPushButton#toolDetailsPin{SCOPE}:checked {{ background: {p.accent}; color: {p.accent_text}; '
+        f'border-color: {p.accent}; }}',
+        f'QPushButton#toolDetailsPin{SCOPE}:checked:hover:!focus {{ border-color: {p.rail_active}; }}',
+        f'QPushButton#toolDetailsPin{SCOPE}:focus {{ border-color: {p.focus}; }}',
+        f'QPushButton{SCOPE}[assetChoice="true"]:checked {{ background-color: {p.rail_active}; '
+        f'border-bottom: {FOCUS_RING_WIDTH_PX}px solid {p.accent}; }}',
+        f'QPushButton#statisticsButton{SCOPE} {{ padding-top: 0; padding-bottom: 0; '
+        f'border-radius: {r["small"]}px; }}',
+        f'QFrame#emptyCanvas QPushButton{SCOPE}:focus, QPushButton#statisticsButton{SCOPE}:focus, '
+        f'QPushButton#clearAssetSearch{SCOPE}:focus, QPushButton#openToolDetails{SCOPE}:focus, '
+        f'QPushButton{SCOPE}[assetChoice="true"]:focus {{ border: {FOCUS_RING_WIDTH_PX}px solid {p.focus}; }}',
+        f'QPushButton{SCOPE}[assetChoice="true"]:checked:focus {{ border-bottom-color: {p.accent}; }}',
         # The agent indicator's Stop button sits in the fixed-height status row.
         f'QPushButton#agentStopButton{SCOPE} {{ padding-top: 0px; padding-bottom: 0px; }}',
-        f'QLineEdit{SCOPE} {{ background-color: {p.surface}; '
-        f'border: 1px solid {p.border}; border-radius: {r["small"]}px; padding: 3px; selection-background-color: {p.accent}; }}',
+        f'QLineEdit{SCOPE} {{ background-color: {p.surface_raised}; '
+        f'border: {FOCUS_RING_WIDTH_PX}px solid {p.border}; border-radius: {r["small"]}px; '
+        f'padding: {s[1]}px; selection-background-color: {p.accent}; }}',
+        f'QLineEdit{SCOPE}:hover:enabled:!focus {{ border-color: {p.track}; }}',
         f'QLineEdit{SCOPE}:focus {{ border-color: {p.focus}; }}',
+        f'QLineEdit{SCOPE}:disabled {{ color: {p.text_muted}; background-color: {p.window}; }}',
         # Spin boxes and combos keep native borders: ModernStyle draws their
         # frames, steppers and drop arrows from the tokens and the icon set.
         # Their inner editors are frameless and take the field's fill.
@@ -39,7 +63,10 @@ def stylesheet(tokens):
         f'QTabWidget{SCOPE}::pane, QGroupBox{SCOPE} {{ border: 1px solid {p.border}; border-radius: {r["small"]}px; }}',
         f'QGroupBox{SCOPE} {{ margin-top: 22px; }}',
         f'QGroupBox{SCOPE}::title {{ subcontrol-origin: margin; subcontrol-position: top left; '
-        f'left: 8px; top: 0px; padding: 0 3px; }}',
+        f'left: {PANEL_ROW_GAP_PX}px; top: 0px; padding: 0 {r["small"]}px; }}',
+        f'QListWidget#modernHistoryEntries{SCOPE}::item {{ padding-top: {DESTINATION_ROW_PADDING_PX}px; '
+        f'padding-bottom: {DESTINATION_ROW_PADDING_PX}px; }}',
+        f'QListWidget#modernHistoryEntries{SCOPE}::item:hover:!selected {{ background: {p.surface_raised}; }}',
         f'QTabBar{SCOPE}::tab {{ background-color: {p.surface}; padding: 6px; }}',
         f'QTabBar{SCOPE}::tab:selected {{ color: {p.accent}; }}',
         # Sliders: a visible track, the filled part in the accent, a round knob.

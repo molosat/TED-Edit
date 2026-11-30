@@ -365,7 +365,7 @@ class ViewportOverlays(QObject):
     stable parent/geometry relationship; no full-viewport input surface exists.
     """
 
-    ANCHORS = ("top-left", "top-right", "top-center", "bottom-left", "bottom-right")
+    ANCHORS = ("top-left", "top-right", "top-center", "bottom-left", "bottom-right", "center")
 
     def __init__(self, host, parent=None):
         super().__init__(parent)
@@ -419,7 +419,7 @@ class ViewportOverlays(QObject):
         if self.active:
             self.layout()
 
-    def layout(self, *_):
+    def layout(self, *_: object) -> None:
         if self._closing or not self.active or self._laying_out or not shiboken6.isValid(self.host):
             return
         self._laying_out = True
@@ -455,7 +455,10 @@ class ViewportOverlays(QObject):
                                            min(widget.maximumHeight(), max(1, rect.height())))
                 x = (rect.right() - width + 1 if anchor.endswith("right") else
                      rect.center().x() - width // 2 if anchor.endswith("center") else rect.left())
-                y = rect.bottom() - height + 1 if anchor.startswith("bottom") else rect.top()
+                if anchor == "center":
+                    y = rect.center().y() - QRect(0, 0, width, height).center().y()
+                else:
+                    y = rect.bottom() - height + 1 if anchor.startswith("bottom") else rect.top()
                 x = self._snap_offset(x, origin.x(), step, -1 if anchor.endswith(("right", "center")) else 1)
                 y = self._snap_offset(y, origin.y(), step, -1 if anchor.startswith("bottom") else 1)
                 if anchor.startswith("top"):

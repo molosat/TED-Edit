@@ -1,11 +1,19 @@
 """Document-targeted undo cursor. All jumps pass through Session."""
-from PySide6.QtCore import Qt
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QDynamicPropertyChangeEvent, QEvent, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QComboBox, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
 
+from ..theme.tokens import tokens
+
+if TYPE_CHECKING:
+    from ..bindings import Binder
+    from ..main_window import MainWindow
+
 
 class HistoryTab(QWidget):
-    def __init__(self, window, binder, parent=None):
+    def __init__(self, window: "MainWindow", binder: "Binder", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.window, self.session = window, window.session
         self.scope = binder.scope(self)
@@ -15,6 +23,7 @@ class HistoryTab(QWidget):
         layout = QVBoxLayout(self)
         self.document_selector = QComboBox(self)
         self.entries = QListWidget(self)
+        self.entries.setObjectName("modernHistoryEntries")
         self.document_selector.currentIndexChanged.connect(self.select_document)
         self.entries.itemClicked.connect(self.click_entry)
         self.entries.itemActivated.connect(self.click_entry)
@@ -73,7 +82,12 @@ class HistoryTab(QWidget):
         if self._stale:
             self.refresh()
 
-    def refresh(self, *_):
+    def event(self, event: QEvent) -> bool:
+        if isinstance(event, QDynamicPropertyChangeEvent) and event.propertyName() == b"tedThemeVariant":
+            self._recolour_redo_entries()
+        return super().event(event)
+
+    def refresh(self, *_: object) -> None:
         # An inactive tab or a parked shell reads the history once, when shown.
         if not self.isVisible():
             self._stale = True
@@ -88,17 +102,37 @@ class HistoryTab(QWidget):
                      id(undo[-1]) if undo else None, id(redo[-1]) if redo else None)
         if signature == self._signature:
             return
+        labels: list[str]
+        cursor: int
         labels, cursor = self.session.history_entries(self.kind)
         self._signature = signature
         self.entries.clear()
+        muted: QColor = self._redo_colour()
         for number in range(len(labels), 0, -1):
-            applied = number <= cursor
-            item = QListWidgetItem(("● " if number == cursor else "") + labels[number-1], self.entries)
-            item.setData(Qt.UserRole, number)
-            if not applied:
-                item.setForeground(QColor("#697381"))
-        initial = QListWidgetItem("Initial state", self.entries)
-        initial.setData(Qt.UserRole, 0)
+            label: str = labels[number - 1]
+            item: QListWidgetItem = self._add_entry(label, number, cursor)
+            if number > cursor:
+                item.setForeground(muted)
+        self._add_entry("Initial state", 0, cursor)
+
+    def _redo_colour(self) -> QColor:
+        variant: str = self.property("tedThemeVariant") or "dark"
+        return QColor(tokens(variant).palette.text_muted)
+
+    def _recolour_redo_entries(self) -> None:
+        # Redo entries precede the cursor, so a theme swap can restyle them without re-reading history.
+        muted: QColor = self._redo_colour()
+        for row in range(self.entries.count()):
+            item: QListWidgetItem = self.entries.item(row)
+            if item.data(Qt.ItemDataRole.ForegroundRole) is None:
+                return
+            item.setForeground(muted)
+
+    def _add_entry(self, label: str, index: int, cursor: int) -> QListWidgetItem:
+        text: str = f"Current · {label}" if index == cursor else label
+        item: QListWidgetItem = QListWidgetItem(text, self.entries)
+        item.setData(Qt.ItemDataRole.UserRole, index)
+        return item
 
     def checkpoints_changed(self, *_):
         controller = self.window.controllers.checkpoints

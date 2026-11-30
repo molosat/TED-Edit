@@ -2,16 +2,17 @@
 
 import math
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import (QColor, QCursor, QFocusEvent, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath,
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (QColor, QCursor, QFocusEvent, QFont, QFontMetrics, QKeyEvent, QMouseEvent, QPainter, QPainterPath,
                            QPaintEvent, QPalette, QPen)
 from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox,
-                              QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QSizePolicy,
-                              QSlider, QStyle, QStyleOptionFrame, QTabBar, QToolTip, QWidget)
+                              QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu, QPushButton, QSizePolicy,
+                              QSlider, QStyle, QStyleOptionFrame, QTabBar, QToolTip, QVBoxLayout, QWidget, QWidgetAction)
 
 from . import tokens as tk
 from . import THEME_PROPERTY, apply_theme
 from .icons import paint_icon
+from ...budget import UNKNOWN_COUNT
 
 
 def _tokens(widget):
@@ -316,129 +317,199 @@ class ProgressPill(QLabel):
 
 
 class StatusStrip(QWidget):
-    """The Modern status bar: ordered text segments painted in one row. A
-    segment may carry its own tooltip, shown over that segment only."""
+    """Paint operational status in one row and show cached diagnostics on request."""
 
-    def __init__(self, parent=None):
+    # Display priority: the strip shows only the first non-empty tool result in this order.
+    _TOOL_RESULTS = ("capture", "track", "spline", "measure", "ruler", "message", "progress")
+    _STATISTICS_FIELDS = (
+        ("renderer", "Renderer"),
+        ("render", "Frame"),
+        ("budget", "Map totals"),
+        ("selection", "Selection"),
+        ("cursor_details", "Cursor"),
+        ("hover", "Object under cursor"),
+        ("modifiers", "Modifiers"),
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.segments = {}
-        self.segment_tooltips = {}
-        self._tip = None             # (key, rect, text) of the tooltip this strip may be showing
         self.setObjectName("modernStatus")
+        self.segments: dict[str, str] = {}
+        self.segment_tooltips: dict[str, str] = {}
+        self.warning_level = ""
+        self.statistics_rows: dict[str, QLabel] = {}
+        self.statistics_popup: QMenu | None = None
+        self.statistics_button = QPushButton("Statistics", self)
+        self.statistics_button.setObjectName("statisticsButton")
+        self.setFocusProxy(self.statistics_button)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, tk.PANEL_INSET_PX, 0)
+        layout.addStretch()
+        layout.addWidget(self.statistics_button)
+        self.statistics_button.clicked.connect(self._on_statistics_clicked)
 
-    def set_segment_tooltip(self, key, text):
-        """``key``'s tooltip (no repaint: it is read at the hover only)."""
+    def sizeHint(self) -> QSize:
+        size: QSize = super().sizeHint()
+        size.setHeight(tk.STATUS_HEIGHT)
+        return size
+
+    def set_segment_tooltip(self, key: str, text: str) -> None:
         self.segment_tooltips[key] = text
+        if key in self.statistics_rows:
+            self.statistics_rows[key].setToolTip(text)
 
-    def segment_tooltip(self, key):
+    def segment_tooltip(self, key: str) -> str:
         return self.segment_tooltips.get(key, "")
 
     def _font(self) -> tuple[tk.Tokens, QFont]:
-        t = _tokens(self)
-        font = QFont(t.font_family)
-        font.setPixelSize(t.type_scale["body"])
-        return t, font
+        tokens = _tokens(self)
+        font = QFont(tokens.font_family)
+        font.setPixelSize(tokens.type_scale["body"])
+        return tokens, font
 
-    def _segment_rects(self):
-        """Each shown segment's rectangle, laid out as paintEvent lays it."""
-        t, font = self._font()
-        metrics = QFontMetrics(font, self)   # the paint device paintEvent measures with
-        rects, x = {}, t.spacing[4]
-        for key, text in self.segments.items():
-            if not text:
-                continue
-            width = metrics.horizontalAdvance(text)
-            rects[key] = QRect(x, 0, width, self.height())
-            x += width + t.spacing[6]
+    def _format_segment(self, key: str) -> str:
+        text: str = self.segment(key)
+        if key == "warning" and self.warning_level:
+            return f"{self.warning_level.capitalize()} · {text}"
+        return text
+
+    def _segment_rects(self, metrics: QFontMetrics) -> dict[str, QRect]:
+        gap_px: int = tk.STATUS_SEGMENT_GAP_PX
+        start_px: int = tk.PANEL_INSET_PX
+        end_px: int = self.width() - self.statistics_button.sizeHint().width() - start_px - gap_px
+        room_px: int = max(0, end_px - start_px)
+        result_key: str = next((key for key in self._TOOL_RESULTS if self.segment(key)), "")
+        keys: list[str] = [key for key in ("warning", result_key) if self.segment(key)]
+        widths: dict[str, int] = {key: metrics.horizontalAdvance(self._format_segment(key)) for key in keys}
+        required_px: int = sum(widths.values()) + max(0, len(widths) - 1) * gap_px
+        # Warning and tool result always show; selection, then the cursor slot, only while they fit.
+        # Whatever is dropped stays readable in the Statistics popup.
+        for key, width_px in (("selection", metrics.horizontalAdvance(self.segment("selection"))),
+                              ("cursor", tk.STATUS_CURSOR_WIDTH_PX)):
+            extra_px: int = width_px + (gap_px if widths else 0)
+            if self.segment(key) and required_px + extra_px <= room_px:
+                widths[key] = width_px
+                required_px += extra_px
+
+        rects: dict[str, QRect] = {}
+        for key, width_px in widths.items():
+            if key == "cursor":
+                start_px = end_px - width_px
+            elif key == "warning" and required_px > room_px and result_key:
+                # A long diagnostic and a tool result must both get room to start.
+                remaining_px: int = max(0, room_px - gap_px)
+                width_px = min(width_px, max(remaining_px // len(keys), remaining_px - widths[result_key]))
+            width_px = min(width_px, end_px - start_px)
+            if width_px > 0:
+                rects[key] = QRect(start_px, 0, width_px, self.height())
+                start_px += width_px + gap_px
         return rects
 
-    def segment_rect(self, key):
-        return self._segment_rects().get(key)
+    def segment_rect(self, key: str) -> QRect | None:
+        _, font = self._font()
+        return self._segment_rects(QFontMetrics(font, self)).get(key)
 
-    def _hit(self, point):
-        """(key, tooltip, rect) of the segment under ``point``; (None, "", None) over none."""
-        for key, rect in self._segment_rects().items():
-            if rect.contains(point):
-                return key, self.segment_tooltips.get(key, ""), rect
-        return None, "", None
-
-    def tooltip_at(self, point):
-        """The tooltip of the segment under ``point`` ("" over none)."""
-        return self._hit(point)[1]
-
-    _LAYOUT_EVENTS = (QEvent.Type.Resize, QEvent.Type.StyleChange, QEvent.Type.FontChange)
-    _THEME_PROPERTY = b"tedThemeVariant"
-
-    def _owns_tip(self):
-        """Whether the visible tooltip is still the one this strip showed; a
-        tip Qt dismissed, or another widget's, clears the state instead."""
-        if self._tip is not None and not (QToolTip.isVisible() and QToolTip.text() == self._tip[2]):
-            self._tip = None
-        return self._tip is not None
-
-    def _hide_tip(self):
-        if self._owns_tip():
-            QToolTip.hideText()      # the segments moved: the shown rectangle is stale
-        self._tip = None
-
-    def event(self, event):
-        kind = event.type()
-        if kind == QEvent.Type.ToolTip:
-            key, text, rect = self._hit(event.pos())
-            if text:
-                # The segment's rectangle: Qt hides the tip once the pointer leaves it.
+    def event(self, event: QEvent) -> bool:
+        if event.type() != QEvent.Type.ToolTip:
+            return super().event(event)
+        _, font = self._font()
+        metrics = QFontMetrics(font, self)
+        for key, rect in self._segment_rects(metrics).items():
+            text: str = self._format_segment(key)
+            if rect.contains(event.pos()) and metrics.horizontalAdvance(text) > rect.width():
                 QToolTip.showText(event.globalPos(), text, self, rect)
-                self._tip = key, rect, text
-            else:
-                QToolTip.hideText()
-                self._tip = None
-                event.ignore()
-            return True
-        if kind in (QEvent.Type.Leave, QEvent.Type.Hide):
-            self._tip = None         # Qt hides the tip itself; this strip no longer owns one
-        elif self._tip is not None and (kind in self._LAYOUT_EVENTS or kind == QEvent.Type.DynamicPropertyChange
-                                        and bytes(event.propertyName()) == self._THEME_PROPERTY):
-            self._hide_tip()
-        return super().event(event)
+                return True
+        event.ignore()
+        return True
 
-    def set_segment(self, key, text):
-        # Readouts repeat on every controller notification; an unchanged
-        # segment must not schedule another paint of the window.
-        if key in self.segments and self.segments[key] == text:
+    def set_warning(self, level: str, text: str) -> None:
+        if self.warning_level != level:
+            self.warning_level = level
+            self.update()
+        self.set_segment("warning", text)
+
+    def set_segment(self, key: str, text: str) -> None:
+        if self.segment(key) == text:
             return
         self.segments[key] = text
-        # Only while this strip shows a tip: an earlier segment's new text can
-        # move the tip's segment, whose old rectangle Qt still holds.
-        if self._tip is not None and self._owns_tip() and self.segment_rect(self._tip[0]) != self._tip[1]:
-            self._hide_tip()
-        self.update()
+        if self.statistics_popup is not None and self.statistics_popup.isVisible():
+            self._sync_statistics()
+        # Only these keys are painted on the strip; the rest live in the Statistics popup.
+        if key in ("warning", "selection", "cursor", *self._TOOL_RESULTS):
+            self.update()
 
-    def segment(self, key):
+    def segment(self, key: str) -> str:
         return self.segments.get(key, "")
 
-    def sizeHint(self):
-        return QSize(400, tk.STATUS_HEIGHT)
+    def _build_statistics_popup(self) -> QMenu:
+        menu = QMenu(self.statistics_button)
+        menu.setAccessibleName("Statistics")
+        content = QWidget(menu)
+        content.setFixedWidth(tk.STATISTICS_WIDTH_PX)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(tk.PANEL_INSET_PX, tk.PANEL_INSET_PX, tk.PANEL_INSET_PX, tk.PANEL_INSET_PX)
+        layout.setSpacing(tk.PANEL_ROW_GAP_PX)
+        for key, _ in self._STATISTICS_FIELDS:
+            row = QLabel(content)
+            row.setWordWrap(True)
+            row.setTextFormat(Qt.TextFormat.PlainText)
+            row.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            row.setToolTip(self.segment_tooltip(key))
+            self.statistics_rows[key] = row
+            layout.addWidget(row)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(content)
+        menu.addAction(action)
+        apply_theme(menu)
+        return menu
 
-    def minimumSizeHint(self):
-        return QSize(0, tk.STATUS_HEIGHT)
+    def _sync_statistics(self) -> None:
+        for key, title in self._STATISTICS_FIELDS:
+            row: QLabel = self.statistics_rows[key]
+            text: str = self.segment(key)
+            # Selection is listed only when the strip had no room for it.
+            if key == "selection" and self.segment_rect(key) is not None:
+                text = ""
+            if key == "budget":
+                text = text.replace(f"{UNKNOWN_COUNT} lights", "Light count unavailable")
+            row.setText(f"{title} · {text}" if text else "")
+            row.setVisible(bool(text))
+
+    def _on_statistics_clicked(self) -> None:
+        if self.statistics_popup is None:
+            self.statistics_popup = self._build_statistics_popup()
+        self._sync_statistics()
+        menu: QMenu = self.statistics_popup
+        size: QSize = menu.sizeHint()
+        origin = self.statistics_button.mapToGlobal(QPoint(self.statistics_button.width() - size.width(),
+                                                            -size.height()))
+        menu.popup(origin)
+
+    def close_statistics(self) -> None:
+        if self.statistics_popup is not None:
+            self.statistics_popup.hide()
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        t = _tokens(self)
-        p = t.palette
+        tokens, font = self._font()
+        palette = tokens.palette
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(p.surface))
-        painter.setPen(QColor(p.border))
+        painter.fillRect(self.rect(), QColor(palette.surface))
+        painter.setPen(QColor(palette.border))
         painter.drawLine(0, 0, self.width(), 0)
-        _t, font = self._font()
         painter.setFont(font)
-        segment_rects: dict[str, QRect] = self._segment_rects()
-        for index, (key, rect) in enumerate(segment_rects.items()):
+        metrics: QFontMetrics = painter.fontMetrics()
+        for index, (key, rect) in enumerate(self._segment_rects(metrics).items()):
             if index:
-                separator_x: int = rect.left() - t.spacing[6] // 2
-                painter.setPen(QColor(p.border))
-                painter.drawLine(separator_x, t.spacing[2], separator_x, self.height() - t.spacing[2])
-            painter.setPen(QColor(p.text))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter, self.segments[key])
+                separator_x: int = rect.left() - tk.STATUS_SEGMENT_GAP_PX // 2
+                painter.setPen(QColor(palette.border))
+                inset_px: int = tokens.spacing[2]
+                painter.drawLine(separator_x, inset_px, separator_x, self.height() - inset_px)
+            colour: str = palette.text
+            if key == "warning":
+                colour = palette.danger if self.warning_level == "error" else palette.warning
+            painter.setPen(QColor(colour))
+            text: str = metrics.elidedText(self._format_segment(key), Qt.ElideRight, rect.width())
+            painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter, text)
         painter.end()
 
 
@@ -725,11 +796,32 @@ class ValueSlider(BoundControl):
 
 
 class ToggleSwitch(BoundControl):
-    def __init__(self, parent=None):
+    def __init__(self, parent: QWidget | None = None, *, caption: str | None = None,
+                 wrap_caption: bool = True) -> None:
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.installEventFilter(self)
-        self.setFixedSize(42, 24)
+        self.caption: QLabel | None = None
+        if caption is None:
+            self.setFixedSize(tk.SWITCH_INDICATOR_WIDTH_PX, tk.SWITCH_HEIGHT_PX)
+            return
+        self.setMinimumHeight(tk.SWITCH_HEIGHT_PX)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.caption = QLabel(self)
+        self.caption.setObjectName("switchCaption")
+        self.caption.setTextFormat(Qt.TextFormat.PlainText)
+        self.caption.setWordWrap(wrap_caption)
+        self.caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.set_caption(caption)
+        layout: QHBoxLayout = QHBoxLayout(self)
+        layout.setContentsMargins(tk.SWITCH_INDICATOR_WIDTH_PX, 0, tk.SWITCH_INSET_PX, 0)
+        layout.addWidget(self.caption)
+
+    def set_caption(self, text: str) -> None:
+        assert self.caption is not None, "A captionless switch has no visible text to update"
+        self.caption.setText(text)
+        self.setAccessibleName(text)
 
     def binding_value(self):
         return bool(self._value)
@@ -742,9 +834,11 @@ class ToggleSwitch(BoundControl):
         if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
             self._toggle()
 
-    def keyPressEvent(self, event):
+    def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return):
-            self._toggle()
+            if self.caption is None or not event.isAutoRepeat():
+                self._toggle()
+            event.accept()
         else:
             super().keyPressEvent(event)
 
@@ -754,7 +848,10 @@ class ToggleSwitch(BoundControl):
         self.committed.emit()
         self.update()
 
-    def paintEvent(self, event):
+    def paintEvent(self, event: QPaintEvent) -> None:
+        if self.caption is not None:
+            self._paint_captioned_switch()
+            return
         p = _tokens(self).palette
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -766,6 +863,52 @@ class ToggleSwitch(BoundControl):
             painter.drawRoundedRect(QRectF(14, 10, 14, 4), 2, 2)
         else:
             painter.drawEllipse(QRectF(23 if self._value else 4, 6, 12, 12))
+
+    def _paint_captioned_switch(self) -> None:
+        tokens: tk.Tokens = _tokens(self)
+        palette: tk.Palette = tokens.palette
+        painter: QPainter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        radius: int = tokens.radii["small"]
+        is_enabled: bool = self.isEnabled()
+        ring_inset_px: float = tk.FOCUS_RING_WIDTH_PX / 2
+        outline: QRectF = QRectF(self.rect()).adjusted(ring_inset_px, ring_inset_px, -ring_inset_px, -ring_inset_px)
+        if is_enabled and self.underMouse():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(palette.surface_raised))
+            painter.drawRoundedRect(outline, radius, radius)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(palette.focus), tk.FOCUS_RING_WIDTH_PX))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(outline, radius, radius)
+        self._paint_captioned_track(painter, palette, is_enabled)
+
+    def _paint_captioned_track(self, painter: QPainter, palette: tk.Palette, is_enabled: bool) -> None:
+        track_top_px: float = (self.height() - tk.SWITCH_TRACK_HEIGHT_PX) / 2
+        track: QRectF = QRectF(tk.SWITCH_INSET_PX, track_top_px, tk.SWITCH_TRACK_WIDTH_PX, tk.SWITCH_TRACK_HEIGHT_PX)
+        track_radius_px: float = track.height() / 2
+        painter.setPen(QColor(palette.track if is_enabled else palette.border))
+        checked_fill: str = palette.accent if self._value and is_enabled else palette.surface
+        painter.setBrush(QColor(checked_fill))
+        painter.drawRoundedRect(track, track_radius_px, track_radius_px)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(palette.text if is_enabled else palette.text_muted))
+        if self._state.value == "mixed":
+            mark_width_px: int = tk.SWITCH_THUMB_DIAMETER_PX
+            mark_height_px: int = tk.FOCUS_RING_WIDTH_PX
+            mark: QRectF = QRectF(track.center().x() - mark_width_px / 2, track.center().y() - mark_height_px / 2,
+                                mark_width_px, mark_height_px)
+            mark_radius_px: float = mark_height_px / 2
+            painter.drawRoundedRect(mark, mark_radius_px, mark_radius_px)
+            return
+        thumb_center_x_px: float = track.right() - track_radius_px if self._value else track.left() + track_radius_px
+        thumb_radius_px: float = tk.SWITCH_THUMB_DIAMETER_PX / 2
+        thumb: QRectF = QRectF(thumb_center_x_px - thumb_radius_px, track.center().y() - thumb_radius_px,
+                             tk.SWITCH_THUMB_DIAMETER_PX, tk.SWITCH_THUMB_DIAMETER_PX)
+        painter.drawEllipse(thumb)
+        if self._value and is_enabled:
+            paint_icon(painter, "Check", thumb, palette.window)
 
 
 class _ChoiceCombo(QComboBox):

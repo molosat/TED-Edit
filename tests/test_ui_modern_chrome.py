@@ -1,22 +1,187 @@
 """Modern M1 craft fixes: rail icons, panel tabs, the context bar's More and
 hints, the thumbnail pill, the in-view layers menu, the hint anchor, the
 minimap, the per-tool browser and the themed widgets (design notes 1-13, 21)."""
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt
-from PySide6.QtGui import QHelpEvent, QImage, QPainter
-from PySide6.QtWidgets import QApplication, QToolTip, QWidget
+from PySide6.QtGui import QAction, QColor, QHelpEvent, QImage, QPainter
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolTip, QWidget
 
-from editing_helpers import app, fake_3d, make_window  # noqa: F401
+from editing_helpers import app, fake_3d, make_window, object_map  # noqa: F401
 from test_features import feature_map, fx, settings_map  # noqa: F401
 from test_ui_interface_switch import switch
+from test_ui_session import autosave
+from tededit import brushes
+from tededit.brushes import Brush
+from tededit.controllers.session_controller import SessionController
+from tededit.document import MapDocument
 from tededit.ui import theme
 from tededit.ui.asset_browser import GRID_THUMBNAIL_SIZE_PX, AssetCard, _AssetDelegate
-from tededit.ui.shells.modern import RAIL
+from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.modern import RAIL, ModernShell
+from tededit.ui.shells.right_panel import RightPanel
 from tededit.ui.theme import tokens as tk
 from tededit.ui.theme.icons import ICONS, icon_path
+from tededit.ui.theme.qss import stylesheet
 from tededit.ui.theme.widgets import IconTabBar, RailButton
 from tededit.ui.view_host import WORKSPACE_2D
+
+AUTOSAVE_TEST_BRUSH_RADIUS_WORLD = 55
+AUTOSAVE_TEST_BRUSH_STRENGTH = 25
+AUTOSAVE_TEST_BRUSH_CENTER_WORLD = (60, 40)
+
+
+def test_autosave_write_warning_survives_timeout_and_clears_on_retry(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window: MainWindow = make_window()
+    document: MapDocument = object_map()
+    window.show_document(document)
+    assert switch(window, app, "modern")[0]
+    brush: Brush = Brush(radius=AUTOSAVE_TEST_BRUSH_RADIUS_WORLD, strength=AUTOSAVE_TEST_BRUSH_STRENGTH)
+    brushes.raise_height(document, brush, AUTOSAVE_TEST_BRUSH_CENTER_WORLD)
+    assert document.dirty
+
+    def fail_write(*args: object, **kwargs: object) -> None:
+        raise OSError("Recovery folder is read only")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window.autosave, "write", fail_write)
+        autosave(window, app)
+    shell: ModernShell = window.shell
+    assert "Recovery folder is read only" in window.statusBar().currentMessage()
+    assert shell.status.warning_level == "warning"
+    assert shell.status.segment("message") == ""
+    window.statusBar().showMessage("Routine action completed")
+    shell._message_timer.timeout.emit()
+    assert "Recovery folder is read only" in shell.status.segment("warning")
+    assert shell.status.segment_rect("warning") is not None
+
+    autosave(window, app)
+    assert window.autosave.exists()
+    assert shell.status.segment("warning") == ""
+
+
+def test_track_cancel_in_legacy_clears_modern_instruction_on_same_map(modern: MainWindow, app: QApplication) -> None:
+    document: MapDocument = modern.document
+    shell: ModernShell = modern.shell
+    modern.command_dispatcher.dispatch("tracks.new_track")
+    assert modern.controllers.tracks.pending.active
+    assert shell.status.segment_rect("track") is not None
+    assert switch(modern, app, "legacy")[0]
+    cancel: QPushButton = modern.features_dock.commands["tracks"]["Cancel track"]
+    assert cancel.isEnabled()
+    cancel.click()
+    assert not modern.controllers.tracks.pending.active
+    assert switch(modern, app, "modern")[0]
+    assert modern.document is document and modern.shell is shell
+    assert shell.status.segment("track") == ""
+
+
+@pytest.mark.parametrize("button_name", ("clear_search", "open_details"))
+def test_secondary_action_paints_two_pixel_focus_ring(modern: MainWindow, app: QApplication, button_name: str) -> None:
+    shell: ModernShell = modern.shell
+    button: QPushButton
+    if button_name == "clear_search":
+        shell.browser.set_collapsed(False)
+        shell.browser.search.setText("asset that does not exist")
+        button = shell.browser.clear_search
+    else:
+        shell.right_panel.tabs.setCurrentWidget(shell.right_panel.selection)
+        button = shell.right_panel.selection.open_details
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    app.processEvents()
+    assert button.isVisible() and button.hasFocus()
+    image: QImage = button.grab().toImage()
+    center_x_px: int = image.rect().center().x()
+    inner_ring_y_px: int = round(image.devicePixelRatio())
+    focus_color: QColor = QColor(tk.tokens().palette.focus)
+    assert image.pixelColor(center_x_px, 0) == focus_color
+    assert image.pixelColor(center_x_px, inner_ring_y_px) == focus_color
+
+
+@pytest.mark.parametrize("readout", ("check", "gameplay"))
+def test_report_status_can_select_plain_text(modern: MainWindow, app: QApplication, readout: str) -> None:
+    panel: RightPanel = modern.shell.right_panel
+    label: QLabel
+    if readout == "check":
+        panel.tabs.setCurrentWidget(panel.check)
+        label = panel.check.status
+    else:
+        panel.tabs.setCurrentWidget(panel.gameplay)
+        label = panel.gameplay.balance_status
+    app.processEvents()
+    assert label.textFormat() == Qt.TextFormat.PlainText
+    assert label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+
+
+def test_titles_share_semibold_font_weight() -> None:
+    weight: int = tk.FONT_WEIGHT_SEMIBOLD
+    sheet: str = stylesheet(tk.tokens())
+    rules: list[str] = [rule for rule in sheet.splitlines() if "font-weight" in rule]
+    for selector in ("QLabel#emptyCanvasTitle", "QGroupBox"):
+        rule: str = next(rule for rule in rules if selector in rule)
+        assert f"font-weight: {weight};" in rule
+
+
+def test_empty_canvas_dispatches_existing_file_commands(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = make_window()
+    assert switch(window, app, "modern")[0]
+    shell = window.shell
+    card = shell.empty_canvas
+    assert card.isVisible() and card.title.text() == "Open a map"
+    assert all(widget.isHidden() for widget in (shell.key_hint_strip, shell.camera_chips, shell.minimap))
+    viewport = window.view_host.shortcut_owner()
+    centered_at = card.mapToGlobal(card.rect().center()) - viewport.mapToGlobal(viewport.rect().center())
+    assert centered_at.manhattanLength() <= 1
+
+    called: list[str] = []
+    monkeypatch.setattr(window, "choose_map", lambda: called.append("file.open") or False)
+    monkeypatch.setattr(window, "new_land", lambda: called.append("file.new_land") or False)
+    monkeypatch.setattr(window, "new_space", lambda: called.append("file.new_space") or False)
+    card.open_button.click()
+    card.new_menu.popup(card.new_button.mapToGlobal(QPoint()))
+    QTest.keyClick(card.new_menu, Qt.Key_Escape)
+    assert called == ["file.open"] and card.isVisible() and window.document is None
+    actions: list[QAction] = card.new_menu.actions()
+    assert [action.text() for action in actions] == ["Land map", "Space map"]
+    for action in actions:
+        action.trigger()
+    assert called == ["file.open", "file.new_land", "file.new_space"]
+    assert card.isVisible() and window.document is None
+
+    window.show_document(object_map())
+    app.processEvents()
+    assert card.isHidden() and shell.key_hint_strip.isVisible() and shell.minimap.isVisible()
+    shell.right_panel.tabs.setCurrentWidget(shell.right_panel.selection)
+    details = shell.right_panel.selection.open_details
+    assert details.isVisible() and details.text().startswith("Open ") and details.text().endswith(" details")
+    details.click()
+    assert shell.right_panel.tabs.currentWidget() is shell.right_panel.details
+
+
+def test_empty_canvas_defers_theme_until_shown(
+    make_window: Callable[[], MainWindow], app: QApplication,
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(object_map())
+    assert switch(window, app, "modern")[0]
+    shell: ModernShell = window.shell
+    session: SessionController = window.controllers.session_controller
+    assert session.set("theme", "light")
+    assert shell.empty_canvas.isHidden()
+    assert shell.empty_canvas.property("tedThemeSheet") == "dark"
+
+    window._detach_document()
+    assert shell.empty_canvas.isVisible()
+    assert shell.empty_canvas.property("tedThemeSheet") == "light"
+    assert session.set("theme", "dark")
+    assert shell.empty_canvas.property("tedThemeSheet") == "dark"
 
 
 @pytest.fixture(autouse=True)

@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QProxyStyle, QSty
                                QStyleOptionComboBox, QStyleOptionComplex, QStyleOptionSpinBox, QWidget)
 
 from .icons import paint_icon
-from .tokens import Tokens, tokens as make_tokens
+from .tokens import FOCUS_RING_WIDTH_PX, Tokens, tokens as make_tokens
 
 _STYLES = {}
 _PM = QStyle.PixelMetric
@@ -98,16 +98,20 @@ class ModernStyle(QProxyStyle):
         p = t.palette
         state = option.state
         enabled = bool(state & _STATE.State_Enabled)
-        if state & _STATE.State_HasFocus:
+        has_focus: bool = bool(state & _STATE.State_HasFocus)
+        if has_focus:
             border = p.focus
         elif state & _STATE.State_MouseOver and enabled:
             border = p.accent
         else:
             border = p.border
         painter.setRenderHint(painter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(border), 1))
-        painter.setBrush(QColor(fill or (p.surface if enabled else p.window)))
-        painter.drawRoundedRect(QRectF(option.rect).adjusted(.5, .5, -.5, -.5), t.radii["small"], t.radii["small"])
+        border_width_px: int = FOCUS_RING_WIDTH_PX if has_focus else 1
+        painter.setPen(QPen(QColor(border), border_width_px))
+        painter.setBrush(QColor(fill or (p.surface_raised if enabled else p.window)))
+        inset_px: float = border_width_px / 2
+        frame: QRectF = QRectF(option.rect).adjusted(inset_px, inset_px, -inset_px, -inset_px)
+        painter.drawRoundedRect(frame, t.radii["small"], t.radii["small"])
         return t
 
     def _draw_spin_box(self, option: QStyleOptionSpinBox, painter: QPainter, widget: QWidget | None) -> None:

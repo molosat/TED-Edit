@@ -2,17 +2,20 @@
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QTextLayout
+from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtGui import QFont, QTextLayout
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication,
-                              QComboBox, QGroupBox, QLineEdit, QScrollBar, QSlider,
+                              QComboBox, QGroupBox, QLabel, QLineEdit, QScrollArea, QScrollBar, QSlider,
                               QStyle, QStyleOptionGroupBox, QWidget)
 
 from tededit.tools.ui_font import FontUnavailable, real_ui_font
+from tededit.ui.gameplay_panel import GameplayPanel
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.right_panel import RightPanel
 from tededit.ui.theme.widgets import SegmentedControl, ToggleSwitch, ValueSlider
 
 from editing_helpers import app, fake_3d, make_window, settings_map, land_map  # noqa: F401
@@ -21,6 +24,9 @@ from test_ui_shells import FakeTerrainView
 from test_ui_interface_switch import switch
 
 SCALES = ("1", "1.25", "1.5", "2")
+GAMEPLAY_PANEL_WIDTH_PX = 296
+SHORT_GAMEPLAY_PANEL_HEIGHT_PX = 620
+TALL_GAMEPLAY_PANEL_HEIGHT_PX = 760
 
 
 def required_editors(shell, tool):
@@ -102,7 +108,7 @@ def test_keyboard_coverage_rejects_no_focus(make_window, land_map, app):
     button.setFocusPolicy(Qt.NoFocus)
     editors = required_editors(shell, "Height")
     assert button in editors
-    with pytest.raises(AssertionError, match="Pin Tool Details.*lacks keyboard access"):
+    with pytest.raises(AssertionError, match="toolDetailsPin.*lacks keyboard access"):
         keyboard_targets(editors)
 
 
@@ -169,6 +175,7 @@ def test_minimum_window_at_every_scaling(scale, tmp_path):
     result = subprocess.run([sys.executable, "-c", bootstrap, "-q", "-rs", "-p", "no:cacheprovider",
         __file__+"::test_minimum_window_child", __file__+"::test_objects_minimum_window_child",
         __file__+"::test_tools_minimum_window_child", __file__+"::test_phase5_controls_minimum_window_child",
+        __file__+"::test_gameplay_balance_at_minimum_panel_child",
         "--basetemp", str(tmp_path / "dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if result.returncode == 0 and "FONT_UNAVAILABLE:" in result.stdout:
@@ -183,6 +190,52 @@ def layout_font():
             yield font
     except FontUnavailable as exc:
         pytest.skip(str(exc))
+
+
+@pytest.mark.skipif(os.environ.get("TEDEDIT_SCALING_CHILD") != "1", reason="run by fresh DPI subprocess")
+@pytest.mark.parametrize("height_px", (SHORT_GAMEPLAY_PANEL_HEIGHT_PX, TALL_GAMEPLAY_PANEL_HEIGHT_PX))
+def test_gameplay_balance_at_minimum_panel_child(
+    make_window: Callable[[], MainWindow], app: QApplication, layout_font: QFont, height_px: int,
+) -> None:
+    window: MainWindow = make_window()
+    window.show_document(object_map("space"))
+    assert switch(window, app, "modern")[0]
+    window.resize(window.width(), window.height() + height_px)
+    panel: RightPanel = window.shell.right_panel
+    gameplay: GameplayPanel = panel.gameplay
+    panel.tabs.setCurrentWidget(gameplay)
+    app.processEvents()
+    tab_chrome: QSize = panel.size() - gameplay.size()
+    tab_size: QSize = QSize(GAMEPLAY_PANEL_WIDTH_PX, height_px)
+    panel.setFixedSize(tab_size + tab_chrome)
+    app.processEvents()
+    assert gameplay.size() == tab_size
+    assert panel.devicePixelRatioF() == pytest.approx(float(os.environ["QT_SCALE_FACTOR"]))
+
+    if height_px == SHORT_GAMEPLAY_PANEL_HEIGHT_PX:
+        controls: tuple[QWidget, ...] = (gameplay.balance_controls["gameplay.balance_speed"],
+                                        gameplay.balance_buttons["gameplay.balance"], gameplay.balance_table)
+        assert all(control.height() > 0 for control in controls), [control.height() for control in controls]
+
+    toggle: ToggleSwitch = gameplay.balance_controls["gameplay.balance_paths"]
+    caption: QLabel = toggle.caption
+    header: QLabel = gameplay.findChild(QLabel, "panelTabTitle")
+    # Relative to the tab, so a window move under load cannot fail the fixed-header check.
+    header_pos: QPoint = header.mapTo(gameplay, QPoint())
+    scroll: QScrollArea | None = gameplay.findChild(QScrollArea, "gameplayScroll")
+    if scroll is not None:
+        assert scroll.verticalScrollBar().maximum() > 0
+        scroll.ensureWidgetVisible(toggle)
+        app.processEvents()
+    point: QPoint = caption.mapToGlobal(caption.rect().center())
+    hit: QWidget | None = window.childAt(window.mapFromGlobal(point))
+    assert hit is not None
+    before: bool = window.controllers.gameplay.get("balance_paths")
+    QTest.mouseClick(hit, Qt.MouseButton.LeftButton, pos=hit.mapFromGlobal(point))
+    assert window.controllers.gameplay.get("balance_paths") is not before, hit.objectName()
+    assert scroll is not None
+    scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+    assert header.mapTo(gameplay, QPoint()) == header_pos
 
 
 def _inside_item_view(widget, page):
@@ -329,7 +382,7 @@ def test_minimum_window_child(layout_font, make_window, land_map, app, size):
             assert hidden
         bar.more.click(); panel.pin_button.click(); app.processEvents()
         assert panel.pinned and panel.has_details_focus()
-        assert panel.pin_button.text() == "Unpin Tool Details"
+        assert panel.pin_button.text() == "Unpin"
         panel.scroll.verticalScrollBar().setValue(0)
         groups = panel.pages[tool.lower()][0].findChildren(QGroupBox)
         assert groups
@@ -536,7 +589,7 @@ def browser_layout_errors(window, browser):
         errors.append(f"browser {browser.geometry().getRect()} escapes the window at {origin}")
     if browser.collapsed or browser.height() != 196:
         errors.append(f"browser collapsed={browser.collapsed} height={browser.height()}")
-    for widget in (browser.collapse, browser.search, browser.toggle, *browser.chips.values()):
+    for widget in (browser.collapse, browser.search, browser.grid_button, browser.list_button, *browser.chips.values()):
         if not widget.isVisible():
             errors.append(f"{editor_name(widget)} hidden")
             continue

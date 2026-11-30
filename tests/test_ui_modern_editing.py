@@ -83,7 +83,7 @@ def test_lazy_texture_page_and_popups_render_like_eager_page(make_window, flat_m
         page_colors = colors(panel.pages["texture"][0])
         editor_colors = colors(editor)
         assert page_colors[DARK.window] > 100 and page_colors[DARK.text] > 0
-        assert editor_colors[DARK.surface] > 100 and editor_colors[DARK.text] > 0
+        assert editor_colors[DARK.surface_raised] > 100 and editor_colors[DARK.text] > 0
         combo = panel.controls["texture.shape"].combo
         combo.showPopup()
         view = combo.view()

@@ -9,7 +9,9 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
                                QVBoxLayout, QWidget)
 
+from ...budget import Budget
 from ...controllers.schema import Registry
+from ...document import MapDocument
 from ..theme import apply_theme, set_default_variant, set_title_bar_dark, system_dark, theme_batch
 from ..theme.qss import menubar_stylesheet, window_menu_stylesheet
 from ..theme.tokens import tokens as make_tokens
@@ -21,7 +23,7 @@ from ..toasts import ToastHost
 from ..timers import call_later
 from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
-from .chips import CameraChips, KeyHintStrip
+from .chips import CameraChips, EmptyCanvas, KeyHintStrip
 from .context_bar import BAR_TRAIL, ContextBar
 from ..console_panel import CONSOLE_TAB
 from .right_panel import SCATTER_LEGACY_ROWS, RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
@@ -36,7 +38,7 @@ CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1
 STATUS_MESSAGE_DURATION_MS = 6000
 # Notices that only confirm internal state; the texts come from main_window.py
 # (track placement) and interface_switch.py (swap timing), so keep them in step.
-INTERNAL_STATUS_NOTICES = frozenset({"Track placement cleared"})
+INTERNAL_STATUS_NOTICES = frozenset({"Track placement cleared", "Open a .ted map"})
 SWAP_TIMING_NOTICE_PATTERN = re.compile(r"(?:Modern|Legacy) interface \(\d+ ms\)")
 
 WELCOME = "Choose a tool in the rail to edit. Search commands with Ctrl+K."
@@ -223,8 +225,6 @@ class ModernShell(Shell):
         # The status row must not absorb the collapsed browser's spare height
         # or redistribute it when the agent indicator becomes visible.
         self.status.setFixedHeight(STATUS_HEIGHT)
-        self.status.segments = dict.fromkeys(("renderer", "render", "modifiers", "budget", "selection",
-                                              "hover", "ruler", "message"), "")
         bottom_layout.addWidget(self.browser)
         status_row: QHBoxLayout = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
@@ -234,8 +234,8 @@ class ModernShell(Shell):
         status_row.addWidget(self.agent_indicator)
         apply_theme(self.agent_indicator, self.variant)
         bottom_layout.addLayout(status_row)
-        self._message_expires = True
         self._status_message_text = ""
+        self._shown_autosave_failure = ""
         self._message_timer: QTimer = QTimer(self.status)
         self._message_timer.setSingleShot(True)
         self._message_timer.setInterval(STATUS_MESSAGE_DURATION_MS)
@@ -285,7 +285,7 @@ class ModernShell(Shell):
             holder.park_hidden()          # the sheet pass skips hidden pages; they return at idle
         with theme_batch():
             for root in self.theme_roots():
-                apply_theme(root, variant)
+                apply_theme(root, variant, independent=root is self.empty_canvas)
         for part in (*self.chrome().values(), self.hint, self.thumbnail_pill, *self.overlay_groups):
             apply_theme(part, variant, independent=True)
         for popup in self.themed_popups():
@@ -394,9 +394,15 @@ class ModernShell(Shell):
             widget.setParent(self.root)
             grid.addWidget(widget, *CHROME_POSITIONS[name])
 
-    def theme_roots(self):
+    def theme_roots(self) -> tuple[QWidget, ...]:
+        # The empty canvas is an overlay whose geometry the viewport owns, so it carries its own sheet as an independent root.
+        # Defer a stale sheet while hidden. The canvas updates it before showing.
+        is_canvas_shown: bool = not self.empty_canvas.isHidden()
+        has_current_canvas_theme: bool = self.empty_canvas.property("tedThemeSheet") == self.variant
+        canvas_root: tuple[QWidget, ...] = (self.empty_canvas,) if is_canvas_shown or has_current_canvas_theme else ()
         return (self.root, self.top, self.context_bar, self.rail, self.right_panel, self.bottom, self.thumbnail_pill,
-                *getattr(self, "overlay_groups", ()), *([self.hint] if hasattr(self, "hint") else []),
+                *getattr(self, "overlay_groups", ()), *canvas_root,
+                *([self.hint] if hasattr(self, "hint") else []),
                 *self._panel_handles())
 
     def _panel_handles(self):
@@ -457,6 +463,8 @@ class ModernShell(Shell):
             controller_id = self._entry_controller(name)
             self.context_bar.show_controller(controller_id)
             self.right_panel.show_controller(controller_id)
+            tool_name: str = self.window.controllers.objects.get("mode") if name == "Objects" else name
+            self.right_panel.selection.set_details_tool(tool_name)
         if not name:
             self.context_title.setText("Modern")
             self.context_message.setText(WELCOME)
@@ -553,7 +561,8 @@ class ModernShell(Shell):
                 if accepted is False:
                     return False
                 self.show_entry(name)
-                self.hint.activate(name)
+                if self.window.document is not None:
+                    self.hint.activate(name)
                 return True
             target = target(self.window.controllers) if callable(target) else target
             self._activating_rail = True
@@ -566,7 +575,8 @@ class ModernShell(Shell):
                     self._show_unavailable(name, target)
                 return False
             self.show_entry(name)
-            self.hint.activate(name)
+            if self.window.document is not None:
+                self.hint.activate(name)
         else:
             self.show_entry(name)
         return True
@@ -608,7 +618,7 @@ class ModernShell(Shell):
                 tool if tool in (*FEATURE_ENTRIES, "Cinematics", "Environment", "Measure") else "")
         self.show_entry(name)
 
-    def _build_overlays(self):
+    def _build_overlays(self) -> None:
         hub, host = self.window.controllers, self.window.view_host
         self.overlays = ViewportOverlays(host, self)
         # The camera chips carry the one Layers drop-down: no grid of layer
@@ -618,30 +628,48 @@ class ModernShell(Shell):
         self.key_hint_strip = self.create_widget(KeyHintStrip, hub)
         self.minimap = self.create_widget(Minimap, hub, host)
         self.toasts = self.create_widget(ToastHost)
+        self.empty_canvas = self.create_widget(EmptyCanvas, hub, self.window.command_dispatcher)
         self.overlay_groups = (self.camera_chips, self.key_hint_strip, self.minimap, self.toasts)
         for widget, anchor in zip(self.overlay_groups, ("top-right", "bottom-left", "bottom-right", "top-center")):
             self.overlays.add(widget, anchor)
             apply_theme(widget)
+        self.overlays.add(self.empty_canvas, "center")
+        apply_theme(self.empty_canvas, independent=True)
         self.overlays.set_active(False)
 
     def _bind_prefab_panel(self, panel):
         self.binder.bind(panel, "prefabs.prefab")
         panel.bind_commands(self.binder)
 
-    def _refresh_overlays(self, *_):
+    def _refresh_overlays(self, *_: object) -> None:
         self._order_editing_focus()
+        has_document: bool = self.window.session.map_document is not None
+        show_map_overlays: bool = self.overlays.active and has_document
         for widget in (self.camera_chips, self.key_hint_strip):
             widget.refresh()
+        self.camera_chips.setVisible(show_map_overlays)
+        self.minimap.setVisible(show_map_overlays)
+        self.empty_canvas.refresh(self.variant)
         self.overlays.layout()
 
-    def bind(self):
+    def bind(self) -> None:
         if self.resume_parked():
             self.sync_tool_presentation()
             if self.right_panel.scatter_details is not None:
                 self.right_panel.scatter_details.sync()
             self._on_objects_mode_changed("mode")
             self._session_changed("renderer")
-            self.status.set_segment("selection", f"{len(self.window.session.selection)} selected")
+            self._selection_readout(self.window.session.selection)
+            self._clear_cursor_readout()
+            # Warnings and measurements belong to the map they were raised on; drop them if Legacy opened another.
+            if self._parked_map_generation != self.window._map_generation:
+                self.status.set_warning("", "")
+                self._shown_autosave_failure = ""
+                self.show_measure_readout("")
+            self._object_readout()
+            self._sync_pending_tool_readouts()
+            self.sync_autosave_warning()
+            self._sync_cached_statistics()
             current_message: str = self.window.statusBar().currentMessage()
             if current_message != self._status_message_text:
                 self._on_status_bar_message_changed(current_message)
@@ -665,6 +693,7 @@ class ModernShell(Shell):
         if self.browser.prefab_panel is not None:
             self._bind_prefab_panel(self.browser.prefab_panel)
         links.connect(self.verification_button.clicked, window.request_replay)
+        links.connect(self.right_panel.selection.open_details.clicked, self._on_selection_details_clicked)
         links.connect(window.statusBar().messageChanged, self._on_status_bar_message_changed)
         links.connect(window.controllers.session_controller.changed, self._session_changed)
         links.connect(window.session.selection_changed, self._selection_readout)
@@ -676,32 +705,47 @@ class ModernShell(Shell):
             links.connect(controller.changed, self._refresh_overlays)
             links.connect(controller.availability_changed, self._refresh_overlays)
         links.connect(window.view_host.viewport_changed, self._refresh_overlays)
+        links.connect(window.session.document_replaced, self._on_document_replaced)
         links.connect(self.toasts.changed, self.overlays.layout)
         links.connect(window.controllers.objects.readout_changed, self._object_readout)
         links.connect(window.controllers.objects.hidden_changed, self._object_readout)
+        links.connect(window.controllers.objects.spline_changed, self._on_spline_changed)
         links.connect(window.controllers.objects.changed, self._on_objects_mode_changed)
         links.connect(window.budget_changed, self._budget_readout)
         links.connect(window.thumbnail_manager.progress, self._progress_changed)
         links.connect(window.controllers.cinematics.capture_progress, self._capture_progress)
         self._object_readout()
-        budget = window.budget()
-        self._budget_readout(*((budget.text, budget.tooltip) if budget is not None and window.document is not None
-                               else ("", "")))
+        self._sync_pending_tool_readouts()
+        self.sync_autosave_warning()
+        self._sync_cached_statistics()
         self.minimap.bind()
         self.sync_tool_presentation()
         self._on_objects_mode_changed("mode")
         self._refresh_overlays()
         self._session_changed("renderer")
         self._session_changed("modifiers")
-        self.status.set_segment("selection", f"{len(window.session.selection)} selected")
+        self._selection_readout(window.session.selection)
+
+    def _sync_cached_statistics(self) -> None:
+        budget: Budget | None = self.window.budget()
+        if budget is None or self.window.document is None:
+            self._budget_readout("", "")
+        else:
+            self._budget_readout(budget.text, budget.tooltip)
+        self.status.set_segment("render", self.window.render_status.text())
 
     def _details_requested(self, key):
         self.right_panel.focus_details(self.context_bar.controller_id, key)
 
+    def _on_selection_details_clicked(self) -> None:
+        self._details_requested("")
+
     def _on_objects_mode_changed(self, name: str) -> None:
         if name != "mode" or self.entry != "Objects":
             return
-        if self.window.controllers.objects.get("mode") != "Scatter":
+        mode: str = self.window.controllers.objects.get("mode")
+        self.right_panel.selection.set_details_tool(mode)
+        if mode != "Scatter":
             return
         if self.right_panel.pinned:
             return
@@ -713,51 +757,110 @@ class ModernShell(Shell):
         self.activate_entry(self.sender().property("railEntry"))
 
     def _on_controller_status_reported(self, level: str, text: str) -> None:
-        if text and level in ("info", "warning", "error"):
-            # The status bar's messageChanged omits severity, and does not fire
-            # again when a report repeats the same text with a different level.
-            self._on_status_bar_message_changed(text, level)
+        if not text:
+            return
+        if level in ("warning", "error"):
+            self.status.set_warning(level, text)
+            # The shared status bar may already have forwarded this report without severity.
+            if self.status.segment("message") == text:
+                self._on_status_message_timeout()
+        elif level == "info":
+            self._on_status_bar_message_changed(text)
 
-    def _on_status_bar_message_changed(self, text: str, level: str = "info") -> None:
+    def _on_status_bar_message_changed(self, text: str) -> None:
         self._status_message_text = text
-        self._message_expires = level not in ("warning", "error")
-        is_repeated_ruler: bool = text == self.window.controllers.objects.ruler_text()
+        is_already_shown: bool = text in (self.window.controllers.objects.ruler_text(),
+                                         self.status.segment("warning"), self.status.segment("track"),
+                                         self.status.segment("spline"))
         is_internal_notice: bool = (text in INTERNAL_STATUS_NOTICES
                                     or SWAP_TIMING_NOTICE_PATTERN.fullmatch(text) is not None)
-        self.status.set_segment("message", "" if is_repeated_ruler or is_internal_notice else text)
+        message: str = "" if is_already_shown or is_internal_notice else text
+        self.status.set_segment("message", message)
         self._message_timer.stop()
-        if text and self._message_expires:
+        if message:
             self._message_timer.start()
 
     def _on_status_message_timeout(self) -> None:
-        if self._message_expires:
-            self.status.set_segment("message", "")
+        self._message_timer.stop()
+        self.status.set_segment("message", "")
 
-    def _selection_readout(self, ids):
-        self.status.set_segment("selection", f"{len(ids)} selected")
+    def _on_document_replaced(self, kind: str, document: MapDocument | None) -> None:
+        if kind != "map":
+            return
+        self._clear_cursor_readout()
+        self.show_measure_readout("")
+        self.show_track_progress("")
+        self._budget_readout("", "")
+        self.status.set_warning("", "")
+        if document is None:
+            self.hint.close_hint()
+        self._refresh_overlays()
+
+    def clear_warning(self, *diagnostic_prefixes: str) -> None:
+        if self.status.segment("warning").startswith(diagnostic_prefixes):
+            self.status.set_warning("", "")
+
+    def sync_autosave_warning(self) -> None:
+        failure: str = self.window.autosave_failure
+        if failure == self._shown_autosave_failure:
+            return
+        if failure:
+            self.status.set_warning("warning", failure)
+        elif self.status.segment("warning") == self._shown_autosave_failure:
+            self.status.set_warning("", "")
+        self._shown_autosave_failure = failure
+
+    def _clear_cursor_readout(self) -> None:
+        self.status.set_segment("cursor", "")
+        self.status.set_segment("cursor_details", "")
+
+    def show_cursor_readout(self, x: float, y: float, details: str) -> None:
+        self.status.set_segment("cursor", f"X {x:.1f}   Y {y:.1f}")
+        self.status.set_segment("cursor_details", details)
+
+    def show_measure_readout(self, text: str) -> None:
+        self.status.set_segment("measure", text)
+
+    def show_track_progress(self, text: str) -> None:
+        self.status.set_segment("track", text)
+
+    def _sync_pending_tool_readouts(self) -> None:
+        self.show_track_progress(self.window.format_track_placement_progress())
+        self._on_spline_changed()
+
+    def _on_spline_changed(self) -> None:
+        self.status.set_segment("spline", self.window.controllers.objects.spline.status_text())
+
+    def _selection_readout(self, ids: tuple[int, ...]) -> None:
+        self.status.set_segment("selection", f"{len(ids)} selected" if ids else "")
 
     def _object_readout(self, *_):
         c = self.window.controllers.objects
         self.status.set_segment("hover", c.hover_text(c.hovered_id))
         self.status.set_segment("ruler", c.ruler_text())
 
-    def _budget_readout(self, text, tooltip):
+    def _budget_readout(self, text: str, tooltip: str) -> None:
         self.status.set_segment("budget", text)
-        self.status.set_segment_tooltip("budget", tooltip)   # over the budget segment only (M6 minor)
+        self.status.set_segment_tooltip("budget", tooltip)
 
-    def _progress_changed(self, done, total):
+    def _progress_changed(self, done: int, total: int) -> None:
         self._thumbnail_progress = done, total
+        is_running: bool = total > 0 and done < total
+        text: str = f"Thumbnails {done} / {total}"
+        self.status.set_segment("progress", text if is_running else "")
         if getattr(self, "_capture_running", False):
             return   # the capture owns the pill until it finishes
-        self.thumbnail_pill.set_progress(f"Thumbnails {done} / {total}", done / total if total > 0 else None)
-        self.thumbnail_pill.setVisible(total > 0 and done < total)
+        self.thumbnail_pill.set_progress(text, done / total if total > 0 else None)
+        self.thumbnail_pill.setVisible(is_running)
 
-    def _capture_progress(self, done, total):
+    def _capture_progress(self, done: int, total: int) -> None:
         """The title-bar pill reads "Capturing n/N" while a capture runs
         (Decision 8); the thumbnail readout returns once it finishes."""
         self._capture_running = total > 0
+        text: str = f"Capturing {done}/{total}"
+        self.status.set_segment("capture", text if self._capture_running else "")
         if self._capture_running:
-            self.thumbnail_pill.set_progress(f"Capturing {done}/{total}", done / total)
+            self.thumbnail_pill.set_progress(text, done / total)
             self.thumbnail_pill.setVisible(True)
         else:
             self._progress_changed(*getattr(self, "_thumbnail_progress", (0, 0)))
@@ -770,7 +873,10 @@ class ModernShell(Shell):
         elif name == "tool":
             self.sync_tool_presentation()
             self._on_objects_mode_changed("mode")
-            if not getattr(self, "_activating_rail", False) and self.entry in self.RAIL_TOOLS:
+            self.show_measure_readout(self.window.controllers.measure.text()
+                                      if self.window.controllers.tool() == "Measure" else "")
+            should_show_hint: bool = self.window.document is not None and self.entry in self.RAIL_TOOLS
+            if should_show_hint and not getattr(self, "_activating_rail", False):
                 self.hint.activate(self.entry)
 
     def mount(self):
@@ -798,6 +904,7 @@ class ModernShell(Shell):
         self.reclaim_chrome()
         self.show_verification(window.verification_failed)
         self.overlays.set_active(True)
+        self._refresh_overlays()
         if window.view_host.strategy == "reparenting":
             self.root.show()
         else:
@@ -818,6 +925,7 @@ class ModernShell(Shell):
         self.thumbnail_pill.setParent(self.root)
         self._restore_window_chrome()
         self.browser.delete_preview()
+        self.status.close_statistics()
         from ..object_editors import ObjectPropertiesEditor
         for editor in self.right_panel.findChildren(ObjectPropertiesEditor):
             editor.invalidate_drafts()
@@ -829,7 +937,9 @@ class ModernShell(Shell):
             window.statusBar().setVisible(not self._previous_status_hidden)
             del self._previous_minimum
 
-    def park(self):
+    def park(self) -> None:
+        if not self._parked:
+            self._parked_map_generation: int = self.window._map_generation
         self.overlays.set_active(False)
         self.hint.close_hint()
         super().park()

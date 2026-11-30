@@ -52,6 +52,7 @@ from ..controllers.objects import OBJECT_COMMANDS
 from ..controllers.schema import Applicability, Command
 from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
+from ..features import PendingTrack
 from ..controllers.tactical import RENDERER_SWITCH
 from ..controllers.view import OUTSIDE_DIM_LABEL, OUTSIDE_DIM_SETTING
 from ..overlay_shapes import RangeRing, WorldBounds
@@ -120,6 +121,8 @@ IMPORT_MENU = ("transfer.import_heights", "transfer.import_mask", "height.load_t
 EXPORT_MENU = ("transfer.export_heights_png", "transfer.export_heights_r16", "transfer.export_selected_objects",
                "transfer.export_all_objects")
 FLAT_NEEDS_HEIGHTFIELD_REASON = "Flat needs a terrain heightfield"
+MAP_CHECK_ERROR_PREFIX = "Map check failed:"
+SAVE_CHECK_WARNING = "Save refused: the map failed its whole-file check"
 
 _LOG: logging.Logger = logging.getLogger(__name__)
 
@@ -557,6 +560,7 @@ class MainWindow(QMainWindow):
             controller.colour_override.connect(self._colour_override)   # live colour preview (I11)
         self._update_object_status()
         self.autosave = AutosaveStore()
+        self.autosave_failure = ""
         self._autosave_revision = 0
         self._autosaved_revision = None
         self._autosave_task = None
@@ -1813,7 +1817,11 @@ class MainWindow(QMainWindow):
         self._remember(path)
         if self.model.errors:
             details = "; ".join(f"{layer}: {message}" for layer, message in self.model.errors.items())
-            self.statusBar().showMessage(f"{self.controllers.view.notice} Some layers are unavailable. {details}")
+            warning: str = f"{self.controllers.view.notice} Some layers are unavailable. {details}"
+            if self.shell.name == "modern":
+                self.controllers.view.report("warning", warning)
+            else:
+                self.statusBar().showMessage(warning)
         return True
 
     def _opening(self):
@@ -3383,12 +3391,20 @@ class MainWindow(QMainWindow):
 
 
 
-    def _track_placement_changed(self, active, count):
+    def format_track_placement_progress(self) -> str:
+        pending: PendingTrack = self.controllers.tracks.pending
+        if not pending.active:
+            return ""
+        return (f"New track: {len(pending.points)} points placed; at least three needed. "
+                "Click to add, Finish track to create, Escape to cancel.")
+
+    def _track_placement_changed(self, active: bool, _count: int) -> None:
         self.cancel_track_shortcut.setEnabled(active)
         self.controllers.tracks.request_refresh()
-        self.statusBar().showMessage(
-            f"New track: {count} points placed; at least three needed. Click to add, Finish track to create, Escape to cancel."
-            if active else "Track placement cleared")
+        progress: str = self.format_track_placement_progress()
+        if self.shell is not None and self.shell.name == "modern":
+            self.shell.show_track_progress(progress)
+        self.statusBar().showMessage(progress or "Track placement cleared")
 
     def _set_texture_catalog(self, catalog):
         self.texture_catalog = catalog
@@ -3777,6 +3793,8 @@ class MainWindow(QMainWindow):
         if show is not None:
             show(failed)
         if not failed:
+            if self.shell.name == "modern":
+                self.shell.clear_warning(MAP_CHECK_ERROR_PREFIX, SAVE_CHECK_WARNING)
             return
         cause = document.verification_check.cause    # later pairs staged on it share it
         reported = self._verification_reported
@@ -3784,7 +3802,7 @@ class MainWindow(QMainWindow):
             return
         self._verification_reported = weakref.ref(cause)
         self.controllers.session_controller.report(
-            "error", f"Map check failed: {document.verification_error}. Saving is blocked until "
+            "error", f"{MAP_CHECK_ERROR_PREFIX} {document.verification_error}. Saving is blocked until "
                      "the edits are replayed from the last verified state (Save offers it).")
 
     @property
@@ -3811,7 +3829,10 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel)
         if answer != QMessageBox.StandardButton.Yes:
-            self.statusBar().showMessage("Save refused: the map failed its whole-file check")
+            if self.shell.name == "modern":
+                self.controllers.session_controller.report("warning", SAVE_CHECK_WARNING)
+            else:
+                self.statusBar().showMessage(SAVE_CHECK_WARNING)
             return False
         return self.replay_from_checkpoint()
 
@@ -5343,17 +5364,26 @@ class MainWindow(QMainWindow):
             parts.append("No terrain sample")
         if self.view.track_placement:
             self._track_placement_changed(True, len(self.view.pending_track_points))
+            if self.shell.name == "modern":
+                self.shell.show_cursor_readout(x, y, " | ".join(parts))
+            return
+        text = " | ".join(parts) + self._readout_fields(x, y)
+        if 0 <= ix < model.width and 0 <= iy < model.height:
+            text += self._readout_blockers(ix, iy)
+        measured = self.controllers.measure.text() if self.controllers.tool() == "Measure" else ""
+        if self.shell.name == "modern":
+            self.shell.show_cursor_readout(x, y, text)
+            if measured:
+                self.shell.show_measure_readout(measured)
         else:
-            text = " | ".join(parts) + self._readout_fields(x, y)
-            if 0 <= ix < model.width and 0 <= iy < model.height:
-                text += self._readout_blockers(ix, iy)
-            measured = self.controllers.measure.text() if self.controllers.tool() == "Measure" else ""
             self.shell.show_readout(f"{text} || {measured}" if measured else text, self._readout_hit)
 
-    def _measure_changed(self):
+    def _measure_changed(self) -> None:
         """A Measure click shows the result at once; the readout keeps it after."""
         text = self.controllers.measure.text()
-        if text:
+        if self.shell.name == "modern":
+            self.shell.show_measure_readout(text if self.controllers.tool() == "Measure" else "")
+        elif text:
             self.shell.show_readout(text, self._readout_hit)
 
     def _blocker_generation(self):
@@ -5508,9 +5538,19 @@ class MainWindow(QMainWindow):
         else:
             self.autosave_timer.stop()
 
-    def _clear_autosave_warning(self):
+    def _report_autosave_failure(self, reason: str) -> None:
+        self.autosave_failure = f"Autosave failed: {reason}"
+        if self.shell.name == "modern":
+            self.shell.sync_autosave_warning()
+        self.statusBar().showMessage(self.autosave_failure)
+
+    def _clear_autosave_warning(self) -> None:
         self._autosave_deferred = 0
         self.autosave_warning.hide()
+        if self.autosave_failure:
+            self.autosave_failure = ""
+            if self.shell.name == "modern":
+                self.shell.sync_autosave_warning()
 
     def _clear_autosave(self):
         self._clear_autosave_warning()
@@ -5572,14 +5612,14 @@ class MainWindow(QMainWindow):
             return
         if isinstance(result, Exception):
             self._sync_verification()       # the worker may have run the check
-            self.statusBar().showMessage(f"Autosave failed: {error_message(result)}")
+            self._report_autosave_failure(error_message(result))
             return
         try:
             self.autosave.write(result, path, lighting_stale=lighting_stale, source_digest=digest,
                                 map_sidecar=map_sidecar)
         except AutosaveDeferred as exc:
             self._autosave_deferred += 1
-            self.statusBar().showMessage(f"Autosave failed: {exc}")
+            self._report_autosave_failure(str(exc))
             if self._autosave_deferred >= AUTOSAVE_STRIKES:
                 text = (f"Autosave has failed {self._autosave_deferred} times: {exc}. "
                         "Save your work.")
@@ -5588,7 +5628,7 @@ class MainWindow(QMainWindow):
                 self.autosave_warning.show()
             return
         except Exception as exc:
-            self.statusBar().showMessage(f"Autosave failed: {error_message(exc)}")
+            self._report_autosave_failure(error_message(exc))
             return
         self._clear_autosave_warning()
         self._autosaved_revision = revision

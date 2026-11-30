@@ -15,7 +15,7 @@ from tededit.ui.asset_browser import AssetBrowser, AssetCard
 from tededit.ui.cinematics import CinematicsEditor
 from tededit.ui.main_window import MainWindow
 from tededit.ui.theme import unthemed_widgets
-from tededit.ui.theme.tokens import Tokens, tokens
+from tededit.ui.theme.tokens import STATUS_SEGMENT_GAP_PX, Tokens, tokens
 from tededit.ui.theme.widgets import StatusStrip
 from tededit.ui.shells.modern import ModernShell
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window  # noqa: F401
@@ -171,14 +171,15 @@ def test_status_uses_body_text_and_theme_separators(
 ) -> None:
     modern_objects.controllers.session_controller.set("theme", variant)
     status: StatusStrip = modern_objects.shell.status
-    status.segments = {"renderer": "D3D9", "selection": "0 selected"}
+    status.set_segment("message", "Ready")
+    status.set_segment("selection", "1 selected")
     theme: Tokens = tokens(variant)
     assert status._font()[1].pixelSize() == theme.type_scale["body"]
     image: QImage = status.grab().toImage()
     second: QRect = status.segment_rect("selection")
-    separator_x: int = second.left() - theme.spacing[6] // 2
+    separator_x: int = second.left() - STATUS_SEGMENT_GAP_PX // 2
     assert image.pixelColor(separator_x, status.height() // 2) == QColor(theme.palette.border)
-    rect: QRect = status.segment_rect("renderer")
+    rect: QRect = status.segment_rect("message")
     assert any(
         image.pixelColor(x, y) == QColor(theme.palette.text)
         for x in range(rect.left(), rect.right()) for y in range(rect.top(), rect.bottom())
@@ -196,8 +197,9 @@ def test_controller_error_status_survives_routine_expiry(modern_objects: MainWin
     modern_objects.controllers.session_controller.report(level, "Action could not complete")
     assert not shell._message_timer.isActive()
     shell._message_timer.timeout.emit()
-    assert shell.status.segment("message") == "Action could not complete"
-    modern_objects.controllers.session_controller.report("info", "Recovered")
+    assert shell.status.segment("warning") == "Action could not complete"
+    modern_objects.controllers.session_controller.report("info", "Another action completed")
+    assert shell.status.segment("warning") == "Action could not complete"
     assert shell._message_timer.isActive()
     shell._message_timer.timeout.emit()
     assert shell.status.segment("message") == ""

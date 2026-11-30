@@ -1,25 +1,70 @@
 """Virtual browser, asynchronous cards and nonmutating preview workflows."""
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 import gc
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QModelIndex, QRect, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QModelIndex, QRect, QThreadPool, Qt
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QListView, QMenu, QWidget
+from PySide6.QtWidgets import QApplication, QListView, QMenu, QWidget
 
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window
 from test_thumbnail_worker import wait_until
 from test_thumbnail_identity import Install
 from test_ui_interface_switch import switch
 from test_settings import settings_map
+from editing_helpers import fake_provider, object_map
 from tededit.gamedata import GameData
 from tededit.templates import TemplateChoice, XmlCatalogue
 from tededit.thumbnails.identity import index_stamp, policy
 from tededit.thumbnails.manager import ThumbnailManager
-from tededit.ui.asset_browser import GRID_THUMBNAIL_SIZE_PX, AssetBrowser, AssetCard, AssetPreview
+from tededit.ui.asset_browser import GRID_THUMBNAIL_SIZE_PX, AssetBrowser, AssetCard, AssetPreview, _TextureJob
 from tededit.ui.main_window import MainWindow
+
+
+def test_asset_states_and_filter_reset(make_window: Callable[[], MainWindow], app: QApplication) -> None:
+    window = make_window()
+    assert switch(window, app, "modern")[0]
+    browser: AssetBrowser = window.shell.browser
+    browser.set_collapsed(False)
+    assert browser.empty_text.isVisible() and browser.empty_text.text() == "Open a map to browse assets"
+    assert not browser.clear_search.isVisible() and not browser.view.isVisible()
+
+    document = object_map()
+    window.show_document(document)
+    window.template_provider = fake_provider(document)
+    browser.refresh_catalogue()
+    browser.set_chip("Units")
+    browser.search.setText("no such asset")
+    assert browser.empty_text.isVisible() and browser.empty_text.text() == "No matches"
+    assert browser.clear_search.isVisible()
+    browser.clear_search.click()
+    assert browser.search.text() == "" and browser.view.isVisible() and browser.proxy.rowCount() > 0
+    assert browser.chips["Props"].isChecked() and not browser.chips["Units"].isChecked()
+    assert browser.grid_button.isChecked() and not browser.list_button.isChecked()
+    browser.list_button.click()
+    assert browser.list_mode and browser.list_button.isChecked() and not browser.grid_button.isChecked()
+    browser.grid_button.click()
+    assert not browser.list_mode and browser.grid_button.isChecked()
+
+    card: AssetCard = next(card for card in browser.model.cards if card.name == "PROP_A")
+    index: QModelIndex = browser.proxy.mapFromSource(browser.model.index(browser.model.rows[(card.name, card.kind)]))
+    assert isinstance(card.choice, TemplateChoice) and card.choice.type_crc is not None
+    browser.card_failed(card.name, card.kind, "Missing model")
+    browser.open_preview(index)
+    assert card.name in browser.preview.description.text()
+    assert "Preview unavailable" in browser.preview.description.text()
+    assert "Missing model" in browser.preview.description.text()
+    menu: QMenu = browser.card_menu(card)
+    next(action for action in menu.actions() if action.text() == "Copy asset ID").trigger()
+    raw_id: str = f"0x{card.choice.type_crc:08X}"
+    assert app.clipboard().text() == raw_id
+    browser.preview.close()
+    window.template_provider.names.pop(card.choice.type_crc)
+    browser.refresh_catalogue()
+    assert (raw_id, card.kind) in browser.model.rows
 
 
 def first(browser, texture=False):
@@ -413,6 +458,43 @@ def test_texture_scroll_decodes_from_indexed_sources_without_kernel(modern_objec
     wait_until(lambda: card.failure or (id(card), "") in browser.model.images)
     assert not calls and not card.failure
     assert browser.model.images[(id(card), "")].size().width() == 192
+
+
+@pytest.mark.parametrize("can_decode", (True, False), ids=("loaded", "failed"))
+def test_texture_preview_reports_loading_until_worker_finishes(
+    modern_objects: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, can_decode: bool,
+) -> None:
+    from test_dds import colour_block, dds
+
+    install: Install = Install(tmp_path / "game")
+    texture_bytes: bytes = dds(colour_block()) if can_decode else b"Invalid DDS"
+    install.pack([("DATA/ART/TEXTURES/PREVIEW_TEXTURE.DDS", texture_bytes)])
+    game_data: GameData = install.sources()[0]
+    game_data.cache_ui_catalogs()
+    modern_objects.game_data = game_data
+    browser: AssetBrowser = modern_objects.shell.browser
+    browser.refresh_catalogue()
+    card: AssetCard = next(card for card in browser.model.cards if card.name == "preview_texture")
+    index: QModelIndex = browser.model.index(browser.model.rows[(card.name, card.kind)])
+    jobs: list[_TextureJob] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(QThreadPool.globalInstance(), "start", jobs.append)
+        browser.open_preview(index)
+    assert len(jobs) == 1
+    job: _TextureJob = jobs[0]
+    preview: AssetPreview = browser.preview
+    assert "Loading preview" in preview.description.text()
+    assert "Preview unavailable" not in preview.description.text()
+    placeholder: QImage = preview.image.pixmap().toImage()
+
+    QThreadPool.globalInstance().start(job)
+    wait_until(lambda: "Loading preview" not in preview.description.text())
+    assert ("Preview unavailable" in preview.description.text()) is not can_decode
+    if can_decode:
+        assert browser.model.load_image(card) is not browser.model.generic
+        assert preview.image.pixmap().toImage() != placeholder
+    else:
+        assert card.failure and card.failure in preview.description.text()
 
 
 def test_card_flood_updates_rows_not_model(modern_objects, monkeypatch, app, tmp_path):

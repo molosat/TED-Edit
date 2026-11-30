@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QLabel
 from tededit.raster import grid_to_world
 from tededit.ui.classic import status as classic_status
 from tededit.ui.classic.status import MESSAGE_HOLD_MS, PANES
+from tededit.ui.main_window import MainWindow
 from editing_helpers import object_map
 from test_ui_interface_switch import switch
 from test_ui_shells import app, fake_3d, make_window, make_map, map_window  # noqa: F401
@@ -180,7 +181,7 @@ def test_mouse_and_hit_panes_follow_the_cursor(map_window, app):
     assert pane(window, "classicHitPane").text() == ""
 
 
-def test_readout_wording_unchanged_in_context_pane(map_window, app):
+def test_readout_wording_unchanged_in_context_pane(map_window: MainWindow, app: QApplication) -> None:
     window = map_window
     points = ((5.0, 6.0), (2.4, 9.7), (-3.0, 4.0))
     legacy = []
@@ -191,7 +192,7 @@ def test_readout_wording_unchanged_in_context_pane(map_window, app):
     assert switch(window, app, "modern") == (True, "")
     for (gx, gy), text in zip(points, legacy):
         window.update_readout(gx, gy)
-        assert window.statusBar().currentMessage() == text
+        assert window.shell.status.segment("cursor_details") == text
 
 
 def test_lock_key_panes(make_window, app, monkeypatch):

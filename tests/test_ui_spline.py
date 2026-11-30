@@ -35,6 +35,7 @@ from tededit.ui.classic.float_spin import STORED_VALUE_LABEL
 from tededit.ui.classic.pane import ClassicPage, PageRow
 from tededit.ui.main_window import MainWindow
 from tededit.ui.map_view import MapView
+from tededit.ui.shells.modern import ModernShell
 from tededit.ui.viewport_input import ObjectOverlays
 from PySide6.QtWidgets import QApplication
 from editing_helpers import (app, fake_3d, make_window, object_map, fake_provider, fx,  # noqa: F401
@@ -54,6 +55,8 @@ LINE = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
 CLOSE_SPLINE_VIEW_SIZE_PX = (1280, 720)
 CLOSE_SPLINE_CAMERA_PITCH_DEGREES = 30.0
 CLOSE_SPLINE_CAMERA_DISTANCE_WORLD_UNITS = 100.0
+INITIAL_SPLINE_INTERVAL_WORLD_UNITS = 50.0
+UPDATED_SPLINE_INTERVAL_WORLD_UNITS = 110.0
 
 
 class LegacySplineMember(TypedDict):
@@ -101,6 +104,30 @@ def statuses(objects):
 
 def unchanged(doc, count=6):
     return len(doc.objects) == count and doc.history.labels == () and not doc.dirty
+
+
+@pytest.mark.parametrize("shell", ("modern",))
+def test_modern_spline_count_survives_timeout_until_draft_changes(spline_window: MainWindow) -> None:
+    window: MainWindow = spline_window
+    modern_shell: ModernShell = window.shell
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("spline_interval", INITIAL_SPLINE_INTERVAL_WORLD_UNITS)
+    for point in LINE:
+        click(window, *point)
+    count: int = len(objects.spline.plan().positions)
+    instruction: str = f"Spline: {count} objects"
+    assert count > 0 and instruction in window.statusBar().currentMessage()
+    modern_shell._message_timer.timeout.emit()
+    visible_results: tuple[str, ...] = tuple(modern_shell.status.segments.values())
+    assert any(instruction in result for result in visible_results)
+
+    assert objects.set("spline_interval", UPDATED_SPLINE_INTERVAL_WORLD_UNITS)
+    updated_count: int = len(objects.spline.plan().positions)
+    assert updated_count != count
+    assert f"Spline: {updated_count} objects" in modern_shell.status.segment("spline")
+    key(window, Qt.Key_Escape)
+    assert modern_shell.status.segment("spline") == ""
+    assert modern_shell.status.segment("message") == "Spline cancelled"
 
 
 def test_spline_preview_ghosts_then_enter_one_entry(spline_window):

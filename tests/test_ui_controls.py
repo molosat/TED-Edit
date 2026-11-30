@@ -1,22 +1,71 @@
 """Schema controls and captured, atomic pending-input validation."""
+from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 import pytest
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QWidget
+from PySide6.QtTest import QSignalSpy, QTest
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from tededit import fields
 from tededit.controllers.schema import Choice, ValueState
 from tededit.document import MapDocument
 from tededit.ui.bindings import Binder
 from tededit.ui.controls import build_control
+from tededit.ui.main_window import MainWindow
 from tededit.ui.settings_dock import SettingsDock, prepare_material_edit
 from tededit.ui.theme import unthemed_widgets
 from tededit.ui.theme.widgets import (ValueSlider, SearchableChoice, SegmentedControl,
                                       ToggleSwitch, SwatchStrip)
-from editing_helpers import app, hub, flat_map, land_map, settings_map, material_map  # noqa: F401
+from editing_helpers import app, hub, flat_map, land_map, settings_map, material_map, mirror_map  # noqa: F401
 from test_ui_interface_switch import switch
 from test_ui_shells import fake_3d, make_window, type_pending  # noqa: F401
+
+
+@pytest.mark.parametrize("variant", ("dark", "light"))
+def test_switch_caption_toggles_once(make_window: Callable[[], MainWindow], tmp_path: Path,
+                                     app: QApplication, variant: str) -> None:
+    window: MainWindow = make_window()
+    window.show_document(mirror_map(tmp_path))
+    assert switch(window, app, "modern")[0]
+    shell = window.shell
+    assert window.controllers.session_controller.set("theme", variant)
+    panel = shell.right_panel
+    panel.focus_details("height")
+    panel.tabs.setCurrentWidget(panel.layers)
+    controls_and_tabs: tuple[tuple[ToggleSwitch, QWidget, str], ...] = (
+        (panel.check.controls["gameplay.check_on_save"], panel.check, "Check map on save"),
+        (panel.gameplay.balance_controls["gameplay.balance_paths"], panel.gameplay, "Show paths"),
+        (panel.gameplay.bounds_handles, panel.gameplay, "Drag playable bounds"),
+        (panel.layer_controls["view.height_visible"], panel.layers, "Height"),
+        (panel.controls["height.build_up"], panel.details, "Build up while held"),
+    )
+    for control in shell.root.findChildren(ToggleSwitch):
+        caption: QLabel = control.findChild(QLabel, "switchCaption")
+        assert caption is not None and caption.isVisibleTo(control)
+        assert caption.text() == control.accessibleName()
+        assert caption.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert caption.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        assert control.focusPolicy() & Qt.FocusPolicy.TabFocus
+
+    for control, tab, expected_caption in controls_and_tabs:
+        panel.tabs.setCurrentWidget(tab)
+        app.processEvents()
+        caption = control.findChild(QLabel, "switchCaption")
+        assert caption is not None and caption.isVisible() and caption.text() == expected_caption
+        assert control.isEnabled(), control.statusTip()
+        committed = QSignalSpy(control.committed)
+        initial: bool = control.binding_value()
+        caption_center = caption.mapTo(control, caption.rect().center())
+        QTest.mouseClick(control, Qt.MouseButton.LeftButton, pos=caption_center)
+        assert committed.count() == 1 and control.binding_value() is not initial
+        control.setFocus()
+        QTest.keyClick(control, Qt.Key.Key_Space)
+        assert committed.count() == 2 and control.binding_value() is initial
+
+    panel.tabs.setCurrentWidget(panel.layers)
+    arrival: ToggleSwitch = panel.layer_controls["view.arrival_visible"]
+    assert not arrival.isEnabled() and arrival.statusTip() == "Space maps only"
 
 
 @pytest.fixture

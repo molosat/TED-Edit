@@ -1,19 +1,24 @@
 """Virtual asset catalogue. Only painted cards request images."""
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF,
                             QRunnable, QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
-from PySide6.QtGui import QColor, QImage, QPaintEvent, QPainter, QPixmap, QPolygonF, QRegion
-from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
+from PySide6.QtGui import QAction, QColor, QImage, QPaintEvent, QPainter, QPixmap, QPolygonF, QRegion
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QLabel,
+                               QLineEdit, QListView,
                                QMenu, QPushButton, QSizePolicy, QStackedWidget, QStyledItemDelegate,
                                QStyleOptionViewItem, QVBoxLayout, QWidget)
 
-from ..templates import BROWSER_SOURCE_PREFERENCE
+from .. import kernel
+from ..document import MapDocument
+from ..templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
 from .bindings import Links
 from .theme import apply_theme
+from .theme.tokens import PANEL_INSET_PX, PANEL_ROW_GAP_PX
 from .timers import call_later
 
 LIST_THUMBNAIL_SIZE_PX = 24
@@ -25,6 +30,14 @@ GRID_THUMBNAIL_LABEL_GAP_PX = 2
 PLACEHOLDER_STROKE_INSET_PX = 0.5
 PLACEHOLDER_CORNER_RADIUS_PX = 3
 PLACEHOLDER_DIAMOND_RADIUS_RATIO = 1 / 16
+GRID_CARD_WIDTH_PX = 112
+GRID_CARD_HEIGHT_PX = 122
+LIST_CARD_WIDTH_PX = 340
+LIST_CARD_HEIGHT_PX = 30
+BROWSER_COLLAPSED_HEIGHT_PX = 30
+BROWSER_EXPANDED_HEIGHT_PX = 196
+DEFAULT_ASSET_CHIP = "Props"
+PREVIEW_UNAVAILABLE = "Preview unavailable"
 
 
 def calculate_thumbnail_rect(card_rect: QRect, list_mode: bool) -> QRect:
@@ -37,7 +50,7 @@ def calculate_thumbnail_rect(card_rect: QRect, list_mode: bool) -> QRect:
 class AssetCard:
     name: str
     kind: str
-    choice: object = None
+    choice: TemplateChoice | None = None
     category: str = "Unknown"
     source: str = ""
     chip: str = "Props"
@@ -45,6 +58,13 @@ class AssetCard:
     failure: str = ""
     feature: object = None   # a decal card's (column, row) or a track card's texture name
     origin: str = ""         # where the type's XML definition was read from (QOL 3.11); "" unknown
+
+    def asset_id(self) -> str:
+        assert self.choice is not None
+        crc: int | None = self.choice.type_crc
+        if crc is None:
+            crc = kernel.import_kernel_module("crc").eaw_crc32(self.choice.name)
+        return f"0x{crc:08X}"
 
 
 def origin_text(card):
@@ -123,7 +143,7 @@ class AssetModel(QAbstractListModel):
         self.cards = []
         self.rows = {}
         self.images = OrderedDict()
-        self.loading = set()
+        self.loading: set[AssetCard] = set()
         self.generic = QPixmap(96, 96)
         self.generic.fill(QColor("#333c48"))
         painter = QPainter(self.generic)
@@ -202,8 +222,9 @@ class AssetModel(QAbstractListModel):
         if role == Qt.UserRole:
             return card
         if role == Qt.ToolTipRole:
+            availability = PREVIEW_UNAVAILABLE if card.failure else ""
             return "\n".join(filter(None, (card.name, card.category, card.source, origin_text(card),
-                                             card.failure)))
+                                             availability, card.failure)))
         if role == Qt.DecorationRole:
             return self.load_image(card)
         return None
@@ -251,6 +272,7 @@ class AssetModel(QAbstractListModel):
         if not image.isNull():
             self._remember((id(card), card.path), QPixmap.fromImage(image))
         self.dataChanged.emit(self.index(row), self.index(row), [Qt.DecorationRole, Qt.ToolTipRole])
+        self.browser.refresh_card_preview(card.name, card.kind)
 
     def update_card(self, name, kind, *, path="", reason=""):
         """Update one card in place and return its row; the caller repaints it."""
@@ -298,7 +320,7 @@ FAVOURITES = "Favourites"      # the chip of the pinned types (Phase 8 X8)
 class _AssetFilter(QSortFilterProxyModel):
     def __init__(self, parent):
         super().__init__(parent)
-        self.query, self.chip = "", "Props"
+        self.query, self.chip = "", DEFAULT_ASSET_CHIP
         self.favourites = frozenset()     # (casefolded name, kind) of the pinned types
 
     def filterAcceptsRow(self, row, parent):
@@ -321,9 +343,12 @@ class _AssetFilter(QSortFilterProxyModel):
         self.favourites = pinned
         self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
 
-    def refilter(self, query, chip):
+    def refilter(self, query: str, chip: str) -> None:
+        query = query.casefold().strip()
+        if (query, chip) == (self.query, self.chip):
+            return
         self.beginFilterChange()
-        self.query, self.chip = query.casefold().strip(), chip
+        self.query, self.chip = query, chip
         self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
 
 
@@ -347,8 +372,10 @@ class _AssetDelegate(QStyledItemDelegate):
         super().__init__(browser.view)
         self.browser = browser
 
-    def sizeHint(self, option, index):
-        return QSize(340, 30) if self.browser.list_mode else QSize(112, 122)
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        if self.browser.list_mode:
+            return QSize(LIST_CARD_WIDTH_PX, LIST_CARD_HEIGHT_PX)
+        return QSize(GRID_CARD_WIDTH_PX, GRID_CARD_HEIGHT_PX)
 
     def _palette(self) -> "Palette":
         from .theme import tokens as tk
@@ -372,6 +399,10 @@ class _AssetDelegate(QStyledItemDelegate):
         painter.setBrush(QColor(p.surface_raised))
         painter.drawRoundedRect(outline, PLACEHOLDER_CORNER_RADIUS_PX, PLACEHOLDER_CORNER_RADIUS_PX)
         painter.setPen(QColor(p.text_muted))
+        if card.failure and not self.browser.list_mode:
+            flags: int = int(Qt.AlignmentFlag.AlignCenter) | int(Qt.TextFlag.TextWordWrap)
+            painter.drawText(outline, flags, PREVIEW_UNAVAILABLE)
+            return
         painter.setBrush(Qt.BrushStyle.NoBrush)
         center: QPointF = outline.center()
         radius_px: float = rect.width() * PLACEHOLDER_DIAMOND_RADIUS_RATIO
@@ -391,7 +422,8 @@ class _AssetDelegate(QStyledItemDelegate):
         self._draw_thumbnail(painter, image, card, image_rect)
         painter.setPen(option.palette.text().color())
         if self.browser.list_mode:
-            text: str = f"{card.name}   ·   {card.category}   ·   {card.source}"
+            availability: str = f"   ·   {PREVIEW_UNAVAILABLE}" if card.failure else ""
+            text: str = f"{card.name}{availability}   ·   {card.category}   ·   {card.source}"
             if card.origin:
                 text += f"   ·   {card.origin}"
             text_rect.adjust(image_rect.width() + LIST_THUMBNAIL_LABEL_GAP_PX, 0, 0, 0)
@@ -444,6 +476,8 @@ class AssetPreview(QDialog):
         self.image.setFixedSize(256, 256)
         self.description = QLabel(self)
         self.description.setWordWrap(True)
+        self.description.setTextFormat(Qt.TextFormat.PlainText)
+        self.description.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.layer_picker = QComboBox(self)
         self.assign = QPushButton("Assign to layer", self)
         self.assign.clicked.connect(self.assign_texture)
@@ -453,7 +487,6 @@ class AssetPreview(QDialog):
 
     def present(self, card):
         self.card, self.yaw = card, 0
-        self.description.setText(_describe(card))
         texture = card.chip == "Textures"
         self.layer_picker.setVisible(texture)
         self.assign.setVisible(texture)
@@ -464,13 +497,22 @@ class AssetPreview(QDialog):
         self.show()
         self.raise_()
 
-    def draw_still(self):
+    def draw_still(self) -> None:
         if self.card is None:
             return
-        path = Path(self.card.path) if self.card.path else None
-        still = path.with_name(f"{path.stem}-{self.yaw}.png") if path else None
-        image = QPixmap(str(still)) if still and still.is_file() else self.browser.model.load_image(self.card)
+        model: AssetModel = self.browser.model
+        path: Path | None = Path(self.card.path) if self.card.path else None
+        still: Path | None = path.with_name(f"{path.stem}-{self.yaw}.png") if path else None
+        image: QPixmap = QPixmap(str(still)) if still and still.is_file() else model.load_image(self.card)
         self.image.setPixmap(image.scaled(256, 256, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        description: str = _describe(self.card)
+        if image is model.generic and self.card in model.loading:
+            description += "\nLoading preview…"
+        elif image.isNull() or image is model.generic:
+            description += f"\n{PREVIEW_UNAVAILABLE}"
+            if self.card.failure:
+                description += f"\n{self.card.failure}"
+        self.description.setText(description)
 
     def advance(self):
         self.yaw = (self.yaw + 90) % 360
@@ -531,9 +573,17 @@ class AssetBrowser(QWidget):
         self.search = QLineEdit(self)
         self.search.setPlaceholderText("Search assets…")
         self.search.textChanged.connect(self.refilter)
-        self.toggle = QPushButton("List", self)
-        self.toggle.clicked.connect(self.toggle_mode)
-        for widget in (self.collapse, self.search, self.toggle):
+        self.grid_button = QPushButton("Grid", self)
+        self.grid_button.setObjectName("assetGridView")
+        self.list_button = QPushButton("List", self)
+        self.list_button.setObjectName("assetListView")
+        self.view_modes = QButtonGroup(self)
+        for button in (self.grid_button, self.list_button):
+            button.setCheckable(True)
+            button.setProperty("assetChoice", True)
+            self.view_modes.addButton(button)
+        self.view_modes.buttonClicked.connect(self._on_view_mode_clicked)
+        for widget in (self.collapse, self.search, self.grid_button, self.list_button):
             header.addWidget(widget)
         self.layout_root.addLayout(header)
         self.body = QWidget(self)
@@ -542,11 +592,12 @@ class AssetBrowser(QWidget):
         body.setSpacing(0)
         chips = QHBoxLayout()
         chips.setSpacing(2)
-        self.chips = {}
+        self.chips: dict[str, QPushButton] = {}
         for chip in ("Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks",
                      "Prefabs", FAVOURITES):
             button = QPushButton(chip, self.body)
             button.setCheckable(True)
+            button.setProperty("assetChoice", True)
             button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             button.setProperty("assetChip", chip)
             button.clicked.connect(self.chip_clicked)
@@ -576,7 +627,21 @@ class AssetBrowser(QWidget):
         # The panel is built when the chip is first chosen: hidden, it would
         # still be walked and re-polished by every theme switch (D10).
         self.stack = QStackedWidget(self.body)
+        self.stack.installEventFilter(self)
         self.stack.addWidget(self.view)
+        self.empty_state = QWidget(self.stack)
+        empty_layout = QVBoxLayout(self.empty_state)
+        empty_layout.setContentsMargins(PANEL_INSET_PX, PANEL_INSET_PX, PANEL_INSET_PX, PANEL_INSET_PX)
+        empty_layout.setSpacing(PANEL_ROW_GAP_PX)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_text = QLabel(self.empty_state)
+        self.empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.clear_search = QPushButton("Clear search", self.empty_state)
+        self.clear_search.setObjectName("clearAssetSearch")
+        self.clear_search.clicked.connect(self._on_clear_search_clicked)
+        empty_layout.addWidget(self.empty_text)
+        empty_layout.addWidget(self.clear_search, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.stack.addWidget(self.empty_state)
         self.prefab_panel = None
         self.prefab_binding = None      # the shell's binder hook, called with the panel once built
         body.addWidget(self.stack)
@@ -614,6 +679,7 @@ class AssetBrowser(QWidget):
         self._priority_scheduled = False
         self._base_game_chips: set[str] = set()
         self._arrange_mode()
+        self.set_chip(DEFAULT_ASSET_CHIP)
         self.set_collapsed(False)
         self.favourites_changed()       # the Favourites chip (X8) shows only while a type is pinned
         apply_theme(self)
@@ -630,7 +696,8 @@ class AssetBrowser(QWidget):
         self.chips[FAVOURITES].setVisible(bool(names))
         self.chips[FAVOURITES].setEnabled(bool(names))
         if not names and self.proxy.chip == FAVOURITES:
-            self.set_chip("Props")
+            self.set_chip(DEFAULT_ASSET_CHIP)
+        self._sync_empty_state()
 
     def _provider_signature(self):
         provider = self.controller.provider
@@ -648,8 +715,9 @@ class AssetBrowser(QWidget):
             self._feature_generation += 1    # the feature cards' images changed
             self.catalogue_stale()
 
-    def document_replaced(self, kind, _document=None):
+    def document_replaced(self, kind: str, _document: MapDocument | None = None) -> None:
         if kind == "map":
+            self._sync_empty_state()
             self.catalogue_stale()
 
     def catalogue_stale(self, *_):
@@ -657,16 +725,17 @@ class AssetBrowser(QWidget):
         self._schedule_flush()
 
     def eventFilter(self, watched, event):
-        if watched is self.view and event.type() == QEvent.Type.Show:
+        if watched in (self.stack, self.view) and event.type() == QEvent.Type.Show:
             # Catch up after the shell's first frame, not inside the swap.
             self._schedule_flush()
         if watched is self.view and event.type() in (QEvent.Type.Show, QEvent.Type.Resize):
             self._schedule_priority()
         return super().eventFilter(watched, event)
 
-    def _shows_cards(self):
+    def _shows_cards(self) -> bool:
         # An open preview shows a card even while the browser is collapsed.
-        return self.view.isVisible() or (self.preview is not None and self.preview.isVisible())
+        is_catalogue_visible: bool = self.stack.isVisible() and self.stack.currentWidget() is not self.prefab_panel
+        return is_catalogue_visible or (self.preview is not None and self.preview.isVisible())
 
     def _schedule_flush(self):
         if not self._flush_scheduled and self._shows_cards():
@@ -706,6 +775,7 @@ class AssetBrowser(QWidget):
             self.model.replace([])
             self._card_sources = None
             self._restore_cards()
+            self._sync_empty_state()
             return
         game = self.window.game_data
         # The image sources: a card's image is read from its path, the game
@@ -746,6 +816,7 @@ class AssetBrowser(QWidget):
             self.model.replace(cards)
         self._card_sources, self._card_features = sources, self._feature_generation
         self._restore_cards()
+        self._sync_empty_state()
         self._schedule_priority()
 
     def badge_text(self, card: AssetCard) -> str:
@@ -851,27 +922,52 @@ class AssetBrowser(QWidget):
                 self.preview.image.clear()
                 self.preview.description.setText("Asset is unavailable while the catalogue refreshes")
             elif self.preview.isVisible():
-                self.preview.description.setText(_describe(self.preview.card))
                 self.preview.draw_still()
 
-    def refilter(self, *_):
+    def refilter(self, *_: object) -> None:
         self.proxy.refilter(self.search.text(), self.proxy.chip)
+        self._sync_empty_state()
         self._schedule_priority()
+
+    def _sync_empty_state(self) -> None:
+        has_document: bool = self.window.session.map_document is not None
+        if has_document and self.chips["Prefabs"].isChecked():
+            self.stack.setCurrentWidget(self.ensure_prefab_panel())
+            return
+        if has_document and self.proxy.rowCount():
+            self.stack.setCurrentWidget(self.view)
+            return
+        can_clear: bool = bool(self.search.text() or self.model.rowCount())
+        self.empty_text.setText("No matches" if has_document else "Open a map to browse assets")
+        self.clear_search.setVisible(has_document)
+        if self.clear_search.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == can_clear:
+            self.clear_search.setEnabled(can_clear)
+        self.clear_search.setToolTip("" if can_clear else "No assets are available to search")
+        self.stack.setCurrentWidget(self.empty_state)
+
+    def _on_clear_search_clicked(self) -> None:
+        self.search.clear()
+        # If the active category is empty even without a search, jump to the first category with items.
+        if not self.proxy.rowCount() and self.model.rowCount():
+            populated: set[str] = {card.chip for card in self.model.cards}
+            category: str = next(chip for chip in self.chips if chip in populated)
+            self.set_chip(category)
+        self.search.setFocus()
 
     def chip_clicked(self):
         self.set_chip(self.sender().property("assetChip"))
 
-    def set_chip(self, chip):
+    def set_chip(self, chip: str) -> None:
         if chip not in self.chips or not self.chips[chip].isEnabled():
             return
         for name, button in self.chips.items():
             button.setChecked(name == chip)
-        if chip == "Prefabs":
-            self.stack.setCurrentWidget(self.ensure_prefab_panel())
-            return
-        self.stack.setCurrentWidget(self.view)
-        self.proxy.refilter(self.search.text(), chip)
-        self._schedule_priority()
+        if chip != "Prefabs":
+            self.proxy.refilter(self.search.text(), chip)
+        self._sync_empty_state()
+        if chip != "Prefabs":
+            self._schedule_flush()
+            self._schedule_priority()
 
     def select_card(self, index):
         card = index.data(Qt.UserRole)
@@ -937,7 +1033,7 @@ class AssetBrowser(QWidget):
         menu.exec(self.view.viewport().mapToGlobal(pos))
         menu.deleteLater()
 
-    def card_menu(self, card):
+    def card_menu(self, card: AssetCard) -> QMenu:
         """A card's context menu: Place at view centre, and for a type card
         Pin to or Unpin from Favourites (X8)."""
         # The catalogue can refresh while the menu runs; keep the card's
@@ -949,6 +1045,8 @@ class AssetBrowser(QWidget):
         action.triggered.connect(self._menu_place)
         favourites = self.window.controllers.favourites
         if card.choice is not None and card.kind in ("land", "space"):
+            copy_id: QAction = menu.addAction("Copy asset ID")
+            copy_id.triggered.connect(partial(self._copy_asset_id, card))
             pinned = favourites.is_pinned(card.name, card.kind)
             action = menu.addAction("Unpin from Favourites" if pinned else "Pin to Favourites")
             library = favourites.known_library()
@@ -957,6 +1055,9 @@ class AssetBrowser(QWidget):
             action.triggered.connect(self._menu_unpin if pinned else self._menu_pin)
         apply_theme(menu)
         return menu
+
+    def _copy_asset_id(self, card: AssetCard) -> None:
+        QApplication.clipboard().setText(card.asset_id())
 
     def _menu_pin(self):
         self.window.controllers.favourites.pin(*self._menu_key)
@@ -993,17 +1094,17 @@ class AssetBrowser(QWidget):
 
     def card_ready(self, name: str, kind: str, path: str) -> None:
         self._card_changed(self.model.update_card(name, kind, path=path))
-        self._refresh_card_preview(name, kind)
+        self.refresh_card_preview(name, kind)
 
     def card_failed(self, name: str, kind: str, reason: str) -> None:
         self._card_changed(self.model.update_card(name, kind, reason=reason))
-        self._refresh_card_preview(name, kind)
+        self.refresh_card_preview(name, kind)
 
     def _on_thumbnail_manager_card_outdated(self, name: str, kind: str) -> None:
         self._card_changed(self.model.update_card(name, kind))
-        self._refresh_card_preview(name, kind)
+        self.refresh_card_preview(name, kind)
 
-    def _refresh_card_preview(self, name: str, kind: str) -> None:
+    def refresh_card_preview(self, name: str, kind: str) -> None:
         preview: AssetPreview | None = self.preview
         if preview is None or not preview.isVisible():
             return
@@ -1038,27 +1139,33 @@ class AssetBrowser(QWidget):
     def focus_current(self):
         self.view.setFocus(Qt.ShortcutFocusReason)
 
-    def toggle_mode(self):
+    def _on_view_mode_clicked(self, button: QAbstractButton) -> None:
+        self.list_mode = button is self.list_button
+        self._arrange_mode()
+
+    def toggle_mode(self) -> None:
         self.list_mode = not self.list_mode
         self._arrange_mode()
 
-    def _arrange_mode(self):
+    def _arrange_mode(self) -> None:
         self.view.setViewMode(QListView.ListMode if self.list_mode else QListView.IconMode)
         self.view.setFlow(QListView.TopToBottom if self.list_mode else QListView.LeftToRight)
         self.view.setWrapping(not self.list_mode)
-        self.view.setGridSize(QSize() if self.list_mode else QSize(112, 122))
-        self.toggle.setText("Grid" if self.list_mode else "List")
+        self.view.setGridSize(QSize() if self.list_mode else QSize(GRID_CARD_WIDTH_PX, GRID_CARD_HEIGHT_PX))
+        self.grid_button.setChecked(not self.list_mode)
+        self.list_button.setChecked(self.list_mode)
 
     def toggle_collapsed(self):
         self.set_collapsed(not self.collapsed)
 
-    def set_collapsed(self, collapsed):
+    def set_collapsed(self, collapsed: bool) -> None:
         self.collapsed = collapsed
         self.body.setVisible(not collapsed)
         self.search.setVisible(not collapsed)
-        self.toggle.setVisible(not collapsed)
+        self.grid_button.setVisible(not collapsed)
+        self.list_button.setVisible(not collapsed)
         self.collapse.setText("Assets ▸" if collapsed else "Assets ▾")
-        self.setFixedHeight(30 if collapsed else 196)
+        self.setFixedHeight(BROWSER_COLLAPSED_HEIGHT_PX if collapsed else BROWSER_EXPANDED_HEIGHT_PX)
 
     def delete_preview(self):
         if self.preview is not None:

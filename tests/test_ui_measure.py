@@ -26,9 +26,9 @@ from test_object_scatter_ruler import objects  # noqa: F401
 from test_object_scatter_ruler import test_ruler_click_cycle, test_ruler_never_dirties  # noqa: F401
 
 
-def message(window):
+def message(window: MainWindow) -> str:
     if window.shell.name == "modern":
-        return window.shell.status.segment("message")
+        return window.shell.status.segment("measure")
     # Legacy shows the measure readout in its context pane (the recorded test results).
     return window.statusBar().findChild(QLabel, "classicContextPane").toolTip()
 
@@ -61,7 +61,7 @@ def test_backspace_after_leaving_brings_no_stale_hit(shape_window, flat_map):
     assert hit_pane.text().startswith("3D Hit X: ")   # back over the view: hits show again
 
 
-def test_clicks_build_polyline_and_text(shape_window, flat_map):
+def test_clicks_build_polyline_and_text(shape_window: MainWindow, flat_map: object) -> None:
     window, measure = shape_window, shape_window.controllers.measure
     assert window.controllers.session_controller.set("tool", "Measure")
     assert window.terrain_view.input.effective_tool == "Measure"
@@ -77,7 +77,11 @@ def test_clicks_build_polyline_and_text(shape_window, flat_map):
     from test_viewport_input import mouse_move
     window.terrain_view.input.move(mouse_move(point.x(), point.y(), Qt.NoButton))
     text = message(window)
-    assert text.startswith("grid 10 10") and "|| Measure: " in text
+    if window.shell.name == "modern":
+        assert text.startswith("Measure: ")
+        assert window.shell.status.segment("cursor_details").startswith("grid 10 10")
+    else:
+        assert text.startswith("grid 10 10") and "|| Measure: " in text
 
 
 def segment_table(window: MainWindow) -> MeasureSegments:

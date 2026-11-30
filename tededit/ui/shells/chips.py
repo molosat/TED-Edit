@@ -1,10 +1,14 @@
 """Small controller-bound viewport groups; refresh only reads cached state."""
 from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QAction
 from collections.abc import Callable
 
-from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QWidget
+from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
 
+from ..command_dispatch import CommandDispatcher
 from ..theme import apply_theme
+from ..theme.tokens import PANEL_INSET_PX, PANEL_ROW_GAP_PX
+from ...controllers import Controllers
 from ...controllers.view import LAYER_LABELS, OUTSIDE_DIM_LABEL
 
 LAYERS = ("objects", "passability", "wireframe", "particles", "shadows", "fog", "water", "decals",
@@ -31,6 +35,60 @@ class _Group(QFrame):
         self.setVisible(active)
         if active:
             self.refresh()
+
+
+class EmptyCanvas(_Group):
+    def __init__(self, hub: Controllers, dispatcher: CommandDispatcher) -> None:
+        super().__init__(hub)
+        self.setObjectName("emptyCanvas")
+        self.setEnabled(False)
+        self.dispatcher = dispatcher
+        self.title = QLabel("Open a map", self)
+        self.title.setObjectName("emptyCanvasTitle")
+        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.open_button = QPushButton("Open map…", self)
+        self.open_button.setObjectName("emptyCanvasOpenMap")
+        self.open_button.setProperty("role", "primary")
+        self.new_button = QPushButton("New map…", self)
+        self.new_button.setObjectName("emptyCanvasNewMap")
+        self.new_menu = QMenu(self.new_button)
+        self.new_button.setMenu(self.new_menu)
+        for label, command in (("Land map", "file.new_land"), ("Space map", "file.new_space")):
+            action = self.new_menu.addAction(label)
+            action.setData(command)
+        actions = QHBoxLayout()
+        actions.setSpacing(PANEL_ROW_GAP_PX)
+        actions.addWidget(self.open_button)
+        actions.addWidget(self.new_button)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(PANEL_INSET_PX, PANEL_INSET_PX, PANEL_INSET_PX, PANEL_INSET_PX)
+        layout.setSpacing(PANEL_ROW_GAP_PX)
+        layout.addWidget(self.title)
+        layout.addLayout(actions)
+        self.open_button.clicked.connect(self._on_open_clicked)
+        self.new_menu.triggered.connect(self._on_new_triggered)
+
+    def set_active(self, active: bool) -> None:
+        self.active = active
+        # On activation the shell supplies its theme variant before showing the card.
+        if not active:
+            self.refresh()
+
+    def refresh(self, variant: str | None = None) -> None:
+        is_needed: bool = self.active and self.hub.session.map_document is None
+        is_shown: bool = not self.isHidden()
+        if is_needed == is_shown:
+            return
+        if is_needed:
+            apply_theme(self, variant, independent=True)
+        self.setEnabled(is_needed)
+        self.setVisible(is_needed)
+
+    def _on_open_clicked(self) -> None:
+        self.dispatcher.dispatch("file.open", parent=self)
+
+    def _on_new_triggered(self, action: QAction) -> None:
+        self.dispatcher.dispatch(action.data(), parent=self)
 
 
 class CameraChips(_Group):
@@ -153,4 +211,4 @@ class KeyHintStrip(_Group):
                 group.append(label)
         specific = pointer + keys
         self.label.setText("  ".join((*specific, "RMB pan", "Ctrl+RMB orbit", "Home map camera")))
-        self.setVisible(self.active and self.hub.view.get("key_hints"))
+        self.setVisible(self.active and self.hub.session.map_document is not None and self.hub.view.get("key_hints"))

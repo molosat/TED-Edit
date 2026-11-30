@@ -16,26 +16,18 @@ from PySide6.QtWidgets import QLabel
 
 from tededit import measure
 from tededit.raster import PASSABILITY_NAMES, grid_to_world
+from tededit.ui.main_window import MainWindow
 from editing_helpers import (app, fake_3d, make_window, make_map, flat_map, bumpy_map,  # noqa: F401
                              seated_map, make_editable_map, land_map, settings_map)
 from test_ui_shaping import shape_window, shell, pixel  # noqa: F401
 from test_viewport_input import mouse_move
 
 
-def message(window):
-    """The readout as the mounted shell shows it: Modern's message segment,
-    Legacy's context pane (the recorded test results; its full text is the tooltip)."""
-    if window.shell.name == "modern":
-        return window.shell.status.segment("message")
-    return context(window)
-
-
-def context(window):
-    """Where the window puts the readout: Legacy's context pane, else the
-    status message (which Modern mirrors into its strip)."""
+def context(window: MainWindow) -> str:
+    """Read the cursor details from the shell that displays them."""
     if window.shell.name == "legacy":
         return window.statusBar().findChild(QLabel, "classicContextPane").toolTip()
-    return window.statusBar().currentMessage()
+    return window.shell.status.segment("cursor_details")
 
 
 def hover(window, x, y, buttons=Qt.NoButton):
@@ -76,8 +68,8 @@ def test_3d_readout_under_select_place_and_measure(shape_window, seated_map, mon
         assert window.controllers.session_controller.set("tool", tool), tool
         window.statusBar().showMessage("")
         hover(window, 320, 320)
-        assert message(window).startswith("grid 16 16 | world 3"), (tool, message(window))
-        assert " | surface 0.00 | slope 0.0°" in message(window), tool
+        assert context(window).startswith("grid 16 16 | world 3"), (tool, context(window))
+        assert " | surface 0.00 | slope 0.0°" in context(window), tool
 
 
 def test_no_readout_during_camera_drag(shape_window, flat_map):
@@ -166,14 +158,14 @@ def test_no_readout_during_2d_navigation(shape_window, flat_map, app):
 
 
 @pytest.mark.parametrize("shell", ["legacy", "modern"])
-def test_legacy_message_and_modern_segment_show_it(shape_window, bumpy_map):
+def test_legacy_context_and_modern_diagnostics_show_readout(shape_window: MainWindow, bumpy_map: object) -> None:
     window = shape_window
     window.controllers.session_controller.set("tool", "Select")
     hover(window, 200, 200)
-    text = message(window)
+    text = context(window)
     assert text.startswith("grid 10 10") and " | slope " in text and " | surface " in text
     if window.shell.name == "modern":
-        assert window.statusBar().currentMessage() == text
+        assert window.statusBar().currentMessage() != text
 
 
 def test_existing_readout_fields_keep_their_place_order_and_wording(shape_window, tmp_path, app, monkeypatch):

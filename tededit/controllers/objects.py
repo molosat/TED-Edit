@@ -406,7 +406,7 @@ class ObjectsController(ToolController):
     objects_changed = Signal(object)
     types_changed = Signal()
     readout_changed = Signal()
-    # SplineTool emits when the pending draft or placed guides change so both views redraw.
+    # SplineTool publishes draft and placed-guide changes to viewport overlays and the Modern status strip.
     spline_changed = Signal()
     # SplineTool emits the temporary member IDs to the 2D and 3D views.
     draft_members_changed = Signal(frozenset)

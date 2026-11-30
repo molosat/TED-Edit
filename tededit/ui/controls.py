@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QCheckBox, QMenu, QStyledItemDelegate, QVBoxLayout
 from PySide6.QtWidgets import QBoxLayout, QComboBox, QDoubleSpinBox, QFormLayout, QLabel, QLineEdit, QWidget
 
 from .theme import apply_theme, theme_batch
+from .theme.tokens import PANEL_INSET_PX, PANEL_ROW_GAP_PX
 from .theme.widgets import (ColourSwatch, SearchableChoice, SegmentedControl,
                             SwatchStrip, ToggleSwitch, ValueSlider)
 from .settings_dock import FieldEditor, FloatSpin, MODERN_FLOAT_DECIMAL_PLACES, prepare_material_edit
@@ -14,6 +15,18 @@ from .. import fields
 from ..controllers.features import ZonesController
 from ..controllers.schema import Setting
 from ..features import ZoneInfo, connection_types
+
+MODERN_SETTING_LABELS: dict[str, str] = {
+    "decals.scale_lock": "Link X/Y scale",
+    "decals.angle": "Angle",
+    "zones.name": "Name",
+    "objects.grid_columns": "Grid columns",
+}
+
+
+def configure_modern_form(form: QFormLayout, *, inset_px: int = PANEL_INSET_PX) -> None:
+    form.setContentsMargins(inset_px, inset_px, inset_px, inset_px)
+    form.setSpacing(PANEL_ROW_GAP_PX)
 
 
 def explicitly_hidden(widget):
@@ -384,8 +397,9 @@ BAR_SEGMENTS = 6
 
 @theme_batch()
 def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWidget,
-                  *, surface: str = "details") -> QWidget | None:
+                  *, surface: str = "details", modern: bool = True) -> QWidget | None:
     controller = scope._binder.registry.setting(key)[0]
+    label: str = MODERN_SETTING_LABELS.get(key, controller.label_for(setting.name)) if modern else setting.label
     bespoke = False
     if setting.editor_id in PAGE_PARTS and surface != "bar":
         return None
@@ -424,7 +438,7 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
         from .settings_dock import CurrentEnvironmentCombo
         control = CurrentEnvironmentCombo(controller, parent)
     elif setting.type is bool:
-        control = ToggleSwitch(parent)
+        control = ToggleSwitch(parent, caption=label if modern else None, wrap_caption=surface != "bar")
     elif setting.choices is not None:
         control = SearchableChoice(setting.choice_list(controller), parent)
     elif setting.type in (int, float):
@@ -442,7 +456,7 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
     else:
         control = QLineEdit(parent)
     control.setObjectName(key)
-    control.setAccessibleName(setting.label)
+    control.setAccessibleName(label)
     if not (bespoke and control.toolTip()):   # a bespoke editor's own tooltip carries its reason
         control.setToolTip(setting.tooltip or setting.label)
     if not bespoke:

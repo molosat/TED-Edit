@@ -7,17 +7,24 @@ only the rows whose object changed are touched. While the panel is hidden it
 only records that the report is stale and catches up when shown.
 """
 
+from __future__ import annotations
+
 import math
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, Qt, Signal
 from PySide6.QtGui import QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDockWidget, QFormLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QListWidget, QListWidgetItem, QPushButton, QTableView,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDockWidget, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem, QPushButton, QScrollArea, QTableView,
                                QTreeView, QVBoxLayout, QWidget)
 
 from .. import balance, drop_zones, gameplay
-from .bindings import dock_context
+from .bindings import Binder, dock_context
+from .theme.tokens import PANEL_ROW_GAP_PX
 from .timers import call_later
+
+if TYPE_CHECKING:
+    from .main_window import MainWindow
 
 COLUMNS = ("Kind", "Type", "ID", "Owner", "Position")
 BALANCE_COLUMNS = ("Team", "Nearest pad", "Three nearest pads", "Nearest enemy start")
@@ -230,7 +237,8 @@ class GameplayRows(QStandardItemModel):
 
 
 class GameplayPanel(QWidget):
-    def __init__(self, window, binder, parent=None):
+    def __init__(self, window: MainWindow, binder: Binder, parent: QWidget | None = None,
+                 *, modern: bool = False) -> None:
         super().__init__(parent)
         self.setObjectName("gameplayPanel")
         self.window = window
@@ -238,13 +246,26 @@ class GameplayPanel(QWidget):
         self.scope = binder.scope(self)
         self._stale = True
         self._scheduled = False
-        layout = QVBoxLayout(self)
+        layout: QVBoxLayout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
-        self.header = QLabel(self)
+        body: QWidget = self
+        if modern:
+            # RightPanel inserts the tab title above this scroll area.
+            scroll: QScrollArea = QScrollArea(self)
+            scroll.setObjectName("gameplayScroll")
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            body = QWidget()
+            layout.addWidget(scroll)
+            layout = QVBoxLayout(body)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(PANEL_ROW_GAP_PX)
+            scroll.setWidget(body)
+        self.header = QLabel(body)
         self.header.setObjectName("gameplayHeader")
         self.header.setWordWrap(True)
         layout.addWidget(self.header)
-        self.tree = QTreeView(self)
+        self.tree = QTreeView(body)
         self.tree.setObjectName("gameplayRows")
         self.tree.setUniformRowHeights(True)
         self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -254,63 +275,83 @@ class GameplayPanel(QWidget):
         self.tree.setModel(self.model)
         self.tree.doubleClicked.connect(self._row_activated)
         layout.addWidget(self.tree, 3)
-        self.warnings_label = QLabel("Warnings", self)
+        self.warnings_label = QLabel("Warnings", body)
+        if modern:
+            self.warnings_label.setProperty("role", "title")
         layout.addWidget(self.warnings_label)
-        self.warnings = QListWidget(self)
+        self.warnings = QListWidget(body)
         self.warnings.setObjectName("gameplayWarnings")
         self.warnings.setWordWrap(True)
         self.warnings.itemDoubleClicked.connect(self._warning_activated)
         layout.addWidget(self.warnings, 1)
-        self.notes = QLabel(self)
+        self.notes = QLabel(body)
         self.notes.setObjectName("gameplayNotes")
         self.notes.setWordWrap(True)
         self.notes.setProperty("role", "muted")
         layout.addWidget(self.notes)
         # M9: the space arrival lines' layer (view.arrival_visible), hidden on land.
-        self.arrival_check = QCheckBox("Arrival guide lines", self)
+        self.arrival_check = QCheckBox("Arrival guide lines", body)
         self.arrival_check.setObjectName("arrivalCheck")
         self.arrival_check.hide()
         self.scope.bind(self.arrival_check, "view.arrival_visible")
         layout.addWidget(self.arrival_check)
         # The reinforcement zones' layer (view.drop_zones_visible): drop rings on land (E4),
         # no-arrival circles on space (E12).
-        self.zones_check = QCheckBox("Reinforcement zones", self)
+        self.zones_check = QCheckBox("Reinforcement zones", body)
         self.zones_check.setObjectName("zonesCheck")
         self.zones_check.setToolTip(drop_zones.NOTE)
         self.scope.bind(self.zones_check, "view.drop_zones_visible")
         layout.addWidget(self.zones_check)
-        self._build_balance(layout)
-        self._build_bounds(layout)
+        self._build_balance(layout, modern=modern)
+        self._build_bounds(layout, modern=modern)
+        if modern:
+            # These views scroll independently. Keep their viewport heights stable
+            # while the outer scroll area reflows word-wrapped report text.
+            scrolling_views: tuple[QAbstractItemView, ...] = (
+                self.tree, self.warnings, self.balance_table, self.balance_pairs, self.balance_targets,
+            )
+            for view in scrolling_views:
+                view.setFixedHeight(view.sizeHint().height())
         self.scope._links.connect(self.controller.report_stale, self.report_stale)
         self.scope._links.connect(self.controller.balance_changed, self.balance_changed)
         self._balance_stale = True
 
-    def _build_bounds(self, layout):
+    def _build_bounds(self, layout: QVBoxLayout, *, modern: bool) -> None:
         """The playable bounds' edge handles (X6): Drag playable bounds."""
-        from .controls import build_control
+        from .controls import build_control, configure_modern_form
         box = QGroupBox("Playable bounds", self)
         box.setObjectName("gameplayBounds")
         form = QFormLayout(box)
         _controller, setting = self.window.controllers.registry.setting("bounds.handles")
-        self.bounds_handles = build_control(self.scope, "bounds.handles", setting, box)
-        form.addRow("", self.bounds_handles)
+        self.bounds_handles = build_control(self.scope, "bounds.handles", setting, box, modern=modern)
+        if modern:
+            configure_modern_form(form)
+            form.addRow(self.bounds_handles)
+        else:
+            form.addRow("", self.bounds_handles)
         layout.addWidget(box)
 
-    def _build_balance(self, layout):
+    def _build_balance(self, layout: QVBoxLayout, *, modern: bool) -> None:
         """The balance report (W6): class, Speed, paths, Run and Cancel, the
         state line, the labels and warnings, and the per-player table."""
-        from .controls import build_control
+        from .controls import build_control, configure_modern_form
         box = QGroupBox("Balance report", self)
         box.setObjectName("gameplayBalance")
         form = QFormLayout(box)
+        if modern:
+            configure_modern_form(form)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         registry = self.window.controllers.registry
         self.balance_controls = {}
         for key in BALANCE_SETTINGS:
             _controller, setting = registry.setting(key)
-            control = build_control(self.scope, key, setting, box)
+            control: QWidget | None = build_control(self.scope, key, setting, box, modern=modern)
+            assert control is not None, f"The Gameplay panel needs its own control for {key}"
             self.balance_controls[key] = control
-            form.addRow("" if setting.type is bool else setting.label, control)
+            if modern and setting.type is bool:
+                form.addRow(control)
+            else:
+                form.addRow("" if setting.type is bool else setting.label, control)
         buttons = QHBoxLayout()
         self.balance_buttons = {}
         for cid in BALANCE_COMMANDS:
@@ -325,6 +366,9 @@ class GameplayPanel(QWidget):
         self.balance_status = QLabel(box)
         self.balance_status.setObjectName("balanceStatus")
         self.balance_status.setWordWrap(True)
+        if modern:
+            self.balance_status.setTextFormat(Qt.TextFormat.PlainText)
+            self.balance_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(self.balance_status)
         self.balance_labels = QLabel(box)
         self.balance_labels.setObjectName("balanceLabels")

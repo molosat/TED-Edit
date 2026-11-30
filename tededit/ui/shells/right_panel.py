@@ -1,11 +1,12 @@
 """Pinnable schema details and view layers, retained while the shell is parked."""
 from functools import partial
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtWidgets import (QFormLayout, QGroupBox, QLabel, QPushButton,
+from PySide6.QtWidgets import (QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
-from ..bindings import Links
-from ..controls import RowCaptions, build_control
+from ..bindings import Binder, Links
+from ..controls import RowCaptions, build_control, configure_modern_form
 from ..palette_editor import PaletteEditor
 from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
@@ -15,26 +16,35 @@ from ..console_panel import ConsolePanel
 from ..game_log import GameLogPanel
 from ..gameplay_panel import GameplayPanel
 from ..theme import apply_theme, retag, theme_batch
-from ..theme.widgets import IconTabBar, SegmentedControl, ValueSlider
+from ..theme.tokens import (PANEL_HEADER_MIN_HEIGHT_PX, PANEL_INSET_PX, PANEL_LABEL_HELP_GAP_PX, PANEL_ROW_GAP_PX,
+                            PANEL_SECTION_GAP_PX)
+from ..theme.widgets import IconTabBar, SegmentedControl, ToggleSwitch, ValueSlider
 from ..timers import call_later
 from .detail_scroll import DetailContentHeight
 
 from ...controllers.features import ZONE_MODES
 from ...controllers.density_tool import RECTANGLE_DIMENSIONS, RING_DIMENSIONS
 from ...controllers.objects import MAX_SCATTER_SPACING_WORLD, SCATTER_SPACING_DECIMALS, ObjectsController
-from ...controllers.schema import Setting
+from ...controllers.schema import Registry, Setting
 from ...controllers.terrain import WaterController
+from ...session import Session
 from .context_bar import SCATTER_HINTS
+
+if TYPE_CHECKING:
+    from ..main_window import MainWindow
 
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
 SCATTER_FIELD_COMMANDS = ("objects.field_apply", "objects.field_cancel")
 SCATTER_LEGACY_ROWS = frozenset(("objects.scatter_ring_inner", "objects.palette_load"))
 SCATTER_PRIMARY_ROWS = frozenset(("objects.scatter_density", "objects.scatter_spacing"))
 SCATTER_GROUP_ORDER = ("Scatter", "Palette", "Density", "Field")
-SCATTER_COMMAND_LABELS = {
+MODERN_COMMAND_LABELS: dict[str, str] = {
     "objects.palette_add": "Add selected asset",
     "objects.reroll_seed": "Re-roll",
+    "objects.clear_add_list": "Clear placement list",
+    "objects.delete": "Delete selected objects",
 }
+DETAILS_PAGE_TITLES: dict[str, str] = {"cinematics": "Cinematics", "events": "Events"}
 
 # Decision 10: a Tool Details page shows its controller's commands, less those
 # reached another way, plus the ones another controller owns for the tool.
@@ -232,9 +242,10 @@ class ScatterDetails:
 
 
 class RightPanel(QWidget):
-    def __init__(self, window, binder, parent=None):
+    def __init__(self, window: "MainWindow", binder: Binder, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.window, self.registry = window, binder.registry
+        self.window: MainWindow = window
+        self.registry: Registry = binder.registry
         self.scope = binder.scope(self)
         self.controller_id = ""
         self.pinned = False
@@ -253,18 +264,17 @@ class RightPanel(QWidget):
         layout.addWidget(self.tabs)
         self.details = QWidget(self.tabs)
         details_layout = QVBoxLayout(self.details)
-        details_layout.setContentsMargins(6, 6, 6, 6)
-        self.pin_button = QPushButton("Pin Tool Details", self.details)
+        self.pin_button: QPushButton = QPushButton(self.details)
+        self.pin_button.setObjectName("toolDetailsPin")
         self.pin_button.setCheckable(True)
-        self.pin_button.clicked.connect(self.pin)
-        details_layout.addWidget(self.pin_button)
-        self.target_label = QLabel(self.details)
+        self.target_label: QLabel = QLabel(self.details)
         self.target_label.setObjectName("toolDetailsTarget")
         self.target_label.setProperty("role", "muted")
+        self.target_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.target_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.target_label.setContentsMargins(PANEL_INSET_PX, 0, PANEL_INSET_PX, 0)
+        self.target_label.hide()
         details_layout.addWidget(self.target_label)
-        session = window.controllers.session
-        for signal in (session.document_replaced, session.document_edited, session.history_changed):
-            self.scope._links.connect(signal, self._target_changed)
         # One restartable timer: the prebuild starts PREBUILD_DELAY_MS after
         # the latest open, switch or edit, not after an earlier one. A page
         # build is one GUI turn of 150-250 ms on the real map (the Environment
@@ -274,9 +284,6 @@ class RightPanel(QWidget):
         self._prebuild_timer = QTimer(self)
         self._prebuild_timer.setSingleShot(True)
         self._prebuild_timer.setInterval(PREBUILD_DELAY_MS)
-        self._prebuild_timer.timeout.connect(self.prebuild)
-        for signal in (session.document_replaced, session.document_edited, window.interface_switcher.finished):
-            self.scope._links.connect(signal, self._schedule_prebuild)
         self.scroll = QScrollArea(self.details)
         self.scroll.setWidgetResizable(True)
         self.stack = QWidget()
@@ -292,58 +299,151 @@ class RightPanel(QWidget):
         self.parked.setObjectName("toolDetailsParked")
         self.parked.hide()
         details_layout.addWidget(self.scroll)
-        self.layers = QScrollArea(self.tabs)
-        self.layers.setWidgetResizable(True)
-        self.layers.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.layer_controls = {}
+        self.layers: QWidget = QWidget(self.tabs)
+        layers_layout: QVBoxLayout = QVBoxLayout(self.layers)
+        self.layer_scroll: QScrollArea = QScrollArea(self.layers)
+        self.layer_scroll.setWidgetResizable(True)
+        self.layer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layers_layout.addWidget(self.layer_scroll)
+        self.layer_controls: dict[str, QWidget] = {}
         self.selection = SelectionTab(window, binder, self.tabs)
         self.outliner = OutlinerTab(window, binder, self.tabs)
         self.history = HistoryTab(window, binder, self.tabs)
-        self.gameplay = GameplayPanel(window, binder, self.tabs)
-        self.check = CheckPanel(window, binder, self.tabs)
+        self.gameplay = GameplayPanel(window, binder, self.tabs, modern=True)
+        self.check = CheckPanel(window, binder, self.tabs, modern=True)
         self.game_log = GameLogPanel(window, binder, self.tabs)
-        self.tabs.addTab(self.selection, "Selection")
-        self.tabs.addTab(self.outliner, "Outliner")
-        self.tabs.addTab(self.layers, "Layers")
-        self.tabs.addTab(self.history, "History")
-        self.tabs.addTab(self.details, "Tool Details")
-        self.tabs.addTab(self.gameplay, "Gameplay")
-        self.tabs.addTab(self.check, "Check")
-        self.tabs.addTab(self.game_log, "Game Log")
-        self.tabs.currentChanged.connect(self._show_layers)
+        self._add_tab(self.selection, "Selection")
+        self._add_tab(self.outliner, "Outliner")
+        self._add_tab(self.layers, "Layers")
+        self._add_tab(self.history, "History")
+        self.details_title: QLabel = self._add_tab(self.details, "Tool Details", action=self.pin_button)
+        self._add_tab(self.gameplay, "Gameplay")
+        self._add_tab(self.check, "Check")
+        self._add_tab(self.game_log, "Game Log")
         self.console = None     # the Console tab (M12 X12), appended at the first show_console()
+        self._register_handlers()
+        self._sync_header()
+
+    def _register_handlers(self) -> None:
+        session: Session = self.window.controllers.session
+        links: Links = self.scope._links
+        for signal in (session.document_replaced, session.document_edited, session.history_changed):
+            links.connect(signal, self._target_changed)
+        for signal in (session.document_replaced, session.document_edited, self.window.interface_switcher.finished):
+            links.connect(signal, self._schedule_prebuild)
+        links.connect(self.window.controllers.objects.changed, self._on_objects_setting_changed)
+        self._prebuild_timer.timeout.connect(self.prebuild)
+        self.pin_button.clicked.connect(self.pin)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+    def _add_tab(self, page: QWidget, name: str, *, action: QPushButton | None = None) -> QLabel:
+        layout: QVBoxLayout = page.layout()
+        is_details: bool = page is self.details
+        # Details groups supply their own inset so a narrow panel can still fit two segments.
+        page_inset_px: int = 0 if is_details else PANEL_INSET_PX
+        layout.setContentsMargins(page_inset_px, 0, page_inset_px, PANEL_INSET_PX)
+        layout.setSpacing(PANEL_LABEL_HELP_GAP_PX if is_details else PANEL_ROW_GAP_PX)
+        header: QWidget = QWidget(page)
+        header.setMinimumHeight(PANEL_HEADER_MIN_HEIGHT_PX)
+        header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        row: QHBoxLayout = QHBoxLayout(header)
+        header_inset_px: int = PANEL_INSET_PX if is_details else 0
+        row.setContentsMargins(header_inset_px, 0, header_inset_px, 0)
+        row.setSpacing(PANEL_ROW_GAP_PX)
+        title: QLabel = QLabel(name, header)
+        title.setObjectName("panelTabTitle")
+        title.setProperty("role", "title")
+        title.setWordWrap(True)
+        row.addWidget(title, 1)
+        if action is not None:
+            row.addWidget(action)
+        layout.insertWidget(0, header)
+        self.tabs.addTab(page, name)
+        return title
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self.tabs.widget(index) is self.layers:
+            self._show_layers()
+        self._sync_header()
+
+    def _on_objects_setting_changed(self, name: str) -> None:
+        if name == "mode" and self.controller_id == "objects":
+            self._sync_header()
 
     @theme_batch()
-    def _show_layers(self, index):
-        if self.tabs.widget(index) is not self.layers or self.layers.widget() is not None:
+    def _show_layers(self) -> None:
+        if self.layer_scroll.widget() is not None:
             return
-        layer_root = QWidget(self.layers)
-        form = QFormLayout(layer_root)
-        # A checklist: each layer's name on the left, its switch (and an
-        # opacity row where it has one) on the right, one row each.
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)   # an opacity row too wide wraps
+        layer_root: QWidget = QWidget(self.layer_scroll)
+        form: QFormLayout = QFormLayout(layer_root)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form.setContentsMargins(8, 8, 8, 8)
-        form.setVerticalSpacing(6)
-        for key, (_controller, setting) in self.registry.settings():
-            if layer_setting(key):
-                control = build_control(self.scope, key, setting, layer_root)
-                self.layer_controls[key] = control
+        form.setContentsMargins(0, 0, PANEL_LABEL_HELP_GAP_PX, 0)
+        form.setVerticalSpacing(PANEL_SECTION_GAP_PX)
+        settings: dict[str, Setting] = {key: setting for key, (_, setting) in self.registry.settings()
+                                        if layer_setting(key)}
+        key: str
+        setting: Setting
+        for key, setting in settings.items():
+            if key in self.layer_controls:
+                continue
+            opacity_key: str = key.removesuffix("_visible") + "_opacity"
+            if key.endswith("_visible") and opacity_key in settings:
+                self._add_layer_pair(form, key, opacity_key, settings)
+                continue
+            control: QWidget = self._build_layer_control(key, setting, layer_root)
+            if isinstance(control, ToggleSwitch):
+                form.addRow(control)
+            else:
                 form.addRow(setting.label, control)
         # The passability codes and the classes each blocks (X2).
         from ..passability_legend import PassabilityLegend
         form.addRow(PassabilityLegend(layer_root))
-        self.layers.setWidget(layer_root)
+        self.layer_scroll.setWidget(layer_root)
         apply_theme(layer_root)
 
-    def pin(self, on):
-        self.pinned = bool(on)
+    def _add_layer_pair(self, form: QFormLayout, visibility_key: str, opacity_key: str,
+                        settings: dict[str, Setting]) -> None:
+        pair: QWidget = QWidget(form.parentWidget())
+        rows: QFormLayout = QFormLayout(pair)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(PANEL_ROW_GAP_PX)
+        rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        rows.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        rows.addRow(self._build_layer_control(visibility_key, settings[visibility_key], pair))
+        rows.addRow("Opacity", self._build_layer_control(opacity_key, settings[opacity_key], pair))
+        form.addRow(pair)
+
+    def _build_layer_control(self, key: str, setting: Setting, parent: QWidget) -> QWidget:
+        control: QWidget | None = build_control(self.scope, key, setting, parent)
+        assert control is not None, f"The Layers tab needs its own control for {key}"
+        self.layer_controls[key] = control
+        return control
+
+    def pin(self, on: bool) -> None:
+        self.pinned = on
+        self._sync_header()
+
+    def _sync_header(self) -> None:
+        can_pin: bool = bool(self.controller_id)
+        if self.pin_button.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == can_pin:
+            self.pin_button.setEnabled(can_pin)
         self.pin_button.setChecked(self.pinned)
-        self.pin_button.setText("Unpin Tool Details" if self.pinned else "Pin Tool Details")
+        action: str = "Unpin" if self.pinned else "Pin"
+        self.pin_button.setText(action)
+        self.pin_button.setAccessibleName(f"{action} tool details")
+        self.pin_button.setToolTip(f"{action} tool details" if self.controller_id else "Choose a tool to pin its details")
+        if not self.controller_id:
+            self.details_title.setText("Tool details")
+            return
+        title: str = DETAILS_PAGE_TITLES.get(self.controller_id, self.registry.controller(self.controller_id).title)
+        if self.controller_id == "objects":
+            title = self.window.controllers.objects.get("mode")
+        self.details_title.setText(f"{title} · Pinned" if self.pinned else f"Tool details · {title}")
 
     @theme_batch()
-    def show_controller(self, controller_id, *, force=False):
+    def show_controller(self, controller_id: str, *, force: bool = False) -> None:
         if self.pinned and not force:
             return
         if self.controller_id == controller_id and controller_id in self.pages:
@@ -357,6 +457,7 @@ class RightPanel(QWidget):
         page, self.controls = self.pages[controller_id]
         self._attach(page)
         page.show()
+        self._sync_header()
         self._target_changed()
 
     def park_hidden(self):
@@ -434,10 +535,11 @@ class RightPanel(QWidget):
         return page
 
     @theme_batch()
-    def _build_page_tree(self, controller_id):
+    def _build_page_tree(self, controller_id: str) -> QWidget:
         page = QWidget(self.stack)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(PANEL_SECTION_GAP_PX)
         controls, groups = {}, {}
         labels = self.labels.setdefault(controller_id, {})
         controller = self.registry.controller(controller_id)
@@ -468,10 +570,11 @@ class RightPanel(QWidget):
             if group_name not in groups:
                 box: QGroupBox = QGroupBox("Contents" if group_name == "Palette" else group_name, page)
                 groups[group_name] = QFormLayout(box)
+                configure_modern_form(groups[group_name])
                 groups[group_name].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
                 groups[group_name].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
                 layout.addWidget(box)
-            caption: str = controller.label_for(setting.name)
+            caption: str = control.accessibleName()
             row_control: QWidget = control
             if controller_id == "water":
                 # _sync_water_rows hides this wrapper, so the control keeps its own visibility.
@@ -479,7 +582,7 @@ class RightPanel(QWidget):
                 row_layout: QVBoxLayout = QVBoxLayout(row_control)
                 row_layout.setContentsMargins(0, 0, 0, 0)
                 row_layout.addWidget(control)
-            if caption.casefold() == group_name.casefold():
+            if isinstance(control, ToggleSwitch) or caption.casefold() == group_name.casefold():
                 groups[group_name].addRow(row_control)
             else:
                 groups[group_name].addRow(caption, row_control)
@@ -499,8 +602,9 @@ class RightPanel(QWidget):
             owner, setting = self.registry.setting(key)
             control = build_control(self.scope, key, setting, page)
             controls[key] = control
-            box = QGroupBox(setting.label, page)
+            box: QGroupBox = QGroupBox(control.accessibleName(), page)
             form = QFormLayout(box)
+            configure_modern_form(form)
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
             form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
             form.addRow(control)
@@ -519,7 +623,7 @@ class RightPanel(QWidget):
                 assert palette_editor.remove_button is not None
                 button = palette_editor.remove_button
             else:
-                button = QPushButton(SCATTER_COMMAND_LABELS.get(cid, command.label), page)
+                button = QPushButton(MODERN_COMMAND_LABELS.get(cid, command.label), page)
                 self.scope.bind_command(button, cid, run=False)
                 self.scope._links.connect(button.clicked, self._dispatch_command)
             button.setObjectName(cid)
@@ -566,7 +670,8 @@ class RightPanel(QWidget):
         apply_theme(page)   # under the stack: inherits its sheet, no sheet of its own
         return page
 
-    def _lazy_group(self, controller_id, group, members, after, name):
+    def _lazy_group(self, controller_id: str, group: str, members: tuple[tuple[str, Setting], ...],
+                    after: QGroupBox | None, name: str) -> None:
         """Build a lazy setting group (LAZY_GROUPS) the first time its
         controller announces it, after the page's last group at build time."""
         controller = self.registry.controller(controller_id)
@@ -576,13 +681,17 @@ class RightPanel(QWidget):
             return
         box = QGroupBox(group, page)
         form = QFormLayout(box)
+        configure_modern_form(form)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         labels = self.labels.setdefault(controller_id, {})
         for key, setting in members:
             control = build_control(self.scope, key, setting, box)
             controls[key] = control
-            form.addRow(controller.label_for(setting.name), control)
+            if isinstance(control, ToggleSwitch):
+                form.addRow(control)
+            else:
+                form.addRow(control.accessibleName(), control)
             labels[key] = form.labelForField(control)
         layout = page.layout()
         layout.insertWidget(layout.indexOf(after) + 1 if after is not None else 0, box)
@@ -597,14 +706,22 @@ class RightPanel(QWidget):
         always-built groups and the goldens do not move)."""
         RowCaptions(box, rows).sync()
 
-    def _relabel(self, controller_id, name):
+    def _relabel(self, controller_id: str, name: str) -> None:
         """Re-read a page's labels when one of the controller's relabelling
         settings changed (water fields per Render Mode, Decision 11)."""
         controller = self.registry.controller(controller_id)
         if name not in controller.RELABEL_ON:
             return
+        controls: dict[str, QWidget] = self.pages[controller_id][1]
+        key: str
+        label: QLabel | None
         for key, label in self.labels.get(controller_id, {}).items():
-            text = controller.label_for(key.split(".", 1)[1])
+            text: str = controller.label_for(key.split(".", 1)[1])
+            control: QWidget = controls[key]
+            if isinstance(control, ToggleSwitch):
+                control.set_caption(text)
+            else:
+                control.setAccessibleName(text)
             if label is not None and label.text() != text:
                 label.setText(text)
         if controller_id == "water":
@@ -662,7 +779,7 @@ class RightPanel(QWidget):
         session), select it and return its panel."""
         if self.console is None:
             self.console = ConsolePanel(self.window.controllers.scripting, self.tabs)
-            self.tabs.addTab(self.console, "Console")
+            self._add_tab(self.console, "Console")
             apply_theme(self.console)   # built after the shell was themed, as every late page is
         self.tabs.setCurrentWidget(self.console)
         return self.console
@@ -692,7 +809,7 @@ class RightPanel(QWidget):
             return True
         if self.layers.isAncestorOf(widget):
             self.tabs.setCurrentWidget(self.layers)
-            self.layers.ensureWidgetVisible(widget)
+            self.layer_scroll.ensureWidgetVisible(widget)
             return True
         return False
 

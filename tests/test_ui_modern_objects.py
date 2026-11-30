@@ -313,7 +313,7 @@ def test_modern_mount_does_no_rebuild_when_unchanged(modern_objects, app, monkey
     assert switch(window, app, "modern")[0]
     app.processEvents()
     assert [name for name, _ in calls] == ["history_entries"]
-    assert panel.history.entries.item(0).text() == "● Edit Initial Health"
+    assert panel.history.entries.item(0).text() == "Current · Edit Initial Health"
     calls.clear()
     panel.tabs.setCurrentWidget(panel.outliner)  # shown, it catches up with that edit
     assert calls == [("update_object", (11,))]

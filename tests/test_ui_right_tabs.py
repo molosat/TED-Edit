@@ -1,14 +1,74 @@
 """Selection drafts, incremental Outliner and explicit History targets."""
 import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
+from PySide6.QtWidgets import QApplication, QLabel
 
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window
 from editing_helpers import object_map, fake_provider
 from test_ui_objects import draft
 from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
 from tededit.ui.shells.selection_tab import SelectionTab
 from tededit.ui.shells.outliner_tab import OutlinerTab
 from tededit.ui.shells.history_tab import HistoryTab
+
+PANEL_HEADER_MIN_HEIGHT_PX = 36
+
+
+def test_header_tracks_page_pin_and_tab(modern_objects: MainWindow, app: QApplication) -> None:
+    shell = modern_objects.shell
+    panel = shell.right_panel
+    assert shell.activate_entry("Height")
+    panel.tabs.setCurrentWidget(panel.details)
+    app.processEvents()
+
+    title: QLabel = panel.details.findChild(QLabel, "panelTabTitle")
+    assert title is not None and title.isVisible()
+    assert title.text() == "Tool details · Height"
+    assert title.parentWidget().height() >= PANEL_HEADER_MIN_HEIGHT_PX
+    assert title.parentWidget().geometry().bottom() < panel.scroll.geometry().top()
+    assert panel.pin_button.isCheckable() and panel.pin_button.accessibleName() == "Pin tool details"
+
+    panel.focus_details("cinematics")
+    panel.pin_button.click()
+    assert shell.activate_entry("Height")
+    assert panel.controller_id == "cinematics"
+    assert title.text() == "Cinematics · Pinned"
+    assert panel.pin_button.isChecked() and panel.pin_button.accessibleName() == "Unpin tool details"
+
+    history_tab: HistoryTab = history(modern_objects)
+    app.processEvents()
+    history_title: QLabel = history_tab.findChild(QLabel, "panelTabTitle")
+    assert history_title is not None and history_title.isVisible() and history_title.text() == "History"
+    assert history_title.parentWidget().height() >= PANEL_HEADER_MIN_HEIGHT_PX
+    assert not panel.pin_button.isVisible()
+    panel.tabs.setCurrentWidget(panel.details)
+    assert title.isVisible() and title.text() == "Cinematics · Pinned"
+
+    panel.pin_button.click()
+    assert shell.activate_entry("Objects")
+    assert modern_objects.controllers.objects.set("mode", "Spline")
+    assert title.text() == "Tool details · Spline"
+
+
+def test_current_marker_tracks_initial_state(modern_objects: MainWindow) -> None:
+    tab: HistoryTab = history(modern_objects)
+    objects = modern_objects.controllers.objects
+    objects.select([11])
+    assert objects.set_field("health", 10)
+
+    def marked_entries() -> list[int]:
+        return [tab.entries.item(row).data(Qt.ItemDataRole.UserRole) for row in range(tab.entries.count())
+                if tab.entries.item(row).text().startswith("Current · ")]
+
+    assert marked_entries() == [1]
+    assert tab.jump_to(0)
+    assert marked_entries() == [0]
+    assert tab.entries.item(tab.entries.count() - 1).text() == "Current · Initial state"
+    assert modern_objects.session.redo("map")
+    assert marked_entries() == [1]
+    assert modern_objects.session.undo("map")
+    assert marked_entries() == [0]
 
 
 def editor(window):
@@ -292,10 +352,10 @@ def test_history_follows_completed_viewport_strokes(modern_objects, monkeypatch,
         undo, redo = doc.history.entries()
         assert labels == list(undo + redo) and actual_cursor == cursor
         assert tab.entries.count() == len(labels) + 1
-        assert [tab.entries.item(i).text().removeprefix("● ")
+        assert [tab.entries.item(i).text().removeprefix("Current · ")
                 for i in range(len(labels))] == list(reversed(labels))
         assert [tab.entries.item(i).data(Qt.UserRole) for i in range(tab.entries.count())
-                if tab.entries.item(i).text().startswith("● ")] == ([cursor] if cursor else [])
+                if tab.entries.item(i).text().startswith("Current · ")] == [cursor]
 
     try:
         x, y = 200, 200
@@ -423,9 +483,9 @@ def test_history_tab_reads_once_per_commit(modern_objects, monkeypatch):
         undo, redo = entries()
         labels = undo + redo
         assert tab.entries.count() == len(labels) + 1
-        assert [tab.entries.item(i).text().removeprefix("● ")
+        assert [tab.entries.item(i).text().removeprefix("Current · ")
                 for i in range(len(labels))] == list(reversed(labels))
-        assert tab.entries.item(len(labels)).text() == "Initial state"
+        assert tab.entries.item(len(labels)).text().removeprefix("Current · ") == "Initial state"
         tab.refresh()
 
     doc.begin_stroke("Raise")
@@ -485,14 +545,14 @@ def test_history_tab_filters_sequence_document_edits(modern_objects, monkeypatch
     else:
         replay.add_entry("Move", 5, 0, [])
     assert reads == [kind]
-    assert tab.entries.item(0).text() == "● Edit 1"
+    assert tab.entries.item(0).text() == "Current · Edit 1"
     assert window.session.undo(kind)
     assert reads == [kind] * 2
     assert tab.entries.item(0).text() == "Edit 1"
     assert window.session.redo(kind)
     tab.refresh()
     assert reads == [kind] * 3
-    assert tab.entries.item(0).text() == "● Edit 1"
+    assert tab.entries.item(0).text() == "Current · Edit 1"
 
 
 def test_history_tab_refreshes_at_cap_and_on_document_replacement(modern_objects):
@@ -501,10 +561,10 @@ def test_history_tab_refreshes_at_cap_and_on_document_replacement(modern_objects
     tab = history(window)
     doc.history.max_entries = 1
     doc.set_object_fields([11], "health", 10)
-    assert tab.entries.item(0).text() == "● Edit Initial Health"
+    assert tab.entries.item(0).text() == "Current · Edit Initial Health"
     doc.rotate_object(11, 30)
     assert tab.entries.count() == 2
-    assert tab.entries.item(0).text() == "● Rotate objects"
+    assert tab.entries.item(0).text() == "Current · Rotate objects"
 
     replacement = object_map()
     replacement.begin_stroke("Replacement")
@@ -512,7 +572,7 @@ def test_history_tab_refreshes_at_cap_and_on_document_replacement(modern_objects
     replacement.end_stroke()
     window.show_document(replacement)
     assert tab.entries.count() == 2
-    assert tab.entries.item(0).text() == "● Replacement"
+    assert tab.entries.item(0).text() == "Current · Replacement"
 
 
 def test_hidden_chrome_does_no_work_on_edits(modern_objects, app, monkeypatch):

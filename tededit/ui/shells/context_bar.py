@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, Q
 from ..controls import build_control
 from ..theme import apply_theme, retag, theme_batch
 from ..timers import call_later
-from ..theme.widgets import ElidedLabel
+from ..theme.widgets import ElidedLabel, ToggleSwitch
 
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
 HINT_RESERVE = 200      # the most bar width the key hints keep from the settings
@@ -115,13 +115,14 @@ class ContextBar(QFrame):
                 row = QHBoxLayout(holder)
                 row.setContentsMargins(0, 0, 0, 0)
                 row.setSpacing(4)
-                owner = self.registry.setting(key)[0]
-                label = QLabel(owner.label_for(setting.name), holder)
-                labels[key] = label
-                control = build_control(self.scope, key, setting, holder, surface="bar")
+                control: QWidget | None = build_control(self.scope, key, setting, holder, surface="bar")
+                assert control is not None, f"A context bar setting needs a control for {key}"
+                if not isinstance(control, ToggleSwitch):
+                    label: QLabel = QLabel(control.accessibleName(), holder)
+                    labels[key] = label
+                    row.addWidget(label)
                 if hasattr(control, "details_requested"):   # a compact editor opens its full form
                     self.scope._links.connect(control.details_requested, self.details_requested)
-                row.addWidget(label)
                 row.addWidget(control)
                 layout.addWidget(holder)
                 controls[key] = control
@@ -175,17 +176,25 @@ class ContextBar(QFrame):
         self.row.insertWidget(0, page)
         apply_theme(page)
 
-    def _relabel(self, controller_id, name):
+    def _relabel(self, controller_id: str, name: str) -> None:
         """Re-read the bar's labels for a controller's relabelling setting
         (Decision 11); the water bar fields keep their names, so this is rare."""
         controller = self.registry.controller(controller_id)
         if name not in controller.RELABEL_ON:
             return
-        for key, label in self.labels.get(controller_id, {}).items():
-            text = controller.label_for(key.split(".", 1)[1])
-            if label.text() != text:
-                label.setText(text)
-                self._schedule_overflow()
+        labels: dict[str, QLabel] = self.labels[controller_id]
+        key: str
+        control: QWidget
+        for key, control in self.pages[controller_id][1].items():
+            text: str = controller.label_for(key.split(".", 1)[1])
+            if control.accessibleName() == text:
+                continue
+            if isinstance(control, ToggleSwitch):
+                control.set_caption(text)
+            else:
+                labels[key].setText(text)
+                control.setAccessibleName(text)
+            self._schedule_overflow()
 
     def _build_commands(self, controller_id, page, layout):
         ids, shown = BAR_COMMANDS[controller_id]
@@ -325,9 +334,9 @@ class ContextBar(QFrame):
             suffix = suffix or used+width > available
             holder.setVisible(not suffix)
             if suffix:
-                action = self.more_menu.addAction(self.registry.setting(key)[1].label)
-                action.setObjectName(key)
                 control = self.controls[key]
+                action = self.more_menu.addAction(control.accessibleName())
+                action.setObjectName(key)
                 action.setEnabled(control.isEnabled())
                 action.setToolTip(control.toolTip())
                 action.triggered.connect(self._overflow_selected)

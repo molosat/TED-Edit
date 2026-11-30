@@ -7,12 +7,19 @@ centres both views on it (or on its position). An edit marks the list
 stale until the next run; a replaced map clears it.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDockWidget, QFormLayout, QHBoxLayout, QLabel, QPushButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from .bindings import dock_context
+from .bindings import Binder, dock_context
 from .gameplay_panel import centre_and_select
+
+if TYPE_CHECKING:
+    from .main_window import MainWindow
 
 COLUMNS = ("Severity", "Rule", "Finding", "Place", "Confidence")
 SEVERITY_LABELS = {"error": "Error", "warning": "Warning", "info": "Info"}
@@ -22,7 +29,8 @@ STALE_LINE = "Stale: the map or the check's settings changed since this check ra
 
 
 class CheckPanel(QWidget):
-    def __init__(self, window, binder, parent=None):
+    def __init__(self, window: MainWindow, binder: Binder, parent: QWidget | None = None,
+                 *, modern: bool = False) -> None:
         super().__init__(parent)
         self.setObjectName("checkPanel")
         self.window = window
@@ -41,19 +49,29 @@ class CheckPanel(QWidget):
         row.addWidget(self.run_button)
         row.addStretch(1)
         layout.addLayout(row)
-        from .controls import build_control
+        from .controls import build_control, configure_modern_form
         form = QFormLayout()
+        if modern:
+            configure_modern_form(form, inset_px=0)
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.controls = {}
         registry = window.controllers.registry
         for key in CHECK_SETTINGS:
             _controller, setting = registry.setting(key)
-            control = build_control(self.scope, key, setting, self)
+            control: QWidget | None = build_control(self.scope, key, setting, self, modern=modern)
+            assert control is not None, f"The Check panel needs its own control for {key}"
             self.controls[key] = control
-            form.addRow("" if setting.type is bool else setting.label, control)
+            if modern and setting.type is bool:
+                form.addRow(control)
+            else:
+                form.addRow("" if setting.type is bool else setting.label, control)
         layout.addLayout(form)
         self.status = QLabel(self)
         self.status.setObjectName("checkStatus")
         self.status.setWordWrap(True)
+        if modern:
+            self.status.setTextFormat(Qt.TextFormat.PlainText)
+            self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.status)
         self.list = QTreeWidget(self)
         self.list.setObjectName("checkFindings")

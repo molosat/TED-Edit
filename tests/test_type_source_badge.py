@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QStyleOptionViewItem
 
 from tededit.catalogue import build_xml_catalogue
 from tededit.templates import XmlCatalogue
+from tededit.ui.asset_browser import AssetCard
 from test_objects import object_map  # noqa: F401
 from test_ui_editor import window  # noqa: F401
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window  # noqa: F401
@@ -136,11 +137,16 @@ def test_modern_card_shows_the_badge(modern_objects, app):
     browser.open_preview(_index(browser, "INDEX_ONLY"))
     app.processEvents()
     assert browser.preview.isVisible()
-    assert browser.preview.description.text().endswith("· MyMod")
+    mod_card: AssetCard = cards["INDEX_ONLY"]
+    assert browser.preview.description.text() == (
+        f"INDEX_ONLY\n{mod_card.category} · {mod_card.source} · MyMod\nPreview unavailable"
+    )
     browser.open_preview(_index(browser, "PROP_B"))
     app.processEvents()
-    plain = cards["PROP_B"]
-    assert browser.preview.description.text() == f"PROP_B\n{plain.category} · {plain.source}"
+    plain: AssetCard = cards["PROP_B"]
+    assert browser.preview.description.text() == (
+        f"PROP_B\n{plain.category} · {plain.source}\nPreview unavailable"
+    )
     browser.preview.close()
 
 

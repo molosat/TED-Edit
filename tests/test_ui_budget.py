@@ -1,6 +1,7 @@
 """The budget readout in both shells (Phase 8 X6, Decision 11)."""
 
 import os
+from collections.abc import Callable
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -8,10 +9,21 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
 from tededit import budget
+from tededit.budget import Budget
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
+from tededit.ui.theme.tokens import STATUS_CURSOR_WIDTH_PX, STATUS_HEIGHT
 from editing_helpers import app, fake_3d, fake_provider, make_window, object_map  # noqa: F401
 from test_mirror_strokes import stroke
 from test_ui_interface_switch import switch
+
+
+NARROW_STATUS_WIDTH_PX = 330
 
 
 @pytest.fixture(params=["legacy", "modern"])
@@ -52,108 +64,64 @@ def test_segment_in_both_shells(budget_window, app):
     assert window.budget_status.text() == shown.text
 
 
-def test_modern_budget_tooltip_covers_only_its_segment(make_window, app, monkeypatch):
-    """M6 deferred minor: Modern's budget tooltip shows over the budget
-    segment only, not over the whole status strip."""
-    from PySide6.QtCore import QEvent, QPoint
-    from PySide6.QtGui import QHelpEvent
-    from PySide6.QtWidgets import QToolTip
+def test_statistics_keeps_warning_and_cached_metrics(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     window = make_window()
     assert switch(window, app, "modern")[0]
     window.show_document(object_map())
-    window.update_budget()
     app.processEvents()
-    status, shown = window.shell.status, window.budget()
-    assert shown.tooltip and status.toolTip() == ""
-    budget_rect = status.segment_rect("budget")
-    assert budget_rect is not None and not budget_rect.isEmpty()
-    assert status.tooltip_at(budget_rect.center()) == shown.tooltip
-    selection_rect = status.segment_rect("selection")
-    assert selection_rect is not None and not selection_rect.intersects(budget_rect)
-    assert status.tooltip_at(selection_rect.center()) == ""
-    assert status.tooltip_at(QPoint(status.width() - 2, status.height() // 2)) == ""
-    seen, tip = [], {"text": "", "visible": False}     # the one global tooltip, faked
+    window.update_budget()
+    shell = window.shell
+    status = shell.status
+    shown = window.budget()
+    assert status.toolTip() == "" and status.segment_rect("budget") is None
 
-    def show_text(*args):
-        seen.append(args[1:])
-        tip.update(text=args[1], visible=True)
+    def reject_budget_read(document: MapDocument, lights: object) -> Budget:
+        pytest.fail("Showing Statistics or moving the cursor read the map budget again")
 
-    def hide_text():
-        seen.append(None)
-        tip["visible"] = False
-    monkeypatch.setattr(QToolTip, "showText", show_text)
-    monkeypatch.setattr(QToolTip, "hideText", hide_text)
-    monkeypatch.setattr(QToolTip, "isVisible", lambda: tip["visible"])
-    monkeypatch.setattr(QToolTip, "text", lambda: tip["text"])
+    count_budget = budget.count
+    monkeypatch.setattr(budget, "count", reject_budget_read)
+    window._show_render_stats("120 draws · 8.5 ms")
+    objects = window.controllers.objects
+    objects.report("warning", "Object edit refused")
+    window.statusBar().showMessage("Routine action completed")
+    assert shell._message_timer.isActive() and status.segment("message") == "Routine action completed"
+    assert objects.preview_positions(((0.0, 0.0),), 0.0, False)
+    window.update_readout(1.0, 1.0)
+    assert status.segment_rect("cursor").width() == STATUS_CURSOR_WIDTH_PX
+    window.view.start_track_placement()
+    window.update_readout(2.0, 1.0)
+    shell._message_timer.timeout.emit()
+    assert status.segment("message") == ""
+    assert status.segment("warning") == "Object edit refused"
+    window.controllers.objects.select((window.document.objects[0].objectid,))
+    status.resize(NARROW_STATUS_WIDTH_PX, STATUS_HEIGHT)
+    assert status.segment_rect("cursor") is None
+    assert status.segment_rect("warning").right() < status.segment_rect("track").left()
 
-    def hover(point):
-        assert status.event(QHelpEvent(QEvent.Type.ToolTip, point, status.mapToGlobal(point)))
-    for point in (budget_rect.center(), selection_rect.center()):
-        hover(point)
-    # The tip is tied to the segment's rectangle (Qt hides it when the pointer leaves).
-    assert seen == [(shown.tooltip, status, budget_rect), None]
-    # A geometry change (resize, theme) hides a shown tip: its rectangle is stale.
-    from PySide6.QtCore import QSize
-    from PySide6.QtGui import QResizeEvent
-    for change in ("resize", "theme"):
-        seen.clear()
-        hover(budget_rect.center())
-        if change == "resize":
-            status.event(QResizeEvent(QSize(status.width() - 40, status.height()), status.size()))
-        else:
-            variant = status.property("tedThemeVariant") or "dark"
-            status.setProperty("tedThemeVariant", "light" if variant == "dark" else "dark")
-        assert seen == [(shown.tooltip, status, budget_rect), None], change
-    seen.clear()
-    status.event(QResizeEvent(status.size(), status.size()))      # nothing shown: nothing hidden
-    assert seen == []
-    # Another dynamic property is not the theme: a shown tip stays.
-    hover(status.segment_rect("budget").center())
-    seen.clear()
-    status.setProperty("unrelatedProperty", 1)
-    assert seen == []
-    # A segment before the budget changes its text: the budget rect moves, the tip goes.
-    budget_at = status.segment_rect("budget")
-    status.set_segment("render", status.segment("render") + " 123.4 ms")
-    assert status.segment_rect("budget") != budget_at
-    assert seen == [None]
-    # A change after the budget leaves its rect, and a later tip, alone.
-    seen.clear()
-    hover(status.segment_rect("budget").center())
-    status.set_segment("message", "something else")
-    assert seen == [(shown.tooltip, status, status.segment_rect("budget"))]
-    # Nothing shown: a segment change compares nothing and hides nothing.
-    status.set_segment("render", "")
-    seen.clear()
-    status.set_segment("render", "frame 9.9 ms")
-    assert seen == []
-
-    def wider():
-        status.set_segment("render", status.segment("render") + " 1.0 ms")
-
-    # Another widget's tooltip shows after ours: a segment change leaves it alone.
-    hover(status.segment_rect("budget").center())
-    tip.update(text="another widget's tip", visible=True)
-    seen.clear()
-    wider()
-    assert seen == [] and status._tip is None and tip["visible"]
-    # Qt dismissed ours on its own: stale, cleared, nothing hidden.
-    hover(status.segment_rect("budget").center())
-    tip["visible"] = False
-    seen.clear()
-    wider()
-    assert seen == [] and status._tip is None
-    # Leave and Hide clear the state; nothing is hidden afterwards.
-    for kind in (QEvent.Type.Leave, QEvent.Type.Hide):
-        hover(status.segment_rect("budget").center())
-        assert status._tip is not None
-        status.event(QEvent(kind))
-        assert status._tip is None, kind
-        tip.update(text="another widget's tip", visible=True)
-        seen.clear()
-        wider()
-        status.event(QResizeEvent(status.size(), status.size()))
-        assert seen == [], kind
+    status.statistics_button.setFocus()
+    QTest.keyClick(status.statistics_button, Qt.Key_Space)
+    popup = status.statistics_popup
+    assert popup.isVisible()
+    assert status.statistics_rows["renderer"].text()
+    assert "8.5 ms" in status.statistics_rows["render"].text()
+    assert "6 objects" in status.statistics_rows["budget"].text()
+    assert "Light count unavailable" in status.statistics_rows["budget"].text()
+    assert status.statistics_rows["budget"].toolTip() == shown.tooltip
+    assert not status.statistics_rows["renderer"].toolTip()
+    assert "grid 2 1" in status.statistics_rows["cursor_details"].text()
+    QTest.keyClick(popup, Qt.Key_Escape)
+    assert not popup.isVisible() and status.segment("warning") == "Object edit refused"
+    assert status.segment_rect("track") is not None
+    window.view.clear_track_placement()
+    window.controllers.height.report("error", "A new error")
+    assert status.segment("warning") == "A new error"
+    monkeypatch.setattr(budget, "count", count_budget)
+    assert switch(window, app, "legacy")[0]
+    window.show_document(object_map())
+    assert switch(window, app, "modern")[0]
+    assert window.shell.status.segment("warning") == ""
 
 
 def test_updates_once_per_edit_not_per_stamp(budget_window, app, tmp_path, monkeypatch):
