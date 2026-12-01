@@ -346,7 +346,7 @@ def _sweep_steps() -> list[Step]:
         assert not callable(setting.range), f"{setting_name}'s range needs a controller"
         for bound in setting.bounds(None):
             sweep.append(_setting_step(setting_name, field_name, plain_number_text(bound), bound))
-    sweep.append(Step("Open Tool details", (HEIGHT_BRUSHES,), _act_open_tool_details, _prove_tool_details_open))
+    sweep.append(Step("Sweep: Open Tool details", (HEIGHT_BRUSHES,), _act_open_tool_details, _prove_tool_details_open))
     for setting_name, field_name in (("falloff", FALLOFF_FIELD), ("shape", SHAPE_FIELD)):
         for value in _choices_ending_with_default(_height_setting(setting_name)):
             sweep.append(_setting_step(setting_name, field_name, value, value))
