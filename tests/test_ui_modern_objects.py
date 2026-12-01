@@ -3,11 +3,14 @@ from dataclasses import replace
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QAction, QFont
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QPushButton, QScrollArea, QSplitter, QWidget
+from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QPushButton, QScrollArea, QScrollBar, QSplitter, QWidget
+from pytest import MonkeyPatch
 
 from editing_helpers import app, fake_3d, make_window, object_map, fake_provider
 from test_ui_interface_switch import switch
+from test_ui_modern_scaling import layout_font, tab_targets  # noqa: F401
 from test_viewport_input import mouse
 from tededit import spline_groups
 from tededit.controllers.objects import ObjectsController
@@ -17,11 +20,16 @@ from tededit.placement_tools import Unresolved
 from tededit.ui.controls import build_control
 from tededit.ui.main_window import MainWindow
 from tededit.ui.palette import CommandPalette
+from tededit.ui.shells.context_bar import ContextBar
+from tededit.ui.shells.modern import ModernShell
 from tededit.ui.shells.right_panel import RightPanel
 from tededit.ui.theme import unthemed_widgets
 from tededit.ui.viewport_input import ViewportInput
 
 DETAILS_WINDOW_SIZE_PX = (1024, 768)
+WIDE_CONTEXT_WINDOW_SIZE_PX = (1280, 800)
+CONTEXT_HEIGHT_PX = 44
+FIXED_ACTIONS_ONLY_BAR_WIDTH_PX = 300
 DEFAULT_DETAILS_WIDTH_PX = 296
 SPLINE_INTERVAL_WORLD = 50.0
 SPLINE_POINTS_WORLD = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
@@ -76,12 +84,112 @@ def test_objects_context_bar_never_scrolls_at_1024(modern_objects, app):
     window.resize(1024, 768)
     app.processEvents()
     bar = window.shell.context_bar
-    bar._overflow()
+    bar._fit_to_width()
     assert not bar.findChildren(QScrollArea)
     assert {"objects.scatter_rate", "objects.scatter_radius"} <= set(bar.controls)
     assert bar.more_menu.actions()
     assert all(bar.rect().contains(holder.geometry().translated(holder.parentWidget().pos()))
                for _, holder in bar.pages["objects"][2] if holder.isVisible())
+
+
+def test_pending_spline_bar_at_both_widths(
+    layout_font: QFont, modern_objects: MainWindow, app: QApplication, monkeypatch: MonkeyPatch,
+) -> None:
+    window: MainWindow = modern_objects
+    shell: ModernShell = window.shell
+    bar: ContextBar = shell.context_bar
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("placement_type", objects.provider.choices()[0])
+    assert objects.set("mode", "Spline")
+    for point in SPLINE_POINTS_WORLD:
+        assert objects.spline_add_point(*point)
+    shell.hint.close_hint()
+    interval: QWidget = bar.controls["objects.spline_interval"]
+    for size_px in (WIDE_CONTEXT_WINDOW_SIZE_PX, DETAILS_WINDOW_SIZE_PX):
+        window.resize(*size_px)
+        app.processEvents()
+        assert bar.height() == CONTEXT_HEIGHT_PX
+        assert bar.more.text() == "Tool details"
+        assert not [scrollbar for scrollbar in bar.findChildren(QScrollBar) if scrollbar.window() is bar.window()]
+        buttons: tuple[QWidget, ...] = (shell.interface_toggle, bar.more,
+                                        bar.findChild(QPushButton, "objects.spline_apply"),
+                                        bar.findChild(QPushButton, "objects.spline_cancel"))
+        for button in buttons:
+            assert button.isVisible() and button.isEnabled()
+            assert bar.rect().contains(QRect(button.mapTo(bar, QPoint()), button.size()))
+        for _, holder in bar.pages["objects"][2]:
+            if holder.isVisible():
+                assert holder.width() >= holder.sizeHint().width()
+                assert bar.rect().contains(QRect(holder.mapTo(bar, QPoint()), holder.size()))
+        assert bar.controls["objects.mode"].isVisible() and bar.controls["objects.spline_types"].isVisible()
+        assert interval.isVisible() == (size_px == WIDE_CONTEXT_WINDOW_SIZE_PX)
+        targets: set[QWidget] = {*buttons, bar.controls["objects.mode"].combo,
+                                 bar.controls["objects.spline_types"].combo}
+        if interval.isVisible():
+            targets.add(interval.draft_focus_widget())
+        reached, trail = tab_targets(window, app, targets)
+        assert reached == targets, trail
+    watched_keys: list[str] = []
+    ranked_keys = bar._ranked_keys
+
+    def watch_ranking() -> tuple[str, ...]:
+        keys: tuple[str, ...] = ranked_keys()
+        watched_keys.extend(keys)
+        return keys
+
+    monkeypatch.setattr(bar, "_ranked_keys", watch_ranking)
+    assert objects.spline.begin_drag(0)
+    for point in SPLINE_POINTS_WORLD[1:]:
+        objects.spline.drag_to(*point)
+        app.processEvents()
+    assert not watched_keys
+
+
+def test_overflow_targets_exact_editor(
+    layout_font: QFont, modern_objects: MainWindow, app: QApplication,
+) -> None:
+    window: MainWindow = modern_objects
+    shell: ModernShell = window.shell
+    bar: ContextBar = shell.context_bar
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("mode", "Spline")
+    assert objects.spline_add_point(*SPLINE_POINTS_WORLD[0])
+    shell.hint.close_hint()
+    window.resize(*WIDE_CONTEXT_WINDOW_SIZE_PX)
+    app.processEvents()
+    field: QWidget = bar.controls["objects.spline_interval"].draft_focus_widget()
+    window.activateWindow()
+    field.setFocus()
+    assert app.focusWidget() is field
+    window.resize(*DETAILS_WINDOW_SIZE_PX)
+    app.processEvents()
+    assert app.focusWidget() is bar.more
+    requested = QSignalSpy(bar.details_requested)
+    QTest.keyClick(bar.more, Qt.Key.Key_Down)
+    app.processEvents()
+    menu = bar.more_menu
+    assert menu.isVisible()
+    actions = menu.actions()
+    assert actions[0].objectName() == "objects.spline_interval"
+    assert actions[0].text() == "Spline interval"
+    if menu.activeAction() is None:
+        QTest.keyClick(menu, Qt.Key.Key_Down)
+    QTest.keyClick(menu, Qt.Key.Key_Return)
+    app.processEvents()
+    assert requested.count() == 1 and requested.at(0) == ["objects.spline_interval"]
+    panel: RightPanel = shell.right_panel
+    assert panel.tabs.currentWidget() is panel.details
+    assert app.focusWidget() is panel.controls["objects.spline_interval"].draft_focus_widget()
+    assert objects.spline.pending()
+    assert shell.activate_entry("Height")
+    assert window.controllers.height.set("operation", "Ramp")
+    bar.setFixedWidth(FIXED_ACTIONS_ONLY_BAR_WIDTH_PX)
+    app.processEvents()
+    operation: QAction = next(action for action in bar.more_menu.actions()
+                              if action.objectName() == "height.operation")
+    operation.trigger()
+    assert panel.controller_id == "height"
+    assert app.focusWidget() is panel.controls["height.operation"].draft_focus_widget()
 
 
 def test_tool_details_objects_groups(modern_objects, monkeypatch):
@@ -565,7 +673,7 @@ def test_revealing_spacing_keeps_spline_draft(
     if route == "overflow":
         bar = modern_objects.shell.context_bar
         bar.resize(DEFAULT_DETAILS_WIDTH_PX, bar.height())
-        bar._overflow()
+        bar._fit_to_width()
         spacing_action = next(action for action in bar.more_menu.actions() if action.objectName() == key)
         spacing_action.trigger()
     else:
@@ -778,3 +886,123 @@ def test_viewport_spline_release_coalesces_final_pointer_position(
     assert changes.count() == 1
     assert [name for name, _args in calls] == ["_gesture_xy"]
 
+
+
+@pytest.mark.parametrize("draft", ["9999", "43.5"])
+def test_resize_keeps_spline_interval_draft(layout_font, modern_objects, app, draft):
+    window = modern_objects
+    shell = window.shell
+    bar = shell.context_bar
+    objects = window.controllers.objects
+    assert objects.set("mode", "Spline")
+    assert objects.spline_add_point(*SPLINE_POINTS_WORLD[0])
+    shell.hint.close_hint()
+    window.resize(*WIDE_CONTEXT_WINDOW_SIZE_PX)
+    app.processEvents()
+    interval = bar.controls["objects.spline_interval"]
+    field = interval.draft_focus_widget()
+    window.activateWindow()
+    field.setFocus()
+    field.selectAll()
+    QTest.keyClicks(field, draft)
+    assert field.text() == draft and app.focusWidget() is field
+
+    window.resize(*DETAILS_WINDOW_SIZE_PX)
+    app.processEvents()
+    assert objects.get("spline_interval") == 0.0
+    assert field.text() == draft and app.focusWidget() is field
+
+    minimum, maximum = bar.minimumWidth(), bar.maximumWidth()
+    bar.setFixedWidth(FIXED_ACTIONS_ONLY_BAR_WIDTH_PX)
+    app.processEvents()
+    assert not interval.isVisible() and field.text() == draft
+    assert objects.get("spline_interval") == 0.0
+    bar.setMinimumWidth(minimum)
+    bar.setMaximumWidth(maximum)
+    window.resize(*WIDE_CONTEXT_WINDOW_SIZE_PX)
+    app.processEvents()
+    assert interval.isVisible() and field.text() == draft
+    assert bar.controls["objects.spline_interval"] is interval
+    assert objects.get("spline_interval") == 0.0
+    field.setFocus()
+    field.selectAll()
+    QTest.keyClicks(field, "43.5")
+    QTest.keyClick(field, Qt.Key.Key_Return)
+    assert objects.get("spline_interval") == 43.5
+
+
+def test_pending_scatter_ring_lists_both_radius_editors(modern_objects, app):
+    window = modern_objects
+    bar, panel = window.shell.context_bar, window.shell.right_panel
+    objects = window.controllers.objects
+    assert objects.set("mode", "Scatter")
+    assert objects.set("scatter_shape", "Ring")
+    for point in SPLINE_POINTS_WORLD[:2]:
+        assert objects.density.field_add_point(*point)
+    app.processEvents()
+
+    actions = {action.objectName(): action for action in bar.more_menu.actions()}
+    for key in ("objects.scatter_ring_outer_radius", "objects.scatter_ring_inner_radius"):
+        assert actions[key].isEnabled()
+        actions[key].trigger()
+        app.processEvents()
+        assert app.focusWidget() is panel.controls[key].draft_focus_widget()
+        assert objects.get("mode") == "Scatter" and objects.get("scatter_shape") == "Ring"
+        assert objects.density.field_pending()
+
+
+def test_select_lists_and_reveals_cell_snap_without_leaving_select(modern_objects, app):
+    window = modern_objects
+    bar, panel = window.shell.context_bar, window.shell.right_panel
+    objects = window.controllers.objects
+    assert objects.get("mode") == "Select"
+    app.processEvents()
+    actions = {action.objectName(): action for action in bar.more_menu.actions()}
+    key = "objects.cell_snap"
+    assert actions[key].isEnabled()
+    actions[key].trigger()
+    app.processEvents()
+    control = panel.controls[key]
+    assert control.isVisible() and app.focusWidget() is control.draft_focus_widget()
+    assert objects.get("mode") == "Select"
+
+    objects.select([window.document.objects[0].objectid])
+    app.processEvents()
+    relative = next(action for action in bar.more_menu.actions() if action.objectName() == "objects.relative_edit")
+    assert relative.isEnabled()
+    relative.trigger()
+    assert app.focusWidget() is panel.controls["objects.properties"].relative
+    assert objects.get("mode") == "Select"
+
+
+@pytest.mark.parametrize("key", ["objects.cell_snap", "objects.random_angle"])
+def test_scatter_rate_overflow_never_navigates_to_place(modern_objects, app, key):
+    window = modern_objects
+    objects = window.controllers.objects
+    assert objects.set("mode", "Scatter")
+    assert objects.get("scatter_fill") == "Rate"
+    app.processEvents()
+    action = next(action for action in window.shell.context_bar.more_menu.actions() if action.objectName() == key)
+    assert action.isEnabled()
+    action.trigger()
+    control = window.shell.right_panel.controls[key]
+    assert control.isVisible() and app.focusWidget() is control.draft_focus_widget()
+    assert objects.get("mode") == "Scatter"
+    assert objects.get("scatter_fill") == "Rate"
+
+
+def test_revealed_density_leaves_bar_when_rate_becomes_active(modern_objects, app):
+    window = modern_objects
+    bar = window.shell.context_bar
+    objects = window.controllers.objects
+    assert objects.set("mode", "Scatter")
+    assert objects.set("scatter_fill", "Density")
+    density = bar.controls["objects.scatter_density"]
+    assert bar.reveal_editor(density)
+    assert density.isVisible()
+
+    assert objects.set("scatter_fill", "Rate")
+    app.processEvents()
+    assert not density.isVisible()
+    assert "objects.scatter_density" not in {action.objectName() for action in bar.more_menu.actions()}
+    assert bar.controls["objects.scatter_rate"].isVisible()

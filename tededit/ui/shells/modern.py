@@ -25,7 +25,7 @@ from ..timers import call_later
 from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, EmptyCanvas, KeyHintStrip
-from .context_bar import BAR_TRAIL, ContextBar
+from .context_bar import ContextBar, HEIGHT_OPERATION_KEY, shared_detail_keys
 from ..console_panel import CONSOLE_TAB
 from .right_panel import SCATTER_LEGACY_ROWS, RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
@@ -148,7 +148,8 @@ class ModernShell(Shell):
         self.banner.closed.connect(self._banner_closed)
         self.banner.hide()
         top_layout.addWidget(self.banner)
-        self.context_bar = self.create_widget(ContextBar, self.binder, self.top)
+        self.key_hint_strip = self.create_widget(KeyHintStrip, self.window.controllers, context_hint=True)
+        self.context_bar = self.create_widget(ContextBar, self.binder, self.key_hint_strip, self.top)
         self._allocations.append(self.context_bar.parked)   # a window child outside the bar's tree; retired with it
         top_layout.addWidget(self.context_bar)
         self.context_bar.setObjectName("modernContextBar")
@@ -179,9 +180,9 @@ class ModernShell(Shell):
         self.verification_button.setToolTip(VERIFICATION_TOOLTIP)
         self.verification_button.hide()
         self.reset_hints_button = QPushButton("Reset hints", self.context_bar)
-        # The bar's one stretch sits before its right-hand group, so More is
+        # The bar's one stretch sits before its right-hand group, so Tool details is
         # always at the right end: [pages][title, message] stretch
-        # [Settings buttons][hints][interface toggle][More]; hidden widgets take no room.
+        # [Settings buttons][hints][interface toggle][Tool details]; hidden widgets take no room.
         stretch = next(i for i in range(bar.count()) if bar.itemAt(i).spacerItem() is not None)
         for widget in (self.context_title, self.context_message, self.verification_button):
             bar.insertWidget(stretch, widget)
@@ -447,7 +448,6 @@ class ModernShell(Shell):
             self.browser.set_collapsed(collapsed)
 
     def show_entry(self, name):
-        unchanged = self.entry == name
         self._sync_browser(self.entry, name)
         self.entry = name
         settings = name == "Settings"
@@ -460,10 +460,8 @@ class ModernShell(Shell):
         for widget in (self.context_title, self.context_message):
             widget.setVisible(not delivered)
         self.context_bar.more.setVisible(delivered)
-        self.context_bar.hints.setVisible(delivered)
-        if not delivered and not unchanged:
-            for page, _controls, _rows in self.context_bar.pages.values():
-                page.hide()
+        if not delivered:
+            self.context_bar.hide_controller()
         if delivered:
             controller_id = self._entry_controller(name)
             self.context_bar.show_controller(controller_id)
@@ -631,7 +629,6 @@ class ModernShell(Shell):
         # chips covers the view.
         self.camera_chips = self.create_widget(CameraChips, hub, renderer=host.widget_3d)
         self.layer_menu = self.camera_chips.layer_menu
-        self.key_hint_strip = self.create_widget(KeyHintStrip, hub)
         self.minimap = self.create_widget(Minimap, hub, host)
         self.toasts = self.create_widget(ToastHost)
         self.empty_canvas = self.create_widget(EmptyCanvas, hub, self.window.command_dispatcher)
@@ -741,8 +738,11 @@ class ModernShell(Shell):
             self._budget_readout(budget.text, budget.tooltip)
         self.status.set_segment("render", self.window.render_status.text())
 
-    def _details_requested(self, key):
-        self.right_panel.focus_details(self.context_bar.controller_id, key)
+    def _details_requested(self, key: str) -> None:
+        controller_id: str = self.context_bar.controller_id
+        if key == HEIGHT_OPERATION_KEY:
+            controller_id = key.partition(".")[0]
+        self.right_panel.focus_details(controller_id, key, current_mode_only=True)
 
     def _on_selection_details_clicked(self) -> None:
         self._details_requested("")
@@ -851,10 +851,12 @@ class ModernShell(Shell):
     def _selection_readout(self, ids: tuple[int, ...]) -> None:
         self.status.set_segment("selection", f"{len(ids)} selected" if ids else "")
 
-    def _object_readout(self, *_):
+    def _object_readout(self, *_: object) -> None:
         c = self.window.controllers.objects
         self.status.set_segment("hover", c.hover_text(c.hovered_id))
-        self.status.set_segment("ruler", c.ruler_text())
+        ruler_text: str = c.ruler_text()
+        self.context_bar.set_ruler_readout(ruler_text)
+        self.status.set_segment("ruler", ruler_text)
 
     def _budget_readout(self, text: str, tooltip: str) -> None:
         self.status.set_segment("budget", text)
@@ -927,9 +929,11 @@ class ModernShell(Shell):
         else:
             self.root.hide()  # S shows only chrome mounted in ShellFrame
 
-    def show_verification(self, failed):
+    def show_verification(self, failed: bool) -> None:
         """The window's verification state changed (or this shell mounted)."""
-        self.verification_button.setVisible(failed)
+        if failed == self.verification_button.isHidden():
+            self.verification_button.setVisible(failed)
+            self.context_bar.schedule_overflow()
 
     def unmount(self):
         # Trees built while this shell is parked (the palette opened from
@@ -1048,7 +1052,7 @@ class ModernShell(Shell):
                     if controller.id in tools or layer_setting(key)}
         settings.difference_update(SCATTER_LEGACY_ROWS)
         # Settings another controller owns, on a tool's context bar (the live mirror).
-        settings |= {key for controller_id, keys in BAR_TRAIL.items() if controller_id in tools for key in keys}
+        settings |= {key for tool in tools for key in shared_detail_keys(tool)}
         commands = {key for tool in tools for key in tool_commands(registry, tool)}
         commands |= {key for setting in settings for key in SETTING_COMMANDS.get(setting, ())}
         # The Prefabs chip's panel, built on first use, like a lazy page.

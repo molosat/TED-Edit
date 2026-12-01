@@ -164,3 +164,25 @@ def test_passability_overlay_shows_while_filling_passability(shape_window, flat_
     assert view.terrain_overlay_active
     window.controllers.session_controller.set("tool", "Raise")
     assert not view.terrain_overlay_active
+
+
+@pytest.mark.parametrize("shell", ["modern"])
+@pytest.mark.parametrize("tool", FAMILY)
+def test_pending_fill_uses_shape_hint_and_bar_commands(shape_window, flat_map, app, tool):
+    window = shape_window
+    polygon(window, tool)
+    shell = window.shell
+    bar = shell.context_bar
+    assert bar.controller_id == FAMILY[tool]
+    for x, y in CORNERS:
+        click(window, x, y)
+    app.processEvents()
+    hint = bar.hints.text() if bar.hints.isVisible() else shell.key_hint_strip.label.text()
+    assert "Enter" in hint and "Esc" in hint
+    for command_id in ("shape.apply", "shape.cancel"):
+        button = bar.pages[bar.controller_id][0].findChild(QPushButton, command_id)
+        assert button is not None and button.isVisible() and button.isEnabled()
+    button.click()
+    app.processEvents()
+    assert not window.controllers.shape.pending()
+    assert not button.isVisible()

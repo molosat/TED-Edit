@@ -1981,7 +1981,7 @@ def test_interface_toggle_fits_beside_more_in_narrow_window(map_window: MainWind
         if not shell.activate_entry(name):      # a refused entry shows its reason, not a settings bar
             continue
         app.processEvents()
-        bar._overflow()
+        bar._fit_to_width()
         app.processEvents()
         page: QWidget = bar.pages[bar.controller_id][0]
         toggle_geometry: QRect = shell.interface_toggle.geometry()

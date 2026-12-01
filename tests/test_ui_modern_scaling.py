@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QPoint, QSize, Qt
@@ -13,9 +14,13 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QApplication,
                               QStyle, QStyleOptionGroupBox, QWidget)
 
 from tededit.tools.ui_font import FontUnavailable, real_ui_font
+from tededit.controllers.objects import ObjectsController
+from tededit.controllers.terrain import HeightController
 from tededit.document import MapDocument
 from tededit.ui.gameplay_panel import GameplayPanel
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.context_bar import ContextBar
+from tededit.ui.shells.modern import ModernShell
 from tededit.ui.shells.right_panel import RightPanel
 from tededit.ui.theme.tokens import RADII
 from tededit.ui.theme.widgets import SegmentedControl, ToggleSwitch, ValueSlider
@@ -32,6 +37,37 @@ DETAILS_MINIMUM_WIDTH_PX = 200
 DETAILS_ALIGNMENT_TOLERANCE_PX = 1
 SHORT_GAMEPLAY_PANEL_HEIGHT_PX = 620
 TALL_GAMEPLAY_PANEL_HEIGHT_PX = 760
+
+
+def test_context_ranks_by_operation(modern_objects: MainWindow, app: QApplication) -> None:
+    window: MainWindow = modern_objects
+    shell: ModernShell = window.shell
+    bar: ContextBar = shell.context_bar
+    height: HeightController = window.controllers.height
+    objects: ObjectsController = window.controllers.objects
+    assert shell.activate_entry("Height")
+    assert height.set("operation", "Raise")
+    app.processEvents()
+    assert bar._ranked_keys()[:3] == ("height.operation", "height.radius", "height.strength")
+    assert height.set("operation", "Lower")
+    app.processEvents()
+    assert bar.hints.text() == "Ctrl raises · Middle drag smooths"
+    assert height.set("operation", "Set height")
+    app.processEvents()
+    assert bar._ranked_keys()[:4] == ("height.operation", "height.radius", "height.target", "height.strength")
+    assert all(bar.controls[key].slider is None for key in ("height.radius", "height.target", "height.strength"))
+    assert shell.activate_entry("Objects")
+    for mode, keys in (
+        ("Select", ("objects.mode", "objects.select_shape")),
+        ("Place", ("objects.mode", "objects.placement_type", "objects.cell_snap")),
+        ("Scatter", ("objects.mode", "objects.scatter_shape", "objects.scatter_rate")),
+    ):
+        assert objects.set("mode", mode)
+        app.processEvents()
+        assert bar._ranked_keys()[:len(keys)] == keys
+    assert objects.set("scatter_fill", "Density")
+    app.processEvents()
+    assert bar._ranked_keys()[:3] == ("objects.mode", "objects.scatter_shape", "objects.scatter_density")
 
 
 def required_editors(shell, tool):
@@ -177,11 +213,15 @@ def test_minimum_window_at_every_scaling(scale, tmp_path):
     bootstrap = ("import os,pytest,sys; original=os.mkdir; "
                  "os.mkdir=lambda path,mode=511,**kw: original(path,511,**kw); "
                  "raise SystemExit(pytest.main(sys.argv[1:]))")
+    hint_test: Path = Path(__file__).with_name("test_ui_hints.py")
+    objects_test: Path = Path(__file__).with_name("test_ui_modern_objects.py")
     result = subprocess.run([sys.executable, "-c", bootstrap, "-q", "-rs", "-p", "no:cacheprovider",
         __file__+"::test_minimum_window_child", __file__+"::test_objects_minimum_window_child",
         __file__+"::test_tools_minimum_window_child", __file__+"::test_phase5_controls_minimum_window_child",
         __file__+"::test_gameplay_balance_at_minimum_panel_child",
         __file__+"::test_numeric_edges_and_shared_wrap",
+        f"{hint_test}::test_complete_hint_moves_once",
+        f"{objects_test}::test_pending_spline_bar_at_both_widths",
         "--basetemp", str(tmp_path / "dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if result.returncode == 0 and "FONT_UNAVAILABLE:" in result.stdout:
@@ -452,7 +492,7 @@ def test_minimum_window_child(layout_font, make_window, land_map, app, size):
     errors = []
     for tool in ("Height", "Texture", "Passability", "Water"):
         shell.right_panel.pin(False); shell.activate_entry(tool)
-        app.processEvents(); shell.context_bar._overflow(); app.processEvents()
+        app.processEvents(); shell.context_bar._fit_to_width(); app.processEvents()
         bar, panel = shell.context_bar, shell.right_panel
         if tool in ("Height", "Texture", "Passability"):
             assert bar.controls[tool.lower()+".radius"].isVisibleTo(bar)
@@ -464,7 +504,13 @@ def test_minimum_window_child(layout_font, make_window, land_map, app, size):
             if widget.isVisibleTo(bar) and not widget.isWindow():
                 assert widget.mapTo(bar, QPoint(widget.width(), 0)).x() <= bar.width(), widget.objectName()
         hidden = {key for key, holder in bar.pages[tool.lower()][2] if holder.isHidden()}
-        assert {a.objectName() for a in bar.more_menu.actions()} == hidden
+        if tool == "Height":
+            hidden.difference_update(("height.target", "height.seed"))
+        menu_keys = {action.objectName() for action in bar.more_menu.actions()}
+        assert menu_keys & set(bar.controls) == hidden
+        assert menu_keys <= set(panel.controls)
+        if tool == "Height":
+            assert "height.cadence" in menu_keys
         if size[0] == 1024 and tool in ("Height", "Texture"):
             assert hidden
         bar.more.click(); panel.pin_button.click(); app.processEvents()
@@ -572,7 +618,7 @@ def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode
     assert controller.set("mode", mode)
     shell.hint.close_hint(); app.processEvents()
     bar, browser, panel = shell.context_bar, shell.browser, shell.right_panel
-    bar._overflow(); browser.flush(); app.processEvents()
+    bar._fit_to_width(); browser.flush(); app.processEvents()
     editors = {w for w in (bar, *bar.findChildren(QWidget))
                if isinstance(w, EDITOR_TYPES) and w.isVisibleTo(bar) and w.isEnabled()
                and w.window() is bar.window()}
@@ -593,14 +639,15 @@ def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode
         assert target in reached, (panel.tabs.tabText(index), editor_name(target), trail)
 
 
-def test_context_bar_key_hints_are_readable(modern_objects, app):
+def test_context_bar_key_hints_are_readable(modern_objects: MainWindow, app: QApplication) -> None:
     """Regression: the Objects key hint carried a "?" where its separator was lost."""
     shell = modern_objects.shell
     texts = {}
     for tool in ("Height", "Texture", "Passability", "Objects"):
         shell.activate_entry(tool); app.processEvents()
         texts[tool] = shell.context_bar.hints.text()
-    assert texts["Objects"] == "Shift wheel type \u00b7 Q/E rotate"
+    assert texts["Height"] == "Ctrl lowers · Middle drag smooths"
+    assert texts["Objects"] == "Click or drag to select"
     assert not [text for text in texts.values() if "?" in text or "\ufffd" in text], texts
 
 
@@ -721,7 +768,7 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size, mo
             # Phase 7 M4: "Density" is the Scatter mode with the Density fill.
             assert controller.set("scatter_fill", "Density" if mode == "Density" else "Rate")
             assert controller.set("mode", "Scatter" if mode == "Density" else mode)
-            app.processEvents(); bar._overflow(); browser.flush(); app.processEvents()
+            app.processEvents(); bar._fit_to_width(); browser.flush(); app.processEvents()
             assert window.size().toTuple() == size
             assert bar.controller_id == "objects"
             assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()]
@@ -729,24 +776,25 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size, mo
                 if widget.isVisibleTo(bar) and not widget.isWindow():
                     if widget.mapTo(bar, QPoint(widget.width(), 0)).x() > bar.width():
                         errors.append(f"{mode}: {editor_name(widget)} clipped by the context bar")
-            scatter = {"objects.scatter_fill", "objects.scatter_rate", "objects.scatter_density",
-                       "objects.scatter_radius"}
             hidden = {key for key, holder in bar.pages["objects"][2] if holder.isHidden()}
-            if mode not in ("Scatter", "Density"):
-                assert scatter <= hidden
-                hidden -= scatter
-            else:
-                assert panel.controls["objects.scatter_shape"].isVisibleTo(panel)
-                # The Fill shows the rate or the density, never both.
-                other = "objects.scatter_rate" if mode == "Density" else "objects.scatter_density"
-                assert other in hidden
-                hidden.discard(other)
-            # Phase 7 M2: the Spline settings show only in the Spline mode.
-            spline = {"objects.spline_types", "objects.spline_interval", "objects.spline_heading"}
-            if mode != "Spline":
-                assert spline <= hidden
-                hidden -= spline
-            assert {a.objectName() for a in bar.more_menu.actions()} == hidden
+            mode_settings = {
+                "Select": {"objects.select_shape", "objects.cell_snap"},
+                "Place": {"objects.placement_type", "objects.cell_snap", "objects.spacing", "objects.random_angle"},
+                "Scatter": {"objects.scatter_shape", "objects.scatter_fill", "objects.scatter_radius",
+                            "objects.placement_type", "objects.scatter_rate", "objects.cell_snap", "objects.random_angle"},
+                "Density": {"objects.scatter_shape", "objects.scatter_fill", "objects.scatter_radius",
+                            "objects.placement_type", "objects.scatter_density"},
+                "Spline": {"objects.spline_types", "objects.spline_interval", "objects.spline_heading",
+                           "objects.spacing", "objects.placement_type"},
+            }
+            applicable = {"objects.mode", "session.mirror", *mode_settings[mode]}
+            menu_keys = {action.objectName() for action in bar.more_menu.actions()}
+            assert menu_keys & set(bar.controls) == hidden & applicable
+            details_page = panel.pages["objects"][0]
+            assert all(key in panel.controls or details_page.findChild(QWidget, key) for key in menu_keys)
+            if mode == "Spline":
+                assert "objects.spline_seed" in menu_keys
+            assert set(bar.controls) - applicable <= hidden
             assert bar.controls["objects.mode"].isVisibleTo(bar)
             errors.extend(f"{mode}: {e}" for e in readable_control_errors(bar))
             errors.extend(f"{mode} list={list_mode}: {e}" for e in browser_layout_errors(window, browser))
@@ -797,7 +845,7 @@ def test_keyboard_reaches_phase4_tool_chrome(modern_tools, app, entry, backward)
     assert shell.activate_entry(entry)
     shell.hint.close_hint(); app.processEvents()
     bar, panel = shell.context_bar, shell.right_panel
-    bar._overflow(); bar.more.click(); shell.hint.close_hint(); app.processEvents()
+    bar._fit_to_width(); bar.more.click(); shell.hint.close_hint(); app.processEvents()
     page = panel.pages[PHASE4_TOOLS[entry]][0]
     if entry == "Environment":   # the fixture map has no environments: open the first field group
         assert panel.controls["environment.fields"].show_group("Map"); app.processEvents()
@@ -890,14 +938,15 @@ def test_tools_minimum_window_child(layout_font, modern_tools, app):
     for entry, controller_id in (*PHASE4_TOOLS.items(), ("Cinematics", "events")):
         panel.pin(False)
         assert shell.activate_entry(entry)
-        shell.hint.close_hint(); app.processEvents(); bar._overflow(); app.processEvents()
+        shell.hint.close_hint(); app.processEvents(); bar._fit_to_width(); app.processEvents()
         assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()], entry
         for widget in bar.findChildren(QWidget):
             if widget.isVisibleTo(bar) and not widget.isWindow():
                 if widget.mapTo(bar, QPoint(widget.width(), 0)).x() > bar.width():
                     errors.append(f"{entry}: {editor_name(widget)} clipped by the context bar")
         hidden = {key for key, holder in bar.pages[bar.controller_id][2] if holder.isHidden()}
-        assert {a.objectName() for a in bar.more_menu.actions()} == hidden, entry
+        menu_keys = {action.objectName() for action in bar.more_menu.actions()}
+        assert menu_keys & set(bar.controls) == hidden, entry
         errors.extend(f"{entry} bar: {e}" for e in readable_control_errors(bar))
         panel.focus_details(controller_id); panel.pin_button.click(); app.processEvents()
         assert panel.pinned and panel.controller_id == controller_id
@@ -964,7 +1013,7 @@ def assert_phase5_controls_reachable(window, app, monkeypatch, tmp_path, *, layo
     errors = []
     for home in PHASE5_HOMES:
         root, controls, controller_id = phase5_controls(window, app, home, monkeypatch, tmp_path)
-        bar._overflow(); app.processEvents()
+        bar._fit_to_width(); app.processEvents()
         assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()], home
         for widget in bar.findChildren(QWidget):
             if widget.isVisibleTo(bar) and not widget.isWindow():

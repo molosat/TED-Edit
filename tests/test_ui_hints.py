@@ -1,12 +1,63 @@
 """Veteran hint quotas persist, reset, and never run document work."""
 from PySide6.QtCore import QSettings
+from PySide6.QtGui import QFont
 from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame
+from PySide6.QtWidgets import QApplication, QFrame, QPushButton
 
+from tededit.controllers.objects import ObjectsController
+from tededit.ui.main_window import MainWindow
 from tededit.ui.hints import HINTS, HintBook, HintBubble
+from tededit.ui.shells.chips import KeyHintStrip
+from tededit.ui.shells.context_bar import ContextBar
+from tededit.ui.shells.modern import ModernShell
 from editing_helpers import app, fake_3d, make_window, flat_map, legacy_window  # noqa: F401
 from test_ui_session import run_until
+from test_ui_modern_scaling import layout_font, modern_objects  # noqa: F401
+
+WIDE_HINT_WINDOW_SIZE_PX = (1280, 800)
+NARROW_HINT_WINDOW_SIZE_PX = (1024, 768)
+WRAPPED_HINT_VIEWPORT_WIDTH_PX = 180
+SPLINE_HINT = "Click to add points · Enter places · Esc cancels"
+SCATTER_RING_HINT = "Click centre and edge · Enter places · Esc cancels"
+
+
+def test_complete_hint_moves_once(layout_font: QFont, modern_objects: MainWindow, app: QApplication) -> None:
+    window: MainWindow = modern_objects
+    shell: ModernShell = window.shell
+    bar: ContextBar = shell.context_bar
+    strip: KeyHintStrip = shell.key_hint_strip
+    assert shell.activate_entry("Objects")
+    shell.hint.close_hint()
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("placement_type", objects.provider.choices()[0])
+    assert objects.set("mode", "Spline")
+    assert objects.spline_add_point(0.0, 0.0)
+    window.resize(*WIDE_HINT_WINDOW_SIZE_PX)
+    app.processEvents()
+    assert bar.hints.isVisible() and bar.hints.text() == SPLINE_HINT
+    assert SPLINE_HINT not in strip.label.text()
+    shell.show_verification(True)
+    window.resize(*NARROW_HINT_WINDOW_SIZE_PX)
+    app.processEvents()
+    assert not bar.hints.isVisible()
+    assert strip.isVisible() and strip.label.text().count(SPLINE_HINT) == 1
+    assert "RMB pan" in strip.label.text()
+    assert window.controllers.view.set("key_hints", False)
+    app.processEvents()
+    assert strip.isVisible() and strip.label.text() == SPLINE_HINT
+    assert strip.heightForWidth(WRAPPED_HINT_VIEWPORT_WIDTH_PX) > strip.sizeHint().height()
+    assert objects.spline_cancel()
+    assert objects.set("mode", "Scatter")
+    assert objects.set("scatter_fill", "Density")
+    assert objects.set("scatter_shape", "Ring")
+    assert objects.field_add_point(0.0, 0.0)
+    app.processEvents()
+    shown: list[str] = [label.text() for label in (bar.hints, strip.label) if label.isVisible()]
+    assert sum(message.count(SCATTER_RING_HINT) for message in shown) == 1
+    for command_id in ("objects.field_apply", "objects.field_cancel"):
+        button: QPushButton = bar.findChild(QPushButton, command_id)
+        assert button.isVisible() and button.isEnabled()
 
 
 def test_hint_first_three_activations_then_hidden(app, tmp_path):
@@ -44,9 +95,8 @@ def test_hints_cover_delivered_tools_and_theme(app, tmp_path):
     assert set(HINTS) == set(TOOLS)   # every rail entry since Phase 4 M3
     assert HINTS["AI Zones"] == ("Looking for the AI Data pane? Brush and mode are in the bar; zones, hints and "
         "generation are in Tool Details. Shift+drag paints, Shift+middle-drag erases, Ctrl+click creates or moves a centre.")
-    assert HINTS["Height"] == ("Looking for the Height pane? Brush settings are in this bar; "
-        "Height Map (Min, Max, Recompute, PNG) is in Tool Details (More ▾). "
-        "Search any command with Ctrl+K.")
+    assert HINTS["Height"] == ("Looking for the Height pane? Brush settings are in this bar. Open Tool details for "
+        "Height Map (Min, Max, Recompute, PNG). Search any command with Ctrl+K.")
     parent = QFrame(); bubble = HintBubble(HintBook(QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)), parent)
     assert not unthemed_widgets(bubble)
     assert bubble.activate("Objects") and bubble.message.text().startswith("Looking for the Object pane?")

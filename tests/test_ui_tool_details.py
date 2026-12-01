@@ -3,6 +3,7 @@ from time import perf_counter
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLineEdit, QPushButton
 
@@ -221,6 +222,14 @@ def test_cinematics_and_environment_bars(modern_map, app):
     QTest.keyClicks(frame_field, str(CONTEXT_BAR_FRAME))
     QTest.keyClick(frame_field, Qt.Key.Key_Return)
     assert window.controllers.session.playback["cinematic"] == CONTEXT_BAR_FRAME
+    window.controllers.registry.run("cinematic.new")
+    assert window.controllers.cinematics.document is not None
+    app.processEvents()
+    auto_key_action: QAction = next(action for action in bar.more_menu.actions()
+                                     if action.objectName() == "cinematics.auto_key")
+    auto_key_action.trigger()
+    editor: CinematicsEditor = shell.right_panel.controls["cinematics.keys"]
+    assert editor.auto_key.hasFocus()
     assert shell.activate_entry("Environment")
     assert "environment.environment" in bar.controls
     assert {"environment.add", "environment.remove", "environment.mirror_sun"} <= {

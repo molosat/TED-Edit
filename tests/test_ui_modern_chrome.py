@@ -282,16 +282,19 @@ def test_panel_tabs_fit_the_default_width_without_scroll_arrows(modern, app):
     assert panel.current_tab() == tabs.tabText(tabs.currentIndex())
 
 
-# 3: More at the right end, key hints elided ----------------------------------
+# 3: Tool details at the right end, whole gesture hints -----------------------
 
 ENTRIES = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones",
            "Cinematics", "Environment")
+CONTEXT_BAR_WINDOW_SIZES_PX = ((1600, 900), (1024, 768))
 
 
-@pytest.mark.parametrize("size", ((1600, 900), (1024, 768)))
-def test_more_sits_at_the_bar_end_in_every_tool(modern, app, size):
-    window = modern
-    window.resize(*size)
+@pytest.mark.parametrize("size_px", CONTEXT_BAR_WINDOW_SIZES_PX)
+def test_tool_details_sits_at_the_bar_end_in_every_tool(
+    modern: MainWindow, app: QApplication, size_px: tuple[int, int],
+) -> None:
+    window: MainWindow = modern
+    window.resize(*size_px)
     app.processEvents()
     bar = window.shell.context_bar
     right = bar.width() - bar.row.contentsMargins().right()
@@ -299,15 +302,14 @@ def test_more_sits_at_the_bar_end_in_every_tool(modern, app, size):
         assert window.shell.activate_entry(entry), entry
         window.shell.hint.close_hint()
         app.processEvents()
-        bar._overflow()
+        bar._fit_to_width()
         app.processEvents()
         assert bar.more.isVisible(), entry
         assert abs(bar.more.geometry().right() + 1 - right) <= 1, (entry, bar.more.geometry(), right)
-        hints = bar.hints
-        if hints.isVisible() and hints.width():
+        hints: QLabel = bar.hints
+        if hints.isVisible():
             assert hints.geometry().right() < bar.more.x(), entry
-            shown = hints.elided_text()
-            assert shown == hints.text() or (shown.endswith("…") and hints.text().startswith(shown[:-1])), entry
+            assert hints.width() >= hints.sizeHint().width(), entry
 
 
 def test_key_hints_elide_instead_of_clipping(app):

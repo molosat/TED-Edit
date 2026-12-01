@@ -1,6 +1,6 @@
 """Small controller-bound viewport groups; refresh only reads cached state."""
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QMargins, QSize, Qt
+from PySide6.QtGui import QAction, QFontMetrics
 from collections.abc import Callable
 
 from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
@@ -18,6 +18,8 @@ LAYER_SUPPORT = {"wireframe": "set_wireframe", "particles": "set_show_particles"
                  "shadows": "set_show_shadows", "fog": "set_show_fog",
                  "water": "set_show_water", "heat": "set_post", "ranges": "set_show_ranges",
                  "zones": "set_zones"}
+KEY_HINT_HORIZONTAL_INSET_PX = 8
+KEY_HINT_VERTICAL_INSET_PX = 4
 
 
 class _Group(QFrame):
@@ -168,11 +170,14 @@ class LayerMenu(QMenu):
 
 
 class KeyHintStrip(_Group):
-    def __init__(self, hub, parent=None):
+    def __init__(self, hub: Controllers, parent: QWidget | None = None, *, context_hint: bool = False) -> None:
         super().__init__(hub, parent)
         self.setObjectName("keyHintStrip")
-        row = QHBoxLayout(self)
-        row.setContentsMargins(8, 4, 8, 4)
+        self._uses_context_hint = context_hint
+        self._gesture = ""
+        row: QHBoxLayout = QHBoxLayout(self)
+        row.setContentsMargins(KEY_HINT_HORIZONTAL_INSET_PX, KEY_HINT_VERTICAL_INSET_PX,
+                               KEY_HINT_HORIZONTAL_INSET_PX, KEY_HINT_VERTICAL_INSET_PX)
         self.label = QLabel(self)
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setWordWrap(True)
@@ -180,15 +185,32 @@ class KeyHintStrip(_Group):
         apply_theme(self)
         self.refresh()
 
-    def sizeHint(self):
+    def sizeHint(self) -> QSize:
         # QLabel's wrapped size hint favors a narrow, tall box. Ask the overlay
         # host for one line first; its height-for-width pass wraps only as needed.
-        metrics = self.label.fontMetrics()
-        return QSize(metrics.horizontalAdvance(self.label.text()) + 16, metrics.height() + 8)
+        metrics: QFontMetrics = self.label.fontMetrics()
+        margins: QMargins = self.layout().contentsMargins()
+        return QSize(metrics.horizontalAdvance(self.label.text()) + margins.left() + margins.right(),
+                     metrics.height() + margins.top() + margins.bottom())
 
-    def refresh(self, *_):
-        tool = self.hub.session_controller.get("tool")
-        labels = {"height.primary": "LMB sculpt", "height.invert": "Ctrl invert",
+    def set_context_gesture(self, gesture: str) -> None:
+        if gesture != self._gesture:
+            self._gesture = gesture
+            self.refresh()
+
+    def refresh(self, *_: object) -> None:
+        show_navigation: bool = self.hub.view.get("key_hints")
+        # The bar supplies the current tool's wording. A drawing instruction stays
+        # visible when the mapper turns off the optional navigation reminders.
+        tool_hints: list[str] = [] if self._uses_context_hint else self._registered_tool_hints()
+        navigation: list[str] = [*tool_hints, "RMB pan", "Ctrl+RMB orbit", "Home map camera"] if show_navigation else []
+        self.label.setText("  ".join(filter(None, (self._gesture, *navigation))))
+        has_map: bool = self.hub.session.map_document is not None
+        self.setVisible(self.active and has_map and bool(self._gesture or show_navigation))
+
+    def _registered_tool_hints(self) -> list[str]:
+        tool: str = self.hub.session_controller.get("tool")
+        labels: dict[str, str] = {"height.primary": "LMB sculpt", "height.invert": "Ctrl invert",
                   "height.smooth": "MMB smooth", "passability.paint_middle": "MMB paint class",
                   "terrain.primary": "LMB draw / sample / fill" if tool == "Paint texture" else "LMB paint",
                   "zones.paint": "Shift+drag Paint", "zones.erase": "Shift+MMB Erase",
@@ -198,17 +220,17 @@ class KeyHintStrip(_Group):
                   "cinematic.toggle_look_through": "V look-through", "cinematic.camera_track": "C/T track",
                   "cinematic.target_track": "C/T track"}
         # Viewport shortcuts carry no tool set; these command prefixes belong to one tool's hints.
-        shortcut_tools = {"cinematic.": ("Cinematics",)}
-        pointer, keys = [], []   # pointer gestures first, then the tool's keys
+        shortcut_tools: dict[str, tuple[str, ...]] = {"cinematic.": ("Cinematics",)}
+        pointer: list[str] = []
+        keys: list[str] = []
         for gesture in self.hub.registry.gestures():
-            label = labels.get(gesture.operation_id)
-            tools = gesture.tools
+            label: str | None = labels.get(gesture.operation_id)
+            tools: frozenset[str] | tuple[str, ...] | None = gesture.tools
             if tools is None:
                 tools = next((owners for prefix, owners in shortcut_tools.items()
                               if gesture.operation_id.startswith(prefix)), None)
-            group = keys if gesture.trigger == "shortcut" else pointer
-            if gesture.enabled and tools is not None and tool in tools and label and label not in pointer + keys:
+            group: list[str] = keys if gesture.trigger == "shortcut" else pointer
+            is_for_tool: bool = tools is not None and tool in tools
+            if gesture.enabled and is_for_tool and label and label not in pointer + keys:
                 group.append(label)
-        specific = pointer + keys
-        self.label.setText("  ".join((*specific, "RMB pan", "Ctrl+RMB orbit", "Home map camera")))
-        self.setVisible(self.active and self.hub.session.map_document is not None and self.hub.view.get("key_hints"))
+        return pointer + keys

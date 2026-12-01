@@ -17,7 +17,7 @@ from numbers import Real
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, SignalInstance
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QDockWidget, QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
                                QLineEdit, QScrollArea, QSpinBox, QWidget)
@@ -440,6 +440,15 @@ class _BindingScope:
 
     def is_active(self) -> bool:
         return self._active is None or self._active()
+
+    def connect(self, signal: SignalInstance, slot: Callable[..., object]) -> None:
+        """Connect a listener for the lifetime of this scope."""
+        self._links.connect(signal, slot)
+
+    def draft_widgets(self) -> set[QWidget]:
+        """Bound widgets in this scope with unfinished input."""
+        return {binding.widget for binding in self._binder._bindings
+                if binding.scope is self and (binding.edited or binding.pending)}
 
     def bind(self, widget, key, **kwargs):
         return self._binder.bind(widget, key, _scope=self, **kwargs)

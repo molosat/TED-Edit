@@ -133,7 +133,7 @@ def test_frames_and_options_in_both_shells(make_window, app, flat_map):
     editor.total_frames.editingFinished.emit()
     app.processEvents()
     assert hub.cinematics.get("total_frames") == 900
-    bar._overflow()
+    bar._fit_to_width()
     assert not bar.findChildren(QScrollArea)
     page = bar.pages["cinematics"][0]
     assert all(bar.rect().contains(holder.geometry().translated(page.pos()))

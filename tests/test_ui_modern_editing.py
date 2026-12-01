@@ -2,9 +2,11 @@
 import json
 from collections import Counter
 import pytest
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QMargins, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollArea, QWidget
+from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
 from editing_helpers import (app, fake_3d, make_window, make_map, flat_map, land_map, settings_map,
                              tem_file, material_map, map_with_locked_slot, LOCKED)  # noqa: F401
 from test_ui_interface_switch import switch
@@ -37,15 +39,19 @@ def test_switch_refusal_reveals_hidden_context_bar_draft(modern_window, app, ove
     click_rail(window, "Texture")
     assert not editor.isVisible()
     if overflow:
-        # A narrow available bar puts Radius in More even after its page returns.
-        bar.setFixedWidth(420)
+        # Leave room for Radius and the fixed actions after the invalid draft takes priority.
+        fixed_controls: tuple[QWidget, ...] = (bar.more, window.shell.interface_toggle)
+        margins: QMargins = bar.row.contentsMargins() + bar.contentsMargins()
+        fixed_width_px: int = sum(widget.sizeHint().width() + bar.row.spacing() for widget in fixed_controls)
+        holder_width_px: int = radius.parentWidget().sizeHint().width()
+        bar.setFixedWidth(fixed_width_px + holder_width_px + margins.left() + margins.right())
     ok, message = switch(window, app, "legacy")
     assert not ok and "Radius:" in message
     app.processEvents()
     assert window.shell.name == "modern" and bar.controller_id == "height"
     assert editor.isVisible() and window.focusWidget() is editor
     assert editor.text() == "-" and window.controllers.height.get("radius") == before
-    bar._overflow()
+    bar._fit_to_width()
     assert editor.isVisible() and radius.parentWidget().geometry().right() < bar.width()
     assert "height.radius" not in [action.objectName() for action in bar.more_menu.actions()]
     if overflow:
@@ -94,7 +100,7 @@ def test_lazy_texture_page_and_popups_render_like_eager_page(make_window, flat_m
         assert popup_colors[DARK.window] > 100 and popup_colors[DARK.text] > 0
         combo.hidePopup()
         bar = window.shell.context_bar
-        bar._overflow()
+        bar._fit_to_width()
         assert bar.more_menu.actions()
         bar.more_menu.popup(bar.more.mapToGlobal(QPoint(0, bar.more.height())))
         app.processEvents()
@@ -138,7 +144,7 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
     monkeypatch.setattr(right_panel, "build_control", control)
     monkeypatch.setattr(QWidget, "setStyle", style)
     monkeypatch.setattr(QWidget, "setStyleSheet", sheet)
-    monkeypatch.setattr(context_bar.ContextBar, "_overflow", lambda self: overflows.append(self))
+    monkeypatch.setattr(context_bar.ContextBar, "_fit_to_width", lambda self: overflows.append(self))
     candidate = ModernShell(window)
     try:
         candidate.build()
@@ -149,8 +155,10 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
         for key, (controller, setting) in window.controllers.registry.settings():
             if controller.id == controller_id and not right_panel.lazy_pending(controller, setting):
                 expected[key] += 1 + (setting.surface == "bar")
-        for key in context_bar.BAR_TRAIL.get(controller_id, ()):
+        for key in context_bar.shared_detail_keys(controller_id):
             expected[key] += 2      # another controller's setting on this bar and page (the live mirror)
+        if controller_id == "objects":
+            expected["objects.scatter_shape"] += 1
         assert built == expected
         assert candidate.right_panel.layer_controls == {}
         assert set(candidate.context_bar.pages) == ({controller_id} if controller_id else set())
@@ -216,7 +224,7 @@ def test_missing_tool_pages_build_once_and_pin_defers_details(make_window, flat_
     click_rail(window, "Texture")
     settings = {key: setting for key, (controller, setting) in window.controllers.registry.settings()
                 if controller.id == "texture" and not right_panel.lazy_pending(controller, setting)}
-    trail = Counter(context_bar.BAR_TRAIL.get("texture", ()))   # the live mirror (W4) on the bar and page
+    trail = Counter(context_bar.shared_detail_keys("texture"))   # the live mirror (W4) on the bar and page
     assert built == Counter({key: 1 for key, setting in settings.items() if setting.surface == "bar"}) + trail
     assert set(shell.right_panel.pages) == details
     shell.context_bar.more.click()
@@ -267,10 +275,12 @@ def test_layers_build_once_when_selected_and_bind_normally(modern_window, monkey
     assert modern_window.controllers.view.get("passability_visible") != before
 
 
-def test_rail_height_shows_bar_in_pane_order_and_edits(modern_window, flat_map):
+def test_rail_height_shows_ranked_bar_and_edits(
+    modern_window: MainWindow, flat_map: MapDocument,
+) -> None:
     click_rail(modern_window, "Height")
     bar = modern_window.shell.context_bar
-    assert list(bar.controls)[:4] == ["height.operation", "height.shape", "height.radius", "height.strength"]
+    assert bar._ranked_keys() == ("height.operation", "height.radius", "height.strength")
     radius = bar.controls["height.radius"]
     type_draft(radius, "42")
     radius.finish()
@@ -490,12 +500,12 @@ def test_placement_and_overflow_focus_named_editors(modern_window, app):
     for name in ("Height", "Texture", "Passability", "Water"):
         click_rail(window, name)
         bar, details = window.shell.context_bar, window.shell.right_panel
-        from tededit.ui.shells.context_bar import BAR_TRAIL
+        from tededit.ui.shells.context_bar import shared_detail_keys
         from tededit.ui.shells.right_panel import lazy_pending
         expected = {key for key, (controller, setting) in window.controllers.registry.settings()
-                    if controller.id == name.lower() and not lazy_pending(controller, setting)}             | set(BAR_TRAIL.get(name.lower(), ()))
+                    if controller.id == name.lower() and not lazy_pending(controller, setting)}             | set(shared_detail_keys(name.lower()))
         assert set(details.controls) == expected
-        bar._overflow()
+        bar._fit_to_width()
         for action in bar.more_menu.actions():
             if not action.isEnabled():
                 assert action.toolTip()

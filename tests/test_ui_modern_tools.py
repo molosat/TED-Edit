@@ -56,7 +56,7 @@ def test_feature_bars_fit_at_1024(modern_features, app):
             assert window.controllers.tracks.start_at(10., 10.)
         app.processEvents()
         bar = window.shell.context_bar
-        bar._overflow()
+        bar._fit_to_width()
         assert not bar.findChildren(QScrollArea)
         page = bar.pages[controller_id][0]
         assert all(bar.rect().contains(holder.geometry().translated(page.pos()))
@@ -172,3 +172,17 @@ def test_theme_leak_tools(modern_features, app):
     leaks = [w for root in shell.theme_roots() for w in unthemed_widgets(root)]
     assert not leaks, leaks[:5]
     window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
+
+
+def test_zone_connect_ranks_connection_type_and_shows_connect_instruction(modern_features, app):
+    window = modern_features
+    shell = window.shell
+    assert shell.activate_entry("AI Zones")
+    zones = window.controllers.zones
+    zones.select_record(0)
+    assert zones.set("zone_mode", "connect")
+    app.processEvents()
+    bar = shell.context_bar
+    assert bar._ranked_keys()[:2] == ("zones.zone_mode", "zones.connection_type")
+    hint = bar.hints.text() if bar.hints.isVisible() else shell.key_hint_strip.label.text()
+    assert "Click another zone" in hint

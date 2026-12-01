@@ -6,10 +6,14 @@ from .theme import apply_theme
 
 
 HINTS = {
-    "Height": "Looking for the Height pane? Brush settings are in this bar; Height Map (Min, Max, Recompute, PNG) is in Tool Details (More ▾). Search any command with Ctrl+K.",
-    "Texture": "Looking for the Texture pane? Draw, Sample, Fill and brush settings are in this bar; material fields and Material Set Load/Save are in Tool Details (More ▾). Search any command with Ctrl+K.",
-    "Passability": "Looking for the Passability pane? The passability class and brush settings are in this bar; more settings are in Tool Details (More ▾). Search any command with Ctrl+K.",
-    "Water": "Looking for the Water pane? Water settings are in this bar and Tool Details (More ▾). Search any command with Ctrl+K.",
+    "Height": ("Looking for the Height pane? Brush settings are in this bar. Open Tool details for "
+               "Height Map (Min, Max, Recompute, PNG). Search any command with Ctrl+K."),
+    "Texture": ("Looking for the Texture pane? Choose Draw, Sample or Fill in this bar. Open Tool details "
+                "for material fields and Material Set Load/Save. Search any command with Ctrl+K."),
+    "Passability": ("Looking for the Passability pane? The passability class and brush settings are in this bar. "
+                    "Open Tool details for more settings. Search any command with Ctrl+K."),
+    "Water": ("Looking for the Water pane? Water settings are in this bar and in Tool details. "
+              "Search any command with Ctrl+K."),
     "Objects": "Looking for the Object pane? Types are in the browser below; fields are in Selection; Shift+click places.",
     "Decals": "Looking for the Decal pane? Shift+click places, the picker is in Tool Details, and Delete removes the selection.",
     "Tracks": "Looking for the Tracks pane? Ctrl+Shift+click starts a track and Shift+click adds points; Finish and Cancel are in the bar.",

@@ -275,7 +275,7 @@ def test_playback_commands_in_both_shells(make_window, app):
     window.resize(1024, 768)
     assert window.shell.activate_entry("Cinematics")
     app.processEvents()
-    bar._overflow()
+    bar._fit_to_width()
     from PySide6.QtWidgets import QScrollArea
     assert not bar.findChildren(QScrollArea)
     page = bar.pages["cinematics"][0]

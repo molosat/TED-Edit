@@ -605,7 +605,7 @@ def scene(name: str):
                 shell.status.set_segment("message", "Ready")
                 for _ in range(3):
                     app.processEvents()
-                shell.context_bar._overflow()
+                shell.context_bar._fit_to_width()
                 for widget in (window, *window.findChildren(QWidget)):
                     widget.setFont(font)
                     widget.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
@@ -634,7 +634,7 @@ def scene(name: str):
                 # Overflow hides holders; let the bar's layout settle on the
                 # final widths before capture, or segments render squeezed.
                 for _ in range(2):
-                    shell.context_bar._overflow()
+                    shell.context_bar._fit_to_width()
                     app.processEvents()
                 yield window
             finally:

@@ -1147,15 +1147,15 @@ def test_settings_and_commands_reachable_in_both_shells(density_window: MainWind
 
         def shown():
             """The bar's Scatter settings shown on it or in its More menu."""
-            bar._overflow()
+            bar._fit_to_width()
             more = {action.objectName() for action in bar.more_menu.actions()}
             return {key for key in rows if key.startswith("objects.scatter_")
                     and (not rows[key].isHidden() or key in more)}
         assert shape.isVisibleTo(shell.right_panel)
-        assert shown() == {"objects.scatter_fill", "objects.scatter_density", "objects.scatter_radius"}
+        assert shown() == {"objects.scatter_shape", "objects.scatter_fill", "objects.scatter_density", "objects.scatter_radius"}
         objects.set("scatter_fill", "Rate")
         assert shape.isVisibleTo(shell.right_panel)
-        assert shown() == {"objects.scatter_fill", "objects.scatter_rate", "objects.scatter_radius"}
+        assert shown() == {"objects.scatter_shape", "objects.scatter_fill", "objects.scatter_rate", "objects.scatter_radius"}
         objects.set("mode", "Place")
         assert not shape.isVisibleTo(shell.right_panel)
         assert shown() == set()

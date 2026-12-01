@@ -250,7 +250,7 @@ def test_native_shortcuts_and_status_readouts(make_window, renderer, game_root, 
 def bar_fits(shell):
     bar = shell.context_bar
     QApplication.processEvents()
-    bar._overflow()
+    bar._fit_to_width()
     QApplication.processEvents()
     assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()]
     for widget in bar.findChildren(QWidget):

@@ -56,7 +56,7 @@ def test_banner_shows_once_and_resets(make_window, app, settings_map):
 def _assert_bar_fits(shell, app):
     bar = shell.context_bar
     app.processEvents()
-    bar._overflow()
+    bar._fit_to_width()
     app.processEvents()
     assert shell.banner.isVisible() and shell.banner.height() == 28
     assert bar.height() == 44

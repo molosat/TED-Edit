@@ -1,15 +1,18 @@
 """Bespoke editors for Decals, Tracks and AI Zones, shared by both shells."""
 
+from functools import partial
+
 import numpy as np
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QLabel, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QToolButton, QVBoxLayout, QWidget)
 
-from ..controllers.features import ATLAS_CELLS, ATLAS_MISSING
+from ..controllers.features import ATLAS_CELLS, ATLAS_MISSING, FeatureController
 from .bindings import Links
 
 PICKER_WIDTH = 192
+BAR_RECORD_WIDTH_CHARACTERS = 12
 
 
 class DecalPicker(QWidget):
@@ -112,7 +115,7 @@ class FeatureRecordList(QWidget):
     """The family's records with the controller's notice below (H1, H10, H18).
     Choosing one selects it in every view, as the Legacy dock's list does."""
 
-    def __init__(self, controller, parent=None):
+    def __init__(self, controller: FeatureController, parent: QWidget | None = None, *, compact: bool = False) -> None:
         super().__init__(parent)
         self.controller = controller
         self._links = Links()
@@ -120,11 +123,16 @@ class FeatureRecordList(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.combo = QComboBox(self)
         self.combo.setAccessibleName(f"{controller.title} list")
-        self.notice = QLabel(self)
-        self.notice.setWordWrap(True)
-        self.notice.setProperty("role", "muted")
         layout.addWidget(self.combo)
-        layout.addWidget(self.notice)
+        self.notice: QLabel | None = None
+        if compact:
+            self.combo.setMinimumContentsLength(BAR_RECORD_WIDTH_CHARACTERS)
+            self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        else:
+            self.notice = QLabel(self)
+            self.notice.setWordWrap(True)
+            self.notice.setProperty("role", "muted")
+            layout.addWidget(self.notice)
         self.setFocusProxy(self.combo)
         self.combo.activated.connect(self._activated)
         self._links.connect(controller.record_loaded, self.sync)
@@ -134,7 +142,7 @@ class FeatureRecordList(QWidget):
     def release(self):
         self._links.release()
 
-    def sync(self):
+    def sync(self) -> None:
         labels = self.controller.labels()
         blocked = self.combo.blockSignals(True)
         if _labels(self.combo) != labels:
@@ -144,9 +152,10 @@ class FeatureRecordList(QWidget):
         self.combo.setEnabled(bool(labels))
         self.combo.setToolTip(self.controller.error())
         self.combo.blockSignals(blocked)
-        notice = self.controller.notice().strip()
-        self.notice.setText(notice)
-        self.notice.setVisible(bool(notice))
+        if self.notice is not None:
+            notice: str = self.controller.notice().strip()
+            self.notice.setText(notice)
+            self.notice.setVisible(bool(notice))
 
     def _activated(self, index):
         self.controller.choose(index)
@@ -331,6 +340,7 @@ class MeasureSegments(QTableWidget):
 decal_picker = _scoped(DecalPicker)
 decal_cell = _scoped(DecalCell)
 feature_record = _scoped(FeatureRecordList)
+compact_feature_record = _scoped(partial(FeatureRecordList, compact=True))
 track_points = _scoped(TrackPoints)
 zone_hints = _scoped(ZoneHints)
 measure_segments = _scoped(MeasureSegments)

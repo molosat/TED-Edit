@@ -714,3 +714,38 @@ def test_pending_preview_follows_undo_and_redo(shape_window, flat_map):
     assert doc.history.labels == ("Plateau",)
     redone, steep_again = check()
     assert redone is not undone and steep_again == steep_over
+
+
+@pytest.mark.parametrize("shell", ["modern"])
+@pytest.mark.parametrize("gesture", ["lasso", "stroke"])
+def test_context_bar_does_not_rescan_during_gesture(shape_window, flat_map, app, monkeypatch, gesture):
+    window = shape_window
+    hub = window.controllers
+    bar = window.shell.context_bar
+    calls = []
+    for name in ("_read_applicability", "_ranked_keys"):
+        original = getattr(bar, name)
+
+        def count(method=original, label=name):
+            calls.append(label)
+            return method()
+
+        monkeypatch.setattr(bar, name, count)
+
+    if gesture == "lasso":
+        use(window, "Plateau")
+        assert hub.shape.begin_lasso(200, 200)
+        sample = hub.shape.extend_lasso
+        points = [(200 + 20 * n, 200 + 12 * n) for n in range(1, 11)]
+    else:
+        use(window, "Raise")
+        assert hub.strokes.begin(10, 10)
+        sample = hub.strokes.move
+        points = [(10 + n, 10 + n / 2) for n in range(1, 11)]
+    app.processEvents()
+    calls.clear()
+
+    for point in points:
+        sample(*point)
+        app.processEvents()
+    assert calls == []

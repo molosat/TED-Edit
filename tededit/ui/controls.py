@@ -346,7 +346,8 @@ class FactionMenu(FactionControl, QMenu):
 
 
 from .object_editors import AddList, TypePicker, ObjectPropertiesEditor
-from .feature_editors import decal_cell, decal_picker, feature_record, measure_segments, track_points, zone_hints
+from .feature_editors import (compact_feature_record, decal_cell, decal_picker, feature_record,
+                              measure_segments, track_points, zone_hints)
 from .palette_editor import palette_editor
 from .scatter_editors import choice_set, mask_polygon, optional_number, passability_codes
 from .protect_list import protect_regions
@@ -401,6 +402,8 @@ BAR_BESPOKE = {"decal_picker": decal_cell}
 # The most segments the context bar shows in a row; a longer segmented
 # setting is a dropdown on the bar.
 BAR_SEGMENTS = 6
+COMPACT_BAR_PICKERS = frozenset(("height.operation", "objects.mode", "objects.select_shape",
+                                "objects.scatter_shape", "objects.spline_types"))
 DECIMAL_PRESENTATION = NumericPresentation()
 INTEGER_PRESENTATION = NumericPresentation(display_decimals=0)
 
@@ -438,7 +441,14 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
     bespoke = False
     if setting.editor_id in PAGE_PARTS and surface != "bar":
         return None
-    if setting.editor_id and not (surface == "bar" and setting.editor_id in PAGE_PARTS):
+    if modern and surface == "bar" and key in COMPACT_BAR_PICKERS:
+        picker: SearchableChoice = SearchableChoice(setting.choice_list(controller), parent)
+        picker.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        control = picker
+    elif modern and surface == "bar" and setting.editor_id == "feature_record":
+        control = compact_feature_record(scope, key, setting, parent)
+        bespoke = True
+    elif setting.editor_id and not (surface == "bar" and setting.editor_id in PAGE_PARTS):
         if surface == "bar" and setting.editor_id in BAR_BESPOKE:
             control = BAR_BESPOKE[setting.editor_id](scope, key, setting, parent)
             bespoke = True

@@ -34,7 +34,7 @@ from ...controllers.search import SearchEntry, fuzzy_score
 from ...controllers.terrain import WaterController
 from ...session import Session
 from ...spline_groups import SplineGroup
-from .context_bar import SCATTER_HINTS
+from .context_bar import CELL_SNAP_KEY, SCATTER_HINTS, shared_detail_keys
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow
@@ -68,6 +68,8 @@ ARRANGE_SELECTION = "Arrange selection"
 SELECTION_OPERATIONS = "Selection operations"
 PLACEMENT_LIST = "Placement list"
 PLACEMENT_SPACING = "Placement spacing"
+PLACEMENT_OPTIONS = "Placement options"
+RANDOM_ANGLE_KEY = "objects.random_angle"
 SPLINE_GROUP = "Spline group"
 SPLINE_OPTIONS = "Spline options"
 SPLINE_ADVANCED = "Spline advanced"
@@ -96,12 +98,14 @@ OBJECT_SETTING_GROUPS: dict[str, str] = {
     "objects.spline_types": SOURCE,
     "objects.scatter_density": SCATTER,
     "objects.spacing": PLACEMENT_SPACING,
+    CELL_SNAP_KEY: PLACEMENT_OPTIONS,
+    RANDOM_ANGLE_KEY: PLACEMENT_OPTIONS,
     "objects.add_list": PLACEMENT_LIST,
     **{f"objects.{name}": group for group, names in ARRANGE_GROUPS.items() for name in names},
 }
 OBJECT_GROUP_ORDER = (
     MODE, SOURCE, SELECT, ARRANGE_SELECTION, SELECTION_OPERATIONS, PROPERTIES, SPLINE, SCATTER,
-    SPLINE_GROUP, SPLINE_ADVANCED, SCATTER_ADVANCED, PALETTE, PLACE, PLACEMENT_SPACING, PLACEMENT_LIST,
+    SPLINE_GROUP, SPLINE_ADVANCED, SCATTER_ADVANCED, PALETTE, PLACE, PLACEMENT_OPTIONS, PLACEMENT_SPACING, PLACEMENT_LIST,
     EYEDROPPER, RULER,
 )
 OBJECT_GROUP_TITLES: dict[str, str] = {
@@ -197,6 +201,53 @@ COMMAND_GROUPS = {
 def object_setting_group(key: str, setting: Setting) -> str:
     group: str = SPLINE_OPTIONS if setting.group == SPLINE and key not in SPLINE_PRIMARY_KEYS else setting.group
     return OBJECT_SETTING_GROUPS.get(key, group)
+
+
+def details_setting_caption(key: str, owner: ToolController, setting: Setting) -> str:
+    return OBJECT_CAPTIONS.get(key, modern_setting_caption(key, owner, setting))
+
+
+def placement_options_in_mode(controller: ObjectsController) -> bool:
+    mode = controller.get("mode")
+    return mode in (SELECT, PLACE) or (mode == SCATTER and not controller.density.active())
+
+
+def setting_in_details_mode(owner: ToolController, key: str, setting: Setting) -> bool:
+    """Whether the current Details page can show the setting without changing tools or modes."""
+    if lazy_pending(owner, setting):
+        return False
+    if isinstance(owner, WaterController):
+        return not owner.is_unused(setting.name)
+    if not isinstance(owner, ObjectsController):
+        return True
+    if key in SCATTER_LEGACY_ROWS:
+        return False
+    group = object_setting_group(key, setting)
+    mode = owner.get("mode")
+    if group == PLACEMENT_OPTIONS:
+        return placement_options_in_mode(owner) and (key != RANDOM_ANGLE_KEY or mode != SELECT)
+    if group in (SOURCE, PLACEMENT_LIST, PLACEMENT_SPACING):
+        return mode in {
+            SOURCE: (*PLACEMENT_MODES, EYEDROPPER),
+            PLACEMENT_LIST: (PLACE, EYEDROPPER),
+            PLACEMENT_SPACING: (PLACE, SPLINE),
+        }[group] and (key != "objects.spline_types" or mode == SPLINE)
+    if group in (SPLINE_OPTIONS, SPLINE_GROUP):
+        return mode == SPLINE
+    if group in (DENSITY, FIELD):
+        return owner.density.active()
+    if group == PALETTE:
+        return owner.density.active() or (mode == SPLINE and owner.get("spline_types") == PALETTE)
+    if group in (*ARRANGE_GROUPS, PROPERTIES):
+        return mode == SELECT
+    return group in (MODE, mode)
+
+
+def details_settings(registry: Registry, controller_id: str) -> dict[str, Setting]:
+    entries = [(key, setting) for key, (owner, setting) in registry.settings() if owner.id == controller_id]
+    if controller_id == OBJECTS:
+        return dict(ObjectsDetails.ordered_settings(entries))
+    return dict(sorted(entries, key=lambda entry: entry[1].pane_order))
 
 
 def selection_summary_text(count: int) -> str:
@@ -419,7 +470,7 @@ class ObjectsDetails(QObject):
 
     @staticmethod
     def caption(key: str, controller: ObjectsController, setting: Setting) -> str:
-        return OBJECT_CAPTIONS.get(key, modern_setting_caption(key, controller, setting))
+        return details_setting_caption(key, controller, setting)
 
     @staticmethod
     def add_group(page: QWidget, group: str) -> DetailsForm:
@@ -621,6 +672,9 @@ class ObjectsDetails(QObject):
         self.sections[SOURCE].setVisible(mode in (*PLACEMENT_MODES, EYEDROPPER))
         self.sections[PLACEMENT_LIST].setVisible(mode in (PLACE, EYEDROPPER))
         self.sections[PLACEMENT_SPACING].setVisible(mode in (PLACE, SPLINE))
+        self.sections[PLACEMENT_OPTIONS].setVisible(placement_options_in_mode(self.controller))
+        placement_form = self.groups[PLACEMENT_OPTIONS]
+        placement_form.setting_row(self.controls[RANDOM_ANGLE_KEY]).setVisible(mode != SELECT)
         self.sections[SPLINE_ADVANCED].setVisible(is_spline)
         self.sections[SCATTER_ADVANCED].setVisible(is_density)
         self.buttons["objects.reroll_seed"].setVisible(is_density)
@@ -709,7 +763,7 @@ class ObjectsDetails(QObject):
         assert group == FIELD, f"No disclosure for lazy Objects group {group}"
         self.bodies[SCATTER_ADVANCED].layout().addWidget(box)
 
-    def reveal_or_refusal_reason(self, key: str) -> str:
+    def reveal_or_refusal_reason(self, key: str, *, current_mode_only: bool = False) -> str:
         """Switch mode and open disclosures to show key's editor; return "" on success, else why it cannot be shown."""
         try:
             owner, setting = self.controller.hub.registry.setting(key)
@@ -719,11 +773,15 @@ class ObjectsDetails(QObject):
             return "This setting is no longer available"
         group: str = object_setting_group(key, setting)
         mode: str = self.controller.get("mode")
-        changes: dict[str, str] = self._reveal_values(key, group, mode)
+        if current_mode_only and not setting_in_details_mode(owner, key, setting):
+            return "This setting is unavailable in the current mode"
+        changes = {} if current_mode_only else self._reveal_values(key, group, mode)
         state: Applicability = setting.applies(ObjectsSettingPreview(self.controller, changes))
         if not state.enabled:
             return state.reason or "This setting is unavailable"
-        control: QWidget | None = self.controls.get(key)
+        control = self.controls.get(key)
+        if control is None:
+            control = self.page.findChild(QWidget, key)  # An embedded editor, such as the Properties checkbox.
         if control is None and group != FIELD:
             return "This setting has no details editor"
         if control is not None and details_editor_focus(control, before_reveal=True) is None:
@@ -766,7 +824,7 @@ class ObjectsDetails(QObject):
             return PLACE
         if group == PLACEMENT_SPACING:
             return SPLINE if mode == SPLINE else PLACE
-        if group == PLACE or (group == PLACEMENT_LIST and mode != EYEDROPPER):
+        if group in (PLACE, PLACEMENT_OPTIONS) or (group == PLACEMENT_LIST and mode != EYEDROPPER):
             return PLACE
         return mode
 
@@ -1031,17 +1089,18 @@ class RightPanel(QWidget):
         self._sync_header()
         self._target_changed()
 
-    def park_hidden(self):
+    def park_hidden(self) -> None:
         """Before a theme switch: move every hidden page out of the panel's
         tree, so the switch's sheet pass skips it."""
         for page, _controls in self.pages.values():
             if page.parentWidget() is self.stack and page.isHidden():
                 self._park(page)
 
-    def reattach_parked(self):
+    def reattach_parked(self) -> None:
         """After a theme switch: bring the parked pages back one per idle turn,
         each paying its re-polish alone, so a later swap is a show again."""
         window = self.window
+        # An idle callback can outlive a closed window or a switch to another shell.
         if getattr(window, "_closed", False) or getattr(getattr(window, "shell", None), "right_panel", None) is not self:
             return
         page = next((page for page, _controls in self.pages.values() if page.parentWidget() is self.parked), None)
@@ -1051,14 +1110,14 @@ class RightPanel(QWidget):
         page.hide()
         call_later(REATTACH_STEP_MS, self, self.reattach_parked)
 
-    def _park(self, page):
+    def _park(self, page: QWidget) -> None:
         if page.parentWidget() is self.parked:
             return
         page.hide()
         self.stack_layout.removeWidget(page)
         page.setParent(self.parked)
 
-    def _attach(self, page):
+    def _attach(self, page: QWidget) -> None:
         """Bring a parked page back under the stack, in the stack's variant.
         The properties are set first, so the reparent's own polish (under the
         panel's sheet) is the one pass; apply_theme then finds nothing to do."""
@@ -1115,7 +1174,7 @@ class RightPanel(QWidget):
         groups: dict[str, DetailsForm] = {}
         labels: dict[str, QLabel | None] = self.labels.setdefault(controller_id, {})
         controller: ToolController = self.registry.controller(controller_id)
-        entries: list[tuple[str, Setting]] = self._page_settings(controller_id)
+        entries = details_settings(self.registry, controller_id).items()
         owned = next((PAGE_OWNS[s.editor_id] for _, s in entries if s.editor_id in PAGE_OWNS), ())
         lazy: dict[str, list[tuple[str, Setting]]] = {}
         for key, setting in entries:
@@ -1161,8 +1220,7 @@ class RightPanel(QWidget):
             self.scope._links.connect(self.window.session.document_edited, lambda *_: preview.refresh())
             self.scope._links.connect(self.window.session.document_replaced, lambda *_: preview.refresh())
             preview.refresh()
-        from .context_bar import BAR_TRAIL
-        for key in BAR_TRAIL.get(controller_id, ()):
+        for key in shared_detail_keys(controller_id):
             # Another controller's setting on this tool's bar (the live mirror,
             # W4): its full form here too, so the bar's More menu reaches it.
             owner, setting = self.registry.setting(key)
@@ -1199,14 +1257,6 @@ class RightPanel(QWidget):
             self.scope._links.connect(controller.changed, handler)
         apply_theme(page)   # under the stack: inherits its sheet, no sheet of its own
         return page
-
-    def _page_settings(self, controller_id: str) -> list[tuple[str, Setting]]:
-        entries: list[tuple[str, Setting]] = [
-            (key, setting) for key, (owner, setting) in self.registry.settings() if owner.id == controller_id
-        ]
-        if controller_id == OBJECTS:
-            return ObjectsDetails.ordered_settings(entries)
-        return sorted(entries, key=lambda entry: entry[1].pane_order)
 
     def _build_details_commands(
         self, controller_id: str, owned: tuple[str, ...], page: QWidget,
@@ -1334,8 +1384,8 @@ class RightPanel(QWidget):
     def _dispatch_command(self, _checked=False):
         self.window.command_dispatcher.dispatch(self.sender().objectName(), parent=self)
 
-    def focus_details(self, controller_id: str, key: str = "") -> None:
-        reason: str = self.show_details_editor_or_refusal_reason(controller_id, key)
+    def focus_details(self, controller_id: str, key: str = "", *, current_mode_only: bool = False) -> None:
+        reason = self.show_details_editor_or_refusal_reason(controller_id, key, current_mode_only=current_mode_only)
         if reason:
             self._report_reveal_refusal(reason)
             return
@@ -1350,22 +1400,34 @@ class RightPanel(QWidget):
     def _targets_objects_setting(controller_id: str, key: str) -> bool:
         return controller_id == OBJECTS and key.startswith(f"{OBJECTS}.")
 
-    def show_details_editor_or_refusal_reason(self, controller_id: str, key: str) -> str:
+    def show_details_editor_or_refusal_reason(
+        self, controller_id: str, key: str, *, current_mode_only: bool = False,
+    ) -> str:
         if self._targets_objects_setting(controller_id, key):
             if self.objects_details is None:
                 self._build_page(OBJECTS)
             assert self.objects_details is not None
-            reason: str = self.objects_details.reveal_or_refusal_reason(key)
+            reason: str = self.objects_details.reveal_or_refusal_reason(key, current_mode_only=current_mode_only)
             if reason:
                 return reason
         self.pin(False)
         self.show_controller(controller_id, force=True)
         self.tabs.setCurrentWidget(self.details)
+        if key == "environment.environment":
+            self.controls["environment.fields"].show_group("Environment")
         return ""
 
     def _focus_details_editor(self, key: str) -> None:
-        widget: QWidget = self.controls.get(key) or next(iter(self.controls.values()), self.pin_button)
-        self.pages[self.controller_id][0].layout().activate()
+        page: QWidget = self.pages[self.controller_id][0]
+        widget: QWidget | None = self.controls.get(key)
+        if widget is None and key:
+            # Composite editors register their children with the binder, alongside the bar's own bindings.
+            binder: Binder = self.scope._binder
+            candidates: tuple[QWidget, ...] = (*binder.widgets.get(key, ()), *binder.editors.get(key, ()))
+            widget = next((candidate for candidate in candidates if page.isAncestorOf(candidate)), None)
+        if widget is None:
+            widget = next(iter(self.controls.values()), self.pin_button)
+        page.layout().activate()
         self.stack_layout.activate()
         if key and widget.height() > self.scroll.viewport().height():
             # An editor taller than the viewport (a page editor with its group
@@ -1375,10 +1437,9 @@ class RightPanel(QWidget):
             self.scroll.ensureWidgetVisible(widget)
         else:
             self.scroll.verticalScrollBar().setValue(0)   # the page from its top, not mid-editor
-        if self._targets_objects_setting(self.controller_id, key):
-            focus: QWidget | None = details_editor_focus(widget)
-        else:
-            focus = widget.draft_focus_widget() if hasattr(widget, "draft_focus_widget") else widget
+        focus = details_editor_focus(widget)
+        if focus is None and widget.isVisible() and widget.isEnabled():
+            focus = widget  # A checklist with no choices or a readout can still receive programmatic focus.
         if focus is not None:
             focus.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
