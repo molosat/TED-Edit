@@ -2692,8 +2692,6 @@ class MainWindow(QMainWindow):
         self.redo_action.setText(session.redo_text())
 
 
-
-
     def shift_map(self, _checked=False):
         doc = self.document
         if doc is None or not self.controllers.registry.state("map.shift").enabled:
@@ -3384,13 +3382,6 @@ class MainWindow(QMainWindow):
         return pending is not None and bool(pending())
 
 
-
-
-
-
-
-
-
     def format_track_placement_progress(self) -> str:
         pending: PendingTrack = self.controllers.tracks.pending
         if not pending.active:
@@ -3459,9 +3450,6 @@ class MainWindow(QMainWindow):
         self._update_cinematic()
 
 
-    def _object_command(self, command):
-        return self.controllers.objects._edit(command)
-
     def _begin_object_drag(self, gx, gy):
         self.controllers.objects.begin_drag(gx, gy)
 
@@ -3482,10 +3470,6 @@ class MainWindow(QMainWindow):
     def copy_selected(self, *_):
         if self.document is not None and self.controllers.registry.state("objects.copy").enabled:
             self.controllers.objects.copy()
-
-    def cut_selected(self, *_):
-        if self.document is not None and self.controllers.registry.state("objects.cut").enabled:
-            self.controllers.objects.cut()
 
     def view_centre_hit(self):
         """Cheap availability check: no kernel height lookup (refreshes call it often)."""

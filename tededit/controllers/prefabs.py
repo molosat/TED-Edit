@@ -340,9 +340,6 @@ class PrefabController(ToolController):
     def armed(self) -> bool:
         return self._armed is not None
 
-    def armed_prefab(self):
-        return self._armed.prefab if self._armed is not None else None
-
     def armed_crcs(self):
         return tuple(dict.fromkeys(self._armed.crcs)) if self._armed is not None else ()
 

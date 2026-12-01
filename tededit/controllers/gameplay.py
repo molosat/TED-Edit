@@ -39,8 +39,6 @@ from .. import balance, drop_zones, gameplay, kernel, lint, space_guides, symmet
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
 
-BALANCE_STATES = ("idle", "waiting", "running", "done", "cancelled", "failed")
-CHECK_STATES = ("idle", "waiting", "running", "settling", "done", "stopped", "failed")
 CHECK_SETTLING = "Waiting for the edits to settle; the check starts over once the map stops changing"
 MAX_CHECK_RESTARTS = 5     # a run's restarts on changed inputs before it stops
 MAX_SETTLE_TURNS = 500     # idle turns of changing inputs a run waits through before it stops

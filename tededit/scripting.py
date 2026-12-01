@@ -41,8 +41,6 @@ OUTPUT_CAP = 1_000_000
 TRUNCATED = "\n[output truncated]"
 SCRIPT_NAME = "__tededit_script__"
 PLANES = OWNED_PLANES
-# What the guard holds by identity: replaced only through the document's methods.
-ATTRIBUTES = OWNED_ATTRIBUTES
 
 NO_INPUT = "input() is not available in scripts"
 BATCH_SELECT = "select() is ignored in batch runs"

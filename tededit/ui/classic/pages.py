@@ -66,11 +66,6 @@ HEIGHT_RADIUS_BINDINGS: tuple[tuple[str, str], ...] = (
     ("Paint passability", "passability.radius"),
 )
 
-# SS §6.7: names of the shared Properties fields on the original page.
-OBJECT_PROPERTY_ROWS: dict[str, str] = {
-    "Type": "Object Name", "x": "Position X", "y": "Position Y", "z": "Position Z",
-}
-
 # SS sections 6.12 to 6.19 order Events before the scalar tracks.
 CINEMATIC_TRACK_TABS: tuple[tuple[str, int | None], ...] = (
     ("Camera", 0), ("Target", 1), ("Events", None), ("FOV", 2),

@@ -357,9 +357,6 @@ def _select_mode(c):
     return Applicability.when(c.get("mode") == "Select", "Used by the Select mode")
 
 
-# Select by (X3): the primary selected object is the reference.
-SELECT_BY = {"owner": "objects.select_by_owner", "category": "objects.select_by_category",
-             "type": "objects.select_by_type", "zone": "objects.select_in_zone"}
 NO_CATEGORY = "Select by category needs the game XML"
 
 

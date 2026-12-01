@@ -41,8 +41,6 @@ DEFAULT_STRENGTH_RATIO = 1.0
 MAX_STRENGTH_RATIO = 2.0
 # Terrace and channel planets keep the heaps as a minor share; their main relief comes from other tools.
 TERRACE_PLANET_STRENGTH_RATIO_RANGE = "0.5-0.7"
-# A generated flat share further than this below the reference's reads too busy; the guidance says to rerun weaker.
-MAX_FLAT_SHARE_SHORTFALL_PERCENT = 10
 # an earlier run agents cycled 17 seeds chasing small metric moves; past a couple of reruns the layout only churns, so the
 # tool refuses calls after the first plus this many.
 MAX_RELIEF_RERUNS = 2

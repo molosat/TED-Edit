@@ -281,15 +281,6 @@ class CinematicsEditor(QWidget):
         return self.session.playback["cinematic"]
 
 
-
-
-
-
-
-
-
-
-
     @property
     def document(self):
         return self.session.cinematic_document
@@ -394,11 +385,6 @@ class CinematicsEditor(QWidget):
             self.session.set_playback("cinematic", 0)  # a new document, never reconstruction
         self._display_playback(self.session.playback["cinematic"])
         self._document_changed(document)
-
-
-
-
-
 
 
     def _document_changed(self, *_):
@@ -788,9 +774,6 @@ class CinematicsEditor(QWidget):
 
     def new_cinematic(self, *_):
         self.controller.new()
-
-    def open_cinematic(self, path):
-        return self.controller.open(path)
 
     def choose_open(self, *_):
         return self.controller.open()

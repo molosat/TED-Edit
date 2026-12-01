@@ -241,9 +241,6 @@ class ClassicStatusBar(QObject):
             "" if hit is None else f"3D Hit X: {hit[0]:.2f} Y: {hit[1]:.2f} Z: {hit[2]:.2f}")
         self._show_context()
 
-    def context_text(self) -> str:
-        return self.panes["classicContextPane"].toolTip()
-
     def _show_context(self) -> None:
         objects = self.window.controllers.objects
         name = objects.hover_name(objects.hovered_id)

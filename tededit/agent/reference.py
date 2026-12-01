@@ -1089,11 +1089,6 @@ def _find_pocket_ground(planes: _PlacePlanes) -> np.ndarray:
     return planes.ring_blocked_ratio >= POCKET_MIN_BLOCKED_RATIO
 
 
-def read_clearing_ground(document: MapDocument) -> np.ndarray:
-    """Vertices where a trail node serves a clearing: the clearing serves mask the census reads junctions by."""
-    return _find_clearing_ground(_read_place_planes(document))
-
-
 def _find_clearing_ground(planes: _PlacePlanes) -> np.ndarray:
     open_nearby_world: np.ndarray = relief_raster.reduce_window(
         planes.open_radius_world, _to_cells(route_profile.CLEARING_SEARCH_RADIUS_WORLD), np.maximum)

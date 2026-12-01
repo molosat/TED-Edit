@@ -225,17 +225,11 @@ class FeaturesDock(QDockWidget):
         elif family == "tracks" and name == "texture_names":
             self._refresh_track_textures()
 
-    def clear_zone_mode(self):
-        self.controllers.zones.set("zone_mode", "")
-
     def decal_settings(self):
         return self.controllers.decals.decal_settings()
 
     def _gates(self, family):
         self._controller(family).request_refresh()
-
-    def set_track_placement(self, active, count):
-        self.controllers.tracks.request_refresh()  # the pending track is shared with the views
 
     def set_track_textures(self, names):
         self.controllers.tracks.set_textures(names)

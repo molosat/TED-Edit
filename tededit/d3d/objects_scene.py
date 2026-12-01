@@ -1506,9 +1506,6 @@ class GhostScene(ObjectScene):
         # all 16,000 retained map slots.
         self._ff_preset_base, self._ff_matrix_base = 50000, 50002
 
-    def set_ghost(self, ghost):
-        self.set_ghosts((ghost,) if ghost is not None else ())
-
     def set_ghosts(self, ghosts):
         if ghosts != self._ghosts:
             self._ghosts = tuple(ghosts)

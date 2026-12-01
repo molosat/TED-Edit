@@ -29,7 +29,6 @@ FOOTPRINT_PLANES = frozenset({"heights"})     # the 3D mesh sits on the terrain
 OPENNESS_PLANES = frozenset({"heights", "passability"})
 SYMMETRY_PLANES = frozenset({"heights", "layers"})
 SYMMETRY_SETTINGS = ("symmetry_tolerance", "symmetry_height_tolerance")
-CHECKPOINT_PLANES = frozenset({"heights", "layers", "passability"})
 CATALOGUE_TINTS = ("openness", "symmetry")     # the tints that read the game catalogue
 
 
@@ -408,12 +407,6 @@ class OverlayController(ToolController):
     def _request(self, key):
         return {"openness": self.request_openness, "symmetry": self.request_symmetry,
                 "checkpoint": self.request_checkpoint}[key]()
-
-    def clear_openness(self):
-        self._clear("openness")
-
-    def clear_symmetry(self):
-        self._clear("symmetry")
 
     def _clear(self, key):
         """Drop the shown result and any computation in flight."""

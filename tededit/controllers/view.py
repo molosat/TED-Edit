@@ -280,16 +280,6 @@ class ViewController(ToolController):
         factions = catalogue.factions if catalogue else []
         return [(None, "All")] + [(o, factions[o] if o < len(factions) else f"Owner {o}") for o in owners]
 
-    def toggle_owner(self, owner, checked):
-        current = set(self.get("faction_filter"))
-        if owner is None:
-            current.clear()
-        elif checked:
-            current.add(owner)
-        else:
-            current.discard(owner)
-        return self.set("faction_filter", frozenset(current))
-
     def toggle_objects(self):
         return self.set("objects_visible", not self.get("objects_visible"))
 

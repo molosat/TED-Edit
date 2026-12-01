@@ -54,7 +54,6 @@ from .scene import solid_texture
 # Presets, after the tracks' (32 + 4096) and before the sky's fixed-function
 # ones (8192): per phase (transparent, background, heat), with depth testing
 # and without (noDepthTest), then the after-pass preset.
-PARTICLE_PRESET_BASE = 5000
 PARTICLE_PHASE_PRESETS = {"transparent": 5000, "background": 5002, "heat": 5004}
 PARTICLE_AFTER_PRESET = 5006
 _ALPHATESTENABLE = 15

@@ -86,7 +86,6 @@ QUARTER_TURN_DEGREES = 90.0
 PLATE_MARGIN_WORLD = 80.0
 PLATE_RING_WIDTH_WORLD = 100.0
 PLATE_PAD_SEARCH_WORLD = 650.0
-PLATE_TEXTURE_MIN_SHARE_RATIO = 0.05
 PLATE_RGB_CHANNEL_COUNT = 3
 PLATE_RGB_MAX = 255.0
 EQUAL_AREA_CIRCLE_PERIMETER_FACTOR = 4.0
@@ -182,16 +181,6 @@ class BasePlateFacts:
     def is_square(self) -> bool:
         return (self.outline_straight_share_ratio is not None
                 and self.outline_straight_share_ratio >= PLATE_SQUARE_MIN_STRAIGHT_SHARE_RATIO)
-
-
-@dataclass(frozen=True)
-class PlateMeasurement:
-    dominant_share: float
-    textures_above_min_share: int
-    outline_irregularity: float
-    texture_boundary_irregularity: float
-    contrast: float
-    texture_contrast: float
 
 
 def find_placed_base_footprints(document: MapDocument, provider: TemplateProvider, centre: Point, team: int,
@@ -518,23 +507,6 @@ def canonical_texture_layers(layers: np.ndarray, names: tuple[str, ...]) -> np.n
     return remap[layers]
 
 
-def measure_plate(layers: np.ndarray, footprint: np.ndarray, ring: np.ndarray,
-                   colours: np.ndarray) -> PlateMeasurement:
-    counts: np.ndarray = np.bincount(layers[footprint], minlength=len(colours))
-    shares: np.ndarray = counts / max(1, counts.sum())
-    ring_counts: np.ndarray = np.bincount(layers[ring], minlength=len(colours))
-    ring_shares: np.ndarray = ring_counts / max(1, ring_counts.sum())
-    readable: np.ndarray = np.isfinite(colours).all(axis=1)
-    plate_colour: np.ndarray = shares[readable] @ colours[readable] / max(float(shares[readable].sum()), np.finfo(float).eps)
-    ring_colour: np.ndarray = ring_shares[readable] @ colours[readable] / max(float(ring_shares[readable].sum()), np.finfo(float).eps)
-    contrast: float = float(np.linalg.norm(plate_colour - ring_colour) / math.sqrt(PLATE_RGB_CHANNEL_COUNT))
-    texture_contrast: float = float(np.abs(shares - ring_shares).sum() * district.HALF_RATIO)
-    dominant: np.ndarray = footprint & (layers == int(np.argmax(counts)))
-    return PlateMeasurement(float(shares.max()), int(np.count_nonzero(shares > PLATE_TEXTURE_MIN_SHARE_RATIO)),
-                            measure_outline_irregularity(footprint), measure_outline_irregularity(dominant),
-                            contrast, texture_contrast)
-
-
 @dataclass(frozen=True)
 class RingMix:
     """The slots one ring of base ground is painted with, out to ``outer_world`` from the marker."""
@@ -780,8 +752,6 @@ def _is_clear(footprint: district.Polygon, position: Point, extent_world: float,
         or district.intersects(footprint, other.footprint)
         for other in planned
     )
-
-
 
 
 def weight_close_dressing(types: tuple[DressingType, ...], family: str) -> tuple[DressingType, ...]:

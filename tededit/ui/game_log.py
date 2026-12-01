@@ -38,7 +38,6 @@ from .timers import call_later
 RETAIL_NOTE = ("The retail game writes only crash and collector logs (CrashLog.txt, PGCrashCollector.txt) "
                "to its log folder; a run without a crash may change nothing.")
 NO_RUN = "No test run yet. Test again (F5) lists the log files the game writes during a run."
-CLOSE_CHOICES = ("Ask", "Always", "Never")
 
 
 class _Run:

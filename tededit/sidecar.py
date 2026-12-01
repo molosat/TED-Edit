@@ -53,8 +53,6 @@ from . import reference_image
 
 FORMAT = 1
 PATHS_FORMAT = 1
-GROUPS_FORMAT = 1
-LAYERS_FORMAT = 1
 CELL = 20.0
 SUFFIX = ".tededit.json"
 # The ``extra`` key of the agent's place_bridge deck records (tededit.agent.bridge_decks writes them). Named here so

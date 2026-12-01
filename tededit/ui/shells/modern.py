@@ -396,12 +396,6 @@ class ModernShell(Shell):
         if self.window.view_host.strategy == "stable-host":
             self.window.view_host.frame.stage(self.chrome())
 
-    def restore_chrome(self):
-        grid = self.root.layout()
-        for name, widget in self.chrome().items():
-            widget.setParent(self.root)
-            grid.addWidget(widget, *CHROME_POSITIONS[name])
-
     def theme_roots(self) -> tuple[QWidget, ...]:
         # The empty canvas is an overlay whose geometry the viewport owns, so it carries its own sheet as an independent root.
         # Defer a stale sheet while hidden. The canvas updates it before showing.

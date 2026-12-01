@@ -120,14 +120,14 @@ def chunk_grid(grid, cx, cy):
     Every shipped land map is a whole number of 31-cell chunks (pass49), so
     no trace can show the editor's rule; a map whose size is not 31k + 1
     would settle it."""
-    rows = np.minimum(31 * cy + np.arange(32), grid.shape[0] - 1)
-    cols = np.minimum(31 * cx + np.arange(32), grid.shape[1] - 1)
+    rows = np.minimum(CHUNK_CELLS * cy + np.arange(CHUNK_VERTICES), grid.shape[0] - 1)
+    cols = np.minimum(CHUNK_CELLS * cx + np.arange(CHUNK_VERTICES), grid.shape[1] - 1)
     return grid[rows[:, None], cols]
 
 
 def chunk_geometry(z, normals, cx, cy, cell=20.0):
-    rows = np.minimum(31 * cy + np.arange(32), z.shape[0] - 1)
-    cols = np.minimum(31 * cx + np.arange(32), z.shape[1] - 1)
+    rows = np.minimum(CHUNK_CELLS * cy + np.arange(CHUNK_VERTICES), z.shape[0] - 1)
+    cols = np.minimum(CHUNK_CELLS * cx + np.arange(CHUNK_VERTICES), z.shape[1] - 1)
     x, y = np.meshgrid(cols * cell, rows * cell)
     positions = np.stack((x, y, chunk_grid(z, cx, cy)), axis=-1).reshape(-1, 3)
     return np.asarray(positions, dtype=np.float32), chunk_grid(normals, cx, cy).reshape(-1, 3)

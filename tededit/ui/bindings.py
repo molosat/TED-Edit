@@ -898,22 +898,6 @@ class Binder(QObject):
         if (binding.edited or changed) and binding.widget.hasAcceptableInput():
             self._from_widget(binding)
 
-    def _commit_drafts(self, key=None):
-        """Apply explicit drafts or finish previews, optionally for one setting."""
-        for binding in self._bindings:
-            if not binding.pending or key is not None and binding.key != key:
-                continue
-            binding.pending = False
-            if binding.setting.commit_policy is CommitPolicy.PREVIEW:
-                accepted = binding.controller.commit_preview(binding.setting.name)
-            else:
-                accepted = binding.controller.set(binding.setting.name, binding.pending_value)
-            if not accepted:
-                binding.pending = True
-                return False
-            self._to_widget(binding)
-        return True
-
     def cancel_pending(self, key=None):
         """Discard explicit drafts and restore the value before a preview."""
         for binding in self._bindings:

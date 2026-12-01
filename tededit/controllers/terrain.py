@@ -180,7 +180,6 @@ def _for_tool(tool: str) -> Callable[[ToolController], Applicability]:
 
 
 TIP_HIDDEN = "Load a brush image first: File > Import > Brush image..."
-TIP_SETTINGS = ("tip_enabled", "tip_angle", "tip_once")
 
 
 def _tip_control(controller):

@@ -1405,12 +1405,6 @@ def _frame_group(items, snapshots, members, nv, camera, view_projection, out):
                                              int(inst[s])))
 
 
-def emitter_vertices(system, state, camera):
-    """The first instance's batch of one emitter, or None (a single placement)."""
-    batches = batch_vertices(system, state, camera)
-    return batches[0] if batches else None
-
-
 def _tails(d, v, centres, size, camera, nv):
     """FUN_14013e890's tail: the particle stretched along its screen
     velocity. The screen direction from the particle to a point 100 units

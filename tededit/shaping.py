@@ -406,6 +406,3 @@ def ramp_outline(spec: RampSpec):
     return corners + (corners[0],)
 
 
-def plateau_outline(spec: PlateauSpec):
-    points = _distinct(spec.polygon)
-    return tuple(points) + ((points[0],) if points else ())

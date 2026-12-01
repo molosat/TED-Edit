@@ -697,13 +697,6 @@ def _river_cells(river, track, width, height):
     return cells
 
 
-def objects_unreadable(document):
-    """Why ``document``'s object list cannot be trusted ("" when it read):
-    its roster falls back to empty, so a result over it would be a
-    confident "nothing" (C11 and the Openness and Symmetry layers)."""
-    return input_unreadable(document, "objects")
-
-
 def _c11(ctx):
     """Symmetry under the live mirror mode: nothing while it is Off (so
     Check map's output is C1-C10's), every object counted, hidden ones too."""

@@ -55,6 +55,9 @@ if TYPE_CHECKING:
     from .sidecar import Sidecar
 
 MIN_GROUP_MEMBERS = 2
+# The sidecar section formats this editor writes and reads; a newer one is kept verbatim, unused.
+GROUPS_FORMAT = 1
+LAYERS_FORMAT = 1
 
 AUTOMATIC = ("Gameplay markers", "Props", "Units", "Structures")
 CHIP_LAYER = {"Markers": "Gameplay markers", "Props": "Props", "Vegetation": "Props",
@@ -210,7 +213,7 @@ def _note_proofs(store, proofs):
 def section_reason(key, value):
     """None when ``value`` is a readable ``key`` section, else the reason it
     is kept verbatim."""
-    own = 1
+    own = GROUPS_FORMAT if key == "groups" else LAYERS_FORMAT
     keys = {"format", "items", "map"} | ({"automatic"} if key == "layers" else set())
     version = value.get("format") if isinstance(value, dict) else None
     if _is_int(version) and version > own:
@@ -317,7 +320,7 @@ def groups_to_json(sidecar, proofs, binding=None):
     proofs = _scope(proofs, "groups")
     items = [{"name": g.name, "members": _members_json(g, proofs)} for g in sidecar.groups]
     raw = [(position, text) for kind, position, text in sidecar.raw_members if kind == "groups"]
-    return _section({"format": 1, "items": _with_raw(items, raw)}, binding)
+    return _section({"format": GROUPS_FORMAT, "items": _with_raw(items, raw)}, binding)
 
 
 def layers_to_json(sidecar, proofs, binding=None):
@@ -326,7 +329,7 @@ def layers_to_json(sidecar, proofs, binding=None):
     items = [{"name": layer.name, "members": _members_json(layer, proofs),
               "hidden": layer.hidden, "locked": layer.locked} for layer in sidecar.layers]
     autos = [{"name": auto.name, "hidden": auto.hidden, "locked": auto.locked} for auto in sidecar.auto_layers]
-    data = {"format": 1,
+    data = {"format": LAYERS_FORMAT,
             "items": _with_raw(items, [(p, t) for kind, p, t in sidecar.raw_members if kind == "layers"])}
     automatic = _with_raw(autos, [(p, t) for kind, p, t in sidecar.raw_members if kind == "automatic"])
     if automatic:
@@ -526,10 +529,6 @@ def index_groups(sidecar):
     """Build the group index of ``sidecar`` now (the objects controller does
     on every document or sidecar change), so a pick never pays for it."""
     _group_index(sidecar.groups)
-
-
-def group_index_ready(sidecar) -> bool:
-    return _GROUP_INDEX[0] is sidecar.groups
 
 
 def group_of(sidecar, oid):

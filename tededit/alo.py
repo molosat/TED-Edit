@@ -45,7 +45,6 @@ LEGACY_VERTEX = np.dtype({"names": [n for n in MASTER_VERTEX.names if n != "bone
 PARAM_INT, PARAM_FLOAT, PARAM_FLOAT3, PARAM_TEXTURE, PARAM_FLOAT4 = 0x10102, 0x10103, 0x10104, 0x10105, 0x10106
 _PARAM_KINDS = {PARAM_INT: "int", PARAM_FLOAT: "float", PARAM_FLOAT3: "float3",
                 PARAM_TEXTURE: "texture", PARAM_FLOAT4: "float4"}
-_MAX_DEPTH = 16
 
 
 class AloError(ValueError):

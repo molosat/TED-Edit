@@ -61,7 +61,6 @@ def orbit_eye(target, yaw, pitch, distance) -> np.ndarray:
 # editor clamps pitch to 0..80, yaw to -360..360 and distance to 0..60000; FOV
 # is fixed at 55. Its zoom-dependent pitch blend is disabled (threshold -1).
 EDITOR_PITCH_RANGE = (0., 80.)
-EDITOR_YAW_RANGE = (-360., 360.)
 EDITOR_DISTANCE_RANGE = (0., 60000.)
 # OBSERVED (live projection matrix, 2026-10-13): x scale cot(27.5 deg), y scale
 # x * 4/3, near 1, far 60000, whatever the pane's shape. The 4:3 image is

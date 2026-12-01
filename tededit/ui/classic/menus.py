@@ -104,9 +104,6 @@ SHORTCUTS: dict[str, tuple[str, ...]] = {
     "camera.home": ("Home",),
 }
 UNAVAILABLE_TOOLTIP = UNAVAILABLE_REASON
-RENDER_CHOICES = (("Shader LOD", ("DX9", "DX8 - ATI", "DX8", "Fixed Function")),
-                  ("Water LOD", ("High", "Medium", "Low")),
-                  ("Detail Settings", ("0", "1", "2", "3")))
 PANEL_ORDER = ("tool_pane", "tools", "layers", "objects", "properties", "placement", "cinematics", "events", "settings",
                "features", "gameplay", "check", "game_log", "prefabs", "console")
 
