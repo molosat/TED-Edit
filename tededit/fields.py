@@ -60,6 +60,7 @@ def view(document):
     # not invoke the preview/serialization path, even for cache validation.
     data = document._object_preview_bytes if hasattr(document, "_object_preview_bytes") else document.preview_bytes
     cached = getattr(document, "_field_view_cache", None)
+    # Keyed on the bytes alone, so a height stroke's stamps share one view.
     if cached is not None and cached[0] is data:
         return cached[1]
     tree = getattr(document, "tree", None)

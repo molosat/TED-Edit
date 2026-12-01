@@ -91,8 +91,9 @@ VIEW_TIMEOUT_MS = 60000
 # stamp at radius STAMP_RADIUS world units on TEDEDIT_REAL_MAP (myrkr: 249 x 249
 # samples, 1971 objects). It cost 36.8-38.5 ms at the median when every stamp rebuilt
 # the whole terrain mesh for the camera radius and every company's member blockers
-# from all placed objects; 5.3-6.2 ms since. Stamps that re-spawn a company in reach
-# still cost up to about 26 ms (p90).
+# from all placed objects; 5.3-6.2 ms since. Stamps that reached new objects cost 20-25
+# ms (p90 about 23) while each preflight rebuilt the document's field view; 7.75 ms p90
+# since that view lasts the stroke.
 STAMP_RADIUS = 100.0
 STAMP_STRENGTH = 1.0
 STAMPS_PER_STROKE = 20

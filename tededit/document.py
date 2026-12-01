@@ -3909,7 +3909,6 @@ class MapDocument:
         """Call every callback with this document; ``self.change`` is the
         Change meanwhile. Without one, consumers resync everything."""
         change = FULL if change is None else change
-        self._field_view_cache = None
         if self._held:
             self._held_pending = True
             self._held_change = change.merge(self._held_change)

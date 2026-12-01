@@ -1,5 +1,6 @@
 """Whole-file work budgets for F12 on a synthetic map with many objects."""
 
+from collections.abc import Iterable
 from time import perf_counter
 
 import numpy as np
@@ -150,6 +151,34 @@ def test_objects_preflighted_once_per_stroke(populated_land, app, monkeypatch, r
     assert checked == Counter({oid: 2 for oid in first})
     hub.end_stroke()
     assert not hub.strokes.preflighted_objects
+
+
+def test_stroke_preflights_share_one_field_view(populated_land, app, monkeypatch):
+    """Stamps that reach new objects preflight them on the stroke's one field
+    view: a stroke changes the heights, never the preview bytes the view
+    reads. A view rebuilt per stamp re-walked the object table, about 40 ms
+    of each such stamp on the 1971-object real map."""
+    doc = populated_land
+    hub = Controllers(Session())
+    hub.session.set_document("map", doc)
+    hub.configure_tools(doc, kernel.known_passability_codes())
+    hub.session_controller.set("tool", "Raise")
+    hub.height.set("radius", 100)
+    preflight = kernel.preflight_object_moves
+    views: list[object] = []
+
+    def recorded_preflight(view: object, objectids: Iterable[int]) -> None:
+        views.append(view)
+        return preflight(view, objectids)
+
+    monkeypatch.setattr(kernel, "preflight_object_moves", recorded_preflight)
+    lattice_spacing_grid = 9        # populated_land's 180-unit object lattice, in grid units
+    assert hub.strokes.begin(128, 128)
+    for stamp in range(1, 6):
+        hub.strokes.move(128 + stamp * lattice_spacing_grid, 128)
+    hub.end_stroke()
+    assert len(views) >= 2
+    assert all(view is views[0] for view in views)
 
 
 @pytest.mark.parametrize("refusal", ["oracle", "read_only", "duplicate_id"])
