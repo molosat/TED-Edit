@@ -28,10 +28,10 @@ from test_agent_terrain_w7 import configured_game_root
 SHIPPED_SIDE_WORLD = 6200.0
 # Shipped forest ground (forest_ground.measure_forest_profile on the stock maps, 2026-11-14): forest share of
 # playable, the share of it infantry cross, and the road shoulder p50 (trail edge to forest), as ranges round
-# Endor 0.129 / 0.093 / 112 and Yavin 0.248 / 0.170 / 99.
-SHIPPED_FOREST_SHARE_RANGES: dict[str, tuple[float, float]] = {"Endor": (0.10, 0.16), "Yavin": (0.20, 0.30)}
-SHIPPED_INFANTRY_SHARE_RANGES: dict[str, tuple[float, float]] = {"Endor": (0.06, 0.12), "Yavin": (0.13, 0.21)}
-SHIPPED_SHOULDER_P50_RANGES_WORLD: dict[str, tuple[float, float]] = {"Endor": (95.0, 130.0), "Yavin": (85.0, 115.0)}
+# Endor 0.129 / 0.093 / 112. Shipped Yavin has no trail bands: its dirt web is ground-zone paint.
+SHIPPED_FOREST_SHARE_RANGES: dict[str, tuple[float, float]] = {"Endor": (0.10, 0.16)}
+SHIPPED_INFANTRY_SHARE_RANGES: dict[str, tuple[float, float]] = {"Endor": (0.06, 0.12)}
+SHIPPED_SHOULDER_P50_RANGES_WORLD: dict[str, tuple[float, float]] = {"Endor": (95.0, 130.0)}
 # The same profiles, rounded, in the router's synthetic census rows.
 ROUTER_FOREST_PROFILES: dict[str, ForestProfile] = {
     "Endor": ForestProfile(0.129, 0.093, 33.3, 112.3, 211.8, 3.08, 1.945, 144.2, 0.924, True),
@@ -123,7 +123,7 @@ def close_and_undo(planet: str, seed: int) -> ForestCall:
     return _FOREST_CALLS[key]
 
 
-@pytest.mark.parametrize("planet", WEB_PLANETS)
+@pytest.mark.parametrize("planet", SHIPPED_FOREST_SHARE_RANGES)
 def test_shipped_forest_ground_reads_as_measured(shipped_game: headless.Game, planet: str) -> None:
     """Stage 0: the shipped band maps' forest share, infantry share and road shoulder."""
     found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(shipped_game, planet, SHIPPED_SIDE_WORLD)

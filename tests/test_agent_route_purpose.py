@@ -1,7 +1,8 @@
 """Route purpose census (layered map method, Tasks R1 and R2): what each trail end and junction serves, the places the
 trails reach, the route tiers and the corridor graph. A synthetic T-shaped web and the profile round trip run without
-a game; the shipped Endor, Yavin, Tatooine and Mandalore measurements (a review, against
-the design notes recorded test results) and the family pool need TEDEDIT_GAME_ROOT."""
+a game; the shipped Endor, Tatooine and Mandalore measurements (a review, against
+the design notes recorded test results) and the family pool need TEDEDIT_GAME_ROOT. Shipped
+Yavin's dirt web is ground-zone paint since an earlier run (route_profile.is_ground_zone), so it has no trail purpose."""
 from __future__ import annotations
 
 import json
@@ -29,7 +30,7 @@ MANDALORE_MAP = "DATA/ART/MAPS/_MP_LAND_MANDALORE.TED"
 DESCRIBED_SHIPPED_MAPS: tuple[str, ...] = (ENDOR_MAP, YAVIN_MAP, TATOOINE_MAP, MANDALORE_MAP)
 # The spec's measured values are matched within this share (plan Task R1).
 SPEC_TOLERANCE_RATIO = 0.10
-# a review's measurements of shipped Endor and Yavin.
+# a review's measurements of shipped Endor.
 ENDOR_DEAD_ENDS = 31
 ENDOR_JUNCTIONS = 40
 ENDOR_JUNCTION_OPEN_SHARE = 0.80
@@ -41,10 +42,6 @@ ENDOR_CLEARING_REACH_SHARE = 32 / 33
 ENDOR_CHOKE_WIDTH_P50_WORLD = 221.0
 ENDOR_TIER_WIDTH_WORLD = 89.0
 ENDOR_TIER_CORE_SHARES: dict[str, float] = {"main": 0.75, "secondary": 0.61, "pad": 0.70, "minor": 0.58}
-YAVIN_DEAD_ENDS = 60
-YAVIN_JUNCTIONS = 59
-YAVIN_TIER_WIDTHS_WORLD: dict[str, float] = {"main": 89.0, "secondary": 89.0, "pad": 57.0, "minor": 40.0}
-YAVIN_TIER_CORE_SHARES: dict[str, float] = {"main": 0.50, "secondary": 0.54, "pad": 0.33, "minor": 0.29}
 # The purpose gate's corridor agreement floor.
 MIN_CORRIDOR_AGREEMENT = 0.9
 # a review's corridor graphs of the maps without painted trails.
@@ -214,19 +211,6 @@ def test_endor_purpose_matches_measurements(described_shipped_rows: list[census.
         assert is_near(purpose.tier_core_share[tier], ENDOR_TIER_CORE_SHARES[tier]), tier
 
 
-def test_yavin_purpose_matches_measurements(described_shipped_rows: list[census.CensusRow]) -> None:
-    purpose: PurposeProfile = read_purpose(described_shipped_rows, YAVIN_MAP)
-    assert purpose.has_trail_network
-    assert purpose.unlabelled_dead_end_count == 0
-    assert is_near(purpose.dead_end_count, YAVIN_DEAD_ENDS) and is_near(purpose.junction_count, YAVIN_JUNCTIONS)
-    for kind in (route_profile.PLACE_BASE, route_profile.PLACE_CAPTURE, route_profile.PLACE_CLEARING):
-        assert purpose.reach_shares[kind] == 1.0, kind
-    assert purpose.corridor_agreement >= MIN_CORRIDOR_AGREEMENT
-    for tier in route_profile.ROUTE_TIERS:
-        assert is_near(purpose.tier_width_p50_world[tier], YAVIN_TIER_WIDTHS_WORLD[tier]), tier
-        assert is_near(purpose.tier_core_share[tier], YAVIN_TIER_CORE_SHARES[tier]), tier
-
-
 @pytest.mark.parametrize(("map_path", "choke_width_world", "chokes", "corridor_km"), (
     (TATOOINE_MAP, TATOOINE_CHOKE_WIDTH_P50_WORLD, TATOOINE_CHOKES, TATOOINE_CORRIDOR_KM),
     (MANDALORE_MAP, MANDALORE_CHOKE_WIDTH_P50_WORLD, MANDALORE_CHOKES, MANDALORE_CORRIDOR_KM)))
@@ -270,7 +254,8 @@ def test_family_pool_carries_purpose(described_shipped_rows: list[census.CensusR
                                      monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(layer_profiles, "read_shipped_land_rows", lambda _game: described_shipped_rows)
     document: MapDocument = MapDocument.new("land", patches="8x8")
-    # Naboo has no shipped map among the described ones, so its temperate family (Endor and Yavin) is pooled.
+    # Naboo has no shipped map among the described ones, so its temperate family (Endor and Yavin) is pooled;
+    # Yavin has no trail web, so Endor alone carries the purpose fields.
     document.set_field("map.planet_name", None, "Naboo")
     targets: layer_profiles.LayerTargets
     source: str
@@ -278,7 +263,7 @@ def test_family_pool_carries_purpose(described_shipped_rows: list[census.CensusR
     assert source.startswith(f"{layer_profiles.SOURCE_FAMILY} temperate")
     assert targets.pool is not None
     endor: PurposeProfile = read_purpose(described_shipped_rows, ENDOR_MAP)
-    yavin: PurposeProfile = read_purpose(described_shipped_rows, YAVIN_MAP)
     pooled: layer_profiles.FieldTarget = targets.pool.fields["purpose_junction_open_share"]
-    assert pooled.median == pytest.approx((endor.junction_open_share + yavin.junction_open_share) / 2)
-    assert targets.pool.fields["purpose_tier_width_p50_world_minor"].p25 <= ENDOR_TIER_WIDTH_WORLD
+    assert pooled.median == pytest.approx(endor.junction_open_share)
+    assert targets.pool.fields["purpose_tier_width_p50_world_minor"].p25 == pytest.approx(
+        endor.tier_width_p50_world["minor"])

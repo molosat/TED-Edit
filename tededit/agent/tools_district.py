@@ -22,6 +22,7 @@ from tededit import (
     ramparts,
     shaping,
     sites,
+    slope_rule,
     terrain_noise,
 )
 from tededit.document import MapDocument
@@ -1123,6 +1124,9 @@ def build_district(context: AgentContext, arguments: dict[str, Any]) -> ToolResu
                 },
             )
     area_plane: np.ndarray = masking.polygon_plane(polygon, document.heights.shape)
+    # Pavement stays off steep ground the district leaves unlevelled, read before the ramparts rise: the urban replay's
+    # walled corner paved 424 such cliff cells, 0.019 of Mandalore's rock share.
+    pavement_weight &= slope_rule.slope_plane(document.heights) < reference.STEEP_SLOPE_MIN_DEGREES
     if rampart_city is not None:
         _raise_ramparts(document, rampart_city, area_plane, walled_plan, route_gates)
     worn_slot: int | None = None

@@ -55,12 +55,10 @@ LAYERS_WITH_PASSING_GATES: frozenset[str] = frozenset({"frame", "relief", "paint
 # test fails when one stops happening, so a fix removes its entry here. Fixed so far: the temperate base clearings'
 # fringe paint over the trail ring (tools_sites._restore_stored_road_paint) and the urban clearing levelling the upper
 # tier beyond its plate (tools_sites.choose_clearing_level).
-# Open (R5c, 2026-11-12): the urban walled district and base sites level open ground (fine relief 4.01 after the
-# routes, 3.70 after the district, 3.65 at the end; before R5c the ponds' cones had already pushed it under the
-# reference's floor at its own reading, 3.78, so it was never read). Not a loss: the temperate base sites' clearing
-# labels the routes' one unlabelled dead end, so the unlabelled share has no reading at the end. With ponds fitted
-# to valley floors the temperate replay preserves its gate, so that exception is no longer allowed.
-KNOWN_BASE_SITE_ERASURES: dict[str, tuple[str, ...]] = {"urban": ("fine_relief_rms_world_units",)}
+# The urban fine relief entry went with ad8fa7f3: shelves stop at the reference's fine relief, so the relief layer
+# already reads under the floor at its own reading and the district cannot erase it. Not a loss: the temperate base
+# sites' clearing labels the routes' one unlabelled dead end, so the unlabelled share has no reading at the end.
+KNOWN_BASE_SITE_ERASURES: dict[str, tuple[str, ...]] = {}
 
 
 @dataclass(frozen=True)

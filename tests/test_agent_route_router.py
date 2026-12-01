@@ -67,9 +67,10 @@ ROUTER_ROWS: list[census.CensusRow] = [
     make_layer_row(DAGOBAH_MAP, "Dagobah", NO_ROUTE_PROFILE, NO_NETWORK_PURPOSE),
 ]
 WEB_PLANETS: tuple[str, ...] = ("Endor", "Yavin")
-# Design decision 1: the shipped maps the one network rule reads as a trail network, and some it does not.
-NETWORK_PLANETS: tuple[str, ...] = ("Endor", "Yavin", "Felucia")
-NO_NETWORK_PLANETS: tuple[str, ...] = ("Tatooine", "Dagobah")
+# Design decision 1: the shipped maps the one network rule reads as a trail network, and some it does not. Yavin's
+# dirt web is ground-zone paint, not trails.
+NETWORK_PLANETS: tuple[str, ...] = ("Endor", "Felucia")
+NO_NETWORK_PLANETS: tuple[str, ...] = ("Tatooine", "Dagobah", "Yavin")
 # Learned checks are judged on their median over the seeds; no single seed may fall under this share of its target
 #.
 OUTLIER_TARGET_RATIO = 0.5
@@ -977,18 +978,17 @@ def shipped_game() -> headless.Game:
 
 @pytest.fixture(scope="module")
 def described_rows(shipped_game: headless.Game) -> list[census.CensusRow]:
-    """Census rows of only Endor and Yavin: conftest's empty cache folder would rebuild the whole stock census."""
+    """The census row of only Endor: conftest's empty cache folder would rebuild the whole stock census."""
     stock: headless.Game = reference.stock_context(shipped_game)
-    return [census.describe_map(stock, path) for path in (ENDOR_MAP, YAVIN_MAP)]
+    return [census.describe_map(stock, ENDOR_MAP)]
 
 
-@pytest.mark.parametrize("planet", WEB_PLANETS)
 def test_trails_and_destinations_are_new(shipped_game: headless.Game, described_rows: list[census.CensusRow],
-                                         planet: str, monkeypatch: pytest.MonkeyPatch) -> None:
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
     """Generate, never copy: neither the trail web nor the destination pattern correlates with the reference's under
-    any turn or mirror."""
+    any turn or mirror. Endor is the shipped trail web; Yavin's dirt is ground-zone paint (NETWORK_PLANETS)."""
     monkeypatch.setattr(layer_profiles, "read_shipped_land_rows", lambda _game: described_rows)
-    context: AgentContext = make_session(planet, SEEDS[0], shipped_game)
+    context: AgentContext = make_session("Endor", SEEDS[0], shipped_game)
     plan: dict[str, Any] = run_tool(context, "plan_layout", layout_arguments(context, SEEDS[0])).data
     for name in ("trail_web_novelty", "destination_novelty"):
         assert plan[name]["max_reference_correlation"] < relief_profile.NOVELTY_MAX_CORRELATION, (name, plan[name])

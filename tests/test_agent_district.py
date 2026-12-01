@@ -19,8 +19,8 @@ from editing_helpers import (
     selected_record,
 )
 
-from tededit import district, headless, kernel, masking, placement_tools
-from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
+from tededit import district, headless, kernel, masking, placement_tools, slope_rule
+from tededit.agent import AgentContext, AgentToolError, ToolResult, reference, run_tool
 from tededit.agent.regularity import Finding, find_regular_shapes
 from tededit.agent.tools_district import (
     GRID_SPACING_WORLD,
@@ -78,6 +78,9 @@ ARGUMENTS: dict[str, object] = {
     "seed": 19,
 }
 MIN_OBJECT_COUNT = 15
+# A cliff across the district area: these columns climb by CLIFF_STEP_RAW_UNITS each, far past the steep slope.
+CLIFF_COLUMNS: slice = slice(30, 36)
+CLIFF_STEP_RAW_UNITS = 400
 MIN_BLOCK_COUNT = 8
 QUARTER_TURN_DEGREES = 90.0
 EDGE_BAND_WORLD = 200.0
@@ -1690,6 +1693,22 @@ def test_default_pavement_plate_has_no_street_paint(district_context: AgentConte
     assert interior_count > 0
     corridor: np.ndarray = _street_plane(layout, layers.shape) & masking.polygon_plane(AREA, layers.shape)
     assert np.all(layers[corridor] == 1)
+
+
+def test_pavement_leaves_cliffs_it_does_not_level(tmp_path: Path) -> None:
+    """Urban replay: the walled district paved 424 steep cells it never levelled, 0.019 of Mandalore's rock share."""
+    heights: np.ndarray = np.zeros((FIXTURE_SIDE_VERTICES, FIXTURE_SIDE_VERTICES), dtype=np.int16)
+    heights[:, CLIFF_COLUMNS] = np.arange(1, CLIFF_COLUMNS.stop - CLIFF_COLUMNS.start + 1) * CLIFF_STEP_RAW_UNITS
+    heights[:, CLIFF_COLUMNS.stop:] = heights[:, CLIFF_COLUMNS.stop - 1:CLIFF_COLUMNS.stop]
+    document: MapDocument = make_editable_map(tmp_path, heights)
+    document.obstacle_footprint = lambda type_crc: BUILDING.footprint
+    context: AgentContext = AgentContext(document, None, retype_provider(document))
+    before: np.ndarray = document.heights.copy()
+    run_tool(context, "build_district", {**ARGUMENTS, "area": [list(point) for point in AREA], "pavement_slot": 1})
+    cliff: np.ndarray = ((slope_rule.slope_plane(before) >= reference.STEEP_SLOPE_MIN_DEGREES)
+                         & (document.heights == before) & masking.polygon_plane(AREA, before.shape))
+    assert cliff.any(), "the fixture must put unlevelled cliff inside the district"
+    assert not np.any(document.layers[cliff] == 1)
 
 
 @pytest.mark.parametrize("paint_streets", (False, True))
