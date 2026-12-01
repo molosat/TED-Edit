@@ -219,7 +219,7 @@ def test_never_persisted(window, app, monkeypatch):
     """Checkpoints live in the session only: not in the saved sidecar, the
     autosave copy or the settings."""
     from dataclasses import replace
-    from tededit.tools.hotswap_spike import wait_for
+    from native_view_probes import wait_for
     doc = window.document
     raise_at(window, app)
     make(window, "Base")

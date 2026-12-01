@@ -17,9 +17,9 @@ from test_document_save import make_map  # noqa: F401  (synthetic land map fixtu
 
 @pytest.fixture(scope="module")
 def app():
-    from tededit.tools import hotswap_spike
-    hotswap_spike.keep_display_awake()
-    return hotswap_spike.application()
+    import native_view_probes
+    native_view_probes.keep_display_awake()
+    return native_view_probes.application()
 
 
 @pytest.fixture
@@ -27,7 +27,7 @@ def presenting_view(app):
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QWidget
     from tededit.d3d.renderer import load_dll
-    from tededit.tools import hotswap_spike
+    import native_view_probes
     from tededit.ui.d3d_view import D3DView
 
     try:
@@ -47,7 +47,7 @@ def presenting_view(app):
         view.expect_first_present()
         host.show()
         view.show()
-        assert hotswap_spike.wait_for(lambda: presented or failures, 3000)
+        assert native_view_probes.wait_for(lambda: presented or failures, 3000)
         assert presented and failures == []
         yield view
     finally:
@@ -60,7 +60,7 @@ def presenting_view(app):
 
 
 def test_resize_within_back_buffer_does_not_reset_and_presents_new_size(presenting_view):
-    from tededit.tools import hotswap_spike
+    import native_view_probes
 
     view = presenting_view
     renderer = view.renderer
@@ -70,7 +70,7 @@ def test_resize_within_back_buffer_does_not_reset_and_presents_new_size(presenti
     view.expect_first_present()
     start = perf_counter()
     view.resize(320, 240)
-    assert hotswap_spike.wait_for(lambda: presented, 3000)
+    assert native_view_probes.wait_for(lambda: presented, 3000)
     assert renderer.view_size == view._pixel_size()
     assert all(v <= b for v, b in zip(renderer.view_size, allocation))
     assert renderer.reset_count() == count and renderer.reset_generation == generation
@@ -79,7 +79,7 @@ def test_resize_within_back_buffer_does_not_reset_and_presents_new_size(presenti
 
 
 def test_resize_past_back_buffer_resets_exactly_once(presenting_view):
-    from tededit.tools import hotswap_spike
+    import native_view_probes
 
     view = presenting_view
     renderer = view.renderer
@@ -91,7 +91,7 @@ def test_resize_past_back_buffer_resets_exactly_once(presenting_view):
     view.expect_first_present()
     # Grow one dimension only, by more than the DPI rounding error.
     view.resize(int(buffer_w / ratio) + 2, 240)
-    assert hotswap_spike.wait_for(lambda: presented, 3000)
+    assert native_view_probes.wait_for(lambda: presented, 3000)
     assert renderer.view_size == view._pixel_size()
     assert renderer.view_size[0] > buffer_w
     assert renderer.back_buffer_size[0] >= renderer.view_size[0]
@@ -108,13 +108,13 @@ def test_resize_past_back_buffer_resets_exactly_once(presenting_view):
     assert renderer.reset_count() == count + 2
     presented.clear()
     view.expect_first_present()
-    assert hotswap_spike.wait_for(lambda: presented, 3000)
+    assert native_view_probes.wait_for(lambda: presented, 3000)
 
 
 def test_main_window_opens_land_map_and_presents_d3d_terrain(app, monkeypatch, tmp_path, make_map):
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QMessageBox
-    from tededit.tools import hotswap_spike
+    import native_view_probes
     from tededit.ui import main_window
     from tededit.ui.d3d_view import D3DTerrainView
 
@@ -143,13 +143,13 @@ def test_main_window_opens_land_map_and_presents_d3d_terrain(app, monkeypatch, t
         view.failed.connect(failures.append)
         view.first_presented.connect(presented.append)
         view.expect_first_present()
-        assert hotswap_spike.wait_for(lambda: bool(presented) or bool(failures), 3000), \
+        assert native_view_probes.wait_for(lambda: bool(presented) or bool(failures), 3000), \
             window.statusBar().currentMessage()
         assert failures == [] and presented, window.statusBar().currentMessage()
         assert window.terrain_view is view and window.view_host.widget_3d() is view
         assert window.tabs.currentWidget() is window.view_host.shortcut_owner()
         assert view.renderer is not None and not view._failed
-        assert view._hwnd == int(view.winId()) and hotswap_spike.native_window_alive(view._hwnd)
+        assert view._hwnd == int(view.winId()) and native_view_probes.native_window_alive(view._hwnd)
     finally:
         if view is not None:
             view.cleanup()
@@ -257,7 +257,7 @@ def test_pending_reset_with_destroyed_window_returns_window_lost(app, native_win
 @pytest.mark.parametrize("operation", ["capture", "render_target"])
 def test_pending_reset_auxiliary_window_loss_recovers_and_presents(app, native_windows, monkeypatch, operation):
     from tededit.d3d.renderer import WINDOW_LOST, WindowLostError
-    from tededit.tools import hotswap_spike
+    import native_view_probes
     from tededit.ui.d3d_view import D3DView
 
     create, destroy = native_windows
@@ -307,7 +307,7 @@ def test_pending_reset_auxiliary_window_loss_recovers_and_presents(app, native_w
         assert replaced == [replacement] and view._hwnd == replacement
         assert rebuilt == [old, view.renderer] and view.native_window_generation == 1
         assert (view.camera.yaw_deg, view.camera.distance) == (41.0, 777.0)
-        assert hotswap_spike.wait_for(lambda: bool(presented), 3000)
+        assert native_view_probes.wait_for(lambda: bool(presented), 3000)
         assert failures == [] and not view._failed
     finally:
         view.cleanup()
@@ -318,7 +318,7 @@ def test_pending_reset_auxiliary_window_loss_recovers_and_presents(app, native_w
 
 def test_forced_hwnd_replacement_recreates_and_presents(app):
     from PySide6.QtWidgets import QMainWindow
-    from tededit.tools import hotswap_spike
+    import native_view_probes
     from tededit.ui.d3d_view import D3DView
     window = QMainWindow()
     window.resize(800, 600)
@@ -326,7 +326,7 @@ def test_forced_hwnd_replacement_recreates_and_presents(app):
     window.setCentralWidget(view)
     window.show()
     try:
-        assert hotswap_spike.wait_for(lambda: view.renderer is not None)
+        assert native_view_probes.wait_for(lambda: view.renderer is not None)
         pose = view.camera
         pose.yaw_deg = 41.0
         view.camera = pose
@@ -336,10 +336,10 @@ def test_forced_hwnd_replacement_recreates_and_presents(app):
         view.first_presented.connect(presented.append)
         view.failed.connect(failures.append)
         before = int(view.winId())
-        method = hotswap_spike.force_new_native_window(view)
+        method = native_view_probes.force_new_native_window(view)
         assert method is not None, "no way to force a new HWND on this Qt build (see the spike record)"
         view.expect_first_present()
-        assert hotswap_spike.wait_for(lambda: presented, 3000)
+        assert native_view_probes.wait_for(lambda: presented, 3000)
         assert failures == []
         assert int(view.winId()) != before and replaced and replaced[-1] == int(view.winId())
         assert view.native_window_generation >= 1 and view.camera.yaw_deg == 41.0

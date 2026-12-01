@@ -36,7 +36,7 @@ from PySide6.QtWidgets import QMainWindow  # noqa: E402
 from stroke_timing import MILLISECONDS_PER_SECOND, MoveFrameRecorder, StrokeRun  # noqa: E402
 from tededit.document import MapDocument  # noqa: E402
 from tededit.terrain import CELL_SIZE  # noqa: E402
-from tededit.tools.hotswap_spike import percentile  # noqa: E402
+from native_view_probes import percentile  # noqa: E402
 from tededit.ui.main_window import MainWindow  # noqa: E402
 from test_native_phase7 import quiet, raise_window, settle_ui  # noqa: E402
 from test_native_ui_modern import app, game_root, make_window, wait_for  # noqa: E402,F401  (fixtures)

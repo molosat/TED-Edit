@@ -24,8 +24,8 @@ from PySide6.QtWidgets import QApplication, QTabBar, QWidget
 
 from parked_churn import IdleTurns, ParkedChurnCounter
 from tededit.ui.main_window import MainWindow
-from tededit.tools.hotswap_spike import (FRAME_MS, TARGET_MS, Probe, continuity_errors, interruption_frames,
-                                         percentile, swap_record)
+from native_view_probes import (FRAME_MS, TARGET_MS, Probe, continuity_errors, interruption_frames,
+                                percentile, swap_record)
 SIZES = {"small": (33, 33), "large": (257, 257)}
 RESULTS = {}
 # The OpenGL swap gate (assert_swap_gate). Modern and Legacy swaps are separate
@@ -55,17 +55,17 @@ def report():
 
 @pytest.fixture(scope="module")
 def app():
-    from tededit.tools import hotswap_spike
-    hotswap_spike.keep_display_awake()
-    application = hotswap_spike.application()
+    import native_view_probes
+    native_view_probes.keep_display_awake()
+    application = native_view_probes.application()
     if application.platformName().lower() != "windows":
         pytest.skip(f"Qt's windows platform is required (current: {application.platformName()})")
     return application
 
 
 def wait_for(condition, timeout_ms=8000):
-    from tededit.tools import hotswap_spike
-    return hotswap_spike.wait_for(condition, timeout_ms)
+    import native_view_probes
+    return native_view_probes.wait_for(condition, timeout_ms)
 
 
 def keep_on_top(window):
@@ -366,7 +366,7 @@ def test_resize_and_device_reset_keep_presenting(make_window, make_map):
 
 
 def test_hwnd_replacement_rebuilds_the_scene_in_modern(make_window, make_map):
-    from tededit.tools import hotswap_spike
+    import native_view_probes
     window = make_window()
     open_map(window, make_map, "small")
     assert switch(window, "modern") == (True, "")
@@ -380,7 +380,7 @@ def test_hwnd_replacement_rebuilds_the_scene_in_modern(make_window, make_map):
     view.camera = pose
     assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
     generation = view.native_window_generation
-    method = hotswap_spike.force_new_native_window(view)
+    method = native_view_probes.force_new_native_window(view)
     assert method is not None
     assert presents_again(view)
     rebuilt = scene_resources(view)

@@ -64,7 +64,7 @@ import numpy as np
 import pytest
 
 from tededit.sidecar import ProtectRegion, Sidecar
-from tededit.tools.hotswap_spike import percentile
+from native_view_probes import percentile
 from test_native_ui_modern import app, game_root, make_window, wait_for  # noqa: F401
 from test_native_tools import settled, tools_window
 from test_native_phase7 import RENDERER, cpu_ms, quiet, raise_window, series, settle_ui

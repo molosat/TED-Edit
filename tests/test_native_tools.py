@@ -23,7 +23,7 @@ from tededit import drop_zones, space_guides
 from tededit.model import MapModel
 from tededit.overlay_style import HALF_RATIO
 from tededit.terrain import CELL_SIZE
-from tededit.tools.hotswap_spike import percentile
+from native_view_probes import percentile
 from tededit.ui.main_window import MainWindow
 from tededit.ui.viewport_input import FeatureOverlays
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for  # noqa: F401

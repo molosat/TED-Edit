@@ -22,7 +22,6 @@ OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
 to use it. If the DLL or its runtime cannot load, or Qt is not using the
 Windows platform, the application reports the reason and tries OpenGL.
-The standalone `d3d_spike` command remains available for diagnostics.
 
 ## Build and run
 
@@ -36,7 +35,7 @@ C:\Program Files (x86)\Microsoft DirectX SDK (June 2010)
 ```
 
 Install the June 2010 DirectX runtime's x64 D3DX9_43.dll and the VC++ x64 runtime
-on the machine running the spike. The modern Windows SDK alone does not provide
+on the machine running the editor. The modern Windows SDK alone does not provide
 D3DX9. No game assets are bundled.
 
 From the repository root, in cmd.exe:
@@ -44,7 +43,7 @@ From the repository root, in cmd.exe:
 ```bat
 native\tedrender\build.cmd
 set TEDEDIT_GAME=C:\path\to\Star Wars Empire at War\corruption
-py -3.12 -m tededit.tools.d3d_spike C:\maps\MAP.ted
+py -3.12 -m tededit C:\maps\MAP.ted
 ```
 
 `TEDEDIT_GAME` is optional when `find_game_roots()` finds the installation.

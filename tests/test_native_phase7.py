@@ -23,7 +23,7 @@ import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtWidgets import QApplication
 
-from tededit.tools.hotswap_spike import percentile
+from native_view_probes import percentile
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for  # noqa: F401
 from test_native_tools import ground_pixel, settled, tools_window
 from preview_guard import DENSITY_READS, DENSITY_SCOPES, gesture_reads, preview_reads

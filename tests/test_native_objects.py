@@ -36,7 +36,7 @@ from tededit.model import ObjectInfo
 from tededit.overlay_shapes import WorldBounds
 from tededit.overlay_style import ALPHA_MAX, HALF_RATIO, MODERN_STYLE
 from tededit.terrain import HeightfieldGeometry
-from tededit.tools.hotswap_spike import percentile
+from native_view_probes import percentile
 from tededit.ui.main_window import MainWindow
 from tededit.ui.terrain3d import Terrain3DView
 from tededit.ui.d3d_view import D3DTerrainView

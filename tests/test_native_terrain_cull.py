@@ -17,7 +17,7 @@ from tededit import terrain
 from tededit.terrain import CELL_SIZE
 from tededit.d3d.camera import EditorCamera
 from tededit.d3d.terrain_passes import CHUNK_CELLS
-from tededit.tools.hotswap_spike import percentile
+from native_view_probes import percentile
 from tededit.ui.d3d_view import D3DTerrainView
 from tededit.ui.main_window import MainWindow
 

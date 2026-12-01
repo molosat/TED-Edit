@@ -23,7 +23,7 @@ from PySide6.QtWidgets import QApplication
 
 from tededit.document import MapDocument
 from tededit.d3d.camera import EditorCamera
-from tededit.tools.hotswap_spike import TARGET_MS, percentile
+from native_view_probes import TARGET_MS, percentile
 from test_document_save import fx
 from test_native_d3d_lifecycle import make_map  # noqa: F401
 from layer_menu_pick import LayerMenuPick

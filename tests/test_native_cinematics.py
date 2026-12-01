@@ -18,7 +18,7 @@ from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from tededit.tga import read_tga
-from tededit.tools.hotswap_spike import percentile
+from native_view_probes import percentile
 from tededit.ui.key_strip import TRACK_COLOURS
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for, presents_again  # noqa: F401
 from test_native_objects import _is_amber, frame_image, near, _thread_cycles, _cycles_per_ms, send as send_view
