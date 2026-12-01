@@ -1,8 +1,9 @@
 """Journey 1, "First land map": New Land 5x5, the Overhead camera, Raise/Lower/Smooth strokes,
 the [ and ] brush size keys, Undo and Redo, Save As through the native dialog, Save with its
-backup, Revert, reopen from Recent files, then a sweep over the Height tool's other context-bar
-options. Each step acts with real input and proves itself from editor state; the runner takes
-the stills. Spec: the design notes, "Journeys" item 1.
+backup, Revert, reopen from Recent files, then a sweep over the Height tool's other brush
+options in the context bar and Tool details. Each step acts with real input and proves itself
+from editor state; the runner takes the stills.
+Spec: the design notes, "Journeys" item 1.
 
 Acts record what later proofs compare against in _JourneyMemory; proofs only read it."""
 
@@ -22,6 +23,7 @@ from tededit.controllers.schema import Setting
 from tededit.controllers.terrain import WHEEL_FACTOR, HeightController
 from tededit.document import MapDocument
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.right_panel import RightPanel
 
 from .controls import map_point_to_screen, resolve_widget
 from .isolation import output_folder
@@ -69,6 +71,8 @@ UNTITLED_TITLE_PREFIX = "Untitled"
 OVERHEAD_MODE = "Overhead"
 OVERHEAD_BUTTON = "camera.mode.Overhead"
 
+# Falloff and shape are not ranked into the Modern context bar; Tool details shows them.
+TOOL_DETAILS_BUTTON = "toolDetails"
 OPERATION_FIELD = "height.operation.combo"
 SHAPE_FIELD = "height.shape.combo"
 FALLOFF_FIELD = "height.falloff.combo"
@@ -333,17 +337,30 @@ def _choices_ending_with_default(setting: Setting) -> list[str]:
 
 
 def _sweep_steps() -> list[Step]:
-    """Every falloff and shape choice once, then strength and size at their minimum and maximum."""
+    """Strength and size at their minimum and maximum, then every falloff and shape choice once.
+    Strength and size go first: once Tool details is open it shows them too, and a field
+    name must match one visible widget."""
     sweep: list[Step] = []
-    for setting_name, field_name in (("falloff", FALLOFF_FIELD), ("shape", SHAPE_FIELD)):
-        for value in _choices_ending_with_default(_height_setting(setting_name)):
-            sweep.append(_setting_step(setting_name, field_name, value, value))
     for setting_name, field_name in (("strength", STRENGTH_FIELD), ("radius", RADIUS_FIELD)):
         setting: Setting = _height_setting(setting_name)
         assert not callable(setting.range), f"{setting_name}'s range needs a controller"
         for bound in setting.bounds(None):
             sweep.append(_setting_step(setting_name, field_name, plain_number_text(bound), bound))
+    sweep.append(Step("Open Tool details", (HEIGHT_BRUSHES,), _act_open_tool_details, _prove_tool_details_open))
+    for setting_name, field_name in (("falloff", FALLOFF_FIELD), ("shape", SHAPE_FIELD)):
+        for value in _choices_ending_with_default(_height_setting(setting_name)):
+            sweep.append(_setting_step(setting_name, field_name, value, value))
     return sweep
+
+
+def _act_open_tool_details(window: MainWindow) -> None:
+    click(resolve_widget(window, TOOL_DETAILS_BUTTON).center())
+
+
+def _prove_tool_details_open(window: MainWindow) -> None:
+    panel: RightPanel = window.shell.right_panel
+    is_height_details: bool = panel.tabs.currentWidget() is panel.details and panel.controller_id == "height"
+    require(is_height_details, f"Tool details shows {panel.controller_id!r}, tab {panel.tabs.currentWidget()!r}")
 
 
 def plain_number_text(value: float) -> str:

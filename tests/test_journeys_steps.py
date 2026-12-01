@@ -39,7 +39,16 @@ from tests.journeys.controls import (
     global_rect,
     map_point_to_screen,
     resolve_command,
+    resolve_widget,
     widget_addresses,
+)
+from tests.journeys.isolation import WINDOW_HEIGHT_PX, WINDOW_WIDTH_PX
+from tests.journeys.j01_first_land_map import (
+    FALLOFF_FIELD,
+    RADIUS_FIELD,
+    SHAPE_FIELD,
+    STRENGTH_FIELD,
+    TOOL_DETAILS_BUTTON,
 )
 from tests.journeys.real_input import MODIFIER_KEYS, NAMED_KEYS, parse_key_chord
 
@@ -49,10 +58,10 @@ WORLD_UNITS_PER_CELL = 20.0
 INTERACTIVE_CLASSES: tuple[type[QWidget], ...] = (QAbstractButton, QComboBox, QAbstractSlider, QLineEdit,
                                                   QAbstractSpinBox)
 # Ratchet: interactive widgets with no address at 1280x800 on the Height tool, measured
-# 2026-11-23. Modern 13: the asset browser's 11 buttons and search box, the context bar's
-# More button. Legacy 13: the 11 panel and mode bar buttons, the tool page's 2 scroll bars.
+# 2026-11-23. Modern 12: the asset browser's 11 buttons and search box. Legacy 13: the 11
+# panel and mode bar buttons, the tool page's 2 scroll bars.
 # Milestone M2 drives this to zero; lower it as widgets get names, never raise it.
-UNADDRESSED_WIDGET_COUNT = 26
+UNADDRESSED_WIDGET_COUNT = 25
 
 
 @pytest.fixture
@@ -93,6 +102,19 @@ def test_resolve_missing_command_raises_with_id(map_window: MainWindow) -> None:
     with pytest.raises(ControlNotFound, match="disabled") as disabled:
         resolve_command(map_window, "edit.undo")
     assert disabled.value.target == "edit.undo"
+
+
+def test_j01_sweep_fields_resolve_in_sweep_order(map_window: MainWindow) -> None:
+    """The context bar shows strength and radius; falloff and shape live in Tool details."""
+    map_window.resize(WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX)
+    enter_modern_on_height(map_window)
+    for field_name in (STRENGTH_FIELD, RADIUS_FIELD):
+        resolve_widget(map_window, field_name)
+    resolve_widget(map_window, TOOL_DETAILS_BUTTON)
+    map_window.shell.context_bar.more.click()
+    QApplication.processEvents()
+    for field_name in (FALLOFF_FIELD, SHAPE_FIELD):
+        resolve_widget(map_window, field_name)
 
 
 def test_map_point_round_trip(map_window: MainWindow) -> None:

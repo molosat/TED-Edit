@@ -216,6 +216,7 @@ class ContextBar(QFrame):
         self.ruler: ElidedLabel = ElidedLabel(self)
         self.ruler.hide()
         self.more: QToolButton = QToolButton(self)
+        self.more.setObjectName("toolDetails")
         self.more.setText("Tool details")
         self.more.setToolTip("Open Tool details · Down opens more settings")
         self.more.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
