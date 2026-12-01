@@ -7,7 +7,6 @@ import logging
 import pytest
 from PySide6.QtCore import QModelIndex, QRect, Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListView, QPushButton
 
 from tededit.templates import TemplateChoice, TemplateProvider
@@ -20,6 +19,7 @@ from tededit.ui.theme.widgets import StatusStrip
 from tededit.ui.shells.modern import ModernShell
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window  # noqa: F401
 from test_ui_interface_switch import switch
+from test_ui_session import run_until
 
 CATALOGUE_CARD_COUNT = 300
 LARGE_CATALOGUE_CARD_COUNT = 3000
@@ -30,7 +30,11 @@ PARTIAL_ROW_SCROLL_OFFSET_PX = 7
 SCROLLED_CARD_ROW = 180
 WIDE_WINDOW_WIDTH_PX = 2500
 WINDOW_HEIGHT_PX = 900
-PRIORITY_SETTLE_MS = 90
+
+
+def wait_for_priority(browser: AssetBrowser) -> None:
+    # Wait for the debounced send itself: a fixed wait misses it when a loaded machine runs the timer late.
+    run_until(QApplication.instance(), lambda: not browser._priority_scheduled)
 
 
 def test_category_chips_fit_content(modern_objects: MainWindow, app: QApplication) -> None:
@@ -81,7 +85,7 @@ def test_scroll_and_category_prioritise_visible_cards(
     app.processEvents()
     # Preserve the real manager rank so this checks what its queue consumes.
     browser.view.scrollTo(browser.proxy.index(SCROLLED_CARD_ROW, 0), QListView.PositionAtTop)
-    QTest.qWait(PRIORITY_SETTLE_MS)
+    wait_for_priority(browser)
     visible: list[AssetCard] = [
         browser.proxy.index(row, 0).data(Qt.UserRole)
         for row in range(browser.proxy.rowCount())
@@ -91,7 +95,7 @@ def test_scroll_and_category_prioritise_visible_cards(
     rank: dict[tuple[str, str], int] = modern_objects.thumbnail_manager._rank
     assert [key for key in rank][:len(visible)] == [(card.name, card.kind) for card in visible]
     browser.set_chip("Units")
-    QTest.qWait(PRIORITY_SETTLE_MS)
+    wait_for_priority(browser)
     assert next(iter(modern_objects.thumbnail_manager._rank)) == ("UNIT", "land")
 
 
@@ -215,7 +219,7 @@ def test_collapsed_category_still_prioritises_filter(modern_objects: MainWindow)
     browser._catalogue_dirty = False
     browser.set_collapsed(True)
     browser.set_chip("Units")
-    QTest.qWait(PRIORITY_SETTLE_MS)
+    wait_for_priority(browser)
     assert list(modern_objects.thumbnail_manager._rank) == [("UNIT", "land"), ("PROP", "land")]
 
 
@@ -237,7 +241,7 @@ def test_large_catalogue_bounds_visible_model_and_geometry_queries(
     app.processEvents()
     browser.view.scrollTo(browser.proxy.index(SCROLLED_CARD_ROW, 0), QListView.PositionAtTop)
     browser.view.verticalScrollBar().setValue(browser.view.verticalScrollBar().value() + PARTIAL_ROW_SCROLL_OFFSET_PX)
-    QTest.qWait(PRIORITY_SETTLE_MS)
+    wait_for_priority(browser)
     visible: list[tuple[str, str]] = [
         (card.name, card.kind)
         for row in range(browser.proxy.rowCount())

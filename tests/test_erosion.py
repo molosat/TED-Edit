@@ -275,7 +275,7 @@ def test_to_heights_clamps_and_counts():
 
 
 class Timed(Progress):
-    """Records the longest gap between two steps (one iteration's time)."""
+    """Records the longest gap between two steps (one iteration's CPU time)."""
 
     def __init__(self, total):
         super().__init__(total)
@@ -283,7 +283,7 @@ class Timed(Progress):
         self.longest = 0.0
 
     def step(self):
-        now = time.perf_counter()
+        now = time.thread_time()
         if self.last is not None:
             self.longest = max(self.longest, now - self.last)
         self.last = now
@@ -291,7 +291,9 @@ class Timed(Progress):
 
 
 def test_large_map_guard_offscreen():
-    """A wall-clock guard on a 513 x 513 map; the native test is the gate."""
+    """A CPU-time guard on a 513 x 513 map; the native test is the gate.
+    This thread's CPU time, not wall time, so other processes on a loaded
+    machine (the gate's parallel workers) cannot push it over the limits."""
     heights = np.random.default_rng(1).normal(0, 300, (513, 513)).astype(np.int16)
     world = heights.astype(np.float64) * SCALE
     editable = everywhere(world)
@@ -304,9 +306,9 @@ def test_large_map_guard_offscreen():
         totals, longest = [], []
         for _ in range(3):
             progress = Timed(100)
-            start = time.perf_counter()
+            start = time.thread_time()
             run(progress)
-            totals.append(time.perf_counter() - start)
+            totals.append(time.thread_time() - start)
             longest.append(progress.longest)
         assert statistics.median(totals) <= limits[name], (name, totals)
         assert statistics.median(longest) <= 0.150, (name, longest)

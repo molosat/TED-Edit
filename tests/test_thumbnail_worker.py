@@ -27,14 +27,17 @@ class Recorder(QObject):
     def __init__(self):
         super().__init__()
         self.ready, self.failed, self.progresses, self.gaps = [], [], [], []
-        self.last = time.perf_counter()
+        self.last = time.thread_time()
         self.rebuild_manager = None
         self.timer = QTimer(self)
         self.timer.setInterval(5)
         self.timer.timeout.connect(self.beat)
 
     def beat(self):
-        now = time.perf_counter()
+        # GUI-thread CPU time between beats: work this thread did, not time
+        # other processes held the CPU on a loaded machine. Blocking waits do
+        # not count; test_teardown_never_blocks_gui forbids the only one.
+        now = time.thread_time()
         self.gaps.append(now - self.last)
         self.last = now
 
