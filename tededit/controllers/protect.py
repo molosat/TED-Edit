@@ -38,7 +38,6 @@ class ProtectController(ToolController):
     )
     COMMANDS = (
         Command("protect.draw", "Draw protect region", "draw", availability=lambda c: c.availability(),
-                transaction_boundary="none",
                 tooltip="Choose the Protect tool: click corners or Shift+drag a lasso, then Enter"),
         Command("protect.delete", "Delete region", "delete", availability=lambda c: c.selected_availability(),
                 tooltip="Delete the selected protect region"),

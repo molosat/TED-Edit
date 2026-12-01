@@ -115,7 +115,7 @@ class ShapeController(ToolController):
     COMMANDS = (
         Command("shape.apply", "Apply", "apply", availability=_pending,
                 tooltip="Apply the pending Ramp or Plateau (Enter)"),
-        Command("shape.cancel", "Cancel", "cancel", availability=_pending, transaction_boundary="none",
+        Command("shape.cancel", "Cancel", "cancel", availability=_pending,
                 tooltip="Discard the pending Ramp or Plateau (Esc)"),
     )
 

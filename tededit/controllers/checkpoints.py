@@ -40,17 +40,16 @@ class CheckpointController(ToolController):
     )
     COMMANDS = (
         Command("checkpoints.create", "Checkpoint...", "create", availability=lambda c: c._map_state(),
-                transaction_boundary="none", tooltip="Name the current point in the map's history"),
+                tooltip="Name the current point in the map's history"),
         Command("checkpoints.list", "Checkpoints...", "show_list", target_document="none",
-                transaction_boundary="view", tooltip="Show the checkpoints list"),
+                tooltip="Show the checkpoints list"),
         Command("checkpoints.jump", "Jump to checkpoint", "jump", availability=lambda c: c._selected_state(),
-                transaction_boundary="none", tooltip="Undo or redo to the selected checkpoint"),
+                tooltip="Undo or redo to the selected checkpoint"),
         Command("checkpoints.diff", "Show differences", "toggle_diff", availability=lambda c: c._selected_state(),
-                transaction_boundary="view",
                 tooltip="Show or hide what changed since the selected checkpoint (heights, slots, passability "
                         "and objects)"),
         Command("checkpoints.delete", "Delete checkpoint", "delete", availability=lambda c: c._selected_state(),
-                transaction_boundary="view", tooltip="Forget the selected checkpoint"),
+                tooltip="Forget the selected checkpoint"),
     )
 
     def __init__(self, hub):

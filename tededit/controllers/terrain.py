@@ -309,11 +309,11 @@ def mask_commands(family):
     and Clear removes it."""
     return (
         Command(f"{family}.mask_polygon_draw", "Draw mask polygon", "mask_polygon_draw",
-                availability=_mask_draw(family), transaction_boundary="none",
+                availability=_mask_draw(family),
                 tooltip="Click corners or Shift+drag a lasso, then Enter: the brush changes only vertices "
                         "inside it (outside with Invert); Esc cancels"),
         Command(f"{family}.mask_polygon_clear", "Clear mask polygon", "mask_polygon_clear",
-                availability=_mask_clear(family), transaction_boundary="none",
+                availability=_mask_clear(family),
                 tooltip="Remove the mask polygon"),
     )
 
@@ -666,7 +666,7 @@ class HeightController(TerrainController):
         Setting("shape", str, "circle", "Shape", "Brush", 0, choices=(("circle", "circle"), ("square", "square")),
                 applicability=_brush_control),
         Setting("radius", float, 100.0, "Radius", "Brush", 1, range=(1.0, 100000.0), decimals=2,
-                applicability=_brush_control, key_hint="[ ]", presentation=NumericPresentation(
+                applicability=_brush_control, presentation=NumericPresentation(
                     display_decimals=2, step=1, slider_range=RADIUS_WORKING_RANGE_WORLD, unit="world units")),
         Setting("strength", float, 1.0, "Strength", "Brush", 2, range=(0.0, 1000000.0), decimals=3,
                 applicability=_brush_control, presentation=NumericPresentation(
@@ -738,19 +738,18 @@ class HeightController(TerrainController):
         Command("height.recompute", "Recompute", "recompute", availability=_height_map,
                 legacy_alias="Recompute height map"),
         Command("height.export_png", "Export PNG...", "export_png", parameters=(Parameter("path", str, "PNG file"),),
-                availability=_height_map, transaction_boundary="file", legacy_alias="Export height map"),
+                availability=_height_map, legacy_alias="Export height map"),
         Command("height.round", "Round heights...", "round_heights", availability=_round_available,
                 tooltip="Round heights to the Round to grid, with the height mask (asks with a count first)"),
         Command("height.load_tip", "Brush image...", "load_tip", target_document="none",
-                transaction_boundary="none",
                 tooltip="Load a greyscale PNG as the height brushes' image (for this session)"),
         Command("height.terrace_reroll", "Re-roll", "terrace_reroll", availability=_for_tool("Terrace"),
-                transaction_boundary="none", tooltip="A new Terrace seed (new jittered levels)"),
+                tooltip="A new Terrace seed (new jittered levels)"),
         *mask_commands("height"),
         Command("brush.smaller", "Smaller brush", "smaller", target_document="none", shortcut=("[",),
-                transaction_boundary="none", scope="viewport"),
+                scope="viewport"),
         Command("brush.larger", "Larger brush", "larger", target_document="none", shortcut=("]",),
-                transaction_boundary="none", scope="viewport"),
+                scope="viewport"),
     )
 
     def configure(self, document):

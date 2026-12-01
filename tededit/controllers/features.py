@@ -72,8 +72,6 @@ PENDING_OPEN = "Finish or cancel the pending track first"
 NO_TRACK = "Select a track or start one with Ctrl+Shift+click"
 NO_ZONE = "Select a zone"
 ATLAS_CELLS = 4
-NOT_EDITS = {("decals", "add"), ("tracks", "new_track"), ("tracks", "cancel_track"),
-             *(("zones", mode) for mode in ZONE_MODES)}
 
 
 def _text(value):
@@ -120,8 +118,7 @@ COMMAND_ALIASES = {"zones.generate": "Automatically Generate AI Hint Zones"}
 def _commands(family):
     return tuple(Command(f"{family}.{command}", label, f"cmd_{command}",
                          legacy_alias=COMMAND_ALIASES.get(f"{family}.{command}"),
-                         availability=lambda c, command=command: c.gate(command),
-                         transaction_boundary="none" if (family, command) in NOT_EDITS else "undo-entry")
+                         availability=lambda c, command=command: c.gate(command))
                  for label, command in BUTTONS[family].items())
 
 

@@ -35,10 +35,9 @@ class MeasureController(ToolController):
     )
     COMMANDS = (
         Command("measure.tool", "Measure", "choose", target_document="none", shortcut=("M",), scope="viewport",
-                transaction_boundary="none",
                 tooltip="Measure lengths, rise, grade and slope over the terrain (M)"),
         Command("measure.clear", "Clear measurement", "clear", target_document="none", availability=_measured,
-                transaction_boundary="none", tooltip="Remove every measured point (Esc)"),
+                tooltip="Remove every measured point (Esc)"),
     )
 
     def __init__(self, hub):

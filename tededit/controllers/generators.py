@@ -115,11 +115,11 @@ class GeneratorController(ToolController):
 
     COMMANDS = (
         Command("generators.erosion", "Erosion...", "open_erosion", availability=_available,
-                target_document="none", transaction_boundary="none",
+                target_document="none",
                 tooltip="Erode the terrain (thermal or hydraulic) over the whole map or a Plateau polygon, "
                         "previewed before Apply"),
         Command("generators.autopaint", "Auto-paint...", "open_autopaint", availability=_available,
-                target_document="none", transaction_boundary="none",
+                target_document="none",
                 tooltip="Paint texture slots by height, slope and mask rules over the whole map or a Fill "
                         "texture polygon, previewed before Apply"),
     )

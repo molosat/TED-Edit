@@ -56,9 +56,9 @@ class FavouritesController(ToolController):
 
     COMMANDS = (
         Command("favourites.pin", "Pin type to Favourites", "pin", availability=lambda c: _state(c, True),
-                target_document="none", transaction_boundary="none", tooltip=PIN_TIP),
+                target_document="none", tooltip=PIN_TIP),
         Command("favourites.unpin", "Unpin type from Favourites", "unpin",
-                availability=lambda c: _state(c, False), target_document="none", transaction_boundary="none",
+                availability=lambda c: _state(c, False), target_document="none",
                 tooltip=UNPIN_TIP),
     )
 

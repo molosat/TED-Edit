@@ -133,11 +133,11 @@ class TransferController(ToolController):
                 tooltip="Copy a rectangle of another land map's heights, texture slots (matched by name), "
                         "passability and objects (new ids) into this map as one undo entry"),
         Command("transfer.export_heights_png", "Height map as 16-bit PNG...", "export_heights_png",
-                availability=_heights_readable, transaction_boundary="file",
+                availability=_heights_readable,
                 tooltip="Write the heights as a 16-bit greyscale PNG; the status gives the Min and Max "
                         "that restore them"),
         Command("transfer.export_heights_r16", "Height map as R16...", "export_heights_r16",
-                availability=_heights_readable, transaction_boundary="file",
+                availability=_heights_readable,
                 tooltip="Write the heights as little-endian 16-bit R16; the status gives the Min and Max "
                         "that restore them"),
         Command("transfer.import_objects", "Objects (CSV or JSON)...", "import_objects",
@@ -145,10 +145,10 @@ class TransferController(ToolController):
                 tooltip="Place the rows of a CSV or JSON object table as one undo entry with new ids; "
                         "rows that cannot be placed are listed by line first"),
         Command("transfer.export_selected_objects", "Selected objects (CSV or JSON)...", "export_selected_objects",
-                availability=_selection_exportable, transaction_boundary="file",
+                availability=_selection_exportable,
                 tooltip="Write the selected objects as a CSV or JSON object table"),
         Command("transfer.export_all_objects", "All objects (CSV or JSON)...", "export_all_objects",
-                availability=_objects_exportable, transaction_boundary="file",
+                availability=_objects_exportable,
                 tooltip="Write every object, hidden and locked ones included, as a CSV or JSON object table"),
     )
 

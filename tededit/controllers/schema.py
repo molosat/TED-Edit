@@ -129,7 +129,6 @@ class Setting:
     commit_policy: CommitPolicy = CommitPolicy.IMMEDIATE
     value_state: Callable | None = None
     target_document: str | None = None
-    key_hint: str | None = None
     legacy_alias: str | None = None
     modern: bool = False
     surface: str = "details"
@@ -213,7 +212,6 @@ class Command:
     target_document: str = "map"           # "map", "cinematic", "replay" or "none"
     parameters: tuple = ()
     availability: Callable | None = None   # controller -> Applicability (reason = unavailable_reason)
-    transaction_boundary: str = "undo-entry"   # "undo-entry", "file", "view" or "none"
     shortcut: tuple = ()
     legacy_alias: str | None = None
     modern: bool = False

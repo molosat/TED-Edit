@@ -119,8 +119,7 @@ class PrefabController(ToolController):
                 tooltip="Save the selected objects as a prefab in your library"),
         Command("prefabs.place", "Place prefab", "arm", availability=_place,
                 tooltip="Place the chosen prefab: click the map; R turns it 15°, Shift+R 90°"),
-        Command("prefabs.cancel", "Cancel prefab", "disarm", availability=_armed, target_document="none",
-                transaction_boundary="none"),
+        Command("prefabs.cancel", "Cancel prefab", "disarm", availability=_armed, target_document="none"),
         # A window shortcut, as R is: Legacy's 2D map has no viewport actions.
         Command("prefabs.rotate_quarter", "Rotate prefab 90°", "rotate_quarter", availability=_armed,
                 shortcut=("Shift+R",)),

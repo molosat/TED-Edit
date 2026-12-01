@@ -113,11 +113,10 @@ class GameplayController(ToolController):
     )
     COMMANDS = (
         Command("gameplay.balance", "Run balance report", "run_balance", availability=_can_run,
-                transaction_boundary="none",
                 tooltip="Measure ground paths between the starts, pads and capture points (in the background)"),
         Command("gameplay.balance_cancel", "Cancel balance report", "cancel_balance", availability=_running,
-                transaction_boundary="none", tooltip="Stop the running balance report"),
-        Command("map.check", "Check map", "run_check", availability=_can_check, transaction_boundary="none",
+                tooltip="Stop the running balance report"),
+        Command("map.check", "Check map", "run_check", availability=_can_check,
                 shortcut=("F7",), tooltip="Run the Check map rules C1-C12 and list the findings"),
     )
 

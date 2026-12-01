@@ -22,7 +22,7 @@ class Fake:
 
 
 RADIUS = Setting("radius", float, 100.0, "Radius", "Brush", 1, range=(1.0, 1000.0), decimals=2,
-                 key_hint="[ ]", legacy_alias="Brush Size")
+                 legacy_alias="Brush Size")
 
 
 def test_coerce_rounds_to_the_spin_box_precision_and_checks_range():

@@ -57,10 +57,10 @@ class BrushPresetController(ToolController):
 
     COMMANDS = (
         Command("presets.save", "Save brush preset...", "save", availability=_writable,
-                target_document="none", transaction_boundary="none",
+                target_document="none",
                 tooltip=SAVE_TIP),
         Command("presets.delete", "Delete brush preset...", "delete", availability=_deletable,
-                target_document="none", transaction_boundary="none",
+                target_document="none",
                 tooltip=DELETE_TIP),
     )
 

@@ -56,10 +56,10 @@ class TacticalController(ToolController):
 
     COMMANDS = (
         Command("tactical.preview", "Tactical preview", "toggle", target_document="none",
-                availability=_ready, transaction_boundary="view",
+                availability=_ready,
                 tooltip="Preview the game's tactical camera (view only)"),
         Command("tactical.next_opening", "Next opening camera", "next_opening", target_document="none",
-                availability=_ready, transaction_boundary="view",
+                availability=_ready,
                 tooltip="Show the next start's opening camera in the tactical preview"),
     )
 

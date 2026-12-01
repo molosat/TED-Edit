@@ -186,14 +186,13 @@ class ViewController(ToolController):
     attribute = "view"
     SETTINGS = _layer_settings()
     COMMANDS = (
-        Command("view.fit", "&Fit", "fit", target_document="none", shortcut=("F",), transaction_boundary="view"),
-        Command("view.map_camera", "Map camera", "map_camera", target_document="none",
-                transaction_boundary="view"),
+        Command("view.fit", "&Fit", "fit", target_document="none", shortcut=("F",)),
+        Command("view.map_camera", "Map camera", "map_camera", target_document="none"),
         *(Command(f"view.toggle_{layer}", f"View {layer.capitalize()}", f"toggle_{layer}", target_document="none",
-            shortcut=(key,), transaction_boundary="view", legacy_alias="View Passability" if layer == "passability" else None)
+            shortcut=(key,), legacy_alias="View Passability" if layer == "passability" else None)
           for layer, key in (("objects", "Ctrl+H"), ("passability", "Ctrl+P"), ("wireframe", "Ctrl+W"), ("water", "Ctrl+I"), ("fog", "Ctrl+F"))),
         Command("view.grid_custom", "Custom grid...", "grid_custom", target_document="none",
-                transaction_boundary="view", tooltip="Choose the custom grid's step in world units"),
+                tooltip="Choose the custom grid's step in world units"),
     )
 
     def __init__(self, hub):

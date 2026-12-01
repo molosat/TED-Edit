@@ -61,7 +61,7 @@ class BoundsController(ToolController):
     )
     COMMANDS = (
         Command("bounds.toggle", "Drag playable bounds", "toggle", availability=_bounds_editable,
-                transaction_boundary="none", tooltip=TOOLTIP),
+                tooltip=TOOLTIP),
     )
 
     def __init__(self, hub):

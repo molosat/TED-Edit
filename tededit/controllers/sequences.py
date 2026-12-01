@@ -331,11 +331,10 @@ def _redo(c):
 def _file_commands(prefix, label):
     path = (Parameter("path", str, label),)
     return (
-        Command(f"{prefix}.new", "New", "new", target_document=prefix, transaction_boundary="file"),
-        Command(f"{prefix}.open", "Open", "open", target_document=prefix, parameters=path, transaction_boundary="file"),
-        Command(f"{prefix}.save", "Save", "save", target_document=prefix, transaction_boundary="file"),
-        Command(f"{prefix}.save_as", "Save As", "save_as", target_document=prefix, parameters=path,
-                transaction_boundary="file"),
+        Command(f"{prefix}.new", "New", "new", target_document=prefix),
+        Command(f"{prefix}.open", "Open", "open", target_document=prefix, parameters=path),
+        Command(f"{prefix}.save", "Save", "save", target_document=prefix),
+        Command(f"{prefix}.save_as", "Save As", "save_as", target_document=prefix, parameters=path),
     )
 
 
@@ -412,30 +411,25 @@ class CinematicsController(SequenceController):
         # Phase 5 Decision 6 (I6, I7): the editor's V, C and T as viewport commands,
         # installed on the viewport shortcut owner so letters typed in a field never reach them.
         Command("cinematic.toggle_look_through", "Look Through Camera", "toggle_look_through",
-                target_document="none", availability=_open, transaction_boundary="none",
+                target_document="none", availability=_open,
                 shortcut=("V",), scope="viewport"),
         Command("cinematic.camera_track", "Camera track", "camera_track", target_document="none",
-                availability=_open, transaction_boundary="none", shortcut=("C",), scope="viewport"),
+                availability=_open, shortcut=("C",), scope="viewport"),
         Command("cinematic.target_track", "Target track", "target_track", target_document="none",
-                availability=_open, transaction_boundary="none", shortcut=("T",), scope="viewport"),
+                availability=_open, shortcut=("T",), scope="viewport"),
         # Phase 5 Decision 7 (I4): time-based playback and key stepping on the current track.
-        Command("cinematic.play", "Play", "play", target_document="none", availability=_playable,
-                transaction_boundary="none"),
-        Command("cinematic.pause", "Pause", "pause", target_document="none", availability=_pausable,
-                transaction_boundary="none"),
-        Command("cinematic.stop", "Stop", "stop", target_document="none", availability=_stoppable,
-                transaction_boundary="none"),
+        Command("cinematic.play", "Play", "play", target_document="none", availability=_playable),
+        Command("cinematic.pause", "Pause", "pause", target_document="none", availability=_pausable),
+        Command("cinematic.stop", "Stop", "stop", target_document="none", availability=_stoppable),
         Command("cinematic.previous_key", "Previous Key", "previous_key", target_document="none",
-                availability=lambda c: _when(c.neighbour_key(-1) is not None, "No earlier key on this track"),
-                transaction_boundary="none"),
+                availability=lambda c: _when(c.neighbour_key(-1) is not None, "No earlier key on this track")),
         Command("cinematic.next_key", "Next Key", "next_key", target_document="none",
-                availability=lambda c: _when(c.neighbour_key(1) is not None, "No later key on this track"),
-                transaction_boundary="none"),
+                availability=lambda c: _when(c.neighbour_key(1) is not None, "No later key on this track")),
         # Phase 5 Decision 8 (I9): capture through the view's offscreen path (K40, K41).
         Command("cinematic.choose_capture_folder", "Choose Capture Folder", "choose_capture_folder",
-                target_document="none", availability=_open, transaction_boundary="none"),
+                target_document="none", availability=_open),
         Command("cinematic.capture", "Capture", "capture", target_document="none",
-                availability=lambda c: c.capture_availability(), transaction_boundary="none"),
+                availability=lambda c: c.capture_availability()),
     )
 
     def first_frame(self):
@@ -1074,22 +1068,18 @@ class EventsController(SequenceController):
                 editor_id="replay_events", applicability=_open),
     )
     COMMANDS = (
-        Command("replay.new", "New", "new", target_document="replay", transaction_boundary="file"),
-        Command("replay.open", "Open", "open", target_document="replay", parameters=(Parameter("path", str, "Replay"),),
-                transaction_boundary="file"),
-        Command("replay.save", "Save", "save", target_document="replay", availability=_open,
-                transaction_boundary="file"),
+        Command("replay.new", "New", "new", target_document="replay"),
+        Command("replay.open", "Open", "open", target_document="replay",
+                parameters=(Parameter("path", str, "Replay"),)),
+        Command("replay.save", "Save", "save", target_document="replay", availability=_open),
         Command("replay.save_as", "Save As", "save_as", target_document="replay",
-                parameters=(Parameter("path", str, "Replay"),), availability=_open, transaction_boundary="file"),
+                parameters=(Parameter("path", str, "Replay"),), availability=_open),
         # Phase 5 Decision 7 (I5): replay playback to Total Frames; the map is never touched (K26).
-        Command("replay.play", "Play", "play", target_document="none", availability=_playable,
-                transaction_boundary="none"),
-        Command("replay.pause", "Pause", "pause", target_document="none", availability=_pausable,
-                transaction_boundary="none"),
+        Command("replay.play", "Play", "play", target_document="none", availability=_playable),
+        Command("replay.pause", "Pause", "pause", target_document="none", availability=_pausable),
         Command("replay.stop", "Stop", "stop", target_document="none",
                 availability=lambda c: _when(c.document is not None and
-                    (c.clock.state != "stopped" or c.get("frame") != 0), "Already stopped"),
-                transaction_boundary="none"),
+                    (c.clock.state != "stopped" or c.get("frame") != 0), "Already stopped")),
         Command("replay.previous_frame", "Previous", "previous_frame", target_document="none",
                 availability=lambda c: _when(c.document is not None and c.get("frame") > 0, "At first frame")),
         Command("replay.next_frame", "Next", "next_frame", target_document="none",

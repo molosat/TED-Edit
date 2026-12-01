@@ -29,16 +29,16 @@ class CameraController(ToolController):
         choices=tuple((name, name) for name in ("Perspective", "Overhead", "Game camera"))),)
     COMMANDS = (
         Command("camera.overhead", "Overhead", "overhead", target_document="none", shortcut=("Ctrl+D",),
-                availability=_ready, transaction_boundary="view"),
+                availability=_ready),
         Command("camera.home", "Home", "home", target_document="none", shortcut=("Home",), scope="viewport",
-                availability=_ready, transaction_boundary="view", legacy_alias="Reset Camera"),
+                availability=_ready, legacy_alias="Reset Camera"),
         Command("camera.perspective", "Perspective", "perspective", target_document="none",
-                availability=_ready, transaction_boundary="view"),
+                availability=_ready),
         Command("camera.game", "Game camera", "game", target_document="none",
-                availability=_ready, transaction_boundary="view"),
+                availability=_ready),
         Command("camera.centre_on", "Centre camera", "centre_on", target_document="none",
                 parameters=(Parameter("x", float, "X"), Parameter("y", float, "Y")),
-                availability=_ready, transaction_boundary="view"),
+                availability=_ready),
     )
 
     def __init__(self, hub):

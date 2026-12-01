@@ -101,10 +101,8 @@ class ScriptController(ToolController):
 
     COMMANDS = (
         Command("scripting.console", "Python console", "open_console", target_document="none",
-                transaction_boundary="none",
                 tooltip="Run Python on the open map: one undo entry per run; snippets are saved in the library"),
         Command("scripting.batch", "Batch run...", "open_batch", target_document="none",
-                transaction_boundary="none",
                 tooltip="Run a snippet over a list of maps, each as its own document, saved to an output folder "
                         "or over the originals"),
     )

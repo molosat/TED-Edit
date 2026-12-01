@@ -144,7 +144,7 @@ class PathController(ToolController):
         Setting("impassable", bool, False, "Impassable face (0x100)", "Path", 18, applicability=_cliff),
     )
     COMMANDS = (
-        Command("paths.new", "New path", "new_path", availability=_for_path, transaction_boundary="none",
+        Command("paths.new", "New path", "new_path", availability=_for_path,
                 tooltip="Deselect the path, then click points for a new one"),
         Command("paths.store", "Add path", "store", availability=_storable,
                 tooltip="Store the clicked points as a path in the list"),
@@ -152,7 +152,7 @@ class PathController(ToolController):
                 tooltip="Delete the selected path (its applied terrain and track stay)"),
         Command("paths.apply", "Apply", "apply", availability=_target,
                 tooltip="Apply the path's recipe (Enter)"),
-        Command("paths.cancel", "Cancel", "cancel", availability=_for_path, transaction_boundary="none",
+        Command("paths.cancel", "Cancel", "cancel", availability=_for_path,
                 tooltip="Discard the clicked points or the drag (Esc)"),
     )
 

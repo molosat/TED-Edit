@@ -54,15 +54,15 @@ class ProfileController(ToolController):
     )
     COMMANDS = (
         Command("profiles.save_as", "Save settings as profile...", "save_as", availability=_writable,
-                target_document="none", transaction_boundary="none",
+                target_document="none",
                 tooltip="Save the current mod folder, game folder and test slot as a named profile"),
         Command("profiles.update", "Update profile from current settings", "update", availability=_writable,
-                target_document="none", transaction_boundary="none",
+                target_document="none",
                 tooltip="Store the current mod folder, game folder and test slot in the active profile"),
         Command("profiles.rename", "Rename profile...", "rename", availability=_named(NO_DEFAULT_RENAME),
-                target_document="none", transaction_boundary="none", tooltip="Rename the active profile"),
+                target_document="none", tooltip="Rename the active profile"),
         Command("profiles.delete", "Delete profile", "delete", availability=_named(profiles.DEFAULT_REASON),
-                target_document="none", transaction_boundary="none",
+                target_document="none",
                 tooltip="Delete the active profile from your library"),
     )
 
