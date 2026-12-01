@@ -42,9 +42,10 @@ Every native file runs in processes of its own, one tier at a time:
 
 How a tier is judged. Before running anything, the runner collects each
 file's inventory: one --collect-only process for the whole file, and one
-per tier with exactly the arguments that tier's run uses. Every process
-(the DPI children too) loads tools/native_results.py, which records each
-node's outcome; the verdict comes from those records and the processes'
+per tier with exactly the arguments that tier's run uses. Independent
+files collect concurrently, and all inventories finish before either tier
+runs. Every process (the DPI children too) loads tools/native_results.py,
+which records each node's outcome; the verdict comes from those records and the processes'
 real exit statuses, never from pytest's text summary. A file and tier is
 green only when
 
@@ -178,7 +179,9 @@ import tempfile
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import IO, Any, TypedDict
 
@@ -189,6 +192,12 @@ import select_natives  # noqa: E402  (tools/select_natives.py: --select and --wr
 from native_gate_junit import NativeJUnit  # noqa: E402
 
 TIERS = {"behaviour": "not native_timing", "timing": "native_timing"}
+INVENTORY_TIERS: tuple[str | None, ...] = (None, *TIERS)
+# Concurrent per-file inventories: collection is CPU-light, and two keep the test machine quiet enough for the next timing tier.
+INVENTORY_WORKERS = 2
+COLLECTION_TIMEOUT_SECONDS = 600
+COLLECTION_DUPLICATE_EXAMPLES = 3
+INVENTORY_SOURCE_EXAMPLES = 5
 # The pytest options of every run process and of the --collect-only that takes its inventory.
 # The mcp dependency brings anyio, whose plugin can shape collection and calls. No
 # faulthandler_timeout: it would turn the per-test hang guard off (tests/hang_guard.py).
@@ -541,6 +550,8 @@ class JournalEntry(TypedDict):
 Skip = tuple[str, str, str | None]
 # A process's record as tools/native_results.py writes it (parsed JSON).
 Record = dict[str, Any]
+# A census consumed by select_natives.assemble: (native file, trace folder, job result).
+TraceCensus = tuple[str, Path, dict[str, Any] | None]
 # accept()'s problem when the started process wrote no record: expected after a hang-guard kill.
 NO_PARENT_RECORD = "no record from the started process"
 # How many node ids a problem line shows as examples.
@@ -955,6 +966,52 @@ def describe(accounting):
             f"{accounting['allowed skips']} allowed skips" + (f", {rest}" if rest else ""))
 
 
+@dataclass(frozen=True)
+class PendingCensus:
+    job: select_natives.Census
+    trace_folder: Path
+    native_file: str
+
+    def finish(self) -> TraceCensus:
+        try:
+            result: dict[str, Any] | None = self.job.result()
+        finally:
+            self.job.close()
+        # The evidence uses the in-memory result. Keep a copy beside the trace for diagnosis.
+        report: Path = self.trace_folder.with_name(self.trace_folder.name + ".census.json")
+        report.write_text(json.dumps(result) + "\n", encoding="utf-8")
+        return self.native_file, self.trace_folder, result
+
+
+@dataclass(frozen=True)
+class Collection:
+    nodes: list[str]
+    record: Record | None
+    problems: list[str]
+    trace: TraceCensus | None
+    elapsed_seconds: float | None
+
+
+@dataclass(frozen=True)
+class FileInventory:
+    collections: dict[str | None, Collection]
+    problems: list[str]
+
+
+def find_source_problems(path: str, record: Record) -> list[str]:
+    problems: list[str] = []
+    missing: list[str] = missing_from_source(path, record["items"])
+    if missing:
+        problems.append(f"{len(missing)} test functions in the source are in no inventory: "
+                        f"{missing[:INVENTORY_SOURCE_EXAMPLES]}")
+    unread: list[str] = unread_definitions(path)
+    if unread:
+        problems.append(f"the source check cannot vouch for {len(unread)} definitions (classes, "
+                        f"test functions not at module level, or defined twice; SOURCE_EXEMPT "
+                        f"can accept them): {unread[:INVENTORY_SOURCE_EXAMPLES]}")
+    return problems
+
+
 class Run:
     def __init__(self, log: str | Path, timeout: int, extra: list[str], partial: bool = False, evidence: bool = False,
                  stop_on_failure: bool = False, junit: NativeJUnit | None = None) -> None:
@@ -962,10 +1019,15 @@ class Run:
         self.stop_on_failure = stop_on_failure
         self.junit = junit
         # --write-evidence: every process is traced and counted (select_natives.Census)
-        self.evidence, self.traced, self.censuses, self.seconds = evidence, [], {}, {}
+        self.evidence = evidence
+        self.traced: list[TraceCensus] = []
+        self.censuses: dict[int, PendingCensus] = {}
+        self.seconds: dict[str, dict[str, float]] = {}
         self.failed, self.started = False, time.monotonic()
-        self.not_green, self.inventories, self.tiers = [], {}, {}
-        self.generated = {}               # path: the whole-file collection's generated items
+        self.not_green: list[str] = []
+        self.tiers: dict[str, dict[str, int]] = {}
+        self.inventories: dict[str, dict[str | None, Collection] | None] = {}
+        self.generated: dict[str, list[str]] = {}
         self.log.parent.mkdir(parents=True, exist_ok=True)
         # A new folder per invocation (raises if it cannot be made): records of
         # earlier runs can never be read as this run's.
@@ -989,28 +1051,33 @@ class Run:
         folder.mkdir()
         return folder
 
-    def spawn(self, line, path, tier, folder, **kwargs):
+    def spawn(self, line: list[str], path: str, tier: str | None, folder: Path, *,
+              stdout: int | IO[str]) -> tuple[subprocess.Popen[str], PendingCensus | None]:
         """Start one pytest process for ``path``; with --write-evidence, traced
         (into a folder beside its results folder) and inside a
         select_natives.Census job."""
-        trace = folder.with_name(folder.name + ".trace") if self.evidence else None
-        kwargs["env"] = environment(tier, folder, self.token, trace, path.split("::")[0])
-        if not self.evidence:
-            return subprocess.Popen(line, cwd=ROOT, **kwargs)
-        census = select_natives.Census()
-        process = census.start(subprocess.Popen, line, cwd=ROOT, **kwargs)
-        self.censuses[process.pid] = (census, trace, path.split("::")[0])
-        return process
+        native_file: str = path.split("::")[0]
+        trace: Path | None = folder.with_name(folder.name + ".trace") if self.evidence else None
+        env: dict[str, str] = environment(tier, folder, self.token, trace, native_file)
+        launch: partial[subprocess.Popen[str]] = partial(
+            subprocess.Popen, cwd=ROOT, env=env, stdout=stdout, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        if trace is None:
+            return launch(line), None
+        job: select_natives.Census = select_natives.Census()
+        try:
+            process: subprocess.Popen[str] = job.start(launch, line)
+        except BaseException:
+            job.close()
+            raise
+        return process, PendingCensus(job, trace, native_file)
 
-    def counted(self, process):
+    def record_finished_census(self, process: subprocess.Popen[str]) -> None:
         """Record a finished process's trace folder and process count."""
-        census, trace, native = self.censuses.pop(process.pid, (None, None, None))
+        census: PendingCensus | None = self.censuses.pop(process.pid, None)
         if census is not None:
-            result = census.result()
-            census.close()
-            self.traced.append((native, trace, result))
-            # kept beside the trace folder for reading: the evidence uses the in-memory result
-            trace.with_name(trace.name + ".census.json").write_text(json.dumps(result) + "\n", encoding="utf-8")
+            self.traced.append(census.finish())
 
     def spent(self, path, kind, seconds):
         native = self.seconds.setdefault(path.split("::")[0], {})
@@ -1026,76 +1093,119 @@ class Run:
         self.not_green.append(label)
         self.failed = True
 
-    def collect(self, path, tier):
-        """(the node ids ``path`` collects for ``tier`` (None: the whole file)
-        with its run's arguments, that process's record, problems)."""
-        folder = self.folder(f"collect-{tier or 'file'}", path)
-        began = time.monotonic()
+    def collect(self, path: str, tier: str | None, folder: Path, whole_items: list[str] | None) -> Collection:
+        began_seconds: float = time.monotonic()
+        process: subprocess.Popen[str]
+        census: PendingCensus | None
+        process, census = self.spawn(command(path, tier, self.extra, collect=True), path, tier, folder,
+                                     stdout=subprocess.PIPE)
         try:
-            done = self.spawn(command(path, tier, self.extra, collect=True), path, tier, folder,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                              errors="replace")
-            output, _ = done.communicate(timeout=600)
-            status = done.returncode
+            output, _ = process.communicate(timeout=COLLECTION_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
-            done.kill()
-            done.communicate()
-            self.counted(done)
-            return None, None, ["--collect-only timed out after 600 s and was killed"]
-        self.counted(done)
-        self.spent(path, "collect", time.monotonic() - began)
-        parent, children, problems = accept(read_records(folder), self.token, done.pid)
+            process.kill()
+            process.communicate()
+            timeout: str = f"--collect-only timed out after {COLLECTION_TIMEOUT_SECONDS} s and was killed"
+            return Collection([], None, [timeout], census.finish() if census is not None else None, None)
+        trace: TraceCensus | None = census.finish() if census is not None else None
+        elapsed_seconds: float = time.monotonic() - began_seconds
+        status: int = process.returncode
+        parent: Record | None
+        problems: list[str]
+        parent, _, problems = accept(read_records(folder), self.token, process.pid)
         if parent is None:
-            return None, None, problems + [f"--collect-only exit status {status}: {last_line(output)}"]
-        nodes = parent["collected"]
-        if status not in (0, NO_TESTS) or parent["exitstatus"] != status or (status == NO_TESTS and nodes):
+            problems.append(f"--collect-only exit status {status}: {last_line(output)}")
+            return Collection([], None, problems, trace, elapsed_seconds)
+        nodes: list[str] = parent["collected"]
+        has_invalid_exit: bool = status not in (0, NO_TESTS) or parent["exitstatus"] != status
+        has_nodes_with_no_tests: bool = status == NO_TESTS and bool(nodes)
+        if has_invalid_exit or has_nodes_with_no_tests:
             problems.append(f"--collect-only exit status {status} (record {parent['exitstatus']}, "
                             f"{len(nodes)} nodes)")
         problems += [f"collection error in {error['node'] or 'the session'}" for error in parent["collect_errors"]]
         problems += [f"collection skipped {skip['node']}: {skip['reason']}" for skip in parent["collect_skips"]]
-        if duplicates(nodes):
-            problems.append(f"node ids collected twice: {duplicates(nodes)[:3]}")
+        repeated_nodes: list[str] = duplicates(nodes)
+        if repeated_nodes:
+            problems.append(f"node ids collected twice: {repeated_nodes[:COLLECTION_DUPLICATE_EXAMPLES]}")
         if not self.partial:
             problems += filters(parent, path, tier)
-            problems += selection(parent, tier, None if tier is None else self.generated.get(path, []))
+            problems += selection(parent, tier, whole_items)
             problems += plugin_problems(parent)
             problems += config_problems(parent, tier or "file", collect=True)
             problems += marker_problems(parent) + python_problems(parent)
-            if tier is None:
-                self.generated[path] = parent.get("items") or []
-        return (None if problems else nodes), parent, problems
+        return Collection(nodes, parent, problems, trace, elapsed_seconds)
 
-    def inventory(self, path):
-        """{tier: (node ids, collect record)} for ``path``, or None after flagging why not."""
-        if path in self.inventories:
-            return self.inventories[path]
-        found, problems = {}, []
-        for tier in (None, *TIERS):
-            nodes, record, trouble = self.collect(path, tier)
-            problems += [f"[{tier or 'whole file'}] {item}" for item in trouble]
-            found[tier] = (nodes, record)
-        if not problems:
-            whole, behaviour, timing = (set(found[tier][0]) for tier in (None, *TIERS))
-            if not whole:
-                problems.append("the file collects no tests")
-            elif behaviour | timing != whole or behaviour & timing:
-                problems.append("the two tiers' inventories do not partition the file's")
-            if not self.partial and "::" not in path:
-                missing = missing_from_source(path, found[None][1]["items"])
-                if missing:
-                    problems.append(f"{len(missing)} test functions in the source are in no inventory: "
-                                    f"{missing[:5]}")
-                unread = unread_definitions(path)
-                if unread:
-                    problems.append(f"the source check cannot vouch for {len(unread)} definitions (classes, "
-                                    f"test functions not at module level, or defined twice; SOURCE_EXEMPT "
-                                    f"can accept them): {unread[:5]}")
+    def collect_inventory(self, path: str, folders: dict[str | None, Path]) -> FileInventory:
+        collections: dict[str | None, Collection] = {}
+        problems: list[str] = []
+        # Both tier collections reconcile against this worker's whole-file collection.
+        whole_items: list[str] | None = None
+        for tier in INVENTORY_TIERS:
+            collected: Collection = self.collect(path, tier, folders[tier], whole_items)
+            collections[tier] = collected
+            problems += [f"[{tier or 'whole file'}] {item}" for item in collected.problems]
+            if tier is None:
+                whole_items = (collected.record or {}).get("items") or []
         if problems:
+            return FileInventory(collections, problems)
+        whole: set[str] = set(collections[None].nodes)
+        behaviour: set[str] = set(collections["behaviour"].nodes)
+        timing: set[str] = set(collections["timing"].nodes)
+        if not whole:
+            problems.append("the file collects no tests")
+        elif behaviour | timing != whole or behaviour & timing:
+            problems.append("the two tiers' inventories do not partition the file's")
+        if not self.partial and "::" not in path:
+            record: Record | None = collections[None].record
+            assert record is not None
+            problems += find_source_problems(path, record)
+        return FileInventory(collections, problems)
+
+    def record_inventory(self, path: str, inventory: FileInventory) -> None:
+        for collected in inventory.collections.values():
+            if collected.trace is not None:
+                self.traced.append(collected.trace)
+            if collected.elapsed_seconds is not None:
+                self.spent(path, "collect", collected.elapsed_seconds)
+        if inventory.problems:
             self.write(f"== {path} [inventory] {time.strftime('%H:%M:%S')}")
-            self.flag(f"{Path(path.split('::')[0]).stem} [inventory]", problems)
-            found = None
-        self.inventories[path] = found
-        return found
+            self.flag(f"{Path(path.split('::')[0]).stem} [inventory]", inventory.problems)
+            self.inventories[path] = None
+            return
+        self.inventories[path] = inventory.collections
+        if not self.partial:
+            record: Record | None = inventory.collections[None].record
+            assert record is not None
+            self.generated[path] = record.get("items") or []
+
+    def prepare_inventories(self, files: list[str]) -> None:
+        paths: list[str] = list(dict.fromkeys(path for path in files if path not in self.inventories))
+        if not paths or self.is_stopping():
+            return
+        # In fail-fast mode, start only one worker-sized batch before checking its verdicts.
+        batch_size: int = INVENTORY_WORKERS if self.stop_on_failure else len(paths)
+        workers: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=INVENTORY_WORKERS)
+        try:
+            for offset in range(0, len(paths), batch_size):
+                self.prepare_inventory_batch(workers, paths[offset:offset + batch_size])
+                if self.is_stopping():
+                    return
+        finally:
+            # Join running workers before the desktop tiers. A failed stage needs no queued work.
+            workers.shutdown(wait=True, cancel_futures=True)
+
+    def prepare_inventory_batch(self, workers: ThreadPoolExecutor, paths: list[str]) -> None:
+        pending: dict[str, Future[FileInventory]] = {}
+        for path in paths:
+            folders: dict[str | None, Path] = {
+                tier: self.folder(f"collect-{tier or 'file'}", path) for tier in INVENTORY_TIERS
+            }
+            pending[path] = workers.submit(self.collect_inventory, path, folders)
+        # Folder numbers, log lines and evidence follow the caller's file order.
+        for path, future in pending.items():
+            self.record_inventory(path, future.result())
+            if self.is_stopping():
+                # Fail-fast ends the run; later files' traces and timings are not needed.
+                return
 
     def start(self, path: str, tier: str,
               deselected: list[str] | None = None) -> tuple[subprocess.Popen, IO[str], float, Path]:
@@ -1108,8 +1218,11 @@ class Run:
         folder = self.folder(f"{tier}-resume" if is_resume else tier, path)
         arguments = [*self.extra, *(part for node in deselected or () for part in ("--deselect", node))]
         out = self.output_path(tier, path).open("a" if is_resume else "w", encoding="utf-8", newline="\n")
-        process = self.spawn(command(path, tier, arguments), path, tier, folder, stdout=out,
-                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        process: subprocess.Popen[str]
+        census: PendingCensus | None
+        process, census = self.spawn(command(path, tier, arguments), path, tier, folder, stdout=out)
+        if census is not None:
+            self.censuses[process.pid] = census
         return process, out, time.monotonic(), folder
 
     def finish(self, path: str, tier: str, inventory: list[str], collected: Record, process: subprocess.Popen,
@@ -1172,18 +1285,24 @@ class Run:
         hang the guard records is dumped, reported and killed at once."""
         problems: list[str] = []
         reported: set[Path] = set()
-        deadline = began + self.timeout
+        deadline_seconds: float = began + self.timeout
         while process.poll() is None:
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline_seconds:
                 process.kill()
                 process.wait()
                 out.write(f"\nrun_natives: killed after {self.timeout} s\n")
                 problems.append(f"timed out after {self.timeout} s and was killed")
                 break
             self.end_new_hangs(process, folder, reported)
-            time.sleep(HANG_POLL_SECONDS)
+            # A native dump can consume the remaining time. Recompute before waiting.
+            remaining_seconds: float = max(0.0, deadline_seconds - time.monotonic())
+            try:
+                process.wait(timeout=min(HANG_POLL_SECONDS, remaining_seconds))
+            except subprocess.TimeoutExpired:
+                continue  # Recheck the deadline and hang files while the child is alive.
+            break
         out.close()
-        self.counted(process)
+        self.record_finished_census(process)
         self.spent(path, tier, time.monotonic() - began)
         return process.returncode, problems, reported
 
@@ -1258,26 +1377,29 @@ class Run:
         """Whether --stop-on-failure ends the run: a process was NOT GREEN."""
         return self.stop_on_failure and self.failed
 
-    def tier(self, files, tier, jobs):
-        running = []
+    def tier(self, files: list[str], tier: str, jobs: int) -> None:
+        self.prepare_inventories(files)
+        running: list[tuple[str, str, list[str], Record, subprocess.Popen[str], IO[str], float, Path]] = []
         for path in files:
             if self.is_stopping():
                 break
-            found = self.inventory(path)
+            found: dict[str | None, Collection] | None = self.inventories[path]
             if found is None:
                 continue
-            nodes, collected = found[tier]
+            collected: Collection = found[tier]
+            nodes: list[str] = collected.nodes
             if not nodes:
                 while running:                     # keep each file's lines under its own header
                     self.finish(*running.pop(0))
                 self.write(f"== {path} [{tier}] {time.strftime('%H:%M:%S')}")
-                self.write(f"   inventory 0: every one of the file's {len(found[None][0])} tests is in the other tier")
+                self.write(f"   inventory 0: every one of the file's {len(found[None].nodes)} tests is in the other tier")
                 continue
             while len(running) >= jobs:
                 self.finish(*running.pop(0))
             if self.is_stopping():
                 break
-            running.append((path, tier, nodes, collected, *self.start(path, tier)))
+            assert collected.record is not None
+            running.append((path, tier, nodes, collected.record, *self.start(path, tier)))
         while running:
             self.finish(*running.pop(0))
 
@@ -1458,7 +1580,7 @@ def finish_evidence(run, status, start, path):
     info = {"verdict": "GREEN", "head": end["trees"]["<root>"]["head"], "natives": natives, "token": run.token,
             "log": str(run.log),
             "elapsed": round(time.monotonic() - run.started, 1),
-            "nodes": {path: len(found[None][0]) for path, found in run.inventories.items() if found}}
+            "nodes": {path: len(found[None].nodes) for path, found in run.inventories.items() if found}}
     target = evidence_target(path)
     evidence = select_natives.assemble(run.traced, ROOT, end, excluded=excluded, run=info, seconds=run.seconds,
                                        started_ns=run.started_ns)

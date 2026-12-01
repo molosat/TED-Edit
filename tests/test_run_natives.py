@@ -7,8 +7,12 @@ import json
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+from collections.abc import Callable
+from io import StringIO
 from pathlib import Path
+from threading import Event, Lock
 
 import pytest
 
@@ -1083,6 +1087,233 @@ def test_an_empty_full_run_is_not_green(project, monkeypatch):
     monkeypatch.setattr(run_natives, "native_files", lambda: [])
     status, log = _run(project)
     assert status == 1 and "NOT GREEN" in log
+
+
+INVENTORY_TEST_WORKERS = 2
+INVENTORY_SYNC_TIMEOUT_SECONDS = 3
+FAKE_RUN_TIMEOUT_SECONDS = 10
+FAKE_HANG_POLL_SECONDS = 0.75
+FAKE_EXIT_DELAY_SECONDS = 0.125
+FAKE_KILL_STATUS = 1
+
+
+class FakeInventoryChild:
+    finish_collection: Callable[[], None]
+
+    def __init__(self, pid: int) -> None:
+        self.pid: int = pid
+        self.returncode = 0
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def communicate(self, *, timeout: float) -> tuple[str, None]:
+        self.finish_collection()
+        return "fake collection", None
+
+
+class FakeInventoryProcesses:
+    def __init__(self) -> None:
+        self.files: list[str] = [f"tests/test_native_{name}.py" for name in ("z", "a", "m", "b")]
+        self.commands: dict[str, list[list[str]]] = {}
+        self.finished: list[str] = []
+        self.desktop: list[tuple[str, str]] = []
+        self.failing_file: str | None = None
+        self.finish_second_first = False
+        self.first_started: Event = Event()
+        self.second_finished: Event = Event()
+        self.lock: Lock = Lock()
+        self.active = 0
+        self.peak = 0
+        self.pid = 0
+
+    def launch(
+        self, line: list[str], *, cwd: Path, stdout: object, stderr: int,
+        text: bool, encoding: str, errors: str, env: dict[str, str],
+    ) -> FakeInventoryChild:
+        path: str = line[-1]
+        tier: str | None = next((tier for tier, marker in run_natives.TIERS.items() if marker in line), None)
+        is_collection: bool = "--collect-only" in line
+        with self.lock:
+            self.pid += 1
+            child: FakeInventoryChild = FakeInventoryChild(self.pid)
+            if is_collection:
+                self.commands.setdefault(path, []).append(line)
+                self.active += 1
+                self.peak = max(self.active, self.peak)
+            else:
+                assert tier is not None
+                if self.finish_second_first:
+                    assert self.active == 0 and set(self.finished) == set(self.files)
+                self.desktop.append((path, tier))
+        results: Path = Path(env["TEDEDIT_NATIVE_RESULTS_DIR"])
+        outcomes: dict[str, str] = {f"{path}::test_{name}": "passed" for name in run_natives.TIERS
+                                    if tier is None or name == tier}
+        record: run_natives.Record = _record(outcomes, token=env["TEDEDIT_NATIVE_RUN_TOKEN"], pid=child.pid)
+        if not is_collection:
+            (results / "record.json").write_text(json.dumps(record), encoding="utf-8")
+            return child
+
+        def finish_collection() -> None:
+            # Force the first submitted inventory to finish after the second without relying on sleep.
+            is_whole_file: bool = tier is None
+            if self.finish_second_first and is_whole_file:
+                self.wait_for_other_collection(path)
+            if path != self.failing_file:
+                (results / "record.json").write_text(json.dumps(record), encoding="utf-8")
+            with self.lock:
+                self.active -= 1
+                if tier == "timing":
+                    self.finished.append(path)
+                    if path == self.files[1]:
+                        self.second_finished.set()
+
+        child.finish_collection = finish_collection
+        return child
+
+    def wait_for_other_collection(self, path: str) -> None:
+        if path == self.files[0]:
+            self.first_started.set()
+            assert self.second_finished.wait(INVENTORY_SYNC_TIMEOUT_SECONDS), "inventories did not overlap"
+        if path == self.files[1]:
+            assert self.first_started.wait(INVENTORY_SYNC_TIMEOUT_SECONDS), "inventories did not overlap"
+
+
+class FakeInventoryCensus:
+    def __init__(self) -> None:
+        self.pid: int
+        self.closed = False
+
+    def start(self, launch: Callable[[list[str]], FakeInventoryChild], line: list[str]) -> FakeInventoryChild:
+        child: FakeInventoryChild = launch(line)
+        self.pid = child.pid
+        return child
+
+    def result(self) -> dict[str, int]:
+        assert not self.closed
+        return {"total": 1, "pid": self.pid}
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def inventory_processes(monkeypatch: pytest.MonkeyPatch) -> FakeInventoryProcesses:
+    processes: FakeInventoryProcesses = FakeInventoryProcesses()
+    monkeypatch.setattr(run_natives.subprocess, "Popen", processes.launch)
+    monkeypatch.setattr(run_natives, "nudge_mouse", lambda: None)
+    return processes
+
+
+def test_inventories_overlap_within_worker_limit_and_merge_before_desktop_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inventory_processes: FakeInventoryProcesses,
+) -> None:
+    processes: FakeInventoryProcesses = inventory_processes
+    processes.finish_second_first = True
+    monkeypatch.setattr(run_natives, "INVENTORY_WORKERS", INVENTORY_TEST_WORKERS)
+    monkeypatch.setattr(run_natives.select_natives, "Census", FakeInventoryCensus)
+    run: run_natives.Run = run_natives.Run(tmp_path / "natives.log", FAKE_RUN_TIMEOUT_SECONDS, [], partial=True,
+                                          evidence=True)
+
+    for tier in run_natives.TIERS:
+        run.tier(processes.files, tier, jobs=1)
+
+    assert processes.peak == INVENTORY_TEST_WORKERS
+    assert processes.finished[0] == processes.files[1]
+    assert list(run.inventories) == processes.files
+    assert processes.desktop == [(path, tier) for tier in run_natives.TIERS for path in processes.files]
+    assert not run.failed
+    collection_traces: list[tuple[str, str]] = [
+        (path, trace.name.split("-", 1)[1]) for path, trace, _ in run.traced if "-collect-" in trace.name
+    ]
+    assert collection_traces == [(path, f"collect-{tier or 'file'}-{Path(path).stem}.trace")
+                                 for path in processes.files for tier in (None, *run_natives.TIERS)]
+    for path in processes.files:
+        assert processes.commands[path] == [
+            run_natives.command(path, tier, [], collect=True) for tier in (None, *run_natives.TIERS)
+        ]
+
+
+@pytest.mark.parametrize("stop_on_failure", [True, False])
+def test_inventory_failure_obeys_stop_on_failure(
+    tmp_path: Path, inventory_processes: FakeInventoryProcesses, stop_on_failure: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(run_natives, "INVENTORY_WORKERS", INVENTORY_TEST_WORKERS)
+    processes: FakeInventoryProcesses = inventory_processes
+    processes.failing_file = processes.files[1]
+    run: run_natives.Run = run_natives.Run(tmp_path / "natives.log", FAKE_RUN_TIMEOUT_SECONDS, [], partial=True,
+                                          stop_on_failure=stop_on_failure)
+
+    run.tier(processes.files, "behaviour", jobs=1)
+
+    assert run.failed and run.not_green == [f"{Path(processes.failing_file).stem} [inventory]"]
+    assert processes.active == 0
+    if stop_on_failure:
+        assert not processes.desktop
+        assert set(processes.commands) == set(processes.files[:INVENTORY_TEST_WORKERS])
+    else:
+        assert processes.desktop == [(path, "behaviour") for path in processes.files if path != processes.failing_file]
+
+
+class FakeExitClock:
+    def __init__(self, exit_seconds: float | None) -> None:
+        self.now_seconds = 0.0
+        self.exit_seconds: float | None = exit_seconds
+        self.returncode: int | None = None
+        self.waits: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now_seconds
+
+    def sleep(self, seconds: float) -> None:
+        self.now_seconds += seconds
+
+    def poll(self) -> int | None:
+        if self.exit_seconds is not None and self.now_seconds >= self.exit_seconds:
+            self.returncode = 0
+        return self.returncode
+
+    def wait(self, *, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        assert timeout is not None
+        self.waits.append(timeout)
+        if self.exit_seconds is not None and self.exit_seconds <= self.now_seconds + timeout:
+            self.now_seconds = self.exit_seconds
+            self.returncode = 0
+            return self.returncode
+        self.now_seconds += timeout
+        raise subprocess.TimeoutExpired("fake process", timeout)
+
+    def kill(self) -> None:
+        self.returncode = FAKE_KILL_STATUS
+
+
+@pytest.mark.parametrize("exits", [True, False])
+def test_wait_wakes_on_exit_without_missing_the_hang_poll_or_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exits: bool,
+) -> None:
+    exit_seconds: float = FAKE_HANG_POLL_SECONDS + FAKE_EXIT_DELAY_SECONDS
+    clock: FakeExitClock = FakeExitClock(exit_seconds if exits else None)
+    run: run_natives.Run = run_natives.Run(tmp_path / "natives.log", 1, [])
+    monkeypatch.setattr(run_natives, "time", clock)
+    monkeypatch.setattr(run_natives, "HANG_POLL_SECONDS", FAKE_HANG_POLL_SECONDS)
+    inspections: list[float] = []
+
+    def inspect(process: FakeExitClock, folder: Path, reported: set[Path]) -> None:
+        inspections.append(clock.monotonic())
+
+    monkeypatch.setattr(run, "end_new_hangs", inspect)
+    monkeypatch.setattr(run, "record_finished_census", lambda process: None)
+    status: int
+    problems: list[str]
+    status, problems, _ = run.wait_for("test.py", "behaviour", clock, StringIO(), clock.monotonic(), tmp_path)
+
+    assert inspections == [0, FAKE_HANG_POLL_SECONDS]
+    assert clock.waits == [FAKE_HANG_POLL_SECONDS, run.timeout - FAKE_HANG_POLL_SECONDS]
+    assert clock.monotonic() == (exit_seconds if exits else run.timeout)
+    assert (status, bool(problems)) == ((0, False) if exits else (FAKE_KILL_STATUS, True))
 
 
 def _started_environment(monkeypatch, tmp_path, tier):

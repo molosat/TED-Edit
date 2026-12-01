@@ -1,5 +1,7 @@
 # Architecture map
 
+- **Native inventory and execution** (`tools/run_natives.py`) collects the whole file and both tiers in separate processes for each file. Up to two files collect concurrently by default. The coordinator allocates result folders, merges records in file order and joins all workers before either interactive tier starts. During each tier, the runner wakes on child exit or at the next 0.5-second hang check, with each wait bounded by the remaining process timeout.
+
 
 - **Overlay style and shapes** (`tededit/overlay_style.py`, `tededit/overlay_shapes.py`) own the Modern viewport's logical-pixel tokens and guide shapes. Direct3D 9 and OpenGL cache projected triangles by guide family and projection. The 2D map caches guide polygons by source shape and view transform. Modern shows tracks by default, and both styles honor an explicit Tracks layer preference.
 - **Outside playable bounds** (`tededit/controllers/view.py`) persists `view/outside_dim_visible`, off by default. The Modern Layers drop-down and View menu set the same controller value. Its existing `changed` signal tells MainWindow to update the three views, which dim terrain outside the playable rectangle by 38%.
