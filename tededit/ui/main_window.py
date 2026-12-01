@@ -4062,6 +4062,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("The map camera is unavailable")
 
     def test_in_game(self, _checked=False):
+        """Test in game (Ctrl+G): ask to save, let the dialog choose and store
+        the game, mod and slot, then run Test again with them, so a running
+        game is closed (or kept) and waited for exactly as on F5."""
         self._end_stroke()
         doc = self.document
         if doc is None:
@@ -4078,8 +4081,7 @@ class MainWindow(QMainWindow):
         self._mod_folder_may_have_changed(folder)
         if not accepted:
             return False
-        self.statusBar().showMessage(f"Installed {dialog.installed_path}; launched {dialog.executable.name}")
-        return True
+        return self.test_again()
 
     def _mod_folder_may_have_changed(self, before):
         """The Test in Game dialog stores the mod folder Settings > Choose
@@ -4128,7 +4130,7 @@ class MainWindow(QMainWindow):
         remembered, reason = self._test_again_settings(doc)
         if remembered is None:
             folder = self.settings.value("modFolder", "")
-            dialog = TestGameDialog(doc, self.settings, self.game_data, self, launch=False)
+            dialog = TestGameDialog(doc, self.settings, self.game_data, self, title="Test again")
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
             self._mod_folder_may_have_changed(folder)
             if not accepted:

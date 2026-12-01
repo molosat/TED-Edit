@@ -130,21 +130,6 @@ def is_game_under(game_root, image):
     return path != root and path.is_relative_to(root)
 
 
-def running_games(game_root, processes=None):
-    """The ids of the game processes under ``game_root``, in listing order.
-
-    ``processes`` is an iterable of ``(pid, image_path)``. By default the
-    system is asked (``open_games`` with wait-only handles, released at once):
-    use ``open_games`` itself to act on a game, since a bare id can name
-    another process by the time it is used."""
-    if processes is None:
-        held = open_games(game_root, opener=GameProcess.watch)
-        for process in held:
-            process.release()
-        return [process.pid for process in held]
-    return [int(pid) for pid, image in processes if is_game_under(game_root, image)]
-
-
 _WAIT_OBJECT_0, _WAIT_TIMEOUT = 0x0, 0x102     # WaitForSingleObject: exited, still running
 
 
@@ -360,7 +345,6 @@ def open_games(game_root, *, opener=None, names=None, strict=False):
 
 CLOSE_TIMEOUT = 10.0      # W7: ask the window to close, terminate after 10 s
 TERMINATE_GRACE = 5.0     # how long a terminated game may take to exit
-CLOSE_POLL = 0.25
 DONE_STATES = frozenset({"closed", "terminated", "refused", "failed", "cancelled"})
 
 
@@ -587,21 +571,6 @@ class GameWatch:
         """A game other than the launcher is held (the launcher is listed
         under the root too, and its exit starts the hand-over)."""
         return any(pid != self.launcher_pid for pid in self.tracked)
-
-
-def close_game(pid, game_root, timeout=CLOSE_TIMEOUT, wait=time.sleep, *, opener=None, clock=time.monotonic):
-    """Close one game process and wait for it (for a worker or a script; the
-    GUI drives ``GameCloser`` from a timer instead). True when it is gone."""
-    try:
-        process = (GameProcess.open if opener is None else opener)(pid)
-    except PermissionError:
-        return False                    # Windows refused: it cannot be closed from here
-    if process is None:
-        return True                     # it exited already
-    closer = GameCloser(process, game_root, timeout, clock=clock)
-    while closer.step() not in DONE_STATES:
-        wait(CLOSE_POLL)
-    return closer.state in ("closed", "terminated")
 
 
 # -- Phase 7 W7: the slot's lobby preview -------------------------------------

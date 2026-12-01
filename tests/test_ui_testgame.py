@@ -1,29 +1,29 @@
-"""Test-in-game UI flow with synthetic maps and a fake launcher."""
+"""Test-in-game (Ctrl+G) UI flow with synthetic maps and test_ui_test_again's
+fake game processes: nothing real is listed, closed or launched here."""
+
+from pathlib import Path
 
 import pytest
 
 from test_ui_editor import app, window, make_map, open_land, drag
+from test_ui_test_again import FakeSystem, run_until, system  # noqa: F401
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 from tededit.document import SaveRefused
 from tededit.ui import test_game
+from tededit.ui.game_log import TestLoop
 
 
 @pytest.fixture
-def launcher(monkeypatch, tmp_path):
-    root = tmp_path / "game"
-    (root / "Data/Art/Maps").mkdir(parents=True)
-    (root / "swfoc.exe").write_bytes(b"dummy")
-    (root / "Data/Art/Maps/_MP_LAND_UTAPAU.TED").write_bytes(b"slot")
-    monkeypatch.setattr(test_game.gamedata, "find_game_roots", lambda: [root])
-    calls = []
-    monkeypatch.setattr(test_game.subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)))
+def launcher(monkeypatch: pytest.MonkeyPatch, system: FakeSystem) -> tuple[Path, list[tuple]]:
+    """The fake game folder and the launches made in it."""
+    root = system.root
     def execute(dialog):
         dialog.mod_folder.setText(str(root / "Mods/Test"))
         dialog.slot.setCurrentText("_mp_land_utapau")
         dialog.accept()
         return dialog.result()
     monkeypatch.setattr(test_game.TestGameDialog, "exec", execute)
-    return root, calls
+    return root, system.launches
 
 
 def test_dirty_save_then_launch(window, app, make_map, monkeypatch, launcher):
@@ -41,11 +41,11 @@ def test_dirty_save_then_launch(window, app, make_map, monkeypatch, launcher):
     assert not doc.dirty and doc.path.read_bytes() != raw
     installed = root / "Mods/Test/Data/Art/Maps/_MP_LAND_UTAPAU.TED"
     assert installed.read_bytes() == doc.path.read_bytes()
-    assert calls[0][0][0] == [str(root / "swfoc.exe"), "MODPATH=Mods\\Test", "WINDOWED"]
+    assert calls[0][0] == [str(root / "swfoc.exe"), "MODPATH=Mods\\Test", "WINDOWED"]
     assert calls[0][1]["cwd"] == root
     assert window.settings.value("testGameSlot") == "_MP_LAND_UTAPAU"
     assert window.settings.value("testGameWindowed", type=bool)
-    assert window.statusBar().currentMessage() == f"Installed {installed}; launched swfoc.exe"
+    assert "Launched swfoc.exe" in window.statusBar().currentMessage()
 
 
 def test_cancel_aborts(window, app, make_map, launcher):
@@ -114,7 +114,7 @@ def test_ends_active_stroke_before_prompt(window, make_map, monkeypatch, launche
     assert launcher[1] == []
 
 
-def test_dialog_launch_error_and_settings(window, make_map, monkeypatch, launcher, tmp_path):
+def test_dialog_remembers_settings_and_launches_nothing(window, make_map, monkeypatch, launcher, tmp_path):
     root, calls = launcher
     doc, _ = open_land(window, make_map)
     invalid_root = tmp_path / "base game"
@@ -128,12 +128,67 @@ def test_dialog_launch_error_and_settings(window, make_map, monkeypatch, launche
     assert dialog.mod_folder.text() == str(root / "Mods/Remembered")
     assert dialog.slot.currentText() == "_MP_LAND_UTAPAU"
     assert not dialog.windowed.isChecked()
-    def fail(*args, **kwargs):
-        raise OSError("launcher failed")
-    monkeypatch.setattr(test_game.subprocess, "Popen", fail)
-    messages = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args: messages.append(args))
     dialog.accept()
-    assert dialog.result() == QDialog.DialogCode.Rejected
-    assert messages[0][1] == "Test in game failed" and "launcher failed" in messages[0][2]
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    assert window.settings.value("modFolder") == str(root / "Mods/Remembered")
     assert calls == []
+
+
+RUNNING_GAME_PID = 77
+RELAUNCH_WAIT_TOLERANCE_RATIO = 0.9     # timer slack: the launch may come a little before the full delay
+
+
+@pytest.fixture
+def running_game(system: FakeSystem, tmp_path: Path) -> None:
+    """A game under the test game folder, and one under another folder that is never offered."""
+    system.run_game(RUNNING_GAME_PID)
+    system.run_game(RUNNING_GAME_PID + 1)
+    system.paths[RUNNING_GAME_PID + 1] = str(tmp_path / "other/swfoc.exe")
+
+
+def test_no_running_game_launches_without_asking(window, make_map, monkeypatch, launcher, system):
+    open_land(window, make_map)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: pytest.fail("asked with no game running"))
+    assert window.test_in_game()
+    assert len(system.launches) == 1 and not [e for e in system.events if e[0] == "close"]
+
+
+def test_running_game_closed_on_yes_then_launched_after_the_wait(window, make_map, monkeypatch, launcher,
+                                                                  system, running_game):
+    open_land(window, make_map)
+    questions: list[tuple] = []
+    def answer(*args: object) -> QMessageBox.StandardButton:
+        questions.append(args)
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    assert window.test_in_game()
+    assert questions[0][1] == "Close the running game?"
+    assert system.launches == []                                # closing and waiting run from timers
+    run_until(lambda: window.test_loop.state == "running")
+    closes = [e for e in system.events if e[0] in ("close", "exited", "launch")]
+    assert [e[:2] for e in closes[:2]] == [("close", RUNNING_GAME_PID), ("exited", RUNNING_GAME_PID)]
+    waited_seconds: float = closes[2][1] - closes[1][2]
+    assert closes[2][0] == "launch"
+    assert waited_seconds >= TestLoop.RELAUNCH_DELAY_MS / 1000 * RELAUNCH_WAIT_TOLERANCE_RATIO
+    assert RUNNING_GAME_PID + 1 in system.alive and len(system.launches) == 1
+
+
+def test_running_game_kept_on_no_and_nothing_launched(window, make_map, monkeypatch, launcher, system,
+                                                      running_game):
+    open_land(window, make_map)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
+    window.test_in_game()
+    assert system.launches == [] and RUNNING_GAME_PID in system.alive
+    assert not [e for e in system.events if e[0] in ("close", "terminate")]
+    assert "left open" in window.statusBar().currentMessage()
+
+
+def test_close_failure_is_reported_and_nothing_launched(window, make_map, monkeypatch, launcher, system,
+                                                        running_game):
+    open_land(window, make_map)
+    system.polite = system.dies_on_terminate = False             # survives both the close and the terminate
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    window.test_in_game()
+    run_until(lambda: window.test_loop.state == "failed")
+    assert system.launches == [] and RUNNING_GAME_PID in system.alive
+    assert "nothing was launched" in window.statusBar().currentMessage()

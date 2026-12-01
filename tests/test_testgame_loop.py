@@ -12,6 +12,8 @@ import pytest
 
 from tededit import testgame
 
+CLOSE_TICK_SECONDS = 0.25     # how often a test steps a GameCloser, as TestLoop's timer would
+
 
 @pytest.fixture
 def game(tmp_path):
@@ -79,9 +81,8 @@ def test_running_games_only_under_game_root(game, tmp_path):
         (24, str(game) + "x\\swfoc.exe"),                # a sibling folder sharing the prefix
         (25, str(game / "Mods/Bin/StarWarsG.exe")),      # anywhere below the root
     ]
-    assert testgame.running_games(game, processes) == [10, 11, 12, 25]
-    assert testgame.running_games(other, processes) == [20]
-    assert testgame.running_games(game, []) == []
+    assert [pid for pid, image in processes if testgame.is_game_under(game, image)] == [10, 11, 12, 25]
+    assert [pid for pid, image in processes if testgame.is_game_under(other, image)] == [20]
 
 
 def test_detection_holds_each_game_and_checks_its_path_through_that_handle(game, tmp_path):
@@ -155,18 +156,6 @@ def test_strict_detection_refuses_what_it_cannot_classify(game):
     assert held == []
 
 
-def test_running_games_default_releases_every_handle(game, monkeypatch):
-    opened = []
-
-    def watch(cls, pid):
-        opened.append(FakeProcess(str(game / "swfoc.exe") if pid == 7 else "C:/elsewhere/swfoc.exe", pid=pid))
-        return opened[-1]
-    monkeypatch.setattr(testgame, "process_names", lambda: [(7, "swfoc.exe"), (8, "swfoc.exe")])
-    monkeypatch.setattr(testgame.GameProcess, "watch", classmethod(watch))
-    assert testgame.running_games(game) == [7]
-    assert len(opened) == 2 and all(p.released for p in opened)
-
-
 def test_detection_failure_releases_what_it_held(game):
     held = []
 
@@ -202,8 +191,6 @@ def test_no_test_reaches_a_real_process_handle():
         testgame._open_process(0x1000, os.getpid())
     with pytest.raises(AssertionError, match="real process primitive"):
         testgame._query_image(None)
-    with pytest.raises(AssertionError, match="real process primitive"):
-        testgame.close_game(os.getpid(), Path(os.__file__).parent)
 
 
 
@@ -312,11 +299,19 @@ def test_guard_executable_override_decides_alone(game, inert_popen):
 
 # -- closing a game ------------------------------------------------------------
 
+def close_on_fake_clock(process: FakeProcess, game: Path, clock: FakeClock) -> str:
+    """Step a GameCloser to its end as TestLoop's timer does; its final state."""
+    closer = testgame.GameCloser(process, game, timeout=testgame.CLOSE_TIMEOUT, clock=clock)
+    while closer.step() not in testgame.DONE_STATES:
+        clock.sleep(CLOSE_TICK_SECONDS)
+    return closer.state
+
+
 def test_close_game_asks_then_terminates_after_timeout(game):
     clock = FakeClock()
     stubborn = FakeProcess(str(game / "StarWarsG.exe"), pid=42, clock=clock)
     start = clock.now
-    assert testgame.close_game(42, game, timeout=10.0, wait=clock.sleep, opener=lambda pid: stubborn, clock=clock)
+    assert close_on_fake_clock(stubborn, game, clock) == "terminated"
     assert stubborn.calls[0] == ("close", start)                  # asked first
     (kind, when), = stubborn.calls[1:]
     assert kind == "terminate" and 10.0 <= when - start < 10.5    # then terminated after the timeout
@@ -324,7 +319,7 @@ def test_close_game_asks_then_terminates_after_timeout(game):
 
     clock = FakeClock()
     polite = FakeProcess(str(game / "swfoc.exe"), pid=43, exits_after=3.0, clock=clock)
-    assert testgame.close_game(43, game, wait=clock.sleep, opener=lambda pid: polite, clock=clock)
+    assert close_on_fake_clock(polite, game, clock) == "closed"
     assert [kind for kind, _ in polite.calls] == ["close"]      # exited on request: never terminated
     assert clock.now - 100.0 < 4.0
 
@@ -385,11 +380,6 @@ def test_closer_acts_only_on_the_held_process(game):
 
 def test_close_game_resolves_every_outcome_within_its_bounds(game):
     clock = FakeClock()
-    assert testgame.close_game(5, game, wait=clock.sleep, opener=lambda pid: None, clock=clock)  # already gone
-
-    def denied(pid):
-        raise PermissionError("access denied")
-    assert not testgame.close_game(5, game, wait=clock.sleep, opener=denied, clock=clock)
     # A game that survives its termination fails after the grace, never loops.
     zombie = FakeProcess(str(game / "swfoc.exe"), pid=6, dies_on_terminate=False, clock=clock)
     closer = testgame.GameCloser(zombie, game, timeout=10.0, clock=clock)

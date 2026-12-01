@@ -166,7 +166,7 @@ def system(tmp_path, monkeypatch):
     monkeypatch.setattr(testgame, "process_names", fake.names)
     monkeypatch.setattr(testgame.GameProcess, "open", classmethod(lambda cls, pid: fake.open(pid)))
     monkeypatch.setattr(testgame.GameProcess, "watch", classmethod(lambda cls, pid: fake.open(pid)))
-    monkeypatch.setattr(test_game.subprocess, "Popen", fake.popen)
+    monkeypatch.setattr(game_log.subprocess, "Popen", fake.popen)
     monkeypatch.setattr(TestLoop, "CLOSE_TICK_MS", 1)
     monkeypatch.setattr(TestLoop, "RELAUNCH_DELAY_MS", 30)
     monkeypatch.setattr(TestLoop, "POLL_MS", 1)
@@ -253,11 +253,11 @@ def test_f5_without_settings_opens_dialog(loop_window, system, monkeypatch, app)
     opened = []
 
     def cancel(dialog):
-        opened.append((dialog.windowTitle(), dialog.launch_on_accept))
+        opened.append(dialog.windowTitle())
         return QDialog.DialogCode.Rejected
     monkeypatch.setattr(test_game.TestGameDialog, "exec", cancel)
     assert not window.test_again()
-    assert opened == [("Test again", False)]
+    assert opened == ["Test again"]
     assert not installed(system.root).exists() and system.launches == []
     assert "Test again" in window.statusBar().currentMessage()
     # A remembered slot of the other kind is not used for this map.
@@ -492,11 +492,11 @@ def test_state_machine_always_resolves(loop_window, system, monkeypatch, app):
 
     def broken(*args, **kwargs):
         raise OSError("launcher missing")
-    monkeypatch.setattr(test_game.subprocess, "Popen", broken)
+    monkeypatch.setattr(game_log.subprocess, "Popen", broken)
     assert window.test_again()
     run_until(lambda: window.test_loop.state == "failed")
     assert "launcher missing" in window.test_loop.message
-    monkeypatch.setattr(test_game.subprocess, "Popen", system.popen)
+    monkeypatch.setattr(game_log.subprocess, "Popen", system.popen)
     # A listing that keeps failing while watching: failed after its bound.
     assert window.test_again()
     run_until(lambda: window.test_loop.state == "running")
@@ -593,35 +593,33 @@ def test_window_closing_mid_sequence_stops_without_acting(make_window, make_map,
     assert system.events == events and system.launches == []   # no terminate and no launch after stop
 
 
-def test_ctrl_g_unchanged(loop_window, system, monkeypatch, app):
-    """Ctrl+G installs and launches as before: no preview, no running-game
-    check, no log watch; its dialog carries the two Test again options."""
+def test_ctrl_g_runs_the_test_again_sequence(loop_window, system, monkeypatch, app):
+    """Ctrl+G opens its dialog, then runs Test again's sequence with what the
+    dialog stored: the preview, the running-game close (Always: not asked),
+    the wait and the launch."""
     window = loop_window
     remember(window, system.root, close="Always")
     system.run_game(66)
-    seen = []
+    seen: list[tuple] = []
 
-    def execute(dialog):
-        seen.append((dialog.windowTitle(), dialog.launch_on_accept, dialog.export_preview.isChecked(),
-                     dialog.close_running.currentText()))
+    def execute(dialog: test_game.TestGameDialog) -> QDialog.DialogCode:
+        seen.append((dialog.windowTitle(), dialog.export_preview.isChecked(), dialog.close_running.currentText()))
         dialog.accept()
         return dialog.result()
     monkeypatch.setattr(test_game.TestGameDialog, "exec", execute)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: pytest.fail("Always does not ask"))
     assert window.test_in_game()
-    assert seen == [("Test in game", True, True, "Always")]
-    assert installed(system.root).exists() and len(system.launches) == 1
-    assert not preview_file(system.root).exists()
-    assert not [e for e in system.events if e[0] in ("list", "close", "terminate")]
-    assert window.test_loop.state == "idle"
-    assert window.statusBar().currentMessage() == (
-        f"Installed {installed(system.root).resolve()}; launched swfoc.exe")
+    assert seen == [("Test in game", True, "Always")]
+    run_until(lambda: window.test_loop.state == "running")
+    assert installed(system.root).exists() and preview_file(system.root).exists()
+    assert [e[0] for e in system.events if e[0] in ("close", "launch")] == ["close", "launch"]
 
 
 def test_dialog_options_default_and_persist(loop_window, system, app):
     window = loop_window
     for key in ("testGame/closeRunning", "testGame/exportPreview"):
         window.settings.remove(key)
-    dialog = test_game.TestGameDialog(window.document, window.settings, parent=window, launch=False)
+    dialog = test_game.TestGameDialog(window.document, window.settings, parent=window, title="Test again")
     assert dialog.export_preview.isChecked() and dialog.close_running.currentText() == "Ask"
     assert [dialog.close_running.itemText(i) for i in range(dialog.close_running.count())] == [
         "Ask", "Always", "Never"]
@@ -1111,10 +1109,3 @@ def test_log_folder_failures_are_reported_not_empty(loop_window, system, monkeyp
     shutil.rmtree(system.root / "log")
     assert testgame.log_snapshot(system.root / "log") == {}
 
-
-# The existing Test in Game tests, re-run here unchanged (Ctrl+G).
-from test_ui_testgame import (launcher, test_action_shortcut_and_clean_launch, test_cancel_aborts,  # noqa: E402,F401
-                              test_dialog_error_stays_rejected, test_dialog_launch_error_and_settings,
-                              test_dirty_save_then_launch, test_ends_active_stroke_before_prompt,
-                              test_pathless_save_as_then_launch, test_save_failure_aborts)
-from test_ui_editor import window  # noqa: E402,F401
