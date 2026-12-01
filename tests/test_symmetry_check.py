@@ -1,6 +1,5 @@
 """The symmetry checker and Check map rule C11 (Phase 8 X6, Decisions 2-3)."""
 
-import statistics
 import time
 
 import numpy as np
@@ -151,7 +150,9 @@ def test_unmatched_uses_no_all_pairs_loop():
         start = time.perf_counter()
         symmetry_check.unmatched_objects(rows, "4-way", 513, 513, 20.0)
         times.append(time.perf_counter() - start)
-    assert statistics.median(times) <= 0.05
+    # Machine load only ever adds time, so the fastest run is this code's own cost;
+    # an all-pairs loop over 4000 rows would take seconds in every run.
+    assert min(times) <= 0.05
 
 
 def test_rgba_colours(tmp_path):
