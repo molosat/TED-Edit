@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
@@ -15,9 +16,10 @@ from typing import Any, Literal, NotRequired, TypedDict, cast, get_args
 
 import numpy as np
 
-from tededit import (balance, district, forest_ground, gameplay, headless, kernel, landmarks, paint_profile, paths,
-                     relief_profile, route_profile, shaping, sites, slope_rule, terrain_noise, tier_profile,
-                     water_profile, woodland)
+from tededit import (balance, district, forest_ground, game_templates, gamedata, gameplay, headless, kernel,
+                     landmarks, paint_profile, paths, relief_profile, route_profile, shaping, sites, slope_rule,
+                     terrain_noise, tier_profile, water_profile, woodland)
+from tededit.catalogue import build_xml_catalogue
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
 from tededit.model import ObjectInfo
@@ -31,6 +33,9 @@ from .reference_spatial import nearest_distances
 
 CACHE_VERSION = 52
 ALL_MAPS_PATTERN = "DATA/ART/MAPS/*.TED"
+# Uncached maps are described in worker processes from this many on: each worker first
+# loads the install's names and XML (~5 s), which a short build does not repay.
+PARALLEL_MIN_UNCACHED_MAPS = 8
 REFERENCE_DEPARTURE_FACTOR_RATIO = 1.3
 # A flat outer border dilutes a steep play area in whole-map slope metrics (whole-map steep band
 # 12.07% against Tatooine's 12.08%, playable 17.3% against 8.7%), so the planet reference judges slope on the
@@ -1756,6 +1761,7 @@ def build_census(game: headless.Game, source: str = "stock", *, progress: Progre
     progress.total = len(selected)
     build: CensusBuild = CensusBuild([])
     refusals: tuple[type[Exception], ...] = _analysis_refusals()
+    rows_to_read: list[tuple[headless.Game, str, Path]] = []
     for context in contexts:
         # Classification depends on XML too. Content hashes preserve cached maps
         # when an archive is repacked but their bytes and definitions stay unchanged.
@@ -1768,21 +1774,71 @@ def build_census(game: headless.Game, source: str = "stock", *, progress: Progre
         for selected_context, path in selected:
             if selected_context is not context:
                 continue
-            if check_cancelled is not None:
-                check_cancelled()
-            if progress.cancelled():
-                progress.step()
             identity: tuple[object, ...] = (CACHE_VERSION, path, context.data.content_hash(path), definition_key,
                                             "mod" if context.data.source_layer(path) in context.data.mods else "shipped")
             key: str = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
-            cached: Path = context.data.cache_root / "map-census" / f"{key}.json"
-            outcome: CensusRow | SkippedMap = _load_or_describe_row(context, path, cached, refusals, check_cancelled)
-            if isinstance(outcome, SkippedMap):
-                build.skipped.append(outcome)
-            else:
-                build.rows.append(outcome)
+            rows_to_read.append((context, path, context.data.cache_root / "map-census" / f"{key}.json"))
+    uncached: list[tuple[headless.Game, str, Path]] = [row for row in rows_to_read if not row[2].is_file()]
+    described: set[Path] = set()
+    if len(uncached) >= PARALLEL_MIN_UNCACHED_MAPS:
+        described = _describe_in_workers(game, uncached, progress, check_cancelled)
+    for context, path, cached in rows_to_read:
+        if check_cancelled is not None:
+            check_cancelled()
+        if progress.cancelled():
+            progress.step()
+        outcome: CensusRow | SkippedMap = _load_or_describe_row(context, path, cached, refusals, check_cancelled)
+        if isinstance(outcome, SkippedMap):
+            build.skipped.append(outcome)
+        else:
+            build.rows.append(outcome)
+        if cached not in described:
             progress.step()
     return build
+
+
+def _describe_in_workers(game: headless.Game, uncached: list[tuple[headless.Game, str, Path]], progress: Progress,
+                         check_cancelled: Callable[[], None] | None) -> set[Path]:
+    """Describe and cache the ``uncached`` rows in worker processes (a cold census is ~3 s
+    per map, serial otherwise). Returns the rows written; refused maps are left for the
+    caller, which reports them. A worker's failure raises here, as it would in process."""
+    install: tuple[str, list[str], bool, str] = (str(game.data.root), [str(mod) for mod in game.data.mods],
+                                                 game.data.patches, str(game.data.cache_root))
+    described: set[Path] = set()
+    with ProcessPoolExecutor(game_templates.worker_count(), initializer=_start_census_worker,
+                             initargs=install) as pool:
+        futures: dict[Future[bool], Path] = {
+            pool.submit(_describe_in_worker, context is not game, path, str(cached)): cached
+            for context, path, cached in uncached}
+        try:
+            for future in as_completed(futures):
+                if check_cancelled is not None:
+                    check_cancelled()
+                if future.result():
+                    described.add(futures[future])
+                    progress.step()   # a refused map counts when the caller reports it
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+    return described
+
+
+# The install a census worker process describes maps from, loaded once per process.
+_worker_game: headless.Game | None = None
+
+
+def _start_census_worker(root: str, mods: list[str], patches: bool, cache_root: str) -> None:
+    global _worker_game
+    data: GameData = GameData(root, mods=mods, patches=patches, cache_root=cache_root)
+    _worker_game = headless.Game(data, gamedata.type_names(data), build_xml_catalogue(root, tuple(mods)),
+                                 Path(mods[0]) if mods else None)
+
+
+def _describe_in_worker(is_stock: bool, path: str, cached: str) -> bool:
+    """In a worker process: whether the map's row is now cached (False: the kernel refused it)."""
+    assert _worker_game is not None, "census worker started without its install"
+    context: headless.Game = reference.stock_context(_worker_game) if is_stock else _worker_game
+    return not isinstance(_load_or_describe_row(context, path, Path(cached), _analysis_refusals(), None), SkippedMap)
 
 
 def _load_or_describe_row(context: headless.Game, path: str, cached: Path,

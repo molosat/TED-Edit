@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+import shutil
 from time import perf_counter
 from types import SimpleNamespace
 from typing import cast
@@ -242,6 +243,22 @@ def test_census_cache_filters_invalidation_and_timing(configured_context: AgentC
     updated: list[census.CensusRow] = census.build_census(refreshed, "mod").rows
     assert describe.call_count == len(rows) + 1
     assert next(row for row in updated if row["map"] == MOD_PATH)["role"] == "campaign"
+
+
+def test_census_describes_uncached_maps_in_worker_processes(configured_context: AgentContext,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker processes write the same rows the serial build writes, and count progress once per map."""
+    game: headless.Game = configured_context.game
+    # Worker processes load the install from disk without this test's patches: give it empty object lists.
+    for xml_list in ("DATA/XML/FACTIONFILES.XML", "DATA/XML/GAMEOBJECTFILES.XML"):
+        write_virtual(game.data.root, xml_list, b"<Root/>")
+    monkeypatch.setattr(census, "PARALLEL_MIN_UNCACHED_MAPS", 1)
+    progress: Progress = Progress(0)
+    parallel: list[census.CensusRow] = census.build_census(game, "both", progress=progress).rows
+    assert progress.done == progress.total == len(parallel) == FIXTURE_MAP_COUNT
+    shutil.rmtree(game.data.cache_root / "map-census")
+    monkeypatch.setattr(census, "PARALLEL_MIN_UNCACHED_MAPS", FIXTURE_MAP_COUNT + 1)
+    assert census.build_census(game, "both").rows == parallel
 
 
 def test_census_cancellation_and_tool(configured_context: AgentContext, monkeypatch: pytest.MonkeyPatch) -> None:

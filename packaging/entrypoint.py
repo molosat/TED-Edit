@@ -1,9 +1,12 @@
 """Absolute-import entry point for PyInstaller."""
 
+import multiprocessing
 import sys
 
 
 def main():
+    # The agent census's worker processes (tededit/agent/census.py) start this executable again.
+    multiprocessing.freeze_support()
     if '--thumbnail-worker' in sys.argv[1:]:
         from tededit.thumbnails.worker import main as worker_main
         return worker_main()
