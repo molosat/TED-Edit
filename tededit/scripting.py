@@ -314,9 +314,14 @@ def _trim(te, filename, lines, seen):
         if frame.filename == __file__:
             continue            # the API's own frames (write_plane, exit, print)
         if frame.filename == filename and frame.lineno and 0 < frame.lineno <= len(lines):
+            # A statement spanning lines keeps only its first line and no
+            # columns: Python 3.13 indexes the given line by end_lineno and
+            # raised IndexError; 3.12 printed the first line without carets.
+            is_one_line: bool = frame.end_lineno == frame.lineno
             frame = traceback.FrameSummary(frame.filename, frame.lineno, frame.name, lookup_line=False,
-                                           line=lines[frame.lineno - 1], end_lineno=frame.end_lineno,
-                                           colno=frame.colno, end_colno=frame.end_colno)
+                                           line=lines[frame.lineno - 1], end_lineno=frame.lineno,
+                                           colno=frame.colno if is_one_line else None,
+                                           end_colno=frame.end_colno if is_one_line else None)
         frames.append(frame)
     te.stack = traceback.StackSummary.from_list(frames)
     _trim(te.__cause__, filename, lines, seen)

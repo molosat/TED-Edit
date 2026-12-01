@@ -313,6 +313,19 @@ def test_errors_leave_the_document_untouched(tmp_path, case, tail, summary, line
     assert doc.redo() and doc.history.entries() == (("Primed",), ())
 
 
+def test_an_error_in_a_multi_line_call_shows_its_first_line(tmp_path: Path) -> None:
+    """Python 3.13's traceback formatter prints every line a call spans and
+    raised IndexError on the one source line the runner gave it; both
+    versions now print the call's first line alone."""
+    doc = script_map(tmp_path)
+    result = run_text(doc, "size = 1\nint(\n    'x')\n")
+    assert not result.ok and not result.changed
+    assert result.error == ("Traceback (most recent call last):\n"
+                            '  File "<console>", line 2, in <module>\n'
+                            "    int(\n"
+                            "ValueError: invalid literal for int() with base 10: 'x'\n"), result.error
+
+
 # --- Review Focus 2: writes around the verified paths ----------------------------
 
 WINDOW = "write_plane('heights', np.full((4, 4), 99), rows=slice(2, 6), cols=slice(2, 6))\n"
