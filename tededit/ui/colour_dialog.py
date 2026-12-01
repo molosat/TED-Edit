@@ -7,9 +7,17 @@ routes previews of an OVERRIDABLE field to its controller (which hands the
 override to the 3D view); any other colour previews the swatch alone.
 """
 
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QColorDialog
+from PySide6.QtWidgets import QColorDialog, QWidget
+
+if TYPE_CHECKING:
+    from ..controllers.base import ToolController
+
+RGB = tuple[float, float, float]
 
 # The colours the D3D9 renderer reads directly (terrain_lighting and water):
 # the sun's diffuse, ambient and specular, the shadow colour, the two fill
@@ -56,16 +64,20 @@ class ColourPreviewer:
     The controller's ``colour_preview_cancelled`` (a shell swap, a map
     replacement) closes the dialog."""
 
-    def __init__(self, owner, controller, field, *, paint, commit, restore):
+    def __init__(self, owner: QWidget, controller: "ToolController | None", field: str, *,
+                 paint: Callable[[RGB], None], commit: Callable[[RGB], None], restore: Callable[[], None],
+                 preserve_unchanged: bool = False) -> None:
         self.owner, self.controller, self.field = owner, controller, field
         self.paint, self.commit, self.restore = paint, commit, restore
-        self.dialog = None
+        self.dialog: LiveColourDialog | None = None
+        self._preserve_unchanged: bool = preserve_unchanged
+        self._opened_colour: str = ""
 
     @property
     def routed(self):
         return self.controller is not None and self.field in OVERRIDABLE
 
-    def open(self, rgb, title=""):
+    def open(self, rgb: RGB, title: str = "") -> LiveColourDialog:
         self.close()
         dialog = LiveColourDialog(rgb, self.owner, title)
         dialog.previewed.connect(self._previewed)
@@ -75,6 +87,7 @@ class ColourPreviewer:
             self.controller.colour_preview_cancelled.connect(self._externally_cancelled)
             self.controller.colour_dialog_opened()     # a swap or a map replacement closes an unrouted dialog too
         self.dialog = dialog
+        self._opened_colour = dialog.currentColor().name()
         dialog.show()        # show(), not open(): open() forces window modality
         return dialog
 
@@ -83,9 +96,14 @@ class ColourPreviewer:
         if self.routed:
             self.controller.preview_colour(self.field, rgb)
 
-    def _accepted(self, rgb):
+    def _accepted(self, rgb: RGB) -> None:
+        # QColorDialog shows quantized channels. Reaccepting that colour must keep the stored floats.
+        unchanged: bool = self._preserve_unchanged and QColor.fromRgbF(*rgb).name() == self._opened_colour
         self._release()
-        self.commit(rgb)
+        if unchanged:
+            self.restore()
+        else:
+            self.commit(rgb)
         if self.controller is not None:
             self.controller.end_colour_preview()
 

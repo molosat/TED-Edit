@@ -3,6 +3,8 @@ from PySide6.QtCore import QSize
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QFormLayout, QLabel, QVBoxLayout, QWidget
 
+from ..controllers.schema import Setting
+from .bindings import _BindingScope
 from .docks import ObjectPropertiesMixin
 from .theme import apply_theme
 from .timers import call_later
@@ -122,11 +124,14 @@ class TypePicker(QWidget):
 
 
 class ObjectPropertiesEditor(ObjectPropertiesMixin, QWidget):
-    def __init__(self, scope, key="objects.properties", setting=None, parent=None):
+    def __init__(self, scope: _BindingScope, key: str = "objects.properties", setting: Setting | None = None,
+                 parent: QWidget | None = None, *, show_type: bool = True) -> None:
         QWidget.__init__(self, parent)
         self.scope = scope
         controller = scope._binder.registry.setting(key)[0]
-        ObjectPropertiesMixin.__init__(self, parent, controller.hub, scope)
+        ObjectPropertiesMixin.__init__(self, parent, controller.hub, scope, modern=True)
+        if not show_type:
+            self.type_name.parentWidget().layout().setRowVisible(self.type_name, False)
         self.binder._links.connect(controller.session.selection_changed, self.refresh)
         self.binder._links.connect(controller.objects_changed, self.refresh)
         self.binder._links.connect(controller.hidden_changed, self.refresh)

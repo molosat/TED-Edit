@@ -399,7 +399,9 @@ def test_fog_out_of_range_keeps_numeric_editor(make_window: Callable[[], MainWin
     button.click()
     app.processEvents()
     assert editor.fog_colour.dialog is None and document.tec.to_bytes() == before
-    assert editor.table.cellWidget(0, editor.columns.index(("position", 0))).isEnabled()
+    field = (editor.table.cellWidget(0, editor.columns.index(("position", 0))) if shell == "legacy"
+             else editor.selected_key_fields["position", 0])
+    assert field.isEnabled()
 
 
 @pytest.mark.parametrize("shell", SHELLS)

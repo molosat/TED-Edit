@@ -319,6 +319,7 @@ def mask_commands(family):
 
 
 MASK_HEIGHT_RANGE = (-100000.0, 100000.0)      # both shells' editors and the validation
+MASK_SLOPE_LIMIT_DEGREES = 90.0
 
 
 def _mask_height(c, value):
@@ -351,11 +352,13 @@ def mask_settings(family):
         Setting("mask_height_max", float, None, "Height at most", "Mask", 41, editor_id="optional_number",
                 range=MASK_HEIGHT_RANGE, applicability=applies, validation=_mask_height,
                 tooltip="Change only vertices at most this high, in world units" + tip),
-        Setting("mask_slope_min", float, 0.0, "Slope at least", "Mask", 42, range=(0.0, 90.0), decimals=1,
+        Setting("mask_slope_min", float, 0.0, "Slope at least", "Mask", 42,
+                range=(0.0, MASK_SLOPE_LIMIT_DEGREES), decimals=1,
                 applicability=applies, commit_policy=CommitPolicy.EDITING_FINISHED,
                 presentation=ANGLE_PRESENTATION,
                 tooltip="Degrees from the editor's terrain normal (0 = off)" + tip),
-        Setting("mask_slope_max", float, 90.0, "Slope at most", "Mask", 43, range=(0.0, 90.0), decimals=1,
+        Setting("mask_slope_max", float, MASK_SLOPE_LIMIT_DEGREES, "Slope at most", "Mask", 43,
+                range=(0.0, MASK_SLOPE_LIMIT_DEGREES), decimals=1,
                 applicability=applies, commit_policy=CommitPolicy.EDITING_FINISHED,
                 presentation=ANGLE_PRESENTATION,
                 tooltip="Degrees from the editor's terrain normal (90 = off)" + tip),
@@ -595,11 +598,19 @@ class TerrainController(ToolController):
             return masking.MASK_OFF
         slope_max = self.get("mask_slope_max")
         return masking.Filters(
-            max_slope=0.0 if slope_max >= 90.0 else float(slope_max), slope_min=float(self.get("mask_slope_min")),
+            max_slope=0.0 if slope_max >= MASK_SLOPE_LIMIT_DEGREES else float(slope_max),
+            slope_min=float(self.get("mask_slope_min")),
             height_min=self.get("mask_height_min"), height_max=self.get("mask_height_max"),
             codes=frozenset(self.get("mask_codes")) or None, slots=frozenset(self.get("mask_slots")) or None,
             zones=frozenset(self.get("mask_zones")) or None, skip_occupied=False,
             invert=bool(self.get("mask_invert")), polygon=tuple(self.get("mask_polygon")) or None)
+
+    def active_mask_constraint_count(self) -> int:
+        filters: masking.Filters = self.filters()
+        # Invert changes how the mask combines the configured restrictions.
+        return sum((filters.height_min is not None, filters.height_max is not None,
+                    filters.slope_min > 0, filters.max_slope > 0, bool(filters.slots),
+                    bool(filters.codes), bool(filters.zones), bool(filters.polygon)))
 
     # -- the mask polygon (row 1.7) --------------------------------------------
 
@@ -1396,6 +1407,11 @@ WATER_FIELDS = {
        for bank in ("bump", "water") for name in ("size", "tilt", "velocity", "direction")},
 }
 WATER_NAMES = tuple(WATER_FIELDS)
+WATER_DETAILS_GROUPS: dict[str, tuple[str, ...]] = {
+    "Surface": ("render_mode", "table_height", "opacity", "fallback_opacity"),
+    "Edge effects": ("edge_fade_depth", "edge_fade_opacity"),
+    "Distortion": ("reflection_distortion", "refraction_distortion"),
+}
 UNUSED = "Unused"
 # Decision 11 (inventory section 11): per Render Mode, the editor relabels the
 # two scrolling banks (headings), the two colours and the three textures.

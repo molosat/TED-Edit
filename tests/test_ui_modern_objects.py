@@ -451,7 +451,8 @@ def test_modern_mount_does_no_rebuild_when_unchanged(modern_objects, app, monkey
     assert switch(window, app, "modern")[0]
     app.processEvents()
     assert calls == [("update_object", (11,))]
-    assert panel.outliner.rows[11].text().startswith("11 · 140.00, 140.00")
+    assert panel.outliner.rows[11].text() == "11"
+    assert "X 140.00, Y 140.00" in panel.outliner.rows[11].toolTip()
 
 
 def test_open_map_refreshes_chrome_once(modern_objects, app, monkeypatch, tmp_path):

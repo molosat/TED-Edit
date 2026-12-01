@@ -50,6 +50,12 @@ ZONE_MODE_STATUS = {"paint_cells": "Drag to paint unowned cells into the selecte
                     "connect": "Click another zone to toggle the selected connection type",
                     "set_centre": "Click to set the selected zone centre"}
 READ_ONLY = {"decals": (), "tracks": ("counts",), "zones": ("centre", "identity", "connections", "counts")}
+FEATURE_DETAILS_LEAD: dict[str, tuple[str, ...]] = {
+    "decals": ("record", "picker", "angle", "scale_lock", "scale_x", "scale_y"),
+    "tracks": ("record", "segment_width", "opacity"),
+    "zones": ("record", "name"),
+}
+TRACK_TEXTURE_MOTION_KEYS = ("u_scroll", "v_scroll")
 DECAL_PLACEMENT = ("render_mode", "angle", "scale_x", "scale_y", "intensity", "column", "row")
 TRACK_RANGES = {"u_scroll": (-1, 1), "v_scroll": (-1, 1), "opacity": (0, 1), "start_opacity": (0, 1),
                 "end_opacity": (0, 1), "edge1_opacity": (0, 1), "edge2_opacity": (0, 1),

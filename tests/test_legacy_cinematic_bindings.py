@@ -90,7 +90,7 @@ def test_coordinate_control_save_reopen_changes_only_intended_mini(
         editor: CinematicsEditor = cinematics_page(window)[1]
         window.controllers.cinematics.set("slot", slot_id)
         app.processEvents()
-        field = editor.table.cellWidget(0, editor.columns.index((field_name, axis)))
+        field = editor.selected_key_fields[field_name, axis]
     assert isinstance(field, QDoubleSpinBox) and field.isEnabled()
     assert field.value() == original_vector[axis]
     field.lineEdit().selectAll()

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QLineEdit, QPushButton
 from editing_helpers import app, fake_3d, flat_map, make_window  # noqa: F401
 from test_features import feature_map, settings_map  # noqa: F401
 from test_ui_interface_switch import switch
-from tededit.ui.cinematics import CinematicsEditor
+from tededit.ui.cinematics import CinematicsDock, CinematicsEditor
 from tededit.ui.events_dock import EventsEditor
 from tededit.ui.settings_dock import EnvironmentEditor
 from tededit.ui.theme.widgets import ValueSlider
@@ -39,8 +39,12 @@ def cinematics_page(window):
     return panel, editor
 
 
-def edit_position(editor, value):
-    field = editor.table.cellWidget(0, editor.columns.index(("position", 0)))
+def edit_position(editor: CinematicsEditor | CinematicsDock, value: float) -> None:
+    coordinate = ("position", 0)
+    if isinstance(editor, CinematicsEditor):
+        field = editor.selected_key_fields[coordinate]
+    else:
+        field = editor.table.cellWidget(0, editor.columns.index(coordinate))
     field.setValue(value)
     field.editingFinished.emit()
 

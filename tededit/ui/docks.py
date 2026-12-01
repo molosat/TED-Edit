@@ -1,6 +1,7 @@
 """Layer controls, legends, and the read-only object roster."""
 
 from functools import partial
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
@@ -21,6 +22,11 @@ from .height_map import HeightMapPanel
 from ..controllers.view import D3D_LAYER_NOTES, DEFAULT_OPACITY, LAYER_LABELS, TOGGLE_ONLY_LAYERS  # noqa: F401
 from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, pending_value,
                        values_equal)
+from .theme.tokens import PANEL_LABEL_HELP_GAP_PX
+
+if TYPE_CHECKING:
+    from ..controllers import Controllers
+    from .bindings import Binder, _BindingScope
 
 
 def _slots_used(layers):
@@ -1075,6 +1081,8 @@ class ToolsDock(QDockWidget):
 # The Properties fields the ± mode (X3, P8-D10 c) adds to each object's own value.
 RELATIVE_KEYS = ("x", "y", "z", "angle_x", "angle_y", "angle_z", "vertical_offset", "health", "enable_level")
 RELATIVE_PREFIX = "± "
+PRIMARY_POSITION_HELP = "Editing primary X or Y translates the whole selection by the difference."
+OFFSET_POSITION_HELP = "Entries add to each object's own value."
 
 
 class ObjectPropertiesMixin:
@@ -1082,7 +1090,8 @@ class ObjectPropertiesMixin:
     move_requested = Signal(int, float, float, object)
     heading_requested = Signal(int, float)
 
-    def __init__(self, parent=None, controllers=None, binder=None):
+    def __init__(self, parent: QWidget | None = None, controllers: "Controllers | None" = None,
+                 binder: "Binder | _BindingScope | None" = None, *, modern: bool = False) -> None:
         from ..object_fields import FIELDS
         self.controllers, self.binder = dock_context(parent, controllers, binder)
         self.binder = self.binder.scope(self)
@@ -1096,12 +1105,14 @@ class ObjectPropertiesMixin:
         self._pending, self._pending_meta = {}, {}
         self._displayed_target = self.controller.prepared_target()
         self.objectid = None
+        self._modern_properties: bool = modern
         body = QWidget(); form = QFormLayout(body)
         # The ± mode (X3): one checkbox per Properties surface, above the fields.
-        self.relative = QCheckBox(self.controller.setting("relative_edit").label, body)
+        self.relative = QCheckBox("Edit by offset" if modern else self.controller.setting("relative_edit").label, body)
         self.relative.setObjectName("objects.relative_edit")
-        self.relative.setToolTip(self.controller.setting("relative_edit").tooltip)
-        form.addRow(self.relative)
+        self.relative.setToolTip(OFFSET_POSITION_HELP if modern else self.controller.setting("relative_edit").tooltip)
+        if not modern:
+            form.addRow(self.relative)
         self.binder.bind(self.relative, "objects.relative_edit")
         self._links.connect(self.controller.changed, self._setting_changed)
         # A click on the box takes the focus (the field's editingFinished)
@@ -1116,14 +1127,11 @@ class ObjectPropertiesMixin:
             self._links.connect(session.document_edited, self._document_edited)
             self._links.connect(session.document_replaced, self._document_replaced)
         self.identity, self.type_name, self.team = QLabel(), QLabel(), QLabel()
-        form.addRow("objectid", self.identity); form.addRow("Type", self.type_name)
+        form.addRow("Instance ID" if modern else "objectid", self.identity)
+        form.addRow("Type", self.type_name)
         self.editors = {}
         self._field_contexts = {}
-        for key in ("x", "y", "z"):
-            widget = self._spin(body)
-            setattr(self, key, widget)
-            form.addRow(key, widget)
-            self._connect_editor(key, widget)
+        self._build_position_fields(form)
         for field in FIELDS:
             if field.kind in ("bool", "bit"):
                 widget = QCheckBox(body)
@@ -1145,6 +1153,42 @@ class ObjectPropertiesMixin:
         form.addRow("Team entry", self.team)
         self._set_properties_body(body)
         self.configure(None, {}, False)
+
+    def _build_position_fields(self, form: QFormLayout) -> None:
+        body: QWidget = form.parentWidget()
+        position_form: QFormLayout = form
+        if self._modern_properties:
+            position: QGroupBox = QGroupBox("Position · world units", body)
+            position.setObjectName("objectPosition")
+            position_form = QFormLayout(position)
+            position_form.setSpacing(PANEL_LABEL_HELP_GAP_PX)
+            self.position_help: QLabel = QLabel(position)
+            self.position_help.setWordWrap(True)
+            self.position_help.setProperty("role", "muted")
+            position_form.addRow(self.position_help)
+            position_form.addRow(self.relative)
+            form.addRow(position)
+        for axis in "xyz":
+            widget: QDoubleSpinBox = self._spin(body)
+            setattr(self, axis, widget)
+            position_form.addRow(axis.upper() if self._modern_properties else axis, widget)
+            self._connect_editor(axis, widget)
+        if self._modern_properties:
+            self.terrain_z: QLabel = QLabel("Follows terrain", body)
+            self.terrain_z.setObjectName("terrainFollowingZ")
+            position_form.addRow("Z", self.terrain_z)
+            self._position_form: QFormLayout = position_form
+
+    def _sync_position_presentation(self, *, relative: bool, space: bool) -> None:
+        self.position_help.setText(OFFSET_POSITION_HELP if relative else PRIMARY_POSITION_HELP)
+        has_editable_z: bool = space or relative
+        self._position_form.setRowVisible(self.z, has_editable_z)
+        self._position_form.setRowVisible(self.terrain_z, not has_editable_z)
+        for axis, widget in zip("XYZ", (self.x, self.y, self.z)):
+            label: QLabel = self._position_form.labelForField(widget)
+            caption: str = f"{axis} offset" if relative else f"Primary {axis}"
+            label.setText(caption)
+            widget.setAccessibleName(caption)
 
     @staticmethod
     def _spin(parent):
@@ -1274,13 +1318,18 @@ class ObjectPropertiesMixin:
             self._refuse_primary(error_message(exc))
             return
         self.objectid = primary.objectid if primary is not None and len(ids) <= 1 else None
-        self.identity.setText(str(self.objectid) if self.objectid is not None else f"{len(ids)} objects" if ids else "Select one object")
+        if self._modern_properties and primary is not None:
+            self.identity.setText(str(primary.objectid))
+        else:
+            self.identity.setText(str(self.objectid) if self.objectid is not None else f"{len(ids)} objects" if ids else "Select one object")
         self.type_name.setText(names.get(primary.type_crc, f"0x{primary.type_crc:08X}") if primary else "")
         self.team.setText(("Yes" if primary.has_team_entry else "No") if primary else "")
         self._displayed_target = self.controller.prepared_target()
         relative = self._relative_mode()
         self._loading = True
         try:
+            if self._modern_properties:
+                self._sync_position_presentation(relative=relative, space=space)
             # Land z is editable in the ± mode only (P8-D10 c).
             z_editable = space or relative
             for axis, widget in zip("xyz", (self.x,self.y,self.z)):
@@ -1297,6 +1346,8 @@ class ObjectPropertiesMixin:
                 key, widget = field.key, self.editors[field.key]
                 if key in self._drafts or self._pending_for_display(key): continue
                 enabled, reason, value = self.controller.field_state(key)
+                if self._modern_properties and not enabled:
+                    value = None
                 if relative and key in RELATIVE_KEYS:
                     # Objects without a value are skipped, so the gate is the
                     # one of the objects with a value; the box shows the delta.

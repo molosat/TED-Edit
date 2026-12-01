@@ -299,6 +299,9 @@ class LegacyShell(Shell):
 
     def bind(self) -> None:
         if self.resume_parked():
+            map_context: tuple[int, bool] = (self.window._map_generation, self.window.document is not None)
+            if map_context != self._parked_faction_map or self.needs_refresh("document.map", "view"):
+                self.faction_menu.refresh()
             return
         self.ever_bound = True
         window, docks, links = self.window, self.docks, self.links
@@ -412,7 +415,7 @@ class LegacyShell(Shell):
         self._layout_restored = False
         from ..controls import FactionMenu
         if not hasattr(self, "faction_menu"):
-            self.faction_menu = self.create_widget(FactionMenu, self.binder.scope(self.window), self.window)
+            self.faction_menu = self.create_widget(FactionMenu, self.binder.scope(self.window), self.window, self.links)
         for name, _area in DOCKS:
             action = self.docks[name].toggleViewAction()
             action.setStatusTip(f"Show or hide the {self.docks[name].windowTitle()} dock")   # A21
@@ -604,6 +607,7 @@ class LegacyShell(Shell):
     def park(self) -> None:
         if self._parked:
             return
+        self._parked_faction_map: tuple[int, bool] = (self.window._map_generation, self.window.document is not None)
         super().park()
         self.toolbars.links.pause()
         self._parked_links.append(self.toolbars.links)

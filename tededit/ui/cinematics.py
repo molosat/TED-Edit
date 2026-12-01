@@ -1,13 +1,16 @@
 """Cinematic track editor; table columns expose every typed wire field."""
 
 from dataclasses import fields
+from functools import partial
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget,
-    QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtCore import Qt, QSignalBlocker, Signal
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QCheckBox, QComboBox, QDockWidget,
+    QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
+    QSlider, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ..cinematic import FOG_TRACK_ID, TRACK_NAMES, codec
+from ..cinematic import CinematicDocument, FOG_TRACK_ID, TRACK_NAMES, codec
 from ..cinematic_eval import evaluate_position
 from ..controllers import Controllers
 from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending, widget_row,
@@ -15,6 +18,18 @@ from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, doc
 from .key_strip import EVENT_COLOUR, TRACK_COLOURS, KeyStrip
 from .prompts import QtPrompts
 from .classic.swatch_button import SwatchButton, RGB
+from .controls import configure_modern_form, configure_record_list, write_record_list_row
+from .theme import apply_theme
+
+if TYPE_CHECKING:
+    from PySide6.QtCore import QSettings
+    from .bindings import Binder, _BindingScope
+
+KeyField = tuple[str, int | None]
+KeyEditor = QComboBox | QSpinBox | QDoubleSpinBox
+TIMELINE_DEFAULT_END_FRAME = 600
+COMPACT_BUTTON_COLUMNS = 2
+TRANSITION_CHOICES = ("Spline", "Linear", "Cut", "Rotate")
 
 # K36 / O11: the preview reproduces the engine's reading of a Cut roll key
 # (cinematic_eval.evaluate_scalar), so the dock says so where the key is.
@@ -38,7 +53,9 @@ class CinematicsEditor(QWidget):
     changed = Signal()
     frame_changed = Signal(int)
 
-    def __init__(self, parent=None, settings=None, controllers=None, binder=None, *, compact=False):
+    def __init__(self, parent: QWidget | None = None, settings: "QSettings | None" = None,
+                 controllers: Controllers | None = None, binder: "Binder | _BindingScope | None" = None,
+                 *, compact: bool = False) -> None:
         super().__init__(parent)
         self.setObjectName("cinematicsEditor")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
@@ -55,29 +72,12 @@ class CinematicsEditor(QWidget):
         self._refreshing = self._editing_field = False
         self._syncing_playback = False
         self._compact: bool = compact
-        outer_layout: QVBoxLayout | None = QVBoxLayout(self) if compact else None
         self.empty_state: QWidget | None = None
         self.document_controls: QWidget | None = None
-        if compact:
-            self.empty_state = QWidget(self)
-            empty_layout: QVBoxLayout = QVBoxLayout(self.empty_state)
-            title: QLabel = QLabel("No cinematic open", self.empty_state)
-            title.setProperty("role", "title")
-            explanation: QLabel = QLabel("Open a cinematic (.tec) or create one to edit camera tracks and keys.", self.empty_state)
-            explanation.setWordWrap(True)
-            empty_layout.addWidget(title)
-            empty_layout.addWidget(explanation)
-            for label, command_id in (("Open cinematic", "cinematic.open"), ("Create cinematic", "cinematic.new")):
-                button: QPushButton = QPushButton(label, self.empty_state)
-                self.binder.bind_command(button, command_id)
-                empty_layout.addWidget(button)
-            empty_layout.addStretch()
-            self.document_controls = QWidget(self)
-            outer_layout.addWidget(self.empty_state)
-            outer_layout.addWidget(self.document_controls)
-        layout: QVBoxLayout = QVBoxLayout(self.document_controls if compact else self)
-        # Compact (Modern Tool Details): button rows become two-column grids.
-        columns = 2 if compact else None
+        self.selected_key_fields: dict[KeyField, KeyEditor] = {}
+        self._selected_key_target: tuple[CinematicDocument, int, Any] | None = None
+        layout: QVBoxLayout = QVBoxLayout()
+        columns: int | None = COMPACT_BUTTON_COLUMNS if compact else None
         file_buttons = []
         for label, command_id in (("New", "cinematic.new"), ("Open", "cinematic.open"),
                                    ("Save", "cinematic.save"), ("Save As", "cinematic.save_as")):
@@ -101,11 +101,9 @@ class CinematicsEditor(QWidget):
         # The cell editors are index widgets in the window's focus chain; the view's own Tab
         # navigation would wrap from the last cell to the first and trap keyboard focus.
         self.table.setTabKeyNavigation(False)
-        if compact:
-            self.table.setMinimumHeight(160)   # the outer panel scrolls; keep several keys visible
         layout.addWidget(self.table)
         self.timeline = QSlider(Qt.Orientation.Horizontal)
-        self.timeline.setRange(0, 600)
+        self.timeline.setRange(0, TIMELINE_DEFAULT_END_FRAME)
         self.timeline.setToolTip("Current frame")
         self.current_frame = QSpinBox()
         self.current_frame.setToolTip("Current frame")
@@ -138,7 +136,7 @@ class CinematicsEditor(QWidget):
         self.binder.bind(self.auto_key, "cinematics.auto_key")
         self.preserve_z = QCheckBox("Preserve Z")
         self.binder.bind(self.preserve_z, "cinematics.preserve_z")
-        layout.addLayout(widget_row((self.auto_key, self.preserve_z), columns))
+        layout.addLayout(widget_row((self.auto_key, self.preserve_z), 1 if compact else columns))
         self.distance = QLabel("Camera to target: 0.00")
         self.distance.setToolTip("Distance between the camera and the target at the current frame")
         layout.addWidget(self.distance)
@@ -171,7 +169,7 @@ class CinematicsEditor(QWidget):
         self.choose_folder_button, self.capture_button = QPushButton("Choose Folder"), QPushButton("Capture")
         self.binder.bind_command(self.choose_folder_button, "cinematic.choose_capture_folder")
         self.binder.bind_command(self.capture_button, "cinematic.capture")
-        layout.addLayout(widget_row((self.choose_folder_button, self.capture_button), columns))
+        layout.addLayout(widget_row((self.choose_folder_button, self.capture_button), 1 if compact else columns))
         self.capture_progress = QLabel("")
         layout.addWidget(self.capture_progress)
         self._links.connect(self.controller.capture_progress, self._show_capture_progress)
@@ -183,8 +181,8 @@ class CinematicsEditor(QWidget):
         layout.addWidget(self.fog_colour)
         self.add_button, self.delete_button = QPushButton("Add Key"), QPushButton("Delete Key")
         self.undo_button, self.redo_button = QPushButton("Undo"), QPushButton("Redo")
-        layout.addLayout(widget_row((self.add_button, self.delete_button, self.undo_button, self.redo_button),
-                                    columns))
+        record_actions = widget_row((self.add_button, self.delete_button, self.undo_button, self.redo_button), columns)
+        layout.addLayout(record_actions)
         self.link_button, self.unlink_button = QPushButton("Link To Selected Object"), QPushButton("Unlink")
         for button, command_id in ((self.add_button, "cinematic.add_key"), (self.delete_button, "cinematic.delete_key"),
                                    (self.undo_button, "cinematic.undo"), (self.redo_button, "cinematic.redo"),
@@ -213,6 +211,10 @@ class CinematicsEditor(QWidget):
         notice_row.addWidget(self.notice)
         notice_row.addWidget(self.warning)
         layout.addLayout(notice_row)
+        if compact:
+            self._build_compact_layout(layout, frame_row, record_actions)
+        else:
+            self.setLayout(layout)
         self.binder.register_editor("cinematics.slot", self.tracks)
         self.binder.register_editor("cinematics.frame", self.current_frame, prepare=self.prepare_frame_pending)
         self.binder.register_editor("cinematics.keys", self.table, prepare=self.prepare_pending)
@@ -224,6 +226,51 @@ class CinematicsEditor(QWidget):
         self.tracks.currentIndexChanged.connect(self._slot_selected)
         self._attach(self.session.cinematic_document, keep_position=True)
         self._classic_initialized = True
+
+    def _build_compact_layout(self, layout: QVBoxLayout, frame_row: QHBoxLayout,
+                              record_actions: QHBoxLayout | QGridLayout) -> None:
+        outer: QVBoxLayout = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.empty_state = QWidget(self)
+        empty_layout: QVBoxLayout = QVBoxLayout(self.empty_state)
+        title: QLabel = QLabel("No cinematic open", self.empty_state)
+        title.setProperty("role", "title")
+        explanation: QLabel = QLabel(
+            "Open a cinematic (.tec) or create one to edit camera tracks and keys.", self.empty_state)
+        explanation.setWordWrap(True)
+        empty_layout.addWidget(title)
+        empty_layout.addWidget(explanation)
+        for label, command_id in (("Open cinematic", "cinematic.open"), ("Create cinematic", "cinematic.new")):
+            button: QPushButton = QPushButton(label, self.empty_state)
+            self.binder.bind_command(button, command_id)
+            empty_layout.addWidget(button)
+        empty_layout.addStretch()
+        self.document_controls = QWidget(self)
+        self.document_controls.setLayout(layout)
+        outer.addWidget(self.empty_state)
+        outer.addWidget(self.document_controls)
+
+        configure_record_list(self.table)
+        self._key_forms: QStackedWidget = QStackedWidget(self)
+        self._key_forms.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._key_fields_by_type: dict[type, tuple[QWidget, dict[KeyField, KeyEditor]]] = {}
+        layout.removeItem(record_actions)
+        layout.insertLayout(layout.indexOf(self.table) + 1, record_actions)
+        layout.insertWidget(layout.indexOf(self.table) + 2, self._key_forms)
+        frame_row.removeWidget(self.timeline)
+        layout.insertWidget(layout.indexOf(self.key_strip), self.timeline)
+        for label in (self.filename, self.actor_note):
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        for label in (self.filename, self.actor_note, self.distance):
+            label.setWordWrap(True)
+        short_labels: tuple[tuple[QAbstractButton, str], ...] = (
+            (self.previous_button, "Prev"), (self.next_button, "Next"),
+            (self.add_button, "Add"), (self.delete_button, "Delete"), (self.link_button, "Link selection"),
+            (self.look_through, "Look through"), (self.preview_actor_animations, "Actor animations"),
+        )
+        for button, caption in short_labels:
+            button.setAccessibleName(button.text())
+            button.setText(caption)
 
     @property
     def slot_id(self):
@@ -390,11 +437,11 @@ class CinematicsEditor(QWidget):
         undo costs the rows it adds, not a rebuild of every spin box (the
         marker-drop budget, Decision 3). The widgets' callbacks carry a row
         position, so a kept widget at row i reports row i's key."""
-        if self._compact:
-            self.empty_state.setVisible(self.document is None)
-            self.document_controls.setVisible(self.document is not None)
         selected: int = (self.session.record("cinematic.row", -1) if use_session_selection or not self.table.rowCount()
                          else self.table.currentRow())
+        if self._compact:
+            self._refresh_compact_panel(selected, use_session_selection=use_session_selection)
+            return
         self.table.blockSignals(True)
         if self.document is not None:
             path = self.document.path
@@ -442,9 +489,7 @@ class CinematicsEditor(QWidget):
                     widget = self.table.cellWidget(row, column) if row < built else None
                     if widget is None or not self._set_cell_value(widget, name, axis, value):
                         self.table.setCellWidget(row, column, self._field_widget(row, name, axis, value))
-            keys = [key for slot in self.document.tec.slots for key in slot.records if hasattr(key, "frame")]
-            self.timeline.setRange(min([0, self.frame] + [key.frame for key in keys]),
-                min(2147483647, max([600, self.frame] + [key.frame+max(0, getattr(key, "duration", 0)) for key in keys])))
+            self._sync_timeline_range()
             if not kept or built != len(records):   # a spin box sizes to its range, so an in-place value never widens a column
                 self.table.resizeColumnsToContents()
             if records:
@@ -460,6 +505,137 @@ class CinematicsEditor(QWidget):
         self._show_key_strip()
         self._show_distance()
         self.update_buttons()
+
+    def _sync_timeline_range(self) -> None:
+        keys: list[Any] = [key for slot in self.document.tec.slots for key in slot.records if hasattr(key, "frame")]
+        self.timeline.setRange(min([0, self.frame] + [key.frame for key in keys]),
+            min(self.current_frame.maximum(), max([TIMELINE_DEFAULT_END_FRAME, self.frame] + [
+                key.frame + max(0, getattr(key, "duration", 0)) for key in keys])))
+
+    def _refresh_compact_panel(self, selected: int, *, use_session_selection: bool) -> None:
+        document: CinematicDocument | None = self.document
+        self.empty_state.setVisible(document is None)
+        self.document_controls.setVisible(document is not None)
+        self.filename.setText(self._filename_text(document))
+        records: list[Any] = document.slot(self.slot_id).records if document else []
+        selected_key: Any = self._loaded_key()
+        if selected_key is not None and not use_session_selection:
+            identity: UUID = document.record_identity(selected_key)
+            selected = next((row for row, key in enumerate(records)
+                             if document.record_identity(key) == identity), selected)
+        self._refresh_compact_table(records, selected)
+        self._show_cut_roll_warning(any(self._cut_roll(key) for key in records))
+        if document is not None:
+            self._sync_timeline_range()
+        self._show_key_strip()
+        self._show_distance()
+        self.update_buttons()
+
+    def _refresh_compact_table(self, records: list[Any], selected: int) -> None:
+        with QSignalBlocker(self.table):
+            self.table.setRowCount(len(records))
+            for row, key in enumerate(records):
+                frame: int | None = getattr(key, "frame", None)
+                summary: str = self._key_summary(key) if frame is not None else "Opaque record (preserved)"
+                write_record_list_row(self.table, row, str(frame) if frame is not None else "", summary)
+            if records:
+                self.table.selectRow(min(max(selected, 0), len(records) - 1))
+
+    @staticmethod
+    def _filename_text(document: CinematicDocument | None) -> str:
+        if document is None:
+            return "No cinematic open"
+        name: str = document.path.name if document.path else "Untitled.tec"
+        return name + (" *" if document.dirty else "")
+
+    def resume_from_session(self) -> None:
+        slot: int | None = self.session.record("cinematic.slot")
+        slot_index: int = self.tracks.findData(slot) if slot is not None else -1
+        if slot_index >= 0:
+            with QSignalBlocker(self.tracks):
+                self.tracks.setCurrentIndex(slot_index)
+        self._classic_stale = True
+        self.refresh()
+
+    def _loaded_key(self) -> Any:
+        target: tuple[CinematicDocument, int, Any] | None = self._selected_key_target
+        if target is None:
+            return None
+        document, slot, record = target
+        return record if document is self.document and slot == self.slot_id else None
+
+    @staticmethod
+    def _key_summary(key: Any) -> str:
+        if hasattr(key, "position"):
+            position: str = ", ".join(f"{value:g}" for value in key.position)
+            return f"Position · {position}"
+        if hasattr(key, "value"):
+            return f"Value · {key.value:g}"
+        return f"Shake · {key.duration} frames"
+
+    def _build_key_form(self, key: Any) -> tuple[QWidget, dict[KeyField, KeyEditor]]:
+        page: QWidget = QWidget(self._key_forms)
+        layout: QFormLayout = QFormLayout(page)
+        configure_modern_form(layout, inset_px=0)
+        layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        editors: dict[KeyField, KeyEditor] = {}
+        for field in fields(key):
+            if field.name.startswith("_"):
+                continue
+            value: int | float | tuple[float, ...] = getattr(key, field.name)
+            for axis in (range(len(value)) if isinstance(value, tuple) else (None,)):
+                editor: KeyEditor = self._field_widget(None, field.name, axis, value if axis is None else value[axis])
+                editor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                label: str = field.name.replace("_", " ").capitalize()
+                if axis is not None:
+                    label = f"{label} {'XYZ'[axis]}"
+                editor.setAccessibleName(label)
+                if field.name == "frame":
+                    editor.setObjectName("selectedKeyFrame")
+                editors[field.name, axis] = editor
+                layout.addRow(label, editor)
+        self._key_forms.addWidget(page)
+        apply_theme(page)
+        return page, editors
+
+    def _load_selected_key(self, key: Any) -> None:
+        self._key_forms.setVisible(key is not None)
+        if key is None:
+            self._selected_key_target = None
+            self.selected_key_fields = {}
+            self.columns = []
+            return
+        document: CinematicDocument = self.document
+        previous: Any = self._loaded_key()
+        same_key: bool = previous is not None and document.record_identity(previous) == document.record_identity(key)
+        key_type: type = type(key)
+        if key_type not in self._key_fields_by_type:
+            self._key_fields_by_type[key_type] = self._build_key_form(key)
+        page, self.selected_key_fields = self._key_fields_by_type[key_type]
+        self._key_forms.setCurrentWidget(page)
+        self.columns = list(self.selected_key_fields)
+        self._selected_key_target = (self.document, self.slot_id, key)
+        for (name, axis), editor in self.selected_key_fields.items():
+            value: int | float | tuple[float, ...] = getattr(key, name)
+            field_value: int | float = value if axis is None else value[axis]
+            if isinstance(editor, QComboBox):
+                with QSignalBlocker(editor):
+                    self._set_transition_value(editor, field_value)
+            elif not (same_key and editor.lineEdit().isModified() and not display_matches(editor, field_value)):
+                self._set_cell_value(editor, name, axis, field_value)
+                editor.lineEdit().setModified(False)
+
+    @staticmethod
+    def _set_transition_value(editor: QComboBox, value: int) -> None:
+        known_count: int = len(TRANSITION_CHOICES)
+        if editor.count() > known_count:
+            editor.removeItem(known_count)
+        index: int = editor.findData(value)
+        if index < 0:
+            # Unknown transitions must round-trip unchanged until explicitly edited.
+            editor.addItem(f"Unknown ({value})", value)
+            index = known_count
+        editor.setCurrentIndex(index)
 
     def _set_cell_value(self, widget, name, axis, value):
         """Write a key field into an existing cell widget; False when the
@@ -499,19 +675,14 @@ class CinematicsEditor(QWidget):
         self.warning.setText(CUT_ROLL_WARNING if shown else "")
         self.warning.setVisible(shown)
 
-    def _field_widget(self, row, name, axis, value):
+    def _field_widget(self, row: int | None, name: str, axis: int | None, value: int | float) -> KeyEditor:
         if name == "transition":
             widget = QComboBox()
-            widget.addItems(["Spline", "Linear", "Cut", "Rotate"])
-            for index in range(4):
+            widget.addItems(TRANSITION_CHOICES)
+            for index in range(len(TRANSITION_CHOICES)):
                 widget.setItemData(index, index)
-            if value not in range(4):
-                widget.addItem(f"Unknown ({value})", value)
-                widget.setCurrentIndex(4)
-            else:
-                widget.setCurrentIndex(value)
-            widget.currentIndexChanged.connect(lambda _, w=widget, r=row, n=name:
-                                               self._finish_field_edit(w, r, n, None))
+            self._set_transition_value(widget, value)
+            widget.currentIndexChanged.connect(partial(self._finish_field_edit, widget, row, name, None))
         else:
             widget = QSpinBox() if isinstance(value, int) else QDoubleSpinBox()
             if isinstance(widget, QDoubleSpinBox):
@@ -521,22 +692,45 @@ class CinematicsEditor(QWidget):
                 widget.setRange(0, 255) if name == "flag" else widget.setRange(-2147483648, 2147483647)
             widget.setKeyboardTracking(False)
             widget.setValue(value)
-            widget.editingFinished.connect(lambda w=widget, r=row, n=name, a=axis: self._finish_field_edit(w, r, n, a))
+            widget.editingFinished.connect(partial(self._finish_field_edit, widget, row, name, axis))
         widget.setAccessibleName(name + (f".{axis}" if axis is not None else ""))
         widget.setToolTip(self._field_tooltip(name, axis, value))
         return widget
 
-    def _finish_field_edit(self, widget, row, name, axis):
+    def _finish_field_edit(self, widget: KeyEditor, row: int | None, name: str, axis: int | None,
+                           _choice_index: int = -1) -> None:
         if self._refreshing or self._editing_field:
             return
-        current = getattr(self.document.key(self.slot_id, row), name)
+        target: tuple[int, Any] | None = self._resolve_edit_target(widget, row, (name, axis))
+        if target is None:
+            return
+        row, record = target
+        current: Any = getattr(record, name)
         current = current[axis] if axis is not None else current
-        value = pending_value(widget, "cinematics.keys", current, choices=isinstance(widget, QComboBox))
+        value: int | float = pending_value(widget, "cinematics.keys", current, choices=isinstance(widget, QComboBox))
         if not values_equal(value, current):
+            if isinstance(widget, (QSpinBox, QDoubleSpinBox)) and self._compact:
+                widget.lineEdit().setModified(False)
             self.edit_field(row, name, value, axis)
+
+    def _resolve_edit_target(self, widget: KeyEditor, row: int | None, field: KeyField) -> tuple[int, Any] | None:
+        if row is not None:
+            return row, self.document.key(self.slot_id, row)
+        record: Any = self._selected_key_record()
+        # The same form widgets serve multiple keys. Focus loss can finish an edit
+        # after a selection or shell change, when the old form no longer owns it.
+        if not self._has_loaded_key(record) or self.selected_key_fields.get(field) is not widget:
+            return None
+        return self.table.currentRow(), record
+
+    def _has_loaded_key(self, record: Any) -> bool:
+        return record is not None and self._loaded_key() is record
 
     def refresh_values(self):
         """Reload existing cells from the currently displayed document and slot."""
+        if self._compact:
+            self._load_selected_key(self._selected_key_record())
+            return
         if self.document is None:
             return
         for row in range(self.table.rowCount()):
@@ -658,6 +852,9 @@ class CinematicsEditor(QWidget):
         return self.controller.edit_field(row, field, value, axis)
 
     def _focus_fog_rgb(self) -> None:
+        if self._compact:
+            self.selected_key_fields["position", 0].setFocus()
+            return
         dock: QDockWidget | None = self.window().findChild(QDockWidget, "cinematicsDock")
         if dock is not None and getattr(dock, "editor", None) is self:
             dock.show()
@@ -671,10 +868,9 @@ class CinematicsEditor(QWidget):
     def update_buttons(self) -> None:
         if not self._refreshing:
             self.session.set_record("cinematic.row", self.table.currentRow())
-        try:
-            key = self.document.key(self.slot_id, self.table.currentRow()) if self.document is not None else None
-        except (IndexError, ValueError):
-            key = None  # Opaque or unselected rows have no editable colour.
+        key = self._selected_key_record()
+        if self._compact:
+            self._load_selected_key(key)
         identity: tuple[int, int] = (id(self.document), id(key))
         if identity != self._fog_identity:
             self.controller.cancel_colour_preview()
@@ -685,6 +881,14 @@ class CinematicsEditor(QWidget):
         if self.fog_colour.dialog is None:
             self.fog_colour.set_binding_value(key.position if is_fog else None)
         self.controller.request_refresh()
+
+    def _selected_key_record(self) -> Any:
+        if self.document is None or self.table.currentRow() < 0:
+            return None
+        try:
+            return self.document.key(self.slot_id, self.table.currentRow())
+        except (IndexError, ValueError):
+            return None  # Preservation-only records have no selectable fields.
 
     def _commit_prepared_frame(self, document, frame):
         if self.document is not document:
@@ -704,15 +908,20 @@ class CinematicsEditor(QWidget):
                             lambda: self._commit_prepared_frame(doc, frame),
                             identity=PendingIdentity(None, "cinematics.frame"), value=frame)]
 
-    def prepare_pending(self):
-        doc, slot, edits = self.document, self.slot_id, []
+    def prepare_pending(self) -> list[PendingEdit]:
+        doc: CinematicDocument | None = self.document
+        slot: int = self.slot_id
+        edits: list[PendingEdit] = []
         if doc is None:
             return edits
-        for row in range(self.table.rowCount()):
+        if self._compact and not self._has_loaded_key(self._selected_key_record()):
+            return edits
+        rows = (self.table.currentRow(),) if self._compact else range(self.table.rowCount())
+        for row in rows:
             record = doc.key(slot, row)
             pending = {}
             for column, (name, axis) in enumerate(self.columns):
-                widget = self.table.cellWidget(row, column)
+                widget = self.selected_key_fields[name, axis] if self._compact else self.table.cellWidget(row, column)
                 if widget is None or not widget.isEnabled():
                     continue
                 current = getattr(record, name)

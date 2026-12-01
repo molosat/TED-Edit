@@ -282,13 +282,13 @@ def test_numeric_key_neighbours_real_controls_and_tec_bytes(make_window: Callabl
     untouched: bytes = document.tec.to_bytes()
     window.original_limits_action.trigger()
     assert document.tec.to_bytes() == untouched
-    frame_spin = panel.controls[1233] if shell == "legacy" else editor.table.cellWidget(1, editor.columns.index(("frame", None)))
+    frame_spin = panel.controls[1233] if shell == "legacy" else editor.selected_key_fields["frame", None]
     edit_number(frame_spin, 1000, app)
     assert document.key(0, 1).frame == 199
     window.controllers.cinematics.set("frame", 199)
     window.session.set_record("cinematic.row", 1)
     app.processEvents()
-    ease_spin = panel.controls[1236] if shell == "legacy" else editor.table.cellWidget(1, editor.columns.index(("ease_in", None)))
+    ease_spin = panel.controls[1236] if shell == "legacy" else editor.selected_key_fields["ease_in", None]
     edit_number(ease_spin, 0.9, app)
     assert document.key(0, 1).ease_in == 0.5
     output: Path = tmp_path / "limits.tec"

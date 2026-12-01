@@ -20,7 +20,7 @@ from .. import fields, kernel
 from ..controllers.environment import EnvironmentController, FILL_ANGLE_FIELDS, FILL_ALIGNMENT_REASON
 from .bindings import (THUMBNAIL_ICON, ForwardingDock, Links, PendingEdit, PendingIdentity, _swatch, decoration_generation,
                        dock_context, document_edit, read_pending, display_matches, values_equal, prepare_record_edit)
-from ..controllers.schema import ANGLE_PRESENTATION, NumericPresentation
+from ..controllers.schema import ANGLE_PRESENTATION, Applicability, NumericPresentation
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES, WATER_NUMERIC_PRESENTATION
 from .theme.widgets import format_display, format_edit, parse_edit
 from .timers import call_later
@@ -38,6 +38,8 @@ MODERN_FLOAT_DECIMAL_PLACES = 3
 EXACT_FLOAT_DECIMAL_PLACES = 55  # Qt must also keep subnormal f32 values.
 FLOAT_SPIN_BOUND = 2e40
 RGB_CHANNEL_MAX = 255
+RGB_CHANNEL_NAMES = ("Red", "Green", "Blue")
+COMPACT_FIELD_MIN_WIDTH_PX = 48
 FIELD_FLOAT_PRESENTATION = NumericPresentation(display_decimals=MODERN_FLOAT_DECIMAL_PLACES)
 RESOURCE_CHOICE_FIELDS = frozenset(("env.skydome_primary", "env.skydome_secondary", "env.weather_scenario"))
 
@@ -239,13 +241,18 @@ class FieldEditor(QWidget):
         self.scalar = isinstance(read.value, dict) and read.value.get("form") == "scalar"
         # Compact (Modern Tool Details): spins may narrow, and Colour... takes
         # its own row, so a vector field fits the panel.
-        compact = getattr(dock, "_compact", False)
+        compact: bool = getattr(dock, "_compact", False)
+        self._compact_colour: bool = compact and spec.codec_name == "vec3_rgb255"
         outer = None
         if compact:
             outer = QVBoxLayout(self)
             outer.setContentsMargins(0, 0, 0, 0)
-            layout = QHBoxLayout()
-            outer.addLayout(layout)
+            if self._compact_colour:
+                channels: QWidget = QWidget(self)
+                layout = QHBoxLayout(channels)
+            else:
+                layout = QHBoxLayout()
+                outer.addLayout(layout)
         else:
             layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -284,7 +291,9 @@ class FieldEditor(QWidget):
                 spin.editingFinished.connect(self.commit)
                 self.spins.append(spin)
                 if compact:
-                    spin.setMinimumWidth(48)
+                    spin.setMinimumWidth(COMPACT_FIELD_MIN_WIDTH_PX)
+                if self._compact_colour:
+                    spin.setAccessibleName(f"{spec.label} · {RGB_CHANNEL_NAMES[index]}")
                 layout.addWidget(spin)
             if codec == "vec3_rgb255":
                 self.colour = QPushButton("Colour…")
@@ -328,7 +337,19 @@ class FieldEditor(QWidget):
             self.line.setReadOnly(True)
             layout.addWidget(self.line)
         self.state = QLabel()
-        layout.addWidget(self.state)
+        if self._compact_colour:
+            self.colour.setText(spec.label)
+            self.colour.setAccessibleName(spec.label)
+            disclosure: QPushButton = QPushButton("RGB channels", self)
+            disclosure.setObjectName("colourChannels")
+            disclosure.setCheckable(True)
+            disclosure.toggled.connect(channels.setVisible)
+            outer.addWidget(disclosure)
+            outer.addWidget(channels)
+            outer.addWidget(self.state)
+            channels.hide()
+        else:
+            layout.addWidget(self.state)
         tip = field_tooltip(spec)
         self.setToolTip(tip)
         for control in self.findChildren(QWidget):
@@ -382,8 +403,7 @@ class FieldEditor(QWidget):
         elif not preserve_drafts:
             self.discard_number_drafts()
         if self.colour and read.state == "value":
-            colour = QColor.fromRgbF(*read.value)
-            self.colour.setStyleSheet(f"background-color: {colour.name()}")
+            self._paint_colour(read.value)
 
     def value(self, *, pending: bool = False) -> object:
         current = fields.read_value(self.displayed_document, self.spec.name, self.displayed_target)
@@ -465,8 +485,9 @@ class FieldEditor(QWidget):
         current = fields.read_value(self.displayed_document, self.spec.name, self.displayed_target)
         adapter = getattr(self, "water_adapter", None)
         controller = adapter.controller if adapter is not None else self.dock.controller
-        self._colour_previewer = ColourPreviewer(self, controller, self.spec.name, paint=self._paint_colour,
-                                                 commit=self._commit_colour, restore=self._restore_colour)
+        self._colour_previewer = ColourPreviewer(
+            self, controller, self.spec.name, paint=self._paint_colour,
+            commit=self._commit_colour, restore=self._restore_colour, preserve_unchanged=self._compact_colour)
         self._colour_previewer.open(current if current is not None else (0., 0., 0.), self.spec.label)
 
     @property
@@ -474,8 +495,14 @@ class FieldEditor(QWidget):
         previewer = getattr(self, "_colour_previewer", None)
         return previewer.dialog if previewer is not None else None
 
-    def _paint_colour(self, rgb):
-        self.colour.setStyleSheet(f"background-color: {QColor.fromRgbF(*rgb).name()}")
+    def _paint_colour(self, rgb: tuple[float, float, float]) -> None:
+        colour: QColor = QColor.fromRgbF(*rgb)
+        if self._compact_colour:
+            swatch: QPixmap = QPixmap(self.colour.iconSize())
+            swatch.fill(colour)
+            self.colour.setIcon(QIcon(swatch))
+        else:
+            self.colour.setStyleSheet(f"background-color: {colour.name()}")
 
     def _commit_colour(self, rgb):
         adapter = getattr(self, "water_adapter", None)
@@ -776,7 +803,10 @@ class EnvironmentEditor(QWidget):
                     form.addRow(self.controllers.water.label_for(name), editor)
                     self.water_labels[name] = form.labelForField(editor)
                     continue
-                form.addRow(spec.label, editor)
+                if editor._compact_colour:
+                    form.addRow(editor)
+                else:
+                    form.addRow(spec.label, editor)
             if self._compact:
                 self.group_layout.addWidget(page)
                 continue
@@ -818,6 +848,8 @@ class EnvironmentEditor(QWidget):
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         self.environment_available = QLabel()
         self.environment_available.setObjectName("environmentAvailable")
+        if self._compact:
+            self.environment_available.setWordWrap(True)
         form.addRow("Available", self.environment_available)
         self.environment_current = CurrentEnvironmentCombo(self.controller)
         self.environment_current.setObjectName("currentEnvironment")
@@ -1011,7 +1043,13 @@ class EnvironmentEditor(QWidget):
         if self.environment_current is None:
             return
         count, error = self.controller.environment_count()
-        self.environment_available.setText("Unavailable" if error else str(count))
+        if self._compact:
+            availability: Applicability = self.controller.environment_applicability()
+            error = availability.reason if not availability.enabled else error
+        if error:
+            self.environment_available.setText(error if self._compact else "Unavailable")
+        else:
+            self.environment_available.setText(str(count))
         self.controller.reload()
 
     def commit(self, spec, value):

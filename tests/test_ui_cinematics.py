@@ -1,6 +1,7 @@
 """Offscreen cinematic dock, selections, overlay and 3D camera wiring."""
 
 import os
+from collections.abc import Callable
 from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -8,14 +9,15 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QFileDialog
+from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QPushButton, QSpinBox
 
 from tededit.cinematic import CinematicDocument, codec
 from tededit.document import MapDocument
 from tededit.cinematic_eval import evaluate
-from tededit.ui.cinematics import CinematicsDock
+from tededit.ui.cinematics import CinematicsDock, CinematicsEditor
+from tededit.ui.events_dock import EventsEditor
 from tededit.ui.classic.cinematic import CinematicTracks
 from tededit.ui.main_window import MainWindow
 from test_ui_editor import app, window
@@ -24,6 +26,74 @@ from test_cinematic_actors import actor_data
 from tededit.cinematic_eval import resolve_position
 from tededit.cinematic_actors import CinematicActors
 from tededit.replay import ReplayDocument
+from tededit.ui.theme import apply_theme, unthemed_widgets
+from test_ui_interface_switch import switch
+from test_ui_shells import fake_3d, make_window  # noqa: F401
+
+MINIMUM_SEQUENCE_WINDOW_PX = (1024, 768)
+
+
+@pytest.mark.parametrize("kind", ["cinematic", "replay"])
+@pytest.mark.parametrize("variant", ["dark", "light"])
+def test_sequence_list_edit_follows_document(
+    make_window: Callable[[], MainWindow], app: QApplication, kind: str, variant: str,
+    object_map: tuple[MapDocument, bytes], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = make_window()
+    window.show_document(object_map[0])
+    assert switch(window, app, "modern")[0]
+    window.resize(*MINIMUM_SEQUENCE_WINDOW_PX)
+    panel = window.shell.right_panel
+    is_cinematic = kind == "cinematic"
+    family = "cinematics" if is_cinematic else "events"
+    panel.focus_details(family, f"{family}.{'keys' if is_cinematic else 'entries'}")
+    editor = panel.findChild(CinematicsEditor if is_cinematic else EventsEditor)
+    assert editor.empty_state.isVisible() and not editor.table.isVisible()
+    actions = {button.text(): button for button in editor.empty_state.findChildren(QPushButton)}
+    invoked: list[str] = []
+
+    def dispatch(command_id: str, **options: object) -> bool:
+        invoked.append(command_id)
+        return True
+
+    with monkeypatch.context() as patched:
+        patched.setattr(window.controllers.registry, "run", dispatch)
+        actions[f"Open {kind}"].click()
+    assert invoked == [f"{kind}.open"]
+    actions[f"Create {kind}"].click()
+    document = editor.document
+    assert document is window.session.document(kind)
+    if is_cinematic:
+        document.add_key(editor.slot_id, 1)
+        document.add_key(editor.slot_id, 10)
+    else:
+        document.add_entry("Move", 1, 0, [])
+        document.add_entry("Move", 10, 0, [])
+    editor.table.selectRow(1)
+    apply_theme(panel, variant)
+    app.processEvents()
+    assert panel.scroll.horizontalScrollBar().maximum() == 0
+    assert [editor.table.horizontalHeaderItem(column).text() for column in range(editor.table.columnCount())] == ["Frame", "Summary"]
+    spin = editor.findChild(QSpinBox, "selectedKeyFrame") if is_cinematic else editor.current_frame
+    assert spin.value() == 10 and not unthemed_widgets(editor)
+    assert editor.add_button.mapTo(editor, QPoint()).y() < spin.mapTo(editor, QPoint()).y()
+    spin.setFocus()
+    spin.selectAll()
+    QTest.keyClicks(spin, "12")
+    QTest.keyClick(spin, Qt.Key.Key_Return)
+    assert editor.table.item(1, 0).text() == "12"
+    window.shell.activate_entry("Height")
+    panel.focus_details(family)
+    assert editor.table.currentRow() == 1 and spin.value() == 12
+    editor.undo_button.click()
+    assert editor.table.item(1, 0).text() == "10"
+    replacement = CinematicDocument(codec().new_tec(camera=[codec().PositionKey(frame=1)])) if is_cinematic else ReplayDocument.new("other.ted")
+    editor.set_document(replacement)
+    assert editor.document is replacement and editor.table.rowCount() == (1 if is_cinematic else 0)
+    if is_cinematic:
+        assert document.key(editor.slot_id, 1).frame == 10
+    else:
+        assert document.entry(1).frame == 10
 
 
 def load(window, object_map):

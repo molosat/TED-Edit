@@ -1,6 +1,7 @@
 """Offscreen Events dock selection, file controls and map overlay checks."""
 
 import os
+from collections.abc import Callable
 from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -9,10 +10,15 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from tededit.replay import OpaqueEntry, ReplayDocument, codec, hard_point_crc
-from tededit.ui.events_dock import EventsDock
+from tededit.document import MapDocument
+from tededit.ui.events_dock import EventsDock, EventsEditor
+from tededit.ui.main_window import MainWindow
+from test_ui_interface_switch import switch
+from test_ui_shells import fake_3d, make_window  # noqa: F401
 from test_ui_editor import app, window
 from test_objects import object_map
 
@@ -20,6 +26,31 @@ from test_objects import object_map
 DEPLOY_NOTE = "Petroglyph drops Deploy and UnDeploy when loading a replay."
 KILL_NOTE = "The game has no Kill event: Kill plays only in Petroglyph's editor and game replays skip it."
 GAME_NOTE = "Game recording: object IDs are the game's runtime IDs, not map objectids."
+
+
+def test_modern_object_id_draft_follows_the_reordered_event(
+    make_window: Callable[[], MainWindow], app: QApplication, object_map: tuple[MapDocument, bytes],
+) -> None:
+    window = make_window()
+    window.show_document(object_map[0])
+    assert switch(window, app, "modern")[0]
+    panel = window.shell.right_panel
+    panel.focus_details("events")
+    editor = panel.findChild(EventsEditor)
+    editor.new_replay()
+    document = editor.document
+    document.add_entry("Move", 1, 0, [11])
+    document.add_entry("Move", 10, 0, [12])
+    editor.table.selectRow(1)
+    selected = document.entry(1)
+    editor.object_ids.selectAll()
+    QTest.keyClicks(editor.object_ids, "11, 12")
+    pending, = editor.prepare_pending()
+    document.set_entry_field(1, "frame", 0)
+    assert document.entry(0) is selected
+    pending.validate()
+    pending.commit()
+    assert selected.object_ids == [11, 12] and document.entry(1).object_ids == [11]
 
 
 def load(window, object_map):

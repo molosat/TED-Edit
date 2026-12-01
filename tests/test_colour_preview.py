@@ -8,7 +8,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QImage
 from shiboken6 import isValid
 
 from tededit import fields
@@ -163,7 +163,9 @@ def test_preview_cancelled_by_swap_or_map_replacement(make_window, app, settings
     sky.colour.click()
     sky_dialog = sky.colour_dialog
     sky_dialog.setCurrentColor(QColor(9, 9, 9))
-    assert not doc.colour_overrides and "#090909" in sky.colour.styleSheet()
+    swatch_image: QImage = sky.colour.icon().pixmap(sky.colour.iconSize()).toImage()
+    assert swatch_image.pixelColor(0, 0).name() == "#090909"
+    assert not doc.colour_overrides
     assert shell.activate_entry("Water")
     panel.focus_details("water", "water.color_1")
     app.processEvents()

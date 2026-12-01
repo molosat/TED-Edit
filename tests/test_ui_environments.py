@@ -8,11 +8,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QCoreApplication, QEvent
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
 
 from tededit import fields, kernel
 from tededit.document import MapDocument
-from tededit.ui.settings_dock import SettingsDock
+from tededit.ui.settings_dock import EnvironmentEditor, SettingsDock
 from test_environments import environment_map, settings_map, state, fx
 
 
@@ -173,3 +173,32 @@ def test_select_refusal_restores_combo(dock, environment_map, monkeypatch):
     dock.environment_current.setCurrentIndex(1)
     assert state(doc) == before and dock.environment_current.currentData() == 0
     assert "selection rejection" in dock.notice.text()
+
+
+def test_environment_reason_and_fractional_rgb(app: QApplication, environment_map: tuple[MapDocument, bytes]) -> None:
+    editor = EnvironmentEditor(compact=True)
+    try:
+        editor.configure(MapDocument.from_bytes(fx.space_map()))
+        _, reason = editor.controller.environment_count()
+        assert reason and editor.environment_available.text() == reason
+        document, _ = environment_map
+        target = {"env": 0}
+        field = "env.fog_color"
+        document.set_field(field, target, (100.125 / 255, 32.75 / 255, 16.5 / 255))
+        editor.configure(document)
+        colour = editor.editors[field]
+        assert colour.colour.accessibleName() == colour.spec.label
+        disclosure = colour.findChild(QPushButton, "colourChannels")
+        assert disclosure is not None and not disclosure.isChecked()
+        assert all(not spin.isVisibleTo(colour) for spin in colour.spins)
+        before = fields.read_value(document, field, target)
+        disclosure.click()
+        assert all(spin.isVisibleTo(colour) for spin in colour.spins)
+        colour.spins[0].editingFinished.emit()
+        assert fields.read_value(document, field, target) == before
+        colour.spins[0].setValue(101.375)
+        colour.spins[0].editingFinished.emit()
+        assert fields.read_value(document, field, target) == pytest.approx((101.375 / 255, *before[1:]))
+    finally:
+        editor.release()
+        editor.deleteLater()

@@ -1,16 +1,85 @@
 """Decals, Tracks and AI Zones in the Modern shell (Phase 4 verification criteria, H1, H10, H13, H18-H20)."""
 import pytest
-from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea, QWidget
+from PySide6.QtCore import QPoint
+from PySide6.QtWidgets import QApplication, QGroupBox, QLineEdit, QPushButton, QScrollArea, QWidget
 
 from editing_helpers import app, fake_3d, make_window  # noqa: F401
 from test_features import feature_map, fx, settings_map  # noqa: F401
 from test_ui_interface_switch import switch
 from tededit.controllers.features import LAND_ONLY
 from tededit.document import MapDocument
+from tededit.ui.main_window import MainWindow
 from tededit.ui.shells.modern import ENTRY_CONTROLLERS
 from tededit.ui.shells.right_panel import SETTING_COMMANDS
 
 ENTRIES = {"Decals": "decals", "Tracks": "tracks", "AI Zones": "zones"}
+
+
+@pytest.mark.parametrize("entry, family, operation, active", [
+    ("Height", "height", "operation", "radius"),
+    ("Texture", "texture", "mode", "slot"),
+    ("Passability", "passability", "mode", "code"),
+])
+def test_common_brush_and_mask_summary(
+    modern_features: MainWindow, app: QApplication, entry: str, family: str, operation: str, active: str,
+) -> None:
+    shell = modern_features.shell
+    assert shell.activate_entry(entry)
+    panel = shell.right_panel
+    panel.focus_details(family)
+    page, controls = panel.pages[family]
+    summary = page.findChild(QPushButton, "maskDisclosure")
+    assert summary is not None and "No restrictions" in summary.text()
+    assert not controls[f"{family}.mask_height_min"].isVisible()
+    app.processEvents()
+    operation_y_px: int = controls[f"{family}.{operation}"].mapTo(page, QPoint()).y()
+    active_y_px: int = controls[f"{family}.{active}"].mapTo(page, QPoint()).y()
+    if family == "height":
+        assert active_y_px < operation_y_px
+    else:
+        assert operation_y_px <= active_y_px
+    controller = modern_features.controllers.registry.controller(family)
+    controller.set("mask_invert", True)
+    assert "No restrictions" in summary.text()
+    controller.set("mask_height_min", 0.0)
+    assert "1 active filter" in summary.text()
+    panel.focus_details(family, f"{family}.mask_height_min")
+    assert summary.isChecked() and controls[f"{family}.mask_height_min"].isVisible()
+    controller.set("mask_invert", False)
+    assert "1 active filter" in summary.text()
+    controller.set("mask_height_min", None)
+    assert "No restrictions" in summary.text()
+
+
+def test_specialist_rows_follow_record(modern_features: MainWindow, app: QApplication) -> None:
+    shell = modern_features.shell
+    panel = shell.right_panel
+    assert shell.activate_entry("Water")
+    water = modern_features.controllers.water
+    assert water.set("render_mode", "Lava")
+    assert panel.labels["water"]["water.bump_high"].text() == "Lava Texture"
+    assert not panel.controls["water.color_2"].isVisible()
+    water_page = panel.pages["water"][0]
+    assert [group.title() for group in water_page.findChildren(QGroupBox)][:2] == ["Surface", "Edge effects"]
+    assert shell.activate_entry("Tracks")
+    track_page = panel.pages["tracks"][0]
+    motion = next(group for group in track_page.findChildren(QGroupBox) if group.title() == "Texture motion")
+    for channel in ("u_scroll", "v_scroll"):
+        assert motion.isAncestorOf(panel.controls[f"tracks.{channel}"])
+    assert shell.activate_entry("Decals")
+    panel.focus_details("decals")
+    app.processEvents()
+    decal_page = panel.pages["decals"][0]
+    assert panel.controls["decals.picker"].mapTo(decal_page, QPoint()).y() < panel.controls["decals.angle"].mapTo(decal_page, QPoint()).y()
+    assert shell.activate_entry("AI Zones")
+    modern_features.controllers.zones.select_record(0)
+    assert panel.labels["zones"]["zones.name"].text() == "Name"
+    for key in ("identity", "counts", "connections"):
+        readout = panel.controls[f"zones.{key}"]
+        assert isinstance(readout, QLineEdit) and readout.isReadOnly() and readout.isEnabled()
+        assert readout.text()
+        readout.selectAll()
+        assert readout.selectedText() == readout.text()
 
 
 @pytest.fixture

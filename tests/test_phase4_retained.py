@@ -292,9 +292,10 @@ def test_replay_page_file_commands_in_modern(make_window, app, feature_map, tmp_
     shell, hub = window.shell, window.controllers
     assert hub.registry.run("tool.events")
     editor = shell.right_panel.controls["events.entries"]
+    assert editor.empty_state.isVisibleTo(shell.right_panel)
+    hub.registry.run("replay.new")
     for attr in ("save_button", "save_as_button", "add_button", "objects_button", "target_button", "position_button"):
         assert getattr(editor, attr).isVisibleTo(shell.right_panel), attr
-    hub.registry.run("replay.new")
     assert hub.session.document("replay") is not None
     assert shell.right_panel.target_text().startswith("Replay: untitled")
     path = tmp_path / "events.rec"

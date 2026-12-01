@@ -36,6 +36,8 @@ from ..agent_indicator import AgentIndicator
 if TYPE_CHECKING:
     from ...controllers.spline_tool import SplineTool
     from .right_panel import ObjectsDetails
+    from ..cinematics import CinematicsEditor
+    from ..events_dock import EventsEditor
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
         "Environment", "Animation", "Measure")
@@ -657,6 +659,7 @@ class ModernShell(Shell):
 
     def bind(self) -> None:
         if self.resume_parked():
+            self._sync_sequence_editors()
             self.sync_tool_presentation()
             if self.right_panel.objects_details is not None:
                 self.right_panel.objects_details.sync()
@@ -729,6 +732,16 @@ class ModernShell(Shell):
         self._session_changed("renderer")
         self._session_changed("modifiers")
         self._selection_readout(window.session.selection)
+
+    def _sync_sequence_editors(self) -> None:
+        # Parked widgets block selection signals, including the cinematic track selector.
+        if not self.needs_refresh("records", "document.cinematic", "document.replay", "playback"):
+            return
+        for family, key in (("cinematics", "cinematics.keys"), ("events", "events.entries")):
+            page: tuple[QWidget, dict[str, QWidget]] | None = self.right_panel.pages.get(family)
+            if page is not None:
+                editor: CinematicsEditor | EventsEditor = page[1][key]
+                editor.resume_from_session()
 
     def _sync_cached_statistics(self) -> None:
         budget: Budget | None = self.window.budget()

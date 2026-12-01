@@ -301,7 +301,13 @@ def test_numeric_edges_and_shared_wrap(
     assert app.focusWidget() is radius.slider
     assert all(field.isVisible() and field.isEnabled() for field in original_fields)
     falloff: QComboBox = panel.controls["height.falloff"].combo
-    for expected in (radius.inner, strength.slider, strength.inner, falloff, target.inner):
+    operation: SegmentedControl = panel.controls["height.operation"]
+    operation_stops: tuple[QWidget, ...] = tuple(
+        button for button in operation.buttons if button.isVisible() and button.isEnabled())
+    original_style: QComboBox = panel.controls["height.original_style"].combo
+    shape: QComboBox = panel.controls["height.shape"].combo
+    for expected in (radius.inner, *operation_stops, original_style, shape, strength.slider, strength.inner,
+                     falloff, target.inner):
         QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
         assert app.focusWidget() is expected, (expected.parentWidget().objectName(),
                                                app.focusWidget().parentWidget().objectName())

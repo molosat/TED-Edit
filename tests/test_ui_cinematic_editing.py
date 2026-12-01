@@ -6,6 +6,7 @@ import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from time import perf_counter
+from collections.abc import Callable
 
 import pytest
 
@@ -17,9 +18,11 @@ from PySide6.QtWidgets import QApplication, QLineEdit, QScrollArea
 
 from tededit.controllers import Controllers
 from tededit.controllers.base import Prompts
+from tededit.document import MapDocument
 from tededit.session import Session
 from tededit.ui.cinematics import CinematicsDock
 from tededit.ui.key_strip import TRACK_COLOURS, KeyStrip
+from tededit.ui.main_window import MainWindow
 from editing_helpers import app, fake_3d, flat_map, make_window, object_map  # noqa: F401
 from test_ui_interface_switch import switch
 from test_ui_modern_scaling import FocusableTerrainView
@@ -279,13 +282,9 @@ def test_look_through_at_frame_zero_renders_the_scene(cinematic_window, app):
     assert view.cinematic_camera is None
 
 
-def test_keys_table_keeps_its_widgets_across_edits_and_adds(make_window, app, flat_map):
-    """A document change that keeps the columns rebuilds no cell widget: an
-    edit writes the value into the row's spin box, an added key builds only
-    its own row (the rows before it keep their widgets), undo drops the row,
-    and a slot change rebuilds the table. The camera-marker drop with Auto
-    Key Frame adds a key between two others: its cost is one row, not every
-    spin box of the track (Decision 3, the native drop budget)."""
+def test_keys_table_keeps_its_widgets_across_edits_and_adds(
+    make_window: Callable[[], MainWindow], app: QApplication, flat_map: MapDocument,
+) -> None:
     from PySide6.QtWidgets import QDoubleSpinBox
     window = make_window()
     window.show_document(flat_map)
@@ -300,23 +299,21 @@ def test_keys_table_keeps_its_widgets_across_edits_and_adds(make_window, app, fl
     app.processEvents()
     table = editor.table
     assert table.rowCount() == 1 and editor.columns
-    column = editor.columns.index(("position", 0))
-
-    def widgets():
-        return [[table.cellWidget(row, col) for col in range(table.columnCount())] for row in range(table.rowCount())]
-    before = widgets()
-    assert all(w is not None for row in before for w in row)
+    before = dict(editor.selected_key_fields)
+    first_frame = table.item(0, 0)
+    position = before["position", 0]
+    assert isinstance(position, QDoubleSpinBox)
     tec.set_key_field(0, 0, "position", (150., 100., 50.))               # an edit: the value lands in place
     app.processEvents()
-    assert widgets() == before and isinstance(before[0][column], QDoubleSpinBox)
-    assert before[0][column].value() == 150.
+    assert editor.selected_key_fields == before and position.value() == 150.
+    assert table.item(0, 0) is first_frame
     with tec.transaction():                                               # a key after: one new row
         tec.add_key(0, 200)
         tec.set_key_field(0, 1, "position", (400., 400., 50.))
     app.processEvents()
-    after = widgets()
-    assert len(after) == 2 and after[0] == before[0] and all(w is not None for w in after[1])
-    assert after[1][column].value() == 400.
+    assert table.rowCount() == 2 and table.item(0, 0) is first_frame
+    table.selectRow(1)
+    assert editor.selected_key_fields == before and position.value() == 400.
     assert c.set("auto_key", True) and c.set("frame", 100)
     marker = next(m for m in c.markers() if m.kind == "camera" and m.slot == 0)
     assert marker.row is None and c.begin_marker_drag(marker)
@@ -325,29 +322,30 @@ def test_keys_table_keeps_its_widgets_across_edits_and_adds(make_window, app, fl
     assert c.end_marker_drag()                                            # the drop: a key at frame 100, row 1
     elapsed = (perf_counter() - started) * 1000
     app.processEvents()
-    dropped = widgets()
-    assert len(dropped) == 3 and dropped[0] == before[0] and dropped[1] == after[1]   # rows kept by position
+    assert table.rowCount() == 3 and table.item(0, 0) is first_frame
     assert [tec.key(0, i).frame for i in range(3)] == [-1, 100, 200]
-    assert dropped[1][column].value() == pytest.approx(tec.key(0, 1).position[0])
-    assert dropped[2][column].value() == 400. and all(w is not None for w in dropped[2])
+    table.selectRow(1)
+    assert editor.selected_key_fields == before and position.value() == pytest.approx(tec.key(0, 1).position[0])
+    table.selectRow(2)
+    assert position.value() == 400.
     print(f"camera drop with auto key: {elapsed:.1f} ms offscreen (informational)")
     assert tec.undo()                                                     # undo: the row goes, the rest stay
     app.processEvents()
-    assert widgets() == after
-    assert c.set("slot", 1)                                               # another track with the same columns: the
-    app.processEvents()                                                   # row's widgets show its key (callbacks read slot_id)
-    assert editor.slot_id == 1 and table.rowCount() == 1
-    assert table.cellWidget(0, column).value() == pytest.approx(tec.key(1, 0).position[0])
-    assert c.set("slot", 2)                                               # a scalar track: other columns, a rebuild
+    assert table.rowCount() == 2 and editor.selected_key_fields == before
+    assert c.set("slot", 1)
     app.processEvents()
-    assert editor.columns != after and table.cellWidget(0, 0) not in {w for row in after for w in row}
+    assert editor.slot_id == 1 and table.rowCount() == 1
+    assert editor.selected_key_fields == before and position.value() == pytest.approx(tec.key(1, 0).position[0])
+    assert c.set("slot", 2)
+    app.processEvents()
+    assert ("position", 0) not in editor.selected_key_fields
+    assert c.set("slot", 0)
+    assert editor.selected_key_fields == before
 
 
-def test_an_in_place_edit_never_needs_a_wider_column(make_window, app, flat_map):
-    """The kept-widget refresh resizes columns only when rows are added or
-    rebuilt, which is safe because a spin box's size hint comes from its
-    range, not its value: after edits to much wider values every column is
-    as wide as a full rebuild makes it and every field still fits."""
+def test_an_in_place_edit_keeps_the_selected_form_and_fits_large_values(
+    make_window: Callable[[], MainWindow], app: QApplication, flat_map: MapDocument,
+) -> None:
     window = make_window()
     window.show_document(flat_map)
     assert switch(window, app, "modern") == (True, "")
@@ -359,14 +357,14 @@ def test_an_in_place_edit_never_needs_a_wider_column(make_window, app, flat_map)
     _panel, editor = cinematics_page(window)
     app.processEvents()
     table = editor.table
-    widgets = [table.cellWidget(0, col) for col in range(table.columnCount())]
-    tec.set_key_field(0, 0, "position", (1e15, -1e15, 123456789.123456))
-    tec.set_key_field(0, 0, "frame", 2000000000)
+    editors = dict(editor.selected_key_fields)
+    wide_position_world = (1e15, -1e15, 123456789.123456)
+    wide_frame = 2_000_000_000
+    tec.set_key_field(0, 0, "position", wide_position_world)
+    tec.set_key_field(0, 0, "frame", wide_frame)
     app.processEvents()
-    assert [table.cellWidget(0, col) for col in range(table.columnCount())] == widgets   # kept, not rebuilt
-    kept = [table.columnWidth(col) for col in range(table.columnCount())]
-    assert all(w.sizeHint().width() <= table.columnWidth(col) for col, w in enumerate(widgets))
-    editor.columns = []                                                   # force the full rebuild
-    editor._refresh_table()
-    app.processEvents()
-    assert [table.columnWidth(col) for col in range(table.columnCount())] == kept
+    assert editor.selected_key_fields == editors
+    assert editors["position", 0].value() == pytest.approx(wide_position_world[0])
+    assert editors["frame", None].value() == wide_frame
+    assert table.item(0, 0).text() == str(wide_frame)
+    assert table.horizontalScrollBar().maximum() == 0

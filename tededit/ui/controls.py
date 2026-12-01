@@ -1,8 +1,10 @@
 """Modern setting editors, generated from the shared controller schema."""
 import math
+from typing import TYPE_CHECKING
 from PySide6.QtCore import QEvent, QLocale, QObject, Qt, Signal
-from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QCheckBox, QMenu, QStyledItemDelegate, QVBoxLayout
+from PySide6.QtGui import QAction, QShowEvent
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHeaderView, QMenu, QStyledItemDelegate,
+                              QTableWidget, QTableWidgetItem, QVBoxLayout)
 from PySide6.QtWidgets import QBoxLayout, QComboBox, QDoubleSpinBox, QFormLayout, QLabel, QLineEdit, QWidget
 
 from .theme import apply_theme, theme_batch
@@ -10,12 +12,20 @@ from .theme.tokens import PANEL_INSET_PX, PANEL_ROW_GAP_PX
 from .theme.widgets import (ColourSwatch, SearchableChoice, SegmentedControl,
                             SwatchStrip, ToggleSwitch, ValueSlider)
 from .settings_dock import FieldEditor, FloatSpin, MODERN_FLOAT_DECIMAL_PLACES, prepare_material_edit
-from .bindings import BoundControl, ChoiceControl, _BindingScope, values_equal
+from .bindings import BoundControl, ChoiceControl, Links, _BindingScope, values_equal
 from .. import fields
+from ..kernel import KernelNotFound
 from ..controllers.features import ZonesController
 from ..controllers.base import ToolController
 from ..controllers.schema import NumericPresentation, Setting
 from ..features import ZoneInfo, connection_types
+
+if TYPE_CHECKING:
+    from .main_window import MainWindow
+
+ZONE_READOUT_KEYS = frozenset(("zones.centre", "zones.connections", "zones.counts", "zones.identity"))
+RECORD_LIST_MIN_HEIGHT_PX = 160
+RECORD_LIST_HEADERS = ("Frame", "Summary")
 
 MODERN_SETTING_LABELS: dict[str, str] = {
     "decals.scale_lock": "Link X/Y scale",
@@ -34,6 +44,31 @@ def modern_setting_caption(key: str, controller: ToolController, setting: Settin
 def configure_modern_form(form: QFormLayout, *, inset_px: int = PANEL_INSET_PX) -> None:
     form.setContentsMargins(inset_px, inset_px, inset_px, inset_px)
     form.setSpacing(PANEL_ROW_GAP_PX)
+
+
+def configure_record_list(table: QTableWidget) -> None:
+    table.setColumnCount(len(RECORD_LIST_HEADERS))
+    table.setHorizontalHeaderLabels(RECORD_LIST_HEADERS)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setTabKeyNavigation(False)
+    table.setAlternatingRowColors(True)
+    table.verticalHeader().hide()
+    header: QHeaderView = table.horizontalHeader()
+    header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+    header.setResizeContentsPrecision(0)
+    header.setStretchLastSection(True)
+    table.setMinimumHeight(RECORD_LIST_MIN_HEIGHT_PX)
+
+
+def write_record_list_row(table: QTableWidget, row: int, frame: str, summary: str) -> None:
+    for column, text in enumerate((frame, summary)):
+        item: QTableWidgetItem | None = table.item(row, column)
+        if item is None:
+            item = QTableWidgetItem()
+            table.setItem(row, column, item)
+        if item.text() != text:
+            item.setText(text)
+            item.setToolTip(text)
 
 
 def explicitly_hidden(widget):
@@ -86,19 +121,43 @@ class HintValueDelegate(QStyledItemDelegate):
 class ZoneReadout(QLineEdit):
     """Render zone geometry and links without parsing or changing model text."""
 
-    def __init__(self, controller: ZonesController, name: str, parent: QWidget) -> None:
+    def __init__(self, controller: ZonesController, name: str, parent: QWidget, *, modern: bool = False) -> None:
         super().__init__(parent)
         self.controller: ZonesController = controller
         self.name: str = name
+        self._modern: bool = modern
+        self._shown_input: object = None
+        self._shown_zones: tuple[ZoneInfo, ...] | None = None
+        self._connection_types: dict[int, str] | None = None
         self.setReadOnly(True)
+        if modern and name == "connections":
+            self.setPlaceholderText("Unavailable")
 
     def binding_value(self) -> str:
         return self.controller.get(self.name)
 
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._modern:
+            self.refresh()
+
+    def refresh(self) -> None:
+        if self._modern and not self.isVisible():
+            return
+        self.set_binding_value(self.controller.get(self.name))
+
     def set_binding_value(self, value: object) -> None:
         record: ZoneInfo | None = self.controller.current()
+        if self._modern and not self._store_readout_inputs_if_changed(record, value):
+            return
         if record is None:
             self.clear()
+            if self._modern:
+                self.setToolTip("Select a zone to view its record")
+            return
+        if self.name in ("identity", "counts"):
+            self.setText(str(value))
+            self.setToolTip(self.text())
             return
         if self.name == "centre":
             coordinates: str = ", ".join(
@@ -106,9 +165,41 @@ class ZoneReadout(QLineEdit):
                 for axis, number in zip(("X", "Y", "Z"), (record.centre or ())))
             self.setText(coordinates or "Unavailable")
             return
-        zones: dict[int | None, str] = {zone.zone_id: f"{index}: {zone.name or '(unnamed)'}"
-                                 for index, zone in enumerate(self.controller.records())}
-        kinds: dict[int, str] = connection_types()
+        self._show_connections(record)
+
+    def _store_readout_inputs_if_changed(self, record: ZoneInfo | None, value: object) -> bool:
+        # Only a changed input needs a new render.
+        zones: tuple[ZoneInfo, ...] | None = None
+        shown_input: object = (record is not None, value)
+        if record is not None and self.name == "connections":
+            # Unrelated feature edits retain the immutable zone snapshot.
+            zones = self.controller.records()
+            shown_input = record.connections
+        elif record is not None and self.name == "centre":
+            shown_input = record.centre
+        if self._shown_zones is zones and self._shown_input == shown_input:
+            return False
+        self._shown_zones, self._shown_input = zones, shown_input
+        return True
+
+    def _show_connections(self, record: ZoneInfo) -> None:
+        if self._modern:
+            if self._connection_types is None:
+                try:
+                    self._connection_types = connection_types()
+                except (ImportError, KernelNotFound):
+                    # The zone codec is optional; AI Zones still opens without it, as the controller does.
+                    self.setText("Unavailable")
+                    self.setToolTip("Zone connection types are unavailable")
+                    return
+            kinds: dict[int, str] = self._connection_types
+            zone_records: tuple[ZoneInfo, ...] = self._shown_zones
+        else:
+            kinds = connection_types()
+            zone_records = self.controller.records()
+        zones: dict[int | None, str] = {
+            zone.zone_id: f"{index}: {zone.name or '(unnamed)'}" for index, zone in enumerate(zone_records)
+        }
         known_flags: int = 0
         bit: int
         for bit in kinds:
@@ -253,15 +344,16 @@ def _resource(scope, key, setting, parent):
 
 class FactionControl:
     """Immediate, binder-backed view state shared by menu and checklist."""
-    def initialize(self, scope, key):
+    def initialize(self, scope: _BindingScope, key: str, *, links: Links | None = None) -> None:
         self.scope, self.key = scope, key
         self.controller = scope._binder.registry.setting(key)[0]
         self._value = frozenset()
         self._signature = None
         self.checks = {}
         scope.bind(self, key)
-        scope._links.connect(self.controller.availability_changed, self.refresh)
-        scope._links.connect(self.controller.session.document_replaced, self.refresh)
+        listeners: Links = scope._links if links is None else links
+        listeners.connect(self.controller.availability_changed, self.refresh)
+        listeners.connect(self.controller.session.document_replaced, self.refresh)
         self.refresh()
 
     def refresh(self, *_):
@@ -326,9 +418,16 @@ class FactionMenu(FactionControl, QMenu):
     edited = Signal()
     committed = Signal()
     cancelled = Signal()
-    def __init__(self, scope, parent):
+    def __init__(self, scope: _BindingScope, parent: "MainWindow", links: Links) -> None:
         super().__init__("View By Faction", parent)
-        self.initialize(scope, "view.faction_filter")
+        self._owner: MainWindow = parent
+        # The parked menu must drop document notifications with the rest of its shell.
+        self.initialize(scope, "view.faction_filter", links=links)
+
+    def refresh(self, *events: object) -> None:
+        # A closing window tears down its document; rebuilding this menu then touches destroyed Qt objects.
+        if not self._owner._closed:
+            super().refresh(*events)
 
     def rebuild(self, entries):
         for action in self.actions():
@@ -392,7 +491,7 @@ BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_fil
            "checkpoint_list": checkpoint_list,
            "path_list": path_list, "object_layers": object_layers_editor, "prefab_list": prefab_list,
            "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor", compact=True),
-           "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True),
+           "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True, modern_records=True),
            "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True,
                                       modern_display=True)}
 
@@ -482,6 +581,12 @@ def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWid
             bespoke = True
         else:
             raise ValueError(f"Unsupported editor {setting.editor_id!r} for {key}")
+    elif modern and key in ZONE_READOUT_KEYS:
+        control = ZoneReadout(controller, setting.name, parent, modern=True)
+        scope.connect(controller.record_loaded, control.refresh)
+        scope.register_editor(key, control)
+        control.refresh()
+        bespoke = True
     elif key in ("zones.centre", "zones.connections"):
         control = ZoneReadout(controller, setting.name, parent)
     elif key == "environment.environment":

@@ -7,6 +7,8 @@ import math
 import os
 from pathlib import Path
 import tempfile
+from typing import Any
+from uuid import UUID, uuid4
 
 from .kernel import import_kernel_module
 from .original_limits import DEFAULT_CINEMATIC_FRAME_LIMIT
@@ -73,6 +75,9 @@ class CinematicDocument:
         if not isinstance(max_entries, int) or max_entries < 0:
             raise ValueError("max_entries must be a nonnegative integer")
         self.tec = deepcopy(tec)
+        for track in self.tec.slots:
+            for record in track.records:
+                record._editor_identity = uuid4()
         self.path = Path(path) if path is not None else None
         self._saved = self.tec.to_bytes()
         self._undo, self._redo = [], []
@@ -124,6 +129,11 @@ class CinematicDocument:
         if len(matches) != 1:
             raise ValueError(f"Expected one track with slot ID {slot}")
         return matches[0]
+
+    @staticmethod
+    def record_identity(record: Any) -> UUID:
+        # Snapshot copies retain this token. The codec only writes its wire fields.
+        return record._editor_identity
 
     def key(self, slot, index):
         if slot not in TRACK_NAMES:
@@ -227,6 +237,7 @@ class CinematicDocument:
                else k.ShakeKey(frame=frame) if slot == 6
                else k.PositionKey(frame=frame, position=(1., 1., 1.), vector3=(1000., 2000., 0.), transition=2)
                if slot == 8 else k.PositionKey(frame=frame))
+        key._editor_identity = uuid4()
         def operation():
             self.slot(slot).records.append(key)
             self._sort(slot)

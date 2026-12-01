@@ -4,7 +4,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtWidgets import (QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..bindings import Binder, Links
 from ..controls import RowCaptions, build_control, configure_modern_form, explicitly_hidden, modern_setting_caption
@@ -26,19 +26,20 @@ from ..timers import call_later
 from .detail_scroll import DetailContentHeight
 
 from ...controllers.density_tool import RECTANGLE_DIMENSIONS, RING_DIMENSIONS
-from ...controllers.features import ZONE_MODES
+from ...controllers.features import FEATURE_DETAILS_LEAD, TRACK_TEXTURE_MOTION_KEYS, ZONE_MODES
 from ...controllers.objects import MAX_SCATTER_SPACING_WORLD, SCATTER_SPACING_DECIMALS, ObjectsController
 from ...controllers.base import ToolController
 from ...controllers.schema import Applicability, Choice, Registry, SchemaError, Setting
 from ...controllers.search import SearchEntry, fuzzy_score
-from ...controllers.terrain import WaterController
+from ...controllers.terrain import TerrainController, WATER_DETAILS_GROUPS, WaterController
 from ...session import Session
 from ...spline_groups import SplineGroup
-from .context_bar import CELL_SNAP_KEY, SCATTER_HINTS, shared_detail_keys
+from .context_bar import CELL_SNAP_KEY, DEFAULT_RANK, RANKING, SCATTER_HINTS, shared_detail_keys
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow
 
+HEIGHT_BRUSH_LEAD_COUNT = 2
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
 SCATTER_FIELD_COMMANDS = ("objects.field_apply", "objects.field_cancel")
 SPLINE_ACTIONS = ("objects.spline_apply", "objects.spline_cancel")
@@ -121,6 +122,7 @@ SCATTER_DETAIL_SHAPES: dict[str, str] = {
     **dict.fromkeys((f"objects.{name}" for name in RECTANGLE_DIMENSIONS), "Rectangle"),
 }
 MODERN_COMMAND_LABELS: dict[str, str] = {
+    "decals.place_centre": "Place at view centre",
     "objects.palette_add": "Add selected asset",
     "objects.reroll_seed": "Re-roll",
     "objects.clear_add_list": "Clear placement list",
@@ -137,6 +139,13 @@ OBJECT_CAPTIONS: dict[str, str] = {
     "objects.grid_spacing": "Grid spacing",
 }
 DETAILS_PAGE_TITLES: dict[str, str] = {"cinematics": "Cinematics", "events": "Events"}
+MASK = "Mask"
+MASK_DISCLOSURE = "maskDisclosure"
+MASK_FAMILIES = ("height", "texture", "passability")
+SPECIALIST_DETAILS_LEAD: dict[str, tuple[str, ...]] = {
+    **FEATURE_DETAILS_LEAD,
+    "water": tuple(name for names in WATER_DETAILS_GROUPS.values() for name in names),
+}
 
 # Decision 10: a Tool Details page shows its controller's commands, less those
 # reached another way, plus the ones another controller owns for the tool.
@@ -177,6 +186,8 @@ SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MO
                     "checkpoints.rows": ("checkpoints.jump", "checkpoints.diff", "checkpoints.delete")}
 # Commands placed inside a setting group rather than below the page.
 COMMAND_GROUPS = {
+    **{f"{family}.mask_polygon_{action}": MASK for family in MASK_FAMILIES
+       for action in ("draw", "clear")},
     **dict.fromkeys(("height.recompute", "height.load_png", "height.export_png"), "Height Map"),
     **dict.fromkeys(("tracks.add_point", "tracks.move_point", "tracks.delete_point", "tracks.set_point",
                      "tracks.set_width"), "Current Control Point"),
@@ -244,10 +255,36 @@ def setting_in_details_mode(owner: ToolController, key: str, setting: Setting) -
 
 
 def details_settings(registry: Registry, controller_id: str) -> dict[str, Setting]:
-    entries = [(key, setting) for key, (owner, setting) in registry.settings() if owner.id == controller_id]
+    entries: list[tuple[str, Setting]] = [
+        (key, setting) for key, (owner, setting) in registry.settings() if owner.id == controller_id]
     if controller_id == OBJECTS:
         return dict(ObjectsDetails.ordered_settings(entries))
-    return dict(sorted(entries, key=lambda entry: entry[1].pane_order))
+    ordered: dict[str, Setting] = dict(sorted(entries, key=lambda entry: entry[1].pane_order))
+    lead: tuple[str, ...] = _lead_keys(controller_id)
+    missing: set[str] = set(lead).difference(ordered)
+    if missing:
+        raise SchemaError(f"Missing leading Tool Details settings for {controller_id}: {sorted(missing)}")
+    return {**{key: ordered[key] for key in lead}, **ordered}
+
+
+def _lead_keys(controller_id: str) -> tuple[str, ...]:
+    if controller_id not in MASK_FAMILIES:
+        return tuple(f"{controller_id}.{name}" for name in SPECIALIST_DETAILS_LEAD.get(controller_id, ()))
+    bar: tuple[str, ...] = RANKING[controller_id][DEFAULT_RANK].bar
+    if controller_id == "height":
+        # The operation picker wraps at narrow widths. Put Radius above it and leave Strength in Brush.
+        return tuple(reversed(bar[:HEIGHT_BRUSH_LEAD_COUNT]))
+    return bar
+
+
+def specialist_group(controller_id: str, setting: Setting) -> str:
+    if controller_id == "water":
+        return next((group for group, names in WATER_DETAILS_GROUPS.items() if setting.name in names), setting.group)
+    if controller_id == "tracks" and setting.name in TRACK_TEXTURE_MOTION_KEYS:
+        return "Texture motion"
+    if controller_id == "decals" and setting.name == "picker":
+        return "Decal"
+    return setting.group
 
 
 def selection_summary_text(count: int) -> str:
@@ -399,6 +436,10 @@ class DetailsForm(QFormLayout):
         if self.number_rows:
             self._place_number_columns(rect.marginsRemoved(self.contentsMargins()).width())
         super().setGeometry(rect)
+        for row in self.number_rows.values():
+            if not row.isHidden():
+                # The form can settle before a queued child layout, leaving the value edge at its old position.
+                row.control.layout().activate()
 
     def _place_number_columns(self, width_px: int) -> None:
         rows: list[DetailsNumberRow] = [row for row in self.number_rows.values() if not row.isHidden()]
@@ -950,6 +991,9 @@ class RightPanel(QWidget):
         self._add_tab(self.check, "Check")
         self._add_tab(self.game_log, "Game Log")
         self.console = None     # the Console tab (M12 X12), appended at the first show_console()
+        self._mask_toggles: QButtonGroup = QButtonGroup(self)
+        self._mask_toggles.setExclusive(False)
+        self._mask_disclosures: dict[QAbstractButton, tuple[TerrainController, QGroupBox]] = {}
         self._register_handlers()
         self._sync_header()
 
@@ -961,6 +1005,11 @@ class RightPanel(QWidget):
         for signal in (session.document_replaced, session.document_edited, self.window.interface_switcher.finished):
             links.connect(signal, self._schedule_prebuild)
         links.connect(self.window.controllers.objects.changed, self._on_objects_setting_changed)
+        for family in MASK_FAMILIES:
+            controller: ToolController = self.registry.controller(family)
+            assert isinstance(controller, TerrainController)
+            links.connect(controller.changed, partial(self._on_mask_setting_changed, controller))
+        links.connect(self._mask_toggles.buttonToggled, self._on_mask_toggled)
         self._prebuild_timer.timeout.connect(self.prebuild)
         self.pin_button.clicked.connect(self.pin)
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -1197,7 +1246,7 @@ class RightPanel(QWidget):
                 continue
             if isinstance(control, SegmentedControl):
                 control.set_wrapping()
-            group_name: str = setting.group
+            group_name: str = specialist_group(controller_id, setting)
             if group_name not in groups:
                 box: QWidget = QGroupBox(group_name, page) if group_name else QWidget(page)
                 layout.addWidget(box)
@@ -1243,7 +1292,9 @@ class RightPanel(QWidget):
             self._build_objects_details(controller, page, groups, controls, buttons, labels)
         if controller_id == "water":
             self._sync_water_rows()
-        if controller_id != "cinematics":
+        if controller_id == "events":
+            DetailContentHeight(controls["events.entries"].preview_table)
+        elif controller_id != "cinematics":
             DetailContentHeight.fit_descendants(page)
         # A lazy group the controller already had at build time: its rows'
         # captions and its box follow the rows, as a group built later does.
@@ -1255,8 +1306,58 @@ class RightPanel(QWidget):
             after = next((box for box in reversed(page.findChildren(QGroupBox)) if box.parent() is page), None)
             handler = partial(self._lazy_group, controller_id, group, tuple(members), after)
             self.scope._links.connect(controller.changed, handler)
+        if MASK in groups:
+            assert isinstance(controller, TerrainController)
+            self._collapse_mask(controller, groups[MASK].parentWidget(), layout)
         apply_theme(page)   # under the stack: inherits its sheet, no sheet of its own
         return page
+
+    def _collapse_mask(self, controller: TerrainController, body: QGroupBox, layout: QVBoxLayout) -> None:
+        page: QWidget = layout.parentWidget()
+        toggle: QPushButton = QPushButton(page)
+        toggle.setObjectName(MASK_DISCLOSURE)
+        toggle.setCheckable(True)
+        # The disclosure must not widen Tool Details beyond the brush viewport.
+        toggle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        toggle.setToolTip("Show or hide brush mask constraints")
+        layout.insertWidget(layout.indexOf(body), toggle)
+        body.setTitle("")
+        body.hide()
+        self._mask_disclosures[toggle] = controller, body
+        self._mask_toggles.addButton(toggle)
+        self._sync_mask_summary(controller, toggle)
+
+    def _on_mask_setting_changed(self, controller: TerrainController, name: str) -> None:
+        if not name.startswith("mask_") or controller.id not in self.pages:
+            return
+        page: QWidget = self.pages[controller.id][0]
+        toggle: QPushButton | None = page.findChild(QPushButton, MASK_DISCLOSURE)
+        if toggle is not None:
+            self._sync_mask_summary(controller, toggle)
+
+    def _on_mask_toggled(self, toggle: QAbstractButton, opened: bool) -> None:
+        controller, body = self._mask_disclosures[toggle]
+        body.setVisible(opened)
+        self._sync_mask_summary(controller, toggle)
+
+    @staticmethod
+    def _sync_mask_summary(controller: TerrainController, toggle: QAbstractButton) -> None:
+        count: int = controller.active_mask_constraint_count()
+        summary: str = ("No restrictions" if count == 0 else "1 active filter" if count == 1
+                        else f"{count} active filters")
+        if count and controller.get("mask_invert"):
+            summary += " (inverted)"
+        arrow: str = DISCLOSURE_OPEN if toggle.isChecked() else DISCLOSURE_CLOSED
+        toggle.setText(f"{arrow} Mask · {summary}")
+        toggle.setAccessibleName(f"Mask · {summary}")
+
+    def _expand_mask_for(self, key: str) -> None:
+        if ".mask_" not in key:
+            return
+        page: QWidget = self.pages[self.controller_id][0]
+        toggle: QPushButton | None = page.findChild(QPushButton, MASK_DISCLOSURE)
+        if toggle is not None:
+            toggle.setChecked(True)
 
     def _build_details_commands(
         self, controller_id: str, owned: tuple[str, ...], page: QWidget,
@@ -1284,6 +1385,9 @@ class RightPanel(QWidget):
         _owner, command = self.registry.command(command_id)
         button: QPushButton = QPushButton(MODERN_COMMAND_LABELS.get(command_id, command.label), page)
         button.setObjectName(command_id)
+        if command_id == "decals.place_centre":
+            # A command below the fold must not make the Angle row scroll sideways.
+            button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.scope.bind_command(button, command_id, run=False)
         self.scope._links.connect(button.clicked, self._dispatch_command)
         return button
@@ -1413,6 +1517,7 @@ class RightPanel(QWidget):
         self.pin(False)
         self.show_controller(controller_id, force=True)
         self.tabs.setCurrentWidget(self.details)
+        self._expand_mask_for(key)
         if key == "environment.environment":
             self.controls["environment.fields"].show_group("Environment")
         return ""
@@ -1510,6 +1615,7 @@ class RightPanel(QWidget):
                 self.pin(False)
             self.show_controller(controller_id, force=True)
             self.tabs.setCurrentWidget(self.details)
+            self._expand_mask_for(key)
             page.layout().activate()
             self.stack_layout.activate()
             self.scroll.ensureWidgetVisible(widget)

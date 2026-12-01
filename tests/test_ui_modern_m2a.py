@@ -46,7 +46,7 @@ def test_empty_selection_hides_form_and_restores_it(
     window.controllers.objects.select([FIRST_OBJECT_ID])
     app.processEvents()
     assert selection.scroll.isVisible() and selection.editor.isVisible()
-    assert selection.count.text() == "1 selected"
+    assert selection.count.text() == "1 object selected"
     window.controllers.objects.select([])
     app.processEvents()
     assert not selection.scroll.isVisible()

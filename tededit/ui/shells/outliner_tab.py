@@ -2,17 +2,27 @@
 
 While the tab is hidden (another tab, Legacy) it only records what changed
 and catches up once when shown."""
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import QItemSelectionModel, QSortFilterProxyModel, Qt
-from PySide6.QtGui import QColor, QStandardItem, QStandardItemModel
+from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import QAbstractItemView, QComboBox, QHeaderView, QLineEdit, QTreeView, QVBoxLayout, QWidget
 
+from ...model import ObjectInfo
+from ..bindings import Binder
+from ..theme.tokens import OUTLINER_INDENTATION_PX, OUTLINER_LAYER_CAP_PX
+
+if TYPE_CHECKING:
+    from ..main_window import MainWindow
+
 ALL_LAYERS = "All layers"
+LAYER_COLUMN = 1
+OUTLINER_COLUMNS = ("Name", "Layer")
+POSITION_TOOLTIP_DECIMAL_PLACES = 2
 
 
 class _LayerProxy(QSortFilterProxyModel):
-    """The search filter, and the layer filter (X5): under a layer filter a
-    group row shows only through an accepted object row (recursive
-    filtering), and an object row must pass both."""
+    """Show layer matches in either the hierarchy or the flat results."""
 
     def __init__(self, tab):
         super().__init__(tab)
@@ -45,12 +55,18 @@ class _LayerProxy(QSortFilterProxyModel):
 
 
 class OutlinerTab(QWidget):
-    def __init__(self, window, binder, parent=None):
+    """Share incremental object rows between the hierarchy and flat search results."""
+
+    def __init__(self, window: "MainWindow", binder: Binder, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.window, self.controller = window, window.controllers.objects
         self.scope = binder.scope(self)
         self.document = None
         self.rows, self.groups, self.paths, self.counts = {}, {}, {}, {}
+        self._query: str = ""
+        self._search_model: QStandardItemModel | None = None
+        self._search_rows: dict[int, QStandardItem] = {}
+        self._expanded_paths: set[tuple[str, ...]] = set()
         self._syncing = False
         self._selected_ids = set()
         self._hidden = frozenset()
@@ -66,25 +82,20 @@ class OutlinerTab(QWidget):
         # walked and re-polished by every theme switch (D10).
         self.layer_filter = None
         self.tree = QTreeView(self)
+        self.tree.setIndentation(OUTLINER_INDENTATION_PX)
         self.tree.setHeaderHidden(True)
         self.tree.setUniformRowHeights(True)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.model = QStandardItemModel(self)
-        self.model.setColumnCount(2)
+        self.model.setHorizontalHeaderLabels(OUTLINER_COLUMNS)
         self.proxy = _LayerProxy(self)
         self.proxy.setSourceModel(self.model)
         self.proxy.setRecursiveFilteringEnabled(True)
         self.proxy.setAutoAcceptChildRows(True)
-        self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
-        self.proxy.setFilterRole(Qt.ToolTipRole)
         self.tree.setModel(self.proxy)
-        # The Layer column (X5) takes its contents' width; the tree the rest.
-        header = self.tree.header()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self._fit_columns()
         self.search.textChanged.connect(self.filter_rows)
         self.tree.selectionModel().selectionChanged.connect(self.select_rows)
         self.tree.doubleClicked.connect(self.centre_object)
@@ -101,6 +112,13 @@ class OutlinerTab(QWidget):
         self.scope._links.connect(window.session.selection_changed, self.sync_selection)
         self.scope._links.connect(self.controller.availability_changed, self.catalogue_changed)
         self._catalogue_signature = self.catalogue_signature()
+
+    def _fit_columns(self) -> None:
+        header: QHeaderView = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(LAYER_COLUMN, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(LAYER_COLUMN, OUTLINER_LAYER_CAP_PX)
 
     def catalogue_signature(self):
         provider = self.controller.provider
@@ -176,8 +194,11 @@ class OutlinerTab(QWidget):
         self._stale_all = self._stale_hidden = False
         self._stale_ids.clear()
         self.document = document
-        self.model.clear()
-        self.model.setColumnCount(2)
+        self.model.setRowCount(0)
+        if self._search_model is not None:
+            self._search_model.setRowCount(0)
+            self._search_rows.clear()
+            self._expanded_paths.clear()
         self.rows, self.groups, self.paths, self.counts = {}, {}, {}, {}
         self._selected_ids.clear()
 
@@ -225,11 +246,12 @@ class OutlinerTab(QWidget):
             del self.counts[key]
         self._selected_ids.discard(oid)
 
-    def update_object(self, oid):
+    def update_object(self, oid: int) -> None:
         obj = self.controller._roster.get(oid)
         if obj is None:
             if oid in self.rows:
                 self._remove(oid)
+            self._remove_search_row(oid)
             return
         provider = self.controller.provider
         name = getattr(provider, "names", {}).get(obj.type_crc, f"0x{obj.type_crc:08X}")
@@ -252,33 +274,44 @@ class OutlinerTab(QWidget):
             self.rows[oid], self.paths[oid] = item, path
             self._change_counts(path, 1)
         item = self.rows[oid]
-        item.setText(f"{oid} · " + ", ".join(f"{p:.2f}" for p in obj.position))
-        item.setToolTip(" / ".join(path) + f" / {oid}")
+        coordinates: str = ", ".join(f"{axis} {value:.{POSITION_TOOLTIP_DECIMAL_PLACES}f}"
+                                     for axis, value in zip("XYZ", obj.position))
+        item.setText(str(oid))
+        item.setToolTip(f"{' / '.join(path)} / {oid}\n{coordinates}")
+        if self._query:
+            self._sync_search_row(oid)
         self._set_layer_text(oid, obj)
         self._set_visibility(oid)
 
-    def _layer_item(self, oid):
-        item = self.rows[oid]
-        return item.parent().child(item.row(), 1)
+    @staticmethod
+    def _layer_item(item: QStandardItem) -> QStandardItem:
+        return item.model().itemFromIndex(item.index().siblingAtColumn(LAYER_COLUMN))
 
-    def _set_layer_text(self, oid, obj):
-        text = self.window.controllers.object_layers.layer_text(oid, obj.type_crc)
-        cell = self._layer_item(oid)
-        if cell is not None and cell.text() != text:
-            cell.setText(text)
+    def _shown_rows(self) -> dict[int, QStandardItem]:
+        return self._search_rows if self._query else self.rows
 
-    def _set_visibility(self, oid):
-        visible = self.controller.visible(oid)
-        pickable = visible and self.controller.pickable(oid)
-        item = self.rows[oid]
-        item.setEnabled(visible)
-        item.setSelectable(pickable)
-        item.setForeground(QColor("#c5cfdd" if visible else "#697381"))
-        cell = self._layer_item(oid)
-        if cell is not None:
+    def _all_row_items(self, object_id: int) -> tuple[QStandardItem, ...]:
+        source: QStandardItem = self.rows[object_id]
+        result: QStandardItem | None = self._search_rows.get(object_id)
+        return (source,) if result is None else (source, result)
+
+    def _set_layer_text(self, oid: int, obj: ObjectInfo) -> None:
+        text: str = self.window.controllers.object_layers.layer_text(oid, obj.type_crc)
+        for item in self._all_row_items(oid):
+            cell: QStandardItem = self._layer_item(item)
+            if cell.text() != text:
+                cell.setText(text)
+                cell.setToolTip(text)
+
+    def _set_visibility(self, oid: int) -> None:
+        visible: bool = self.controller.visible(oid)
+        pickable: bool = visible and self.controller.pickable(oid)
+        for item in self._all_row_items(oid):
+            item.setEnabled(visible)
+            item.setSelectable(pickable)
+            cell: QStandardItem = self._layer_item(item)
             cell.setEnabled(visible)
             cell.setSelectable(pickable)
-            cell.setForeground(QColor("#c5cfdd" if visible else "#697381"))
 
     def locked_changed(self, ids):
         if self._rebuild_pending() or not self.isVisible():
@@ -373,14 +406,72 @@ class OutlinerTab(QWidget):
         ids = list(self._tree_selection())
         self.controller.select(oid for oid in ids if oid in self.rows and self.controller.visible(oid))
 
-    def filter_rows(self, query):
+    def filter_rows(self, query: str) -> None:
+        folded: str = query.strip().casefold()
+        if folded == self._query:
+            return
         self._syncing = True
         try:
-            self.proxy.setFilterFixedString(query)
+            was_searching: bool = bool(self._query)
+            self._query = folded
+            if folded:
+                self._show_search_results(was_searching=was_searching)
+            else:
+                self._restore_hierarchy()
             self._selected_ids = set(self._tree_selection())
         finally:
             self._syncing = False
         self.sync_selection()
+
+    def _show_search_results(self, *, was_searching: bool) -> None:
+        if not was_searching:
+            self._expanded_paths = {path for path, group in self.groups.items()
+                                    if self.tree.isExpanded(self.proxy.mapFromSource(group.index()))}
+        if self._search_model is None:
+            self._search_model = QStandardItemModel(self)
+            self._search_model.setHorizontalHeaderLabels(OUTLINER_COLUMNS)
+        for object_id in self.rows:
+            self._sync_search_row(object_id)
+        if not was_searching:
+            self.proxy.setSourceModel(self._search_model)
+            self.tree.setRootIsDecorated(False)
+            self._fit_columns()
+
+    def _restore_hierarchy(self) -> None:
+        assert self._search_model is not None, "Clearing a search requires a flat results model"
+        self.proxy.setSourceModel(self.model)
+        self.tree.setRootIsDecorated(True)
+        self._fit_columns()
+        for path in self._expanded_paths:
+            group: QStandardItem | None = self.groups.get(path)
+            if group is not None:
+                self.tree.setExpanded(self.proxy.mapFromSource(group.index()), True)
+        self._expanded_paths.clear()
+        self._search_model.setRowCount(0)
+        self._search_rows.clear()
+
+    def _sync_search_row(self, oid: int) -> None:
+        source: QStandardItem = self.rows[oid]
+        tooltip: str = source.toolTip()
+        if self._query not in tooltip.casefold():
+            self._remove_search_row(oid)
+            return
+        result: QStandardItem | None = self._search_rows.get(oid)
+        if result is None:
+            result = source.clone()
+            self._search_model.appendRow([result, self._layer_item(source).clone()])
+            self._search_rows[oid] = result
+            self._selected_ids.discard(oid)
+        name: str = f"{self.paths[oid][-1]} · {oid}"
+        if result.text() != name:
+            result.setText(name)
+        if result.toolTip() != tooltip:
+            result.setToolTip(tooltip)
+
+    def _remove_search_row(self, oid: int) -> None:
+        result: QStandardItem | None = self._search_rows.pop(oid, None)
+        if result is not None:
+            self._search_model.removeRow(result.row())
 
     def sync_selection(self, *_):
         if self._rebuild_pending():
@@ -392,8 +483,9 @@ class OutlinerTab(QWidget):
         ids = set(self.controller.selected_ids())
         self._syncing = True
         try:
+            shown_rows: dict[int, QStandardItem] = self._shown_rows()
             for oid in self._selected_ids ^ ids:
-                item = self.rows.get(oid)
+                item = shown_rows.get(oid)
                 if item is not None:
                     index = self.proxy.mapFromSource(item.index())
                     flag = QItemSelectionModel.Select if oid in ids else QItemSelectionModel.Deselect

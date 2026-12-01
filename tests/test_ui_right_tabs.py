@@ -1,18 +1,132 @@
 """Selection drafts, incremental Outliner and explicit History targets."""
 import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QGroupBox, QLabel
 
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window
 from editing_helpers import object_map, fake_provider
 from test_ui_objects import draft
+from tededit import kernel
 from tededit.document import MapDocument
+from tededit.ui.controls import FactionMenu
 from tededit.ui.main_window import MainWindow
 from tededit.ui.shells.selection_tab import SelectionTab
 from tededit.ui.shells.outliner_tab import OutlinerTab
 from tededit.ui.shells.history_tab import HistoryTab
 
+TEARDOWN_ATTEMPTS = 4
 PANEL_HEADER_MIN_HEIGHT_PX = 36
+POSITION_DELTA_WORLD = 10.0
+MIXED_HEADING_DEGREES = 45.0
+SPECIALIST_SELECTION_IDS = (11, 12, 14)
+SEARCH_INSTANCE_IDS = (14, 15, 16)
+OUTLINER_INDENTATION_PX = 8
+OUTLINER_LAYER_CAP_PX = 64
+LONG_TYPE_NAME = "PROP_B_INDUSTRIAL_GENERATOR_WITH_EXTENDED_COOLANT_HOUSING"
+
+
+def test_primary_position_and_offset_labels(modern_objects: MainWindow, app: QApplication) -> None:
+    window = modern_objects
+    document = window.document
+    objects = window.controllers.objects
+    assert document.rotate_object(SPECIALIST_SELECTION_IDS[-1], MIXED_HEADING_DEGREES)
+    objects.select(SPECIALIST_SELECTION_IDS)
+    panel = window.shell.right_panel
+    panel.tabs.setCurrentWidget(panel.selection)
+    app.processEvents()
+    tab = panel.selection
+    form = tab.editor
+    assert [label.text() for label in tab.findChildren(QLabel) if label.isVisible() and "3 objects" in label.text()] == [
+        "3 objects selected"]
+    assert tab.primary_type.text() == "Primary · PROP_B"
+    assert str(SPECIALIST_SELECTION_IDS[-1]) in form.identity.text()
+    position = form.findChild(QGroupBox, "objectPosition")
+    assert position is not None and position.title() == "Position · world units"
+    assert "translates the whole selection" in form.position_help.text()
+    assert form.findChild(QLabel, "terrainFollowingZ").isVisible()
+    assert form.editors["angle_z"].lineEdit().placeholderText() == "Mixed"
+    assert form.editors["health"].lineEdit().placeholderText() == ""
+    assert form.editors["vertical_offset"].lineEdit().placeholderText() == ""
+    assert form.relative.text() == "Edit by offset"
+    baseline = [document.object(object_id).position[0] for object_id in SPECIALIST_SELECTION_IDS]
+    history_size = len(document.history.labels)
+    draft(form.x, baseline[-1] + POSITION_DELTA_WORLD)
+    form.x.editingFinished.emit()
+    assert [document.object(object_id).position[0] for object_id in SPECIALIST_SELECTION_IDS] == pytest.approx(
+        [value + POSITION_DELTA_WORLD for value in baseline])
+    assert len(document.history.labels) == history_size + 1
+    assert document.undo()
+    form.relative.click()
+    assert "each object's own value" in form.position_help.text()
+    assert form.z.isVisible() and form.z.isEnabled()
+    draft(form.x, f"{form.x.prefix()}{POSITION_DELTA_WORLD:+g}")
+    form.x.editingFinished.emit()
+    assert [document.object(object_id).position[0] for object_id in SPECIALIST_SELECTION_IDS] == pytest.approx(
+        [value + POSITION_DELTA_WORLD for value in baseline])
+    assert len(document.history.labels) == history_size + 1
+
+
+def test_flat_search_keeps_identity(modern_objects: MainWindow) -> None:
+    window = modern_objects
+    tab = outliner(window)
+    window.controllers.objects.select(SEARCH_INSTANCE_IDS[:2])
+    group = tab.proxy.mapFromSource(tab.rows[SEARCH_INSTANCE_IDS[0]].parent().index())
+    tab.tree.setExpanded(group, True)
+    assert tab.tree.indentation() == OUTLINER_INDENTATION_PX
+    assert tab.tree.columnWidth(1) <= OUTLINER_LAYER_CAP_PX
+    tab.search.setText("PROP_B")
+    assert tab.proxy.rowCount() == len(SEARCH_INSTANCE_IDS)
+    for row, object_id in enumerate(SEARCH_INSTANCE_IDS):
+        index = tab.proxy.index(row, 0)
+        assert index.data() == f"PROP_B · {object_id}" and not index.parent().isValid()
+        assert str(object_id) in index.data(Qt.ItemDataRole.ToolTipRole) and "X" in index.data(Qt.ItemDataRole.ToolTipRole)
+    window.controllers.view.set("faction_filter", frozenset({0}))
+    hidden = tab.proxy.index(0, 0)
+    assert not hidden.flags() & Qt.ItemFlag.ItemIsSelectable
+    tab.search.clear()
+    group = tab.proxy.mapFromSource(tab.rows[SEARCH_INSTANCE_IDS[0]].parent().index())
+    assert tab.tree.isExpanded(group)
+    assert window.session.selection == SEARCH_INSTANCE_IDS[1:2]
+    assert {index.data(Qt.UserRole) for index in tab.tree.selectionModel().selectedRows()} == set(SEARCH_INSTANCE_IDS[1:2])
+    tab.search.setText("PROP_B")
+    selected_id = SEARCH_INSTANCE_IDS[1]
+    retained = tab._search_rows[selected_id]
+    type_crc = window.controllers.objects._roster[selected_id].type_crc
+    window.set_type_names({**window.type_names, type_crc: LONG_TYPE_NAME})
+    assert tab._search_rows[selected_id] is retained
+    assert retained.text() == f"{LONG_TYPE_NAME} · {selected_id}"
+    assert LONG_TYPE_NAME in retained.toolTip() and tab.tree.columnWidth(1) <= OUTLINER_LAYER_CAP_PX
+
+
+def test_flat_search_incremental_cost(modern_objects: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    window = modern_objects
+    tab = outliner(window)
+    tab.search.setText("PROP_B")
+    assert tab.proxy.rowCount() == len(SEARCH_INSTANCE_IDS)
+    changed: list[int] = []
+    updated = tab.update_object
+
+    def fail_read(*_args: object) -> None:
+        pytest.fail("Outliner searched map data instead of its retained roster")
+
+    def update(object_id: int) -> None:
+        changed.append(object_id)
+        with monkeypatch.context() as patched:
+            patched.setattr(kernel, "_modules", fail_read)
+            patched.setattr(window.document, "object", fail_read)
+            updated(object_id)
+
+    dirty_rows: list[int] = []
+    tab.proxy.dataChanged.connect(lambda start, end, roles: dirty_rows.extend(range(start.row(), end.row() + 1)))
+    object_id = SEARCH_INSTANCE_IDS[0]
+    original = tab.proxy.index(0, 0).data(Qt.ItemDataRole.ToolTipRole)
+    position = window.document.object(object_id).position
+    with monkeypatch.context() as patched:
+        patched.setattr(tab, "update_object", update)
+        patched.setattr(tab, "rebuild", fail_read)
+        assert window.controllers.objects.move_object(object_id, position[0] + POSITION_DELTA_WORLD, position[1])
+    assert changed == [object_id] and set(dirty_rows) == {0}
+    assert tab.proxy.index(0, 0).data(Qt.ItemDataRole.ToolTipRole) != original
 
 
 def test_header_tracks_page_pin_and_tab(modern_objects: MainWindow, app: QApplication) -> None:
@@ -455,10 +569,11 @@ def test_outliner_filter_preserves_selection_without_kernel(modern_objects, monk
     window = modern_objects
     tab = outliner(window)
     window.controllers.objects.select([11, 12])
-    monkeypatch.setattr(kernel, "_modules", lambda: pytest.fail("Filter called the kernel"))
-    tab.search.setText("PROP_B")
-    assert window.session.selection == (11, 12)
-    tab.search.clear()
+    with monkeypatch.context() as patched:
+        patched.setattr(kernel, "_modules", lambda: pytest.fail("Filter called the kernel"))
+        tab.search.setText("PROP_B")
+        assert window.session.selection == (11, 12)
+        tab.search.clear()
     assert window.session.selection == (11, 12)
     assert {i.data(Qt.UserRole) for i in tab.tree.selectionModel().selectedRows()} == {11, 12}
 
@@ -616,6 +731,25 @@ def test_hidden_chrome_does_no_work_on_edits(modern_objects, app, monkeypatch):
     assert calls == []
     assert switch(window, app, "modern")[0]
     app.processEvents()
-    assert panel.selection.count.text() == "1 selected"
+    assert panel.selection.count.text() == "1 object selected"
     assert window.document.field_values([11], "health") == pytest.approx(19)
     assert panel.selection.editor.editors["health"].value() == pytest.approx(19)
+
+
+@pytest.mark.parametrize("attempt", range(TEARDOWN_ATTEMPTS))
+def test_parked_faction_menu_is_quiet_during_teardown(
+    modern_objects: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch, attempt: int,
+) -> None:
+    window: MainWindow = modern_objects
+    menu: FactionMenu = window.interface_switcher.parked["legacy"].faction_menu
+    window.controllers.view.set("faction_filter", frozenset({0}))
+    rebuilds: list[list[tuple[int | None, str]]] = []
+
+    def count_rebuild(entries: list[tuple[int | None, str]]) -> None:
+        rebuilds.append(entries)
+
+    monkeypatch.setattr(menu, "rebuild", count_rebuild)
+    # make_window uses this same detach step immediately before deleteLater.
+    window._detach_document()
+    app.processEvents()
+    assert rebuilds == [], f"Attempt {attempt}: parked menu rebuilt during document detach"

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 from pathlib import Path
 import struct
 import zlib
+from uuid import UUID, uuid4
 
 from .cinematic import _atomic_write
 from .kernel import import_kernel_module
@@ -78,6 +79,8 @@ class ReplayEntry:
     chunk_index: int = field(default=1, repr=False)
     _raw: list = field(default_factory=list, repr=False)
     _original: list = field(default_factory=list, repr=False)
+    # Snapshots copy this token along with the entry; encoding reads wire fields.
+    editor_identity: UUID = field(default_factory=uuid4, init=False, repr=False, compare=False)
 
     @property
     def position(self):
@@ -115,6 +118,7 @@ class OpaqueEntry:
     container: bool = False
     chunk_index: int = field(default=1, repr=False)
     type: str = field(default="Opaque", init=False)
+    editor_identity: UUID = field(default_factory=uuid4, init=False, repr=False, compare=False)
 
     def records(self):
         return [(self.chunk_id, self.payload, self.container)]
