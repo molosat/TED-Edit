@@ -1,4 +1,5 @@
 """Pinnable schema details and view layers, retained while the shell is parked."""
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -6,7 +7,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtWidgets import (QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..bindings import Binder, Links
-from ..controls import RowCaptions, build_control, configure_modern_form, explicitly_hidden
+from ..controls import RowCaptions, build_control, configure_modern_form, explicitly_hidden, modern_setting_caption
 from ..palette_editor import PaletteEditor
 from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
@@ -24,11 +25,15 @@ from ..scatter_editors import OptionalNumber
 from ..timers import call_later
 from .detail_scroll import DetailContentHeight
 
+from ...controllers.density_tool import RECTANGLE_DIMENSIONS, RING_DIMENSIONS
 from ...controllers.features import ZONE_MODES
 from ...controllers.objects import MAX_SCATTER_SPACING_WORLD, SCATTER_SPACING_DECIMALS, ObjectsController
-from ...controllers.schema import Registry, Setting
+from ...controllers.base import ToolController
+from ...controllers.schema import Applicability, Choice, Registry, SchemaError, Setting
+from ...controllers.search import SearchEntry, fuzzy_score
 from ...controllers.terrain import WaterController
 from ...session import Session
+from ...spline_groups import SplineGroup
 from .context_bar import SCATTER_HINTS
 
 if TYPE_CHECKING:
@@ -36,14 +41,96 @@ if TYPE_CHECKING:
 
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
 SCATTER_FIELD_COMMANDS = ("objects.field_apply", "objects.field_cancel")
+SPLINE_ACTIONS = ("objects.spline_apply", "objects.spline_cancel")
+# Interval and heading stay above the draft actions so both are reachable without opening Advanced.
+SPLINE_PRIMARY_KEYS = frozenset(("objects.spline_interval", "objects.spline_heading"))
+SPLINE_GROUP_COMMANDS = ("objects.spline_edit", "objects.spline_detach", "objects.spline_reroll")
 SCATTER_LEGACY_ROWS = frozenset(("objects.scatter_ring_inner", "objects.palette_load"))
-SCATTER_PRIMARY_ROWS = frozenset(("objects.scatter_density", "objects.scatter_spacing"))
-SCATTER_GROUP_ORDER = ("Scatter", "Palette", "Density", "Field")
+SELECT_ACTIONS = ("objects.duplicate", "objects.delete")
+OBJECT_PAIRED_COMMANDS = frozenset((*SPLINE_ACTIONS, *SCATTER_FIELD_COMMANDS))
+APPLY_ACTION_STRETCH = 2
+OBJECTS = "objects"
+SELECT = "Select"
+SPLINE = "Spline"
+SCATTER = "Scatter"
+PLACE = "Place"
+EYEDROPPER = "Eyedropper"
+RULER = "Ruler"
+DENSITY = "Density"
+RATE = "Rate"
+BRUSH = "Brush"
+FIELD = "Field"
+PALETTE = "Palette"
+PROPERTIES = "Properties"
+MODE = "Mode"
+SOURCE = "Source"
+ARRANGE_SELECTION = "Arrange selection"
+SELECTION_OPERATIONS = "Selection operations"
+PLACEMENT_LIST = "Placement list"
+PLACEMENT_SPACING = "Placement spacing"
+SPLINE_GROUP = "Spline group"
+SPLINE_OPTIONS = "Spline options"
+SPLINE_ADVANCED = "Spline advanced"
+SCATTER_ADVANCED = "Scatter advanced"
+ADVANCED_OPTIONS = "Advanced options"
+DISCLOSURE_CLOSED = "▸"
+DISCLOSURE_OPEN = "▾"
+EYEDROPPER_HINT = "Click an object to sample its type. Ctrl-click keeps Eyedropper active."
+RULER_HINT = "Click two points on the map. The distance appears in the status strip."
+ARRANGE_GROUPS: dict[str, tuple[str, ...]] = {
+    "Grid": ("grid_columns", "grid_spacing", "arrange_grid"),
+    "Circle": ("circle_radius", "circle_start", "circle_facing", "arrange_circle"),
+    "Align / Distribute": ("align_axis", "align_to", "align", "distribute"),
+    "Other": ("snap_step", "snap_headings", "face_point", "drop_to_terrain", "raise_offset", "raise_by",
+              "replace_type"),
+}
+ARRANGE_FOCUS: dict[str, str] = {
+    "objects.arrange_grid": "objects.grid_columns",
+    "objects.arrange_circle": "objects.circle_radius",
+    "objects.align": "objects.align_axis",
+    "objects.distribute": "objects.align_axis",
+}
+OBJECT_SETTING_GROUPS: dict[str, str] = {
+    "objects.mode": MODE,
+    "objects.placement_type": SOURCE,
+    "objects.spline_types": SOURCE,
+    "objects.scatter_density": SCATTER,
+    "objects.spacing": PLACEMENT_SPACING,
+    "objects.add_list": PLACEMENT_LIST,
+    **{f"objects.{name}": group for group, names in ARRANGE_GROUPS.items() for name in names},
+}
+OBJECT_GROUP_ORDER = (
+    MODE, SOURCE, SELECT, ARRANGE_SELECTION, SELECTION_OPERATIONS, PROPERTIES, SPLINE, SCATTER,
+    SPLINE_GROUP, SPLINE_ADVANCED, SCATTER_ADVANCED, PALETTE, PLACE, PLACEMENT_SPACING, PLACEMENT_LIST,
+    EYEDROPPER, RULER,
+)
+OBJECT_GROUP_TITLES: dict[str, str] = {
+    PALETTE: "Contents",
+    **dict.fromkeys((MODE, SOURCE, SPLINE, SPLINE_OPTIONS, DENSITY, SPLINE_GROUP, PLACEMENT_SPACING, *ARRANGE_GROUPS), ""),
+}
+OBJECT_PRIMARY_FIELDS = ("objects.mode", "objects.spline_types", "objects.placement_type",
+                         "objects.scatter_shape", "objects.scatter_fill")
+PLACEMENT_MODES = (PLACE, SPLINE, SCATTER)
+SCATTER_DETAIL_SHAPES: dict[str, str] = {
+    "objects.scatter_radius": BRUSH,
+    **dict.fromkeys((f"objects.{name}" for name in RING_DIMENSIONS), "Ring"),
+    **dict.fromkeys((f"objects.{name}" for name in RECTANGLE_DIMENSIONS), "Rectangle"),
+}
 MODERN_COMMAND_LABELS: dict[str, str] = {
     "objects.palette_add": "Add selected asset",
     "objects.reroll_seed": "Re-roll",
     "objects.clear_add_list": "Clear placement list",
     "objects.delete": "Delete selected objects",
+    "objects.spline_cancel": "Cancel",
+    "objects.field_cancel": "Cancel",
+    "objects.spline_reroll": "Re-roll",
+}
+OBJECT_CAPTIONS: dict[str, str] = {
+    "objects.placement_type": "Current type",
+    "objects.spline_interval": "Spline interval",
+    "objects.spline_types": "Asset source",
+    "objects.scatter_radius": "Brush radius",
+    "objects.grid_spacing": "Grid spacing",
 }
 DETAILS_PAGE_TITLES: dict[str, str] = {"cinematics": "Cinematics", "events": "Events"}
 
@@ -94,16 +181,44 @@ COMMAND_GROUPS = {
     "zones.generate": "Generation",
     # The slot tools (X2) sit with the slot materials.
     **dict.fromkeys(("texture.replace_slot", "texture.swap_slots", "texture.clear_unused"), "Material Settings"),
-    # Object editing (X3): the arrange, drop, raise and replace commands.
-    **dict.fromkeys(("objects.align", "objects.distribute", "objects.arrange_circle", "objects.arrange_grid",
-                     "objects.snap_headings", "objects.face_point", "objects.drop_to_terrain",
-                     "objects.raise_by", "objects.replace_type"), "Arrange"),
+    **{f"objects.{name}": group for group, names in ARRANGE_GROUPS.items() for name in names},
     **dict.fromkeys(("objects.select_by_owner", "objects.select_by_category", "objects.select_by_type",
-                     "objects.select_in_zone", "objects.group", "objects.ungroup"), "Select"),
-    **dict.fromkeys(SCATTER_FIELD_COMMANDS, "Scatter"),
+                     "objects.select_in_zone", "objects.group", "objects.ungroup"), SELECTION_OPERATIONS),
+    **dict.fromkeys(SELECT_ACTIONS, SELECT),
+    **dict.fromkeys(SPLINE_GROUP_COMMANDS, SPLINE_GROUP),
+    "objects.place_at_centre": PLACE,
+    "objects.clear_add_list": PLACEMENT_LIST,
+    "objects.reapply_scatter": DENSITY,
     **dict.fromkeys(("objects.palette_add", "objects.palette_remove", "objects.palette_clear",
-                     "objects.reroll_seed"), "Palette"),
+                     "objects.reroll_seed"), PALETTE),
 }
+
+
+def object_setting_group(key: str, setting: Setting) -> str:
+    group: str = SPLINE_OPTIONS if setting.group == SPLINE and key not in SPLINE_PRIMARY_KEYS else setting.group
+    return OBJECT_SETTING_GROUPS.get(key, group)
+
+
+def selection_summary_text(count: int) -> str:
+    if count == 0:
+        return "Click or drag on the map to select objects."
+    if count == 1:
+        return "1 object selected"
+    return f"{count} objects selected"
+
+
+def details_editor_focus(control: QWidget, *, before_reveal: bool = False) -> QWidget | None:
+    preferred: QWidget = control.draft_focus_widget() if hasattr(control, "draft_focus_widget") else control
+    for candidate in (preferred, *control.findChildren(QWidget)):
+        if candidate.focusPolicy() == Qt.FocusPolicy.NoFocus:
+            continue
+        if before_reveal:
+            # The setting gate predicts the outer control; local gates such as an off spin still apply.
+            if candidate is control or (candidate.isEnabledTo(control) and candidate.isVisibleTo(control)):
+                return candidate
+        elif candidate.isEnabled() and candidate.isVisible():
+            return candidate
+    return None
 
 
 # Setting groups built only once their controller has something for them (the
@@ -113,10 +228,10 @@ LAZY_GROUPS = {("height", "Brush image"): lambda controller: controller.tip is n
                **{(family, "Presets"): (lambda controller: bool(controller.hub.presets.names(controller.id)))
                   for family in ("height", "texture", "passability")},
                # The Density fill's field rows (M9): built once the fill is first chosen.
-               ("objects", "Field"): lambda controller: controller.field_ready()}
+               (OBJECTS, FIELD): lambda controller: controller.field_ready()}
 LAZY_SIGNALS = {("height", "Brush image"): "tip",
                 **{(family, "Presets"): "presets" for family in ("height", "texture", "passability")},
-                ("objects", "Field"): "scatter_fill"}
+                (OBJECTS, FIELD): "scatter_fill"}
 
 
 def lazy_pending(controller, setting) -> bool:
@@ -207,7 +322,7 @@ class DetailsNumberRow(QWidget):
 class DetailsForm(QFormLayout):
     """One label and value width and one wrap decision per section."""
 
-    def __init__(self, box: QGroupBox) -> None:
+    def __init__(self, box: QWidget) -> None:
         super().__init__(box)
         self.number_rows: dict[QWidget, DetailsNumberRow] = {}
         configure_modern_form(self)
@@ -250,75 +365,430 @@ class DetailsForm(QFormLayout):
                               min(value_width_px, max(1, available_value_px)))
 
 
-class ScatterDetails:
-    """Visibility and guidance for the Scatter rows of the shared Objects page."""
+@dataclass(frozen=True)
+class ObjectsSettingPreview:
+    """Run the existing setting gate against proposed mode, fill and shape."""
+
+    controller: ObjectsController
+    values: dict[str, str]
+
+    def get(self, name: str) -> object:
+        return self.values[name] if name in self.values else self.controller.get(name)
+
+    def _select_tool_active(self) -> bool:
+        active_tool: str = self.controller.hub.tool()
+        # An Objects mode change can move Place to Select; browsing Details leaves other tools active.
+        return active_tool == SELECT or (active_tool == PLACE and self.values.get("mode") == SELECT)
+
+    def __getattr__(self, name: str) -> object:
+        # Selection and any field draft still belong to the live controller.
+        return getattr(self.controller, name)
+
+
+class ObjectsDetails(QObject):
+    """Presents the bound Objects editors and commands in mode order."""
 
     def __init__(
-        self, controller: ObjectsController, groups: dict[str, DetailsForm], controls: dict[str, QWidget],
-        buttons: dict[str, QPushButton],
+        self, controller: ObjectsController, page: QWidget, groups: dict[str, DetailsForm],
+        controls: dict[str, QWidget], buttons: dict[str, QPushButton],
     ) -> None:
-        self.controller = controller
-        self.groups = groups
-        self.controls = controls
-        self.buttons = buttons
-        scatter_form: DetailsForm = groups["Scatter"]
-        self.hint = QLabel(scatter_form.parentWidget())
+        super().__init__(page)
+        self.controller: ObjectsController = controller
+        self.page: QWidget = page
+        self.groups: dict[str, DetailsForm] = groups
+        self.controls: dict[str, QWidget] = controls
+        self.buttons: dict[str, QPushButton] = buttons
+        self.disclosures: dict[str, QPushButton] = {}
+        self.bodies: dict[str, QWidget] = {}
+        self.sections: dict[str, QWidget] = {name: form.parentWidget() for name, form in groups.items()}
+        self._build_readouts()
+        self._build_hints()
+        self.field_actions: QWidget = self._add_actions(SCATTER, SCATTER_FIELD_COMMANDS)
+        self._add_actions(SPLINE, SPLINE_ACTIONS)
+        self._build_spacing_suggestion()
+        self._build_arrange()
+        self._add_disclosure(SPLINE_ADVANCED, ADVANCED_OPTIONS, "objectsSplineAdvanced", (SPLINE_OPTIONS,))
+        self._add_disclosure(SCATTER_ADVANCED, ADVANCED_OPTIONS, "objectsScatterAdvanced", (DENSITY, FIELD))
+        self._apply_group_order()
+
+    @staticmethod
+    def ordered_settings(entries: list[tuple[str, Setting]]) -> list[tuple[str, Setting]]:
+        primary_order: dict[str, int] = {key: index for index, key in enumerate(OBJECT_PRIMARY_FIELDS)}
+        visible_entries: list[tuple[str, Setting]] = [entry for entry in entries if entry[0] not in SCATTER_LEGACY_ROWS]
+        return sorted(visible_entries, key=lambda entry: primary_order.get(entry[0], len(primary_order) + entry[1].pane_order))
+
+    @staticmethod
+    def caption(key: str, controller: ObjectsController, setting: Setting) -> str:
+        return OBJECT_CAPTIONS.get(key, modern_setting_caption(key, controller, setting))
+
+    @staticmethod
+    def add_group(page: QWidget, group: str) -> DetailsForm:
+        title: str = OBJECT_GROUP_TITLES.get(group, group)
+        box: QWidget = QGroupBox(title, page) if title else QWidget(page)
+        page.layout().addWidget(box)
+        form: DetailsForm = DetailsForm(box)
+        if group in (MODE, SOURCE, SPLINE):
+            form.setContentsMargins(PANEL_INSET_PX, 0, PANEL_INSET_PX, 0)
+        if group == MODE:
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        return form
+
+    @classmethod
+    def build_setting(cls, panel: "RightPanel", page: QWidget, groups: dict[str, DetailsForm],
+                      controller: ObjectsController, key: str, setting: Setting) -> tuple[QWidget | None, QLabel | None]:
+        presentation: Setting = replace(setting, editor_id=None) if key == "objects.mode" else setting
+        control: QWidget | None = build_control(panel.scope, key, presentation, page)
+        if control is None:  # Embedded controls are supplied by their owning editor.
+            return None, None
+        if isinstance(control, SegmentedControl):
+            control.set_wrapping()
+        group: str = object_setting_group(key, setting)
+        if group not in groups:
+            groups[group] = cls.add_group(page, group)
+        caption: str = cls.caption(key, controller, setting)
+        control.setAccessibleName(caption)
+        has_caption: bool = key == "objects.mode" or (
+            not isinstance(control, ToggleSwitch) and caption.casefold() != group.casefold()
+        )
+        return control, groups[group].add_setting(control, caption if has_caption else "")
+
+    @classmethod
+    def add_command(cls, page: QWidget, groups: dict[str, DetailsForm], command_id: str, button: QPushButton) -> None:
+        if command_id in OBJECT_PAIRED_COMMANDS:
+            return  # The pending actions share one row underneath the preview.
+        group: str = COMMAND_GROUPS.get(command_id, "")
+        if not group:
+            page.layout().addWidget(button)
+            return
+        if group not in groups:
+            groups[group] = cls.add_group(page, group)
+        groups[group].addRow(button)
+
+    @staticmethod
+    def build_command_button(
+        panel: "RightPanel", page: QWidget, controls: dict[str, QWidget], command_id: str,
+    ) -> QPushButton:
+        if command_id == "objects.palette_remove":
+            # The table owns this action because it operates on its selected row.
+            palette_editor: PaletteEditor = controls["objects.palette"]
+            assert palette_editor.remove_button is not None
+            palette_editor.remove_button.setObjectName(command_id)
+            return palette_editor.remove_button
+        button: QPushButton = panel._build_command_button(page, command_id)
+        button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        return button
+
+    def _build_readouts(self) -> None:
+        self.selection_summary: QLabel = self._insert_readout(SELECT, "objectsSelectionSummary")
+        self.spline_summary: QLabel = self._insert_readout(SPLINE, "objectsSplineSummary", at_end=True)
+        self.source_summary: QLabel = self._insert_readout(SOURCE, "objectsSourceSummary", at_end=True)
+
+    def _build_hints(self) -> None:
+        scatter_form: DetailsForm = self.groups[SCATTER]
+        self.hint: QLabel = QLabel(scatter_form.parentWidget())
+        self.hint.setObjectName("objectsScatterHint")
         self.hint.setWordWrap(True)
-        scatter_form.insertRow(0, self.hint)
-        palette_form: QFormLayout = groups["Palette"]
-        self.palette_hint: QLabel = QLabel("Choose Density to scatter these contents.", palette_form.parentWidget())
-        self.palette_hint.setWordWrap(True)
-        palette_form.insertRow(0, self.palette_hint)
-        self.spacing = QPushButton(scatter_form.parentWidget())
+        shape_row: int
+        _role: QFormLayout.ItemRole
+        shape_row, _role = scatter_form.getWidgetPosition(self.controls["objects.scatter_shape"])
+        scatter_form.insertRow(shape_row + 1, self.hint)
+        self._insert_readout(EYEDROPPER, "objectsEyedropperHint").setText(EYEDROPPER_HINT)
+        self._insert_readout(RULER, "objectsRulerHint").setText(RULER_HINT)
+
+    def _build_spacing_suggestion(self) -> None:
+        density_form: DetailsForm = self.groups[DENSITY]
+        self.spacing: QPushButton = QPushButton(density_form.parentWidget())
         self.spacing.setObjectName("scatterSpacingSuggestion")
         spacing_tip: str = "Use spacing based on the largest known size in the current contents"
         self.spacing.setToolTip(spacing_tip)
         self.spacing.setStatusTip(spacing_tip)
         self.spacing.hide()
+        spacing_control: QWidget = self.controls["objects.scatter_spacing"]
         spacing_row: int
         _role: QFormLayout.ItemRole
-        spacing_row, _role = scatter_form.getWidgetPosition(scatter_form.setting_row(controls["objects.scatter_spacing"]))
-        scatter_form.insertRow(spacing_row + 1, self.spacing)
+        spacing_row, _role = density_form.getWidgetPosition(density_form.setting_row(spacing_control))
+        density_form.insertRow(spacing_row + 1, self.spacing)
         self._suggested_spacing_world = 0.0
+
+    def _apply_group_order(self) -> None:
+        layout: QVBoxLayout = self.page.layout()
+        for index, name in enumerate(OBJECT_GROUP_ORDER):
+            layout.insertWidget(index, self.sections[name])
+
+    def _insert_readout(self, group: str, name: str, *, at_end: bool = False) -> QLabel:
+        if group not in self.groups:
+            box: QGroupBox = QGroupBox(group, self.page)
+            self.groups[group] = DetailsForm(box)
+            self.sections[group] = box
+        form: DetailsForm = self.groups[group]
+        label: QLabel = QLabel(form.parentWidget())
+        label.setObjectName(name)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.insertRow(form.rowCount() if at_end else 0, label)
+        return label
+
+    def _add_actions(self, group: str, command_ids: tuple[str, str]) -> QWidget:
+        form: DetailsForm = self.groups[group]
+        holder: QWidget = QWidget(form.parentWidget())
+        row: QHBoxLayout = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(PANEL_ROW_GAP_PX)
+        apply_id, cancel_id = command_ids
+        row.addWidget(self.buttons[apply_id], APPLY_ACTION_STRETCH)
+        row.addWidget(self.buttons[cancel_id], 1)
+        form.addRow(holder)
+        return holder
+
+    def _add_disclosure(self, name: str, title: str, object_name: str, children: tuple[str, ...]) -> None:
+        holder: QWidget = QWidget(self.page)
+        section: QVBoxLayout = QVBoxLayout(holder)
+        section.setContentsMargins(PANEL_INSET_PX, 0, PANEL_INSET_PX, 0)
+        section.setSpacing(PANEL_ROW_GAP_PX)
+        toggle: QPushButton = QPushButton(holder)
+        toggle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        toggle.setCheckable(True)
+        toggle.setAccessibleName(title)
+        toggle.setToolTip(f"Show or hide {title.lower()}")
+        toggle.setObjectName(object_name)
+        section.addWidget(toggle)
+        body: QWidget = QWidget(holder)
+        rows: QVBoxLayout = QVBoxLayout(body)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(PANEL_ROW_GAP_PX)
+        for group in children:
+            if group in self.sections:
+                rows.addWidget(self.sections[group])
+        section.addWidget(body)
+        self.disclosures[name] = toggle
+        self.bodies[name] = body
+        self.sections[name] = holder
+        self._sync_disclosure(name, opened=False)
+
+    def _build_arrange(self) -> None:
+        self._add_disclosure(ARRANGE_SELECTION, ARRANGE_SELECTION, "objectsArrangeDisclosure",
+                             tuple(ARRANGE_GROUPS))
+        body: QWidget = self.bodies[ARRANGE_SELECTION]
+        choices: tuple[Choice, ...] = tuple(Choice(name, name) for name in ARRANGE_GROUPS)
+        self.arrange: SegmentedControl = SegmentedControl(choices, body)
+        self.arrange.set_wrapping()
+        self.arrange.setAccessibleName("Arrangement")
+        self.arrange.setToolTip("Choose how to arrange the selected objects")
+        for button, name in zip(self.arrange.buttons, ARRANGE_GROUPS):
+            button.setObjectName(f"objectsArrange{name}")
+        body.layout().insertWidget(0, self.arrange)
+        self.arrange.set_binding_value(next(iter(ARRANGE_GROUPS)))
+        self._sync_arrangement()
 
     def register_handlers(self, panel: "RightPanel") -> None:
         links: Links = panel.scope._links
         links.connect(self.controller.changed, self._on_objects_setting_changed)
         links.connect(self.controller.footprints_updated, self._invalidate_spacing_suggestion)
-        links.connect(self.controller.availability_changed, self._schedule_spacing_suggestion)
+        links.connect(self.controller.availability_changed, self._on_objects_availability_changed)
         links.connect(self.controller.density_inputs_prepared, self._on_density_inputs_prepared)
+        links.connect(self.arrange.committed, self._on_arrangement_committed)
         links.connect(self.spacing.clicked, self._on_spacing_clicked)
+        for name, toggle in self.disclosures.items():
+            links.connect(toggle.toggled, partial(self._on_disclosure_toggled, name))
+        for command_id in SPLINE_GROUP_COMMANDS:
+            self.buttons[command_id].installEventFilter(self)
         self.sync()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.EnabledChange:
+            self._sync_spline_commands()
+        return super().eventFilter(watched, event)
 
     def _on_objects_setting_changed(self, name: str) -> None:
         if name in ("palette", "placement_type"):
             self._invalidate_spacing_suggestion()
-        if name not in ("mode", "scatter_fill", "scatter_shape"):
-            return
-        self.sync()
+        if name in ("palette", "placement_type", "palette_name", "spline_types"):
+            self._sync_source()
+        if name in ("mode", "scatter_fill", "scatter_shape"):
+            self.sync()
 
     def sync(self) -> None:
-        controller: ObjectsController = self.controller
-        shape: str = controller.get("scatter_shape")
-        is_scatter: bool = controller.get("mode") == "Scatter"
-        is_density: bool = controller.density.active()
-        self.hint.setText(SCATTER_HINTS[shape])
-        self.groups["Scatter"].parentWidget().setVisible(is_scatter)
-        self.groups["Palette"].parentWidget().setVisible(is_scatter or controller.get("mode") == "Spline")
-        self.palette_hint.setVisible(is_scatter and not is_density)
-        self.groups["Density"].parentWidget().setVisible(is_density)
-        self._set_row_visible("objects.scatter_radius", shape == "Brush")
-        self._set_row_visible("objects.scatter_rate", not is_density)
-        for key in SCATTER_PRIMARY_ROWS:
-            self._set_row_visible(key, is_density)
-        for command_id in SCATTER_FIELD_COMMANDS:
-            self.buttons[command_id].setVisible(is_density and shape != "Brush")
+        mode: str = self.controller.get("mode")
+        is_select: bool = mode == SELECT
+        is_spline: bool = mode == SPLINE
+        is_scatter: bool = mode == SCATTER
+        is_density: bool = self.controller.density.active()
+        for name in (SELECT, ARRANGE_SELECTION, SELECTION_OPERATIONS, PROPERTIES):
+            self.sections[name].setVisible(is_select)
+        for name in (SPLINE, SCATTER, PLACE, EYEDROPPER, RULER):
+            self.sections[name].setVisible(mode == name)
+        self.sections[SOURCE].setVisible(mode in (*PLACEMENT_MODES, EYEDROPPER))
+        self.sections[PLACEMENT_LIST].setVisible(mode in (PLACE, EYEDROPPER))
+        self.sections[PLACEMENT_SPACING].setVisible(mode in (PLACE, SPLINE))
+        self.sections[SPLINE_ADVANCED].setVisible(is_spline)
+        self.sections[SCATTER_ADVANCED].setVisible(is_density)
         self.buttons["objects.reroll_seed"].setVisible(is_density)
+        self.controls["objects.spline_types"].setVisible(is_spline)
+        self._sync_source()
+        self._sync_spline_commands()
+        if is_spline:
+            self.set_spline_summary(self.controller.spline.status_text())
+        if is_scatter:
+            self._sync_scatter_rows(is_density)
+        self._sync_availability()
+
+    def _sync_source(self) -> None:
+        mode: str = self.controller.get("mode")
+        is_spline_palette: bool = mode == SPLINE and self.controller.get("spline_types") == PALETTE
+        is_density: bool = self.controller.density.active()
+        uses_palette: bool = is_spline_palette or is_density
+        self.sections[PALETTE].setVisible(uses_palette)
+        self.source_summary.setVisible(uses_palette)
+        if not uses_palette:
+            return
+        summary: str = self._palette_summary(is_spline_palette)
+        if self.source_summary.text() != summary:
+            self.source_summary.setText(summary)
+
+    def _palette_summary(self, is_spline_palette: bool) -> str:
+        if not self.controller.get("palette"):
+            return "Weighted palette · Add types in Contents" if is_spline_palette else "Current type"
+        session_name: str = self.controller.get("palette_name")
+        group: SplineGroup | None = self.controller.retained_spline_palette_group() if is_spline_palette else None
+        if group is None:
+            return f"Weighted palette · {session_name}"
+        # The map stores a spline's palette contents but not its name, so a differing retained palette is named by its group.
+        return f"Weighted palette · Spline group {group.group_id} contents"
+
+    def _sync_scatter_rows(self, is_density: bool) -> None:
+        shape: str = self.controller.get("scatter_shape")
+        self.hint.setText(SCATTER_HINTS[shape])
+        self.controls["objects.scatter_radius"].setVisible(shape == BRUSH)
+        self.controls["objects.scatter_rate"].setVisible(not is_density)
+        self.controls["objects.scatter_density"].setVisible(is_density)
+
+    def _on_objects_availability_changed(self) -> None:
+        self._sync_availability()
+
+    def _sync_availability(self) -> None:
+        mode: str = self.controller.get("mode")
+        if mode == SELECT:
+            summary: str = selection_summary_text(len(self.controller.selected_ids()))
+            if self.selection_summary.text() != summary:
+                self.selection_summary.setText(summary)
+        if mode == SCATTER:
+            self.field_actions.setVisible(self.controller.density.field_pending())
         self._schedule_spacing_suggestion()
 
-    def _set_row_visible(self, key: str, visible: bool) -> None:
-        control: QWidget = self.controls[key]
-        control.setVisible(visible)
+    def set_spline_summary(self, status: str) -> None:
+        summary: str = status.removeprefix("Spline: ") or "Click on the map to start the spline."
+        if self.spline_summary.text() != summary:
+            self.spline_summary.setText(summary)
+
+    def _sync_spline_commands(self) -> None:
+        box: QWidget = self.sections[SPLINE_GROUP]
+        for command_id in SPLINE_GROUP_COMMANDS:
+            button: QPushButton = self.buttons[command_id]
+            button.setVisible(button.isEnabledTo(box))
+        box.setVisible(any(not self.buttons[command_id].isHidden() for command_id in SPLINE_GROUP_COMMANDS))
+
+    def _on_arrangement_committed(self) -> None:
+        self._sync_arrangement()
+
+    def _sync_arrangement(self) -> None:
+        selected: str = self.arrange.binding_value()
+        for group in ARRANGE_GROUPS:
+            self.sections[group].setVisible(group == selected)
+
+    def _on_disclosure_toggled(self, name: str, opened: bool) -> None:
+        self._sync_disclosure(name, opened=opened)
+
+    def _sync_disclosure(self, name: str, *, opened: bool) -> None:
+        toggle: QPushButton = self.disclosures[name]
+        glyph: str = DISCLOSURE_OPEN if opened else DISCLOSURE_CLOSED
+        toggle.setText(f"{glyph} {toggle.accessibleName()}")
+        self.bodies[name].setVisible(opened)
+
+    def add_lazy_group(self, group: str, box: QGroupBox) -> None:
+        assert group == FIELD, f"No disclosure for lazy Objects group {group}"
+        self.bodies[SCATTER_ADVANCED].layout().addWidget(box)
+
+    def reveal_or_refusal_reason(self, key: str) -> str:
+        """Switch mode and open disclosures to show key's editor; return "" on success, else why it cannot be shown."""
+        try:
+            owner, setting = self.controller.hub.registry.setting(key)
+        except SchemaError:
+            return "This setting is no longer available"
+        if owner is not self.controller or key in SCATTER_LEGACY_ROWS:
+            return "This setting is no longer available"
+        group: str = object_setting_group(key, setting)
+        mode: str = self.controller.get("mode")
+        changes: dict[str, str] = self._reveal_values(key, group, mode)
+        state: Applicability = setting.applies(ObjectsSettingPreview(self.controller, changes))
+        if not state.enabled:
+            return state.reason or "This setting is unavailable"
+        control: QWidget | None = self.controls.get(key)
+        if control is None and group != FIELD:
+            return "This setting has no details editor"
+        if control is not None and details_editor_focus(control, before_reveal=True) is None:
+            return "This setting has no focusable editor"
+        target_mode: str = changes.get("mode", mode)
+        if target_mode == SCATTER and target_mode != mode:
+            fill: str = changes.get("scatter_fill", self.controller.get("scatter_fill"))
+            reason: str = self.controller.scatter_mode_reason(fill)
+            if reason:
+                return reason
+        for name, value in changes.items():
+            if not self.controller.set(name, value):
+                return f"Could not reveal {self.caption(key, self.controller, setting)}"
+        self._open_setting_group(group)
+        return ""
+
+    def _open_setting_group(self, group: str) -> None:
+        if group in ARRANGE_GROUPS:
+            self.arrange.set_binding_value(group)
+            self._sync_arrangement()
+            self.disclosures[ARRANGE_SELECTION].setChecked(True)
+        elif group == SPLINE_OPTIONS:
+            self.disclosures[SPLINE_ADVANCED].setChecked(True)
+        elif group in (DENSITY, FIELD):
+            self.disclosures[SCATTER_ADVANCED].setChecked(True)
+
+    @staticmethod
+    def _mode_for_setting(key: str, group: str, mode: str) -> str:
+        if group in ARRANGE_GROUPS or group in (SELECT, PROPERTIES):
+            return SELECT
+        if group in (SPLINE, SPLINE_OPTIONS) or key == "objects.spline_types":
+            return SPLINE
+        if group in (SCATTER, DENSITY, FIELD) or key in ("objects.palette_preset", "objects.palette_saved"):
+            return SCATTER
+        # Palette contents serve both modes, so keep Scatter active when it already owns them.
+        if group == PALETTE:
+            return SCATTER if mode == SCATTER else SPLINE
+        # Source already appears in placement modes and Eyedropper, so only other modes fall back to Place.
+        if group == SOURCE and mode not in (*PLACEMENT_MODES, EYEDROPPER):
+            return PLACE
+        if group == PLACEMENT_SPACING:
+            return SPLINE if mode == SPLINE else PLACE
+        if group == PLACE or (group == PLACEMENT_LIST and mode != EYEDROPPER):
+            return PLACE
+        return mode
+
+    def _reveal_values(self, key: str, group: str, mode: str) -> dict[str, str]:
+        target_mode: str = self._mode_for_setting(key, group, mode)
+        changes: dict[str, str] = {}
+        if target_mode == SCATTER:
+            shape: str | None = SCATTER_DETAIL_SHAPES.get(key)
+            needs_density: bool = group in (DENSITY, FIELD, PALETTE) or key == "objects.scatter_density"
+            is_field_shape: bool = shape is not None and shape != BRUSH
+            if needs_density or is_field_shape:
+                changes["scatter_fill"] = DENSITY
+            elif key == "objects.scatter_rate":
+                changes["scatter_fill"] = RATE
+            if shape is not None:
+                changes["scatter_shape"] = shape
+        # Scatter validates its source against the fill already installed on the controller.
+        if target_mode != mode:
+            changes["mode"] = target_mode
+        if target_mode == SPLINE and group == PALETTE:
+            changes["spline_types"] = PALETTE
+        return {name: value for name, value in changes.items() if self.controller.get(name) != value}
 
     def _schedule_spacing_suggestion(self) -> None:
         if self.controller.density.active():
@@ -351,7 +821,7 @@ class RightPanel(QWidget):
         self.controller_id = ""
         self.pinned = False
         self.pages = {}
-        self.scatter_details: ScatterDetails | None = None
+        self.objects_details: ObjectsDetails | None = None
         self.controls = {}
         self.labels = {}         # controller id -> {setting key: the row's QLabel}
         self.setObjectName("modernRightPanel")
@@ -637,27 +1107,29 @@ class RightPanel(QWidget):
 
     @theme_batch()
     def _build_page_tree(self, controller_id: str) -> QWidget:
-        page = QWidget(self.stack)
-        layout = QVBoxLayout(page)
+        page: QWidget = QWidget(self.stack)
+        layout: QVBoxLayout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(PANEL_SECTION_GAP_PX)
         controls: dict[str, QWidget] = {}
         groups: dict[str, DetailsForm] = {}
-        labels = self.labels.setdefault(controller_id, {})
-        controller = self.registry.controller(controller_id)
-        entries: list[tuple[str, Setting]] = [
-            (key, setting) for key, (owner, setting) in self.registry.settings()
-            if owner.id == controller_id and key not in SCATTER_LEGACY_ROWS
-        ]
+        labels: dict[str, QLabel | None] = self.labels.setdefault(controller_id, {})
+        controller: ToolController = self.registry.controller(controller_id)
+        entries: list[tuple[str, Setting]] = self._page_settings(controller_id)
         owned = next((PAGE_OWNS[s.editor_id] for _, s in entries if s.editor_id in PAGE_OWNS), ())
-        lazy = {}
-        for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
+        lazy: dict[str, list[tuple[str, Setting]]] = {}
+        for key, setting in entries:
             if owned and setting.editor_id not in PAGE_OWNS and key.startswith(owned):
                 continue   # the page editor shows it
             if lazy_pending(controller, setting):
                 lazy.setdefault(setting.group, []).append((key, setting))
                 continue   # built when the controller first has it
-            control = build_control(self.scope, key, setting, page)
+            if isinstance(controller, ObjectsController):
+                control, caption_label = ObjectsDetails.build_setting(self, page, groups, controller, key, setting)
+                if control is not None:
+                    controls[key], labels[key] = control, caption_label
+                continue
+            control: QWidget | None = build_control(self.scope, key, setting, page)
             if control is None:   # shown by its page editor
                 continue
             controls[key] = control
@@ -666,11 +1138,11 @@ class RightPanel(QWidget):
                 continue
             if isinstance(control, SegmentedControl):
                 control.set_wrapping()
-            group_name: str = "Scatter" if key in SCATTER_PRIMARY_ROWS else setting.group
+            group_name: str = setting.group
             if group_name not in groups:
-                box: QGroupBox = QGroupBox("Contents" if group_name == "Palette" else group_name, page)
-                groups[group_name] = DetailsForm(box)
+                box: QWidget = QGroupBox(group_name, page) if group_name else QWidget(page)
                 layout.addWidget(box)
+                groups[group_name] = DetailsForm(box)
             caption: str = control.accessibleName()
             row_control: QWidget = control
             if controller_id == "water" and not isinstance(control, ValueSlider):
@@ -706,38 +1178,11 @@ class RightPanel(QWidget):
             layout.addWidget(box)
         if controller.RELABEL_ON:
             self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
-        buttons: dict[str, QPushButton] = {}
-        for cid in tool_commands(self.registry, controller_id):
-            if owned and cid.startswith(owned):
-                continue
-            _controller, command = self.registry.command(cid)
-            button: QPushButton
-            if cid == "objects.palette_remove":
-                palette_editor: PaletteEditor = controls["objects.palette"]
-                assert palette_editor.remove_button is not None
-                button = palette_editor.remove_button
-            else:
-                button = QPushButton(MODERN_COMMAND_LABELS.get(cid, command.label), page)
-                self.scope.bind_command(button, cid, run=False)
-                self.scope._links.connect(button.clicked, self._dispatch_command)
-            button.setObjectName(cid)
-            buttons[cid] = button
-            # Commands stack at the same width as their setting group.
-            group = groups.get(COMMAND_GROUPS.get(cid))
-            if group is not None:
-                group.addRow(button)
-            else:
-                layout.addWidget(button)
+        buttons: dict[str, QPushButton] = self._build_details_commands(controller_id, owned, page, groups, controls)
         layout.addStretch(1)
         self.pages[controller_id] = page, controls
-        if controller_id == "objects":
-            for index, group_name in enumerate(name for name in SCATTER_GROUP_ORDER if name in groups):
-                layout.insertWidget(index, groups[group_name].parentWidget())
-            self.scatter_details = ScatterDetails(controller, groups, controls, buttons)
-            self.scatter_details.register_handlers(self)
-            RowCaptions(groups["Palette"].parentWidget(), [
-                (labels[key], controls[key]) for key in ("objects.palette_preset", "objects.palette_saved")
-            ], lambda: None).sync()
+        if isinstance(controller, ObjectsController):
+            self._build_objects_details(controller, page, groups, controls, buttons, labels)
         if controller_id == "water":
             self._sync_water_rows()
         if controller_id != "cinematics":
@@ -746,17 +1191,62 @@ class RightPanel(QWidget):
         # captions and its box follow the rows, as a group built later does.
         for group, form in groups.items():
             if (controller_id, group) in LAZY_GROUPS:
-                keys = [key for key, setting in entries if setting.group == group and key in controls
-                        and key not in SCATTER_PRIMARY_ROWS]
+                keys: list[str] = [key for key, setting in entries if setting.group == group and key in controls]
                 self._follow_rows(form.parentWidget(), [(labels.get(key), controls[key]) for key in keys])
         for group, members in lazy.items():
             after = next((box for box in reversed(page.findChildren(QGroupBox)) if box.parent() is page), None)
-            if controller_id == "objects" and group == "Field":
-                after = groups["Density"].parentWidget()
             handler = partial(self._lazy_group, controller_id, group, tuple(members), after)
             self.scope._links.connect(controller.changed, handler)
         apply_theme(page)   # under the stack: inherits its sheet, no sheet of its own
         return page
+
+    def _page_settings(self, controller_id: str) -> list[tuple[str, Setting]]:
+        entries: list[tuple[str, Setting]] = [
+            (key, setting) for key, (owner, setting) in self.registry.settings() if owner.id == controller_id
+        ]
+        if controller_id == OBJECTS:
+            return ObjectsDetails.ordered_settings(entries)
+        return sorted(entries, key=lambda entry: entry[1].pane_order)
+
+    def _build_details_commands(
+        self, controller_id: str, owned: tuple[str, ...], page: QWidget,
+        groups: dict[str, DetailsForm], controls: dict[str, QWidget],
+    ) -> dict[str, QPushButton]:
+        buttons: dict[str, QPushButton] = {}
+        for command_id in tool_commands(self.registry, controller_id):
+            if owned and command_id.startswith(owned):
+                continue
+            if controller_id == OBJECTS:
+                button: QPushButton = ObjectsDetails.build_command_button(self, page, controls, command_id)
+                buttons[command_id] = button
+                ObjectsDetails.add_command(page, groups, command_id, button)
+                continue
+            button = self._build_command_button(page, command_id)
+            buttons[command_id] = button
+            group: DetailsForm | None = groups.get(COMMAND_GROUPS.get(command_id, ""))
+            if group is None:
+                page.layout().addWidget(button)
+            else:
+                group.addRow(button)
+        return buttons
+
+    def _build_command_button(self, page: QWidget, command_id: str) -> QPushButton:
+        _owner, command = self.registry.command(command_id)
+        button: QPushButton = QPushButton(MODERN_COMMAND_LABELS.get(command_id, command.label), page)
+        button.setObjectName(command_id)
+        self.scope.bind_command(button, command_id, run=False)
+        self.scope._links.connect(button.clicked, self._dispatch_command)
+        return button
+
+    def _build_objects_details(
+        self, controller: ObjectsController, page: QWidget, groups: dict[str, DetailsForm],
+        controls: dict[str, QWidget], buttons: dict[str, QPushButton], labels: dict[str, QLabel | None],
+    ) -> None:
+        self.objects_details = ObjectsDetails(controller, page, groups, controls, buttons)
+        self.objects_details.register_handlers(self)
+        for keys in (("objects.spline_types",), ("objects.scatter_shape", "objects.scatter_rate"),
+                     ("objects.palette_preset", "objects.palette_saved")):
+            RowCaptions(page, [(labels[key], controls[key]) for key in keys], lambda: None).sync()
 
     def _lazy_group(self, controller_id: str, group: str, members: tuple[tuple[str, Setting], ...],
                     after: QGroupBox | None, name: str) -> None:
@@ -767,7 +1257,7 @@ class RightPanel(QWidget):
         if (page is None or name != LAZY_SIGNALS.get((controller_id, group)) or members[0][0] in controls
                 or not LAZY_GROUPS[(controller_id, group)](controller)):
             return
-        box = QGroupBox(group, page)
+        box: QGroupBox = QGroupBox(group, page)
         form = DetailsForm(box)
         labels = self.labels.setdefault(controller_id, {})
         for key, setting in members:
@@ -775,8 +1265,12 @@ class RightPanel(QWidget):
             controls[key] = control
             caption: str = "" if isinstance(control, ToggleSwitch) else control.accessibleName()
             labels[key] = form.add_setting(control, caption)
-        layout = page.layout()
-        layout.insertWidget(layout.indexOf(after) + 1 if after is not None else 0, box)
+        if controller_id == OBJECTS:
+            assert self.objects_details is not None
+            self.objects_details.add_lazy_group(group, box)
+        else:
+            layout: QVBoxLayout = page.layout()
+            layout.insertWidget(layout.indexOf(after) + 1 if after is not None else 0, box)
         apply_theme(box)
         self._follow_rows(box, [(labels[key], controls[key]) for key, _setting in members])
         DetailContentHeight.fit_descendants(box)
@@ -840,11 +1334,39 @@ class RightPanel(QWidget):
     def _dispatch_command(self, _checked=False):
         self.window.command_dispatcher.dispatch(self.sender().objectName(), parent=self)
 
-    def focus_details(self, controller_id, key=""):
+    def focus_details(self, controller_id: str, key: str = "") -> None:
+        reason: str = self.show_details_editor_or_refusal_reason(controller_id, key)
+        if reason:
+            self._report_reveal_refusal(reason)
+            return
+        self._focus_details_editor(key)
+
+    def _report_reveal_refusal(self, reason: str) -> None:
+        # Only an Objects reveal can refuse, so its controller carries the warning to status and toast.
+        assert self.objects_details is not None
+        self.objects_details.controller.report("warning", reason)
+
+    @staticmethod
+    def _targets_objects_setting(controller_id: str, key: str) -> bool:
+        return controller_id == OBJECTS and key.startswith(f"{OBJECTS}.")
+
+    def show_details_editor_or_refusal_reason(self, controller_id: str, key: str) -> str:
+        if self._targets_objects_setting(controller_id, key):
+            if self.objects_details is None:
+                self._build_page(OBJECTS)
+            assert self.objects_details is not None
+            reason: str = self.objects_details.reveal_or_refusal_reason(key)
+            if reason:
+                return reason
         self.pin(False)
         self.show_controller(controller_id, force=True)
         self.tabs.setCurrentWidget(self.details)
-        widget = self.controls.get(key) or next(iter(self.controls.values()), self.pin_button)
+        return ""
+
+    def _focus_details_editor(self, key: str) -> None:
+        widget: QWidget = self.controls.get(key) or next(iter(self.controls.values()), self.pin_button)
+        self.pages[self.controller_id][0].layout().activate()
+        self.stack_layout.activate()
         if key and widget.height() > self.scroll.viewport().height():
             # An editor taller than the viewport (a page editor with its group
             # tabs at its top) from its top; Qt would centre it, cutting the tabs.
@@ -853,8 +1375,43 @@ class RightPanel(QWidget):
             self.scroll.ensureWidgetVisible(widget)
         else:
             self.scroll.verticalScrollBar().setValue(0)   # the page from its top, not mid-editor
-        focus = widget.draft_focus_widget() if hasattr(widget, "draft_focus_widget") else widget
-        focus.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        if self._targets_objects_setting(self.controller_id, key):
+            focus: QWidget | None = details_editor_focus(widget)
+        else:
+            focus = widget.draft_focus_widget() if hasattr(widget, "draft_focus_widget") else widget
+        if focus is not None:
+            focus.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def search_objects_settings(self, query: str) -> list[SearchEntry]:
+        if not query.strip():
+            return []
+        matches: list[SearchEntry] = []
+        for key, (controller, setting) in self.registry.settings():
+            if not isinstance(controller, ObjectsController) or key in SCATTER_LEGACY_ROWS:
+                continue
+            label: str = ObjectsDetails.caption(key, controller, setting)
+            group: str = object_setting_group(key, setting)
+            mode: str = ObjectsDetails._mode_for_setting(key, group, "")
+            if mode and not label.startswith(mode):
+                label = f"{mode} · {label}"
+            score: float | None = fuzzy_score(query, label)
+            if score is not None:
+                matches.append(SearchEntry("setting", key, label, "Objects · Tool details", score))
+        return matches
+
+    @staticmethod
+    def objects_search_target(entry: SearchEntry) -> str | None:
+        return entry.id if entry.kind == "setting" else ARRANGE_FOCUS.get(entry.id)
+
+    def focus_objects_search_result(self, key: str) -> None:
+        self.window.activateWindow()
+        self._focus_details_editor(key)
+
+    def visible_spline_summary(self) -> str:
+        if self.objects_details is None:
+            return ""
+        label: QLabel = self.objects_details.spline_summary
+        return label.text() if label.isVisible() else ""
 
     def show_console(self):
         """Append the "Console" tab at the first call (it stays for the
@@ -877,15 +1434,25 @@ class RightPanel(QWidget):
     def current_tab(self):
         return self.tabs.tabText(self.tabs.currentIndex())
 
-    def reveal_editor(self, widget):
-        for controller_id, (page, _controls) in self.pages.items():
-            if widget is page or page.isAncestorOf(widget):
-                self.show_controller(controller_id, force=True)
-                self.tabs.setCurrentWidget(self.details)
-                page.layout().activate()
-                self.stack_layout.activate()
-                self.scroll.ensureWidgetVisible(widget)
-                return True
+    def reveal_editor(self, widget: QWidget) -> bool:
+        for controller_id, (page, controls) in self.pages.items():
+            if widget is not page and not page.isAncestorOf(widget):
+                continue
+            key: str = next((key for key, control in controls.items()
+                             if control is widget or control.isAncestorOf(widget)), "")
+            if self._targets_objects_setting(controller_id, key):
+                assert self.objects_details is not None
+                reason: str = self.objects_details.reveal_or_refusal_reason(key)
+                if reason:
+                    self._report_reveal_refusal(reason)
+                    return False
+                self.pin(False)
+            self.show_controller(controller_id, force=True)
+            self.tabs.setCurrentWidget(self.details)
+            page.layout().activate()
+            self.stack_layout.activate()
+            self.scroll.ensureWidgetVisible(widget)
+            return True
         if self.selection.isAncestorOf(widget):
             self.tabs.setCurrentWidget(self.selection)
             return True

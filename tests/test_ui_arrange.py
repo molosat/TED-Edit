@@ -243,8 +243,9 @@ def test_arrange_reachable_in_both_shells(
         window.controllers.session_controller.set("tool", "Select")
         right.show_controller("objects", force=True)
         page, _controls = right.pages["objects"]
-        group = next(box for box in page.findChildren(QGroupBox) if box.title() == "Arrange")
-        names = {button.objectName() for button in group.findChildren(QPushButton)}
+        disclosure: QPushButton = page.findChild(QPushButton, "objectsArrangeDisclosure")
+        assert not disclosure.isChecked()
+        names: set[str] = {button.objectName() for button in disclosure.parentWidget().findChildren(QPushButton)}
         assert set(COMMANDS) <= names
     else:
         dock = window.shell.docks["properties"]

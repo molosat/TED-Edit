@@ -448,6 +448,10 @@ def test_preset_through_the_edit_menu(make_window, app, shell):
     controls = field_controls(window, app)
     assert set(controls) == set(FIELD_KEYS) and not any(c.isHidden() for c in controls.values())
     assert not any(label.isHidden() for label in field_labels(window).values())
+    if shell == "modern":
+        assert not field_box(window).isVisibleTo(panel(window))
+        window.shell.right_panel.focus_details("objects", "objects.scatter_depth")
+        app.processEvents()
     assert field_box(window).isVisibleTo(panel(window))           # space: the rows show
     assert not controls["objects.scatter_z_min"].isEnabled()          # Zero: read-only
     action = window.command_actions["objects.z_spread_50"]

@@ -27,6 +27,10 @@ MODERN_SETTING_LABELS: dict[str, str] = {
 }
 
 
+def modern_setting_caption(key: str, controller: ToolController, setting: Setting) -> str:
+    return MODERN_SETTING_LABELS.get(key, controller.label_for(setting.name))
+
+
 def configure_modern_form(form: QFormLayout, *, inset_px: int = PANEL_INSET_PX) -> None:
     form.setContentsMargins(inset_px, inset_px, inset_px, inset_px)
     form.setSpacing(PANEL_ROW_GAP_PX)
@@ -430,7 +434,7 @@ def build_modern_number(setting: Setting, controller: ToolController, parent: QW
 def build_control(scope: _BindingScope, key: str, setting: Setting, parent: QWidget,
                   *, surface: str = "details", modern: bool = True) -> QWidget | None:
     controller = scope._binder.registry.setting(key)[0]
-    label: str = MODERN_SETTING_LABELS.get(key, controller.label_for(setting.name)) if modern else setting.label
+    label: str = modern_setting_caption(key, controller, setting) if modern else setting.label
     bespoke = False
     if setting.editor_id in PAGE_PARTS and surface != "bar":
         return None

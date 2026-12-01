@@ -680,7 +680,7 @@ def test_spacing_suggestion_waits_for_apply(
 ) -> None:
     window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "space")
     close_views.append(window)
-    window.shell.right_panel.focus_details("objects")
+    window.shell.right_panel.focus_details("objects", "objects.scatter_spacing")
     button: QPushButton = window.findChild(QPushButton, "scatterSpacingSuggestion")
     before: float = objects.get("scatter_spacing")
     assert objects.set("palette", Palette(((SMALL, TEST_PALETTE_WEIGHT),)))
@@ -699,6 +699,7 @@ def test_spacing_suggestion_uses_idle_footprint_during_stroke(
     close_views: list[MainWindow],
 ) -> None:
     window, objects, _drive = open_field(make_window, monkeypatch, app, "modern", "2d", "land", shape="Brush")
+    window.shell.right_panel.focus_details("objects", "objects.scatter_spacing")
     close_views.append(window)
     document: MapDocument = window.document
     fresh_type: str = "INDEX_ONLY"

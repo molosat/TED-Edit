@@ -3,6 +3,7 @@
 import json
 import re
 from functools import partial
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage
@@ -31,6 +32,10 @@ from ..asset_browser import AssetBrowser
 from ..idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP
 from ..interface_toggle import InterfaceToggle
 from ..agent_indicator import AgentIndicator
+
+if TYPE_CHECKING:
+    from ...controllers.spline_tool import SplineTool
+    from .right_panel import ObjectsDetails
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
         "Environment", "Animation", "Measure")
@@ -463,6 +468,7 @@ class ModernShell(Shell):
             controller_id = self._entry_controller(name)
             self.context_bar.show_controller(controller_id)
             self.right_panel.show_controller(controller_id)
+            self._on_spline_changed()
             tool_name: str = self.window.controllers.objects.get("mode") if name == "Objects" else name
             self.right_panel.selection.set_details_tool(tool_name)
         if not name:
@@ -655,8 +661,8 @@ class ModernShell(Shell):
     def bind(self) -> None:
         if self.resume_parked():
             self.sync_tool_presentation()
-            if self.right_panel.scatter_details is not None:
-                self.right_panel.scatter_details.sync()
+            if self.right_panel.objects_details is not None:
+                self.right_panel.objects_details.sync()
             self._on_objects_mode_changed("mode")
             self._session_changed("renderer")
             self._selection_readout(self.window.session.selection)
@@ -710,6 +716,7 @@ class ModernShell(Shell):
         links.connect(window.controllers.objects.readout_changed, self._object_readout)
         links.connect(window.controllers.objects.hidden_changed, self._object_readout)
         links.connect(window.controllers.objects.spline_changed, self._on_spline_changed)
+        links.connect(self.right_panel.tabs.currentChanged, self._on_spline_changed)
         links.connect(window.controllers.objects.changed, self._on_objects_mode_changed)
         links.connect(window.budget_changed, self._budget_readout)
         links.connect(window.thumbnail_manager.progress, self._progress_changed)
@@ -772,6 +779,8 @@ class ModernShell(Shell):
         is_already_shown: bool = text in (self.window.controllers.objects.ruler_text(),
                                          self.status.segment("warning"), self.status.segment("track"),
                                          self.status.segment("spline"))
+        if text.startswith("Spline: "):
+            is_already_shown |= text.removeprefix("Spline: ") == self.right_panel.visible_spline_summary()
         is_internal_notice: bool = (text in INTERNAL_STATUS_NOTICES
                                     or SWAP_TIMING_NOTICE_PATTERN.fullmatch(text) is not None)
         message: str = "" if is_already_shown or is_internal_notice else text
@@ -828,8 +837,16 @@ class ModernShell(Shell):
         self.show_track_progress(self.window.format_track_placement_progress())
         self._on_spline_changed()
 
-    def _on_spline_changed(self) -> None:
-        self.status.set_segment("spline", self.window.controllers.objects.spline.status_text())
+    def _on_spline_changed(self, *_: object) -> None:
+        spline: SplineTool = self.window.controllers.objects.spline
+        # The viewport owns the live drag. Publish the finished preview to the chrome on release.
+        if spline.dragging is not None:
+            return
+        summary: str = spline.status_text()
+        details: ObjectsDetails | None = self.right_panel.objects_details
+        if details is not None and self.right_panel.controller_id == "objects":
+            details.set_spline_summary(summary)
+        self.status.set_segment("spline", "" if summary and self.right_panel.visible_spline_summary() else summary)
 
     def _selection_readout(self, ids: tuple[int, ...]) -> None:
         self.status.set_segment("selection", f"{len(ids)} selected" if ids else "")

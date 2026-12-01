@@ -316,7 +316,7 @@ NO_TERRAIN = "Space maps have no terrain"
 
 def _arrange_ready(c):
     editable, writes, _ = c.capabilities()
-    return bool(editable and writes and c.hub.tool() == "Select" and not c.active())
+    return bool(editable and writes and c._select_tool_active() and not c.active())
 
 
 def _arrange(c):
@@ -756,13 +756,10 @@ class ObjectsController(ToolController):
             self.report("warning", "Place type must be a template choice or None")
             return False
         if name == "mode":
-            if value == "Scatter" and self.get("placement_type") is None:
-                if self.get("scatter_fill") != "Density":
-                    self.report("warning", "Choose a type to scatter")
-                    return False
-                if not self.density.palette()[0]:
-                    # The Density fill scatters a placeable palette without a type.
-                    self.report("warning", "Choose a type, or add placeable types to the palette, to scatter")
+            if value == "Scatter":
+                reason: str = self.scatter_mode_reason(self.get("scatter_fill"))
+                if reason:
+                    self.report("warning", reason)
                     return False
             if value not in MODES:
                 return super().set(name, value, force=force)
@@ -786,6 +783,16 @@ class ObjectsController(ToolController):
             elif name == "scatter_fill" and value == "Rate":
                 super().set("scatter_shape", "Brush")
         return super().set(name, value, force=force)
+
+    def scatter_mode_reason(self, fill: str) -> str:
+        if self.get("placement_type") is not None:
+            return ""
+        if fill != "Density":
+            return "Choose a type to scatter"
+        # Density can use a placeable palette without a current type.
+        if not self.density.palette()[0]:
+            return "Choose a type, or add placeable types to the palette, to scatter"
+        return ""
 
     def gesture_available(self, entry):
         operation = entry.operation_id
@@ -913,6 +920,12 @@ class ObjectsController(ToolController):
         if self._palette_before_spline is not None:
             self.set("palette", self._palette_before_spline)
             self._palette_before_spline = None
+
+    def retained_spline_palette_group(self) -> SplineGroup | None:
+        session_palette: Palette | None = self._palette_before_spline
+        if session_palette is None or session_palette == self.get("palette"):
+            return None
+        return self.spline.editing_group()
 
     PALETTE_KEY = "objects/palettes/"
 
@@ -1566,6 +1579,9 @@ class ObjectsController(ToolController):
     def active(self):
         doc = self.session.map_document
         return doc is not None and doc.history.stroke is not None
+
+    def _select_tool_active(self) -> bool:
+        return self.hub.tool() == "Select"
 
     def space(self):
         return getattr(self.session.map_document, "kind", None) == "space"

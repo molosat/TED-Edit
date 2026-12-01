@@ -184,7 +184,6 @@ def test_height_worker_can_finish_after_preview_destruction(
     app: QApplication, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     window: MainWindow = make_window()
-    window.show_document(settings_map[0])
     jobs: list[HeightPreviewJob] = []
     original_start: Callable[[QThreadPool, QRunnable, int], None] = QThreadPool.start
 
@@ -195,8 +194,10 @@ def test_height_worker_can_finish_after_preview_destruction(
             original_start(pool, job, priority)
 
     monkeypatch.setattr(QThreadPool, "start", _on_pool_job_started)
+    # Mounting the document can process the queued preview before the page is selected explicitly.
+    window.show_document(settings_map[0])
     window.shell.tool_pane.select_page("height")
-    app.processEvents()
+    run_until(app, lambda: bool(jobs))
     preview: HeightPreview = window.shell.tool_pane.pages["height"].controls["height_preview"][0]
     assert len(jobs) == 1
     preview.release()

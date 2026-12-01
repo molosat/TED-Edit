@@ -1721,12 +1721,18 @@ class ViewportInput(QObject):
         objects = self.controllers.objects
         return objects.spline.overlay() if objects.get("mode") == "Spline" else None
 
-    def _push_spline(self):
+    def _push_spline(self) -> None:
         """Redraw when the preview or the shared active handle changes.
 
         A point drag redraws on its own moves.
         """
         if self.controllers is None or not self._object_tools() or self._object_action == "spline_drag":
+            return
+        if self.surface.overlay_style == "modern" and self._spline_mode():
+            # The pointer did not move. Keep its cached picks and replace only the spline overlay.
+            overlays: ObjectOverlays = getattr(self, "_pushed_objects", ObjectOverlays())
+            self._set_objects(replace(overlays, spline=self._spline_overlay()))
+            self.refresh_cursor()
             return
         # The other view of a drag only redraws the spline: no object pick per move.
         if self._pointer is not None and self.controllers.objects.spline.dragging is None:
@@ -2446,6 +2452,18 @@ class ViewportInput(QObject):
         self._last = event.position()
         event.accept()
 
+    def _release_modern_spline_drag(self, event: QMouseEvent) -> None:
+        objects: ObjectsController = self.controllers.objects
+        pos: QPointF = event.position()
+        # A final coordinate is needed only when the release arrived without a matching move.
+        final_point: tuple[float, float] | None = self._gesture_xy(pos) if pos != self._last else None
+        self._pointer = pos
+        objects.spline.end_drag(final_point)
+        objects._spline_status()
+        self._clear_objects()
+        self._finish()
+        event.accept()
+
     def release(self, event: QMouseEvent) -> None:
         if event.button() != self._button:
             return
@@ -2453,6 +2471,9 @@ class ViewportInput(QObject):
             self._bounds_release(event)
             self._finish()
             event.accept()
+            return
+        if self._object_action == "spline_drag" and self.surface.overlay_style == "modern":
+            self._release_modern_spline_drag(event)
             return
         if self._object_action:
             action = self._object_action

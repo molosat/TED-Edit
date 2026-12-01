@@ -1,13 +1,32 @@
 """Modern object chrome acceptance; real controllers and substitute viewport."""
+from dataclasses import replace
+
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGroupBox, QScrollArea, QWidget
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtTest import QSignalSpy, QTest
+from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QPushButton, QScrollArea, QSplitter, QWidget
 
 from editing_helpers import app, fake_3d, make_window, object_map, fake_provider
 from test_ui_interface_switch import switch
+from test_viewport_input import mouse
+from tededit import spline_groups
+from tededit.controllers.objects import ObjectsController
+from tededit.controllers.search import SearchEntry
+from tededit.palette import Palette
+from tededit.placement_tools import Unresolved
 from tededit.ui.controls import build_control
+from tededit.ui.main_window import MainWindow
+from tededit.ui.palette import CommandPalette
+from tededit.ui.shells.right_panel import RightPanel
 from tededit.ui.theme import unthemed_widgets
+from tededit.ui.viewport_input import ViewportInput
+
+DETAILS_WINDOW_SIZE_PX = (1024, 768)
+DEFAULT_DETAILS_WIDTH_PX = 296
+SPLINE_INTERVAL_WORLD = 50.0
+SPLINE_POINTS_WORLD = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
+BRUSH_RADIUS_WORLD = 125.0
+SELECTION_IDS = (11, 12, 13)
 
 
 @pytest.fixture
@@ -18,7 +37,7 @@ def modern_objects(make_window, app):
     window.template_provider = fake_provider(document)
     window.type_names = window.template_provider.names
     window.controllers.objects.provider = window.template_provider
-    assert switch(window, app, "modern")[0]
+    assert switch(window, app, "modern") == (True, "")
     window.shell.activate_entry("Objects")
     app.processEvents()
     return window
@@ -359,4 +378,403 @@ def test_hover_readout_follows_type_name_changes(modern_objects, app):
     assert "RENAMED_TYPE" in after
     assert window.shell.status.segment("hover") == after
     assert after in window.object_status.text()
+
+
+def test_select_leads_with_selection_and_reveals_arrange(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
+    panel: RightPanel = modern_objects.shell.right_panel
+    panel.focus_details("objects")
+    count: QLabel = panel.findChild(QLabel, "objectsSelectionSummary")
+    assert count is not None and "select" in count.text().lower()
+    for command_id in ("objects.duplicate", "objects.delete"):
+        button: QPushButton = panel.findChild(QPushButton, command_id)
+        assert button.isVisible() and not button.isEnabled() and button.statusTip()
+
+    modern_objects.controllers.objects.select(SELECTION_IDS)
+    app.processEvents()
+    assert count.text() == f"{len(SELECTION_IDS)} objects selected"
+    controls: dict[str, QWidget] = panel.controls
+    assert controls["objects.select_shape"].isVisible()
+    assert not controls["objects.grid_columns"].isVisible()
+    arrange: QPushButton = panel.findChild(QPushButton, "objectsArrangeDisclosure")
+    QTest.mouseClick(arrange, Qt.MouseButton.LeftButton)
+    for name, shown, hidden in (("Grid", "grid_columns", "circle_radius"),
+                                ("Circle", "circle_radius", "grid_columns")):
+        choice: QWidget = panel.findChild(QWidget, f"objectsArrange{name}")
+        assert choice is not None and choice.isVisible()
+        QTest.mouseClick(choice, Qt.MouseButton.LeftButton)
+        assert controls[f"objects.{shown}"].isVisible()
+        assert not controls[f"objects.{hidden}"].isVisible()
+        assert panel.findChild(QPushButton, f"objects.arrange_{name.lower()}").isVisible()
+    assert not panel.findChild(QPushButton, "objects.arrange_grid").isVisible()
+
+
+def test_spline_preview_actions_above_fold(modern_objects: MainWindow, app: QApplication) -> None:
+    window: MainWindow = modern_objects
+    objects: ObjectsController = window.controllers.objects
+    panel: RightPanel = window.shell.right_panel
+    window.resize(*DETAILS_WINDOW_SIZE_PX)
+    splitter: QSplitter = window.view_host.frame.panel_splitter
+    splitter.setSizes([splitter.width() - DEFAULT_DETAILS_WIDTH_PX, DEFAULT_DETAILS_WIDTH_PX])
+    assert objects.set("placement_type", objects.provider.choices()[0])
+    assert objects.set("mode", "Spline")
+    assert objects.set("spline_interval", SPLINE_INTERVAL_WORLD)
+    panel.focus_details("objects")
+    summary: QLabel = panel.findChild(QLabel, "objectsSplineSummary")
+    assert summary is not None and "click" in summary.text().lower()
+    for point in SPLINE_POINTS_WORLD:
+        assert objects.spline_add_point(*point)
+    app.processEvents()
+    assert panel.width() == DEFAULT_DETAILS_WIDTH_PX
+    assert panel.scroll.verticalScrollBar().value() == 0
+    place: QPushButton = panel.findChild(QPushButton, "objects.spline_apply")
+    cancel: QPushButton = panel.findChild(QPushButton, "objects.spline_cancel")
+    viewport: QWidget = panel.scroll.viewport()
+    for widget in (panel.controls["objects.spline_interval"], summary, place, cancel):
+        assert widget.isVisible()
+        assert viewport.rect().contains(QRect(widget.mapTo(viewport, QPoint()), widget.size()))
+    assert place.mapTo(viewport, QPoint()).y() == cancel.mapTo(viewport, QPoint()).y()
+    preview_count: int = len(objects.spline.overlay().ghosts)
+    assert preview_count > 0 and f"{preview_count} objects" in summary.text()
+    assert f"{SPLINE_INTERVAL_WORLD:.1f} units" in summary.text()
+    assert not window.shell.status.segment("spline")
+    panel.tabs.setCurrentWidget(panel.selection)
+    assert f"{preview_count} objects" in window.shell.status.segment("spline")
+    panel.focus_details("objects")
+    before: int = len(window.document.objects)
+    QTest.mouseClick(place, Qt.MouseButton.LeftButton)
+    assert len(window.document.objects) == before + preview_count
+    edit: QPushButton = panel.findChild(QPushButton, "objects.spline_edit")
+    detach: QPushButton = panel.findChild(QPushButton, "objects.spline_detach")
+    assert edit.isVisible() and detach.isVisible()
+    QTest.mouseClick(edit, Qt.MouseButton.LeftButton)
+    assert objects.spline.pending() and not edit.isVisible()
+    QTest.mouseClick(cancel, Qt.MouseButton.LeftButton)
+    assert len(window.document.objects) == before + preview_count
+    assert window.document.undo() and len(window.document.objects) == before
+    for point in SPLINE_POINTS_WORLD:
+        assert objects.spline_add_point(*point)
+    QTest.mouseClick(cancel, Qt.MouseButton.LeftButton)
+    assert not objects.spline.pending() and len(window.document.objects) == before
+
+
+def test_scatter_shape_switch_preserves_values(modern_objects: MainWindow, app: QApplication) -> None:
+    window: MainWindow = modern_objects
+    objects: ObjectsController = window.controllers.objects
+    panel: RightPanel = window.shell.right_panel
+    assert objects.set("mode", "Scatter")
+    assert objects.set("scatter_radius", BRUSH_RADIUS_WORLD)
+    panel.focus_details("objects")
+    controls: dict[str, QWidget] = panel.controls
+    assert controls["objects.scatter_radius"].isVisible()
+    assert controls["objects.scatter_rate"].isVisible()
+    assert not controls["objects.scatter_spacing"].isVisible()
+    hint: QLabel = panel.findChild(QLabel, "objectsScatterHint")
+    for shape, field, instruction in (("Ring", "scatter_ring_outer_radius", "centre"),
+                                      ("Polygon", "", "corners"),
+                                      ("Rectangle", "scatter_rectangle_width", "drag")):
+        assert objects.set("scatter_shape", shape)
+        app.processEvents()
+        assert hint is not None and instruction in hint.text().lower()
+        assert not controls["objects.scatter_radius"].isVisible()
+        if field:
+            widget: QWidget = controls[f"objects.{field}"]
+            assert widget.isVisible() and not widget.isEnabled() and widget.statusTip()
+    assert objects.set("scatter_shape", "Brush")
+    assert controls["objects.scatter_radius"].binding_value() == BRUSH_RADIUS_WORLD
+    assert "objects.scatter_depth" not in controls or not controls["objects.scatter_depth"].isVisible()
+    window.show_document(object_map("space"))
+    assert objects.set("mode", "Scatter")
+    assert objects.set("scatter_fill", "Density")
+    panel.focus_details("objects", "objects.scatter_depth")
+    assert controls["objects.scatter_depth"].isVisible()
+    assert not controls["objects.scatter_z_min"].isEnabled() and controls["objects.scatter_z_min"].statusTip()
+
+
+def test_reveal_expands_advanced_and_focuses_field(modern_objects: MainWindow, app: QApplication) -> None:
+    window: MainWindow = modern_objects
+    panel: RightPanel = window.shell.right_panel
+    objects: ObjectsController = window.controllers.objects
+    seed_key: str = "objects.spline_seed"
+    seed: QWidget = panel.controls[seed_key]
+    bindings: tuple[QWidget, ...] = tuple(window.shell.binder.widgets[seed_key])
+    for mode in ("Spline", "Scatter", "Select", "Spline"):
+        objects.set("mode", mode)
+    assert not seed.isVisible()
+    panel.pin(True)
+    panel.focus_details("objects", seed_key)
+    app.processEvents()
+    assert not panel.pinned and seed.isVisible()
+    assert seed.hasFocus() or seed.isAncestorOf(app.focusWidget())
+    assert tuple(window.shell.binder.widgets[seed_key]) == bindings
+
+    assert objects.set("mode", "Select")
+    assert window.open_palette()
+    palette: CommandPalette = window.command_palette
+    palette.query.setText("Spline seed")
+    QTest.keyClick(palette.query, Qt.Key.Key_Return)
+    app.processEvents()
+    assert objects.get("mode") == "Spline" and seed.isVisible()
+    assert seed.isAncestorOf(app.focusWidget())
+
+    assert objects.set("mode", "Select")
+    objects.select(SELECTION_IDS)
+    panel.pin(True)
+    assert window.open_palette()
+    history: tuple[str, ...] = window.document.history.labels
+    palette.query.setText("Arrange on grid")
+    QTest.keyClick(palette.query, Qt.Key.Key_Return)
+    app.processEvents()
+    columns: QWidget = panel.controls["objects.grid_columns"]
+    assert not panel.pinned and columns.isVisible()
+    assert columns.hasFocus() or columns.isAncestorOf(app.focusWidget())
+    assert window.document.history.labels == history
+
+
+def start_spline(window: MainWindow) -> ObjectsController:
+    objects: ObjectsController = window.controllers.objects
+    assert objects.set("placement_type", objects.provider.choices()[0])
+    assert objects.set("mode", "Spline")
+    assert objects.set("spline_interval", SPLINE_INTERVAL_WORLD)
+    for point in SPLINE_POINTS_WORLD[:2]:
+        assert objects.spline_add_point(*point)
+    return objects
+
+
+def search_palette(window: MainWindow, query: str, key: str) -> tuple[CommandPalette, SearchEntry]:
+    assert window.open_palette()
+    palette: CommandPalette = window.command_palette
+    palette.query.setText(query)
+    for index in range(palette.results.count()):
+        entry: SearchEntry = palette.results.item(index).data(Qt.ItemDataRole.UserRole)
+        if entry.id == key:
+            palette.results.setCurrentRow(index)
+            return palette, entry
+    pytest.fail(f"No result for {key!r} when searching {query!r}")
+
+
+@pytest.mark.parametrize("route", ("overflow", "palette"))
+def test_revealing_spacing_keeps_spline_draft(
+    modern_objects: MainWindow, app: QApplication, route: str,
+) -> None:
+    objects: ObjectsController = start_spline(modern_objects)
+    assert objects.set("spline_interval", 0.0)
+    points = tuple(objects.spline.points)
+    key: str = "objects.spacing"
+    if route == "overflow":
+        bar = modern_objects.shell.context_bar
+        bar.resize(DEFAULT_DETAILS_WIDTH_PX, bar.height())
+        bar._overflow()
+        spacing_action = next(action for action in bar.more_menu.actions() if action.objectName() == key)
+        spacing_action.trigger()
+    else:
+        palette, entry = search_palette(modern_objects, "Spacing", key)
+        assert palette.run_entry(entry)
+    app.processEvents()
+    assert objects.get("mode") == "Spline" and tuple(objects.spline.points) == points
+    spacing: QWidget = modern_objects.shell.right_panel.controls[key]
+    assert spacing.isVisible() and spacing.isAncestorOf(app.focusWidget())
+    previous_step: float = objects.spline.plan().step
+    assert objects.set("spacing", SPLINE_INTERVAL_WORLD)
+    assert objects.spline.plan().step == previous_step + SPLINE_INTERVAL_WORLD
+
+
+def test_palette_refuses_land_depth_without_cancelling_spline(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
+    objects: ObjectsController = start_spline(modern_objects)
+    panel: RightPanel = modern_objects.shell.right_panel
+    panel.pin(True)
+    before = (objects.hub.tool(), objects.get("scatter_fill"), tuple(objects.spline.points))
+    palette, entry = search_palette(modern_objects, "Scatter Depth", "objects.scatter_depth")
+    assert not palette.run_entry(entry)
+    app.processEvents()
+    assert palette.isVisible() and palette.reason_text() == "Space maps only"
+    assert panel.pinned and objects.get("mode") == "Spline"
+    assert (objects.hub.tool(), objects.get("scatter_fill"), tuple(objects.spline.points)) == before
+
+
+def test_palette_refuses_disabled_arrangement_from_height(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
+    objects: ObjectsController = modern_objects.controllers.objects
+    objects.select(SELECTION_IDS)
+    modern_objects.shell.activate_entry("Height")
+    panel: RightPanel = modern_objects.shell.right_panel
+    panel.pin(True)
+    assert objects.hub.tool() == "Raise"
+    palette, entry = search_palette(modern_objects, "Arrange on grid", "objects.arrange_grid")
+    assert not palette.run_entry(entry)
+    app.processEvents()
+    assert palette.isVisible() and "Select" in palette.reason_text()
+    assert panel.pinned and panel.controller_id == "height"
+    assert objects.hub.tool() == "Raise" and objects.get("mode") == "Select"
+    assert tuple(objects.selected_ids()) == SELECTION_IDS
+
+
+def test_palette_refuses_editor_without_a_focus_target(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
+    objects: ObjectsController = start_spline(modern_objects)
+    key: str = "objects.type_search"
+    panel: RightPanel = modern_objects.shell.right_panel
+    editor: QWidget = panel.controls[key]
+    editor.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    points = tuple(objects.spline.points)
+    palette, entry = search_palette(modern_objects, "Search types", key)
+    assert not palette.run_entry(entry)
+    app.processEvents()
+    assert palette.isVisible() and palette.reason_text() == "This setting has no focusable editor"
+    assert objects.get("mode") == "Spline" and tuple(objects.spline.points) == points
+
+
+def test_palette_reveals_arrangement_from_another_objects_mode(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
+    objects: ObjectsController = modern_objects.controllers.objects
+    assert objects.set("placement_type", objects.provider.choices()[0])
+    assert objects.set("mode", "Spline") and objects.hub.tool() == "Place"
+    objects.select(SELECTION_IDS)
+    palette, entry = search_palette(modern_objects, "Arrange on grid", "objects.arrange_grid")
+    assert palette.run_entry(entry), palette.reason_text()
+    app.processEvents()
+    columns: QWidget = modern_objects.shell.right_panel.controls["objects.grid_columns"]
+    assert objects.get("mode") == "Select" and objects.hub.tool() == "Select"
+    assert columns.isVisible() and columns.isAncestorOf(app.focusWidget())
+
+
+def test_objects_details_can_reveal_session_mirror(modern_objects: MainWindow) -> None:
+    panel: RightPanel = modern_objects.shell.right_panel
+    panel.pin(True)
+    panel.focus_details("objects", "session.mirror")
+    assert not panel.pinned
+    assert panel.controls["session.mirror"].isVisible()
+
+
+def test_enabled_spline_group_commands_stay_visible_in_ruler(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
+    objects: ObjectsController = start_spline(modern_objects)
+    assert objects.spline_apply()
+    assert objects.spline.selected_group() is not None
+    assert objects.set("mode", "Ruler")
+    app.processEvents()
+    panel: RightPanel = modern_objects.shell.right_panel
+    panel.focus_details("objects")
+    for command_id in ("objects.spline_edit", "objects.spline_detach", "objects.spline_reroll"):
+        assert objects.hub.registry.state(command_id).enabled
+        button: QPushButton = panel.findChild(QPushButton, command_id)
+        assert button.isVisible() and button.isEnabled()
+
+
+@pytest.mark.parametrize("session_name", ["Second", "First"])
+def test_reopened_spline_names_retained_palette(
+    modern_objects: MainWindow, app: QApplication, session_name: str,
+) -> None:
+    objects: ObjectsController = start_spline(modern_objects)
+    first: Palette = Palette((("PROP_A", 100),))
+    second: Palette = Palette((("PROP_B", 100),))
+    assert objects.set("palette_name", "First") and objects.set("palette", first)
+    assert objects.set("spline_types", "Palette") and objects.spline_apply()
+    document = modern_objects.document
+    group, = spline_groups.read_groups(document.sidecar)
+    assert objects.set("palette_name", session_name) and objects.set("palette", second)
+    assert objects.spline_edit()
+    app.processEvents()
+    assert objects.get("palette") == first
+    assert {choice.name for choice in objects.spline.plan().choices} == {"PROP_A"}
+    summary: QLabel = modern_objects.shell.right_panel.findChild(QLabel, "objectsSourceSummary")
+    assert summary.text() == f"Weighted palette · Spline group {group.group_id} contents"
+    assert objects.spline_cancel()
+    assert objects.get("palette") == second and summary.text() == f"Weighted palette · {session_name}"
+
+
+def test_refused_spline_summary_includes_count_and_interval(
+    modern_objects: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = modern_objects.document
+    monkeypatch.setattr(document, "footprint_state", lambda _crc: Unresolved("PROP_A", "missing model"))
+    objects: ObjectsController = start_spline(modern_objects)
+    modern_objects.shell.right_panel.focus_details("objects")
+    app.processEvents()
+    plan = objects.spline.plan()
+    assert plan.refusal and plan.step == SPLINE_INTERVAL_WORLD
+    summary: str = modern_objects.shell.right_panel.visible_spline_summary()
+    assert plan.refusal in summary
+    assert f"{len(plan.positions)} objects every {plan.step:.1f} units" in summary
+
+
+def test_palette_search_finds_visible_grid_columns_caption(
+    modern_objects: MainWindow, app: QApplication,
+) -> None:
+    objects: ObjectsController = modern_objects.controllers.objects
+    objects.select(SELECTION_IDS)
+    palette, entry = search_palette(modern_objects, "Grid columns", "objects.grid_columns")
+    assert palette.run_entry(entry)
+    app.processEvents()
+    columns: QWidget = modern_objects.shell.right_panel.controls["objects.grid_columns"]
+    assert columns.isVisible() and columns.isAncestorOf(app.focusWidget())
+
+
+def test_spline_drag_release_notifies_once_without_repicking(
+    modern_objects: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    objects: ObjectsController = start_spline(modern_objects)
+    spline = objects.spline
+    modern_objects.shell.right_panel.focus_details("objects")
+    app.processEvents()
+    router = modern_objects.view.object_input
+    router._pointer = QPointF()
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    count_calls(monkeypatch, router.surface, "pick_object_at", calls)
+    count_calls(monkeypatch, router, "_object_ground", calls)
+    assert spline.begin_drag(len(spline.points) - 1)
+    # A real map edit changes the occupied cells, so the held preview is stale on release.
+    position: tuple[float, float] = spline.plan().positions[0]
+    document = modern_objects.document
+    monkeypatch.setattr(document, "footprint_state", lambda _crc: (18.0, 18.0, 0.0, 0.0))
+    objects.footprints_changed()
+    assert document.move_objects({11: position})
+    app.processEvents()
+    old_plan = spline.plan()
+    changes: QSignalSpy = QSignalSpy(objects.spline_changed)
+    calls.clear()
+    assert spline.end_drag()
+    assert spline.plan().positions != old_plan.positions
+    assert changes.count() == 1
+    assert calls == []
+    summary: str = modern_objects.shell.right_panel.visible_spline_summary()
+    assert f"{len(spline.plan().positions)} objects" in summary
+
+    assert spline.begin_drag(len(spline.points) - 1) and spline.end_drag()
+    assert changes.count() == 1
+    assert calls == []
+
+
+def test_viewport_spline_release_coalesces_final_pointer_position(
+    modern_objects: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    objects: ObjectsController = start_spline(modern_objects)
+    modern_objects.shell.right_panel.focus_details("objects")
+    view = modern_objects.view
+    router: ViewportInput = view.object_input
+    app.processEvents()
+    end_x, end_y = SPLINE_POINTS_WORLD[1]
+    [[press_x, press_y], [release_x, release_y]] = view.project(
+        ((end_x, end_y, 0.0), (*SPLINE_POINTS_WORLD[-1], 0.0))
+    )
+    monkeypatch.setattr(router, "_focused", lambda: True)
+    router.press(mouse(Qt.LeftButton, x=press_x, y=press_y))
+    assert objects.spline.dragging == 1
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    count_calls(monkeypatch, router.surface, "pick_object_at", calls)
+    count_calls(monkeypatch, router, "_object_ground", calls)
+    count_calls(monkeypatch, router, "_gesture_xy", calls)
+    changes: QSignalSpy = QSignalSpy(objects.spline_changed)
+    router.release(mouse(Qt.LeftButton, x=release_x, y=release_y, kind=QEvent.Type.MouseButtonRelease))
+    assert objects.spline.dragging is None
+    assert objects.spline.points[-1] == pytest.approx(SPLINE_POINTS_WORLD[-1], abs=3.0)
+    assert changes.count() == 1
+    assert [name for name, _args in calls] == ["_gesture_xy"]
 

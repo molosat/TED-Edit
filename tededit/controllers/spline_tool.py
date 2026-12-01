@@ -93,6 +93,7 @@ class SplineTool:
         self._edits = 0            # map edits and replacements seen (the retained inputs' epoch)
         self._idle = False         # an idle prepare is scheduled
         self._stale = False        # inputs changed under a drag; the preview is rebuilt when it ends
+        self._drag_start_status: str = ""
         self.applying = False
         self._opened_group: SplineGroup | None = None
         self.draft_member_ids: frozenset[int] = frozenset()
@@ -169,9 +170,9 @@ class SplineTool:
             return False
         if not self.c.hub.session_controller.set("mirror", group.mirror):
             return False
+        self._opened_group = group
         self.c.load_spline_settings(values)
         self._document = doc
-        self._opened_group = group
         self.gesture = group.gesture
         self.points = list(group.points)
         self._publish_draft_members(doc, group)
@@ -420,10 +421,12 @@ class SplineTool:
     def remove_last(self):
         return self.remove_point(len(self.points) - 1) if self.points else False
 
-    def begin_drag(self, index):
+    def begin_drag(self, index: int | None) -> bool:
         if index is None or not 0 <= index < len(self.points):
             return False
         self.dragging = index
+        if self.c.hub.session_controller.interface() == "modern":
+            self._drag_start_status = self.status_text()
         return True
 
     def drag_to(self, x, y):
@@ -433,20 +436,32 @@ class SplineTool:
         self.update()
         return True
 
-    def end_drag(self):
-        index, self.dragging = self.dragging, None
-        self._refresh_stale()
-        return index is not None
+    def end_drag(self, final_point: WorldPoint | None = None) -> bool:
+        dragged_index: int | None = self.dragging
+        point_changed: bool = False
+        if dragged_index is not None and final_point is not None:
+            point_changed = self.points[dragged_index] != final_point
+            self.points[dragged_index] = final_point
+        self.dragging = None
+        self._refresh_after_drag(dragged_index, point_changed=point_changed)
+        return dragged_index is not None
 
-    def cancel_drag(self):
+    def cancel_drag(self) -> None:
         """A drag cancelled from outside (focus loss): the point stays where
         it was dragged to; the spline stays pending."""
-        self.dragging = None
-        self._refresh_stale()
+        self.end_drag()
 
-    def _refresh_stale(self):
-        if self._stale and self.points:
-            self.update()
+    def _refresh_after_drag(self, dragged_index: int | None, *, point_changed: bool) -> None:
+        finished_modern_drag: bool = dragged_index is not None and self.c.hub.session_controller.interface() == "modern"
+        preview_changed: bool = False
+        if point_changed or (self._stale and self.points):
+            preview_changed = self.update(notify=not finished_modern_drag)
+        if not finished_modern_drag:
+            return
+        # Details waits for release so preview text cannot relayout during a drag.
+        presentation_changed: bool = dragged_index != self.hover or self.status_text() != self._drag_start_status
+        if preview_changed or presentation_changed:
+            self.c.spline_changed.emit()
 
     def cancel(self, quiet: bool = False) -> bool:
         had: bool = bool(self.points) or self._overlay is not None
@@ -560,13 +575,13 @@ class SplineTool:
         distinct = len({p for p in self.points})
         if distinct < 2:
             return SplinePlan()
-        # Replacing a group requires all of its templates. New drafts can skip individual samples.
-        if self._opened_group is not None and self._palette_error:
-            return SplinePlan(refusal=self._palette_error)
         interval = c.get("spline_interval")
         fallback = False
         if interval <= 0:
             interval, fallback = c.line_step(c.get("placement_type"))
+        # Replacing a group requires all of its templates. New drafts can skip individual samples.
+        if self._opened_group is not None and self._palette_error:
+            return SplinePlan(step=interval, fallback=fallback, refusal=self._palette_error)
         rng = seeded.rng_for(c.get("spline_seed"), self.gesture or 0)
         mode = HEADING_MODES[c.get("spline_heading")]
         offset = c.get("spline_heading_offset")
@@ -611,7 +626,7 @@ class SplineTool:
             palette=self.c.get("spline_types") == "Palette", interval=interval,
             fallback=fallback, missing=missing)
 
-    def update(self) -> None:
+    def update(self, *, notify: bool = True) -> bool:
         doc: MapDocument | None = self._document if self._document is self.c.session.map_document else None
         overlay: SplineOverlay | None = None
         previous_status: str = self.status_text()
@@ -626,12 +641,14 @@ class SplineTool:
         is_palette_refusal: bool = bool(refusal) and refusal == self._palette_error
         if is_palette_refusal and refusal != previous_refusal:
             self.c.report("warning", refusal)
-        if overlay != self._overlay or self.status_text() != previous_status:
-            self._overlay = overlay
+        changed: bool = overlay != self._overlay or self.status_text() != previous_status
+        self._overlay = overlay
+        if changed and notify:
             self.c.spline_changed.emit()
         if self.dragging is None:
             # A point drag changes no command's availability: no refresh per move.
             self.c.request_refresh()
+        return changed
 
     def _preview(self, doc):
         """Preview generation: the plan and the overlay from the points, the
@@ -665,15 +682,18 @@ class SplineTool:
         plan: SplinePlan = self._plan
         if not self.points:
             return ""
-        if len(set(self.points)) < 2:
+        if len(set(self.points)) < MIN_CONTROL_POINTS:
             return "Spline: click the next point (Enter places, Backspace removes the last, Esc cancels)"
-        if plan.refusal and plan.refusal == self._palette_error:
-            return f"Spline: {plan.refusal}"
-        if plan.refusal:
-            return f"Spline: Skip occupied cannot judge the cells: {plan.refusal}"
-        text = f"Spline: {len(plan.positions)} objects"
+        refusal: str = plan.refusal
+        if refusal and refusal != self._palette_error:
+            refusal = f"Skip occupied cannot judge the cells: {refusal}"
+        if refusal and self.c.hub.session_controller.interface() != "modern":
+            return f"Spline: {refusal}"
+        text: str = f"Spline: {len(plan.positions)} objects"
         if plan.step is not None:
             text += f" every {plan.step:.1f} units"
+        if refusal:
+            return f"{text}; {refusal}"
         if plan.z is not None:
             text += f" at height {plan.z:.1f}"
         if plan.dropped:
@@ -788,7 +808,8 @@ class SplineTool:
                 doc.preview_bytes, doc.objects, set(ids)
             )
             members: tuple[SplineMember, ...] = tuple(recorded[object_id] for object_id in ids)
-            group = SplineGroup(group_id, tuple(self.points), settings, self.gesture or 0, self.c.mirror_mode(), members)
+            group = SplineGroup(group_id, tuple(self.points), settings, self.gesture or 0,
+                                self.c.mirror_mode(), members)
             updated: tuple[SplineGroup, ...] = (*groups, group)
             if previous is not None:
                 updated = tuple(group if other.group_id == group_id else other for other in groups)

@@ -1,8 +1,17 @@
 """Window-owned command palette using the shared dispatcher in both shells."""
-from PySide6.QtCore import QEvent, Qt
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+from weakref import WeakMethod
+
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout
 
+from ..controllers.search import SearchEntry
 from .theme import apply_theme
+from .timers import call_later
+
+if TYPE_CHECKING:
+    from .shells.right_panel import RightPanel
 
 
 class CommandPalette(QFrame):
@@ -49,8 +58,11 @@ class CommandPalette(QFrame):
         self.reason.clear()
         entries = self.host.controllers.registry.search(self.query.text())
         browser = getattr(self.host.shell, "browser", None)
+        panel: RightPanel | None = getattr(self.host.shell, "right_panel", None)
+        if panel is not None:
+            entries.extend(panel.search_objects_settings(self.query.text()))
         if browser is not None:
-            from ..controllers.search import SearchEntry, fuzzy_score
+            from ..controllers.search import fuzzy_score
             browser.sync_catalogue()
             for card in browser.model.cards:
                 kind = ("object" if card.choice is not None else
@@ -60,6 +72,7 @@ class CommandPalette(QFrame):
                 score = fuzzy_score(self.query.text(), card.name)
                 if score is not None:
                     entries.append(SearchEntry(kind, card.name, card.name, card.category, score))
+        if panel is not None or browser is not None:
             entries.sort(key=lambda e: (-e.score, e.label))
         for entry in entries[:50]:
             text = entry.label + (f"\n{entry.alias}" if entry.alias and entry.alias != entry.label else "")
@@ -78,8 +91,19 @@ class CommandPalette(QFrame):
     def reason_text(self):
         return self.reason.text()
 
-    def run_entry(self, entry):
+    def run_entry(self, entry: SearchEntry) -> bool:
         self.reason.clear()
+        panel: RightPanel | None = getattr(self.host.shell, "right_panel", None)
+        if panel is not None:
+            key: str | None = panel.objects_search_target(entry)
+            if key is not None:
+                reason: str = panel.show_details_editor_or_refusal_reason("objects", key)
+                if reason:
+                    self.reason.setText(reason)
+                    return False
+                self.hide()
+                self._queue_details_focus(panel, key)
+                return True
         hub = self.host.controllers
         self._reports = reports = []
         controllers = tuple(hub.all())
@@ -125,9 +149,20 @@ class CommandPalette(QFrame):
             return False
         self.hide()
         if entry.kind in ("object", "decal", "track_texture"):
-            from .timers import call_later
             call_later(0, browser, browser.focus_current)
         return True
+
+    @staticmethod
+    def _queue_details_focus(panel: "RightPanel", key: str) -> None:
+        focus: WeakMethod = WeakMethod(panel.focus_objects_search_result)
+
+        def focus_editor() -> None:
+            callback: Callable[[str], None] | None = focus()
+            if callback is not None:
+                callback(key)
+
+        # Qt restores focus to the popup's previous editor after it closes.
+        QTimer.singleShot(0, panel, focus_editor)
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.KeyPress:
