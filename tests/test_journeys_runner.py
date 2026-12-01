@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 from test_document_save import make_map  # noqa: F401  (fixture)
 from test_ui_shells import app, fake_3d, make_window  # noqa: F401  (fixtures)
@@ -292,6 +292,10 @@ def test_run_ending_with_unsaved_edits_closes_without_a_prompt(map_window: MainW
         assert runner.run_journey("j99", tmp_path / "out") == runner.EXIT_FAILED
     finally:
         hang_guard.stop()
+        # Closing the last window inside exec() posted an automatic Quit that quit() left queued.
+        # Delivered later, outside exec(), it sets the thread's quit flag, and every QEventLoop
+        # in the rest of this pytest worker then returns at once.
+        QCoreApplication.removePostedEvents(QApplication.instance(), QEvent.Type.Quit)
     assert prompt_titles == [], "the run's end met a real unsaved-changes prompt"
 
 
