@@ -104,7 +104,7 @@ def test_faction_colour_change_does_not_change_thumbnail(install, monkeypatch):
     monkeypatch.setattr(objects, 'colorization', lambda *args: pytest.fail('Capture used faction lookup'))
     effects = SimpleNamespace(resolve=lambda name: SimpleNamespace(data=name.encode()))
     for name in ('HOUSE', 'PAD'):
-        rgba = capture_object(Capture(), effects, assets, name, 192, 0)
+        [rgba] = capture_object(Capture(), effects, assets, name, [(192, 0)])
         assert rgba.shape == (192, 192, 4)
 
 

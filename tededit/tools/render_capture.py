@@ -95,8 +95,10 @@ def shield_cells(document, root, mods=()):
     return document_shield_cells(document, root, mods)
 
 
-def capture_object(renderer, effects, assets, type_name, size, yaw):
-    """Capture one fitted type through the same ObjectScene as map captures."""
+def capture_object(renderer, effects, assets, type_name, views: list[tuple[int, float]]) -> list[np.ndarray]:
+    """Capture one fitted type through the same ObjectScene as map captures,
+    once per (size, yaw) of ``views``. One scene serves every view, so the
+    type's materials upload once (a scene per view was a third of a card)."""
     from dataclasses import replace
     from types import SimpleNamespace
     from ..alo import model_box
@@ -119,8 +121,6 @@ def capture_object(renderer, effects, assets, type_name, size, yaw):
     # Narrow perspective approximates orthographic framing without changing the
     # shared renderer's projection contract. Fit the entire bounding sphere.
     distance = radius / math.sin(math.radians(20.) / 2.) * 1.12
-    camera = EditorCamera(target, 25., yaw, min(distance, 59000.), fov_deg=20.,
-                          near=max(.01, distance - radius * 2.), far=distance + radius * 3.)
     obj = ObjectInfo(1, crc, (0., 0., 0.), (0., 0., 0.), False, health=1.)
     model = SimpleNamespace(objects=(obj,), heights=None)
     # Background types belong in the same fitted, foreground preview scene.
@@ -132,13 +132,18 @@ def capture_object(renderer, effects, assets, type_name, size, yaw):
         scene.set_document(None)
         scene.set_assets(assets)
         scene.set_shadows(False)
-        scene.sync(camera, size, size, budget=None)
-        draws = scene.background_draws + scene.opaque_draws + scene.transparent_draws
-        if not draws:
-            raise ValueError('No drawable model materials: ' + '; '.join(scene.status))
-        rgba = renderer.capture(size, size, draws, clear=(.12, .16, .20))
-        rgba[..., 3] = 255
-        return rgba
+        images = []
+        for size, yaw in views:
+            camera = EditorCamera(target, 25., yaw, min(distance, 59000.), fov_deg=20.,
+                                  near=max(.01, distance - radius * 2.), far=distance + radius * 3.)
+            scene.sync(camera, size, size, budget=None)
+            draws = scene.background_draws + scene.opaque_draws + scene.transparent_draws
+            if not draws:
+                raise ValueError('No drawable model materials: ' + '; '.join(scene.status))
+            rgba = renderer.capture(size, size, draws, clear=(.12, .16, .20))
+            rgba[..., 3] = 255
+            images.append(rgba)
+        return images
     finally:
         scene.clear()
 

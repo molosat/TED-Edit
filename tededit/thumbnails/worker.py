@@ -86,11 +86,13 @@ class D3DBackend:
         from ..d3d.effects import EffectLibrary
         self.effects = EffectLibrary(data)
 
-    def render(self, assets, name, size, yaw):
+    def render(self, assets, name, views: list[tuple[int, float]]) -> list[bytes]:
+        """One PNG per (size, yaw) of ``views``."""
         from PySide6.QtGui import QImage
         from ..tools.render_capture import capture_object
-        rgba = capture_object(self.renderer, self.effects, assets, name, size, yaw)
-        return _png(QImage(rgba.data, size, size, rgba.strides[0], QImage.Format.Format_RGBA8888))
+        images = capture_object(self.renderer, self.effects, assets, name, views)
+        return [_png(QImage(rgba.data, size, size, rgba.strides[0], QImage.Format.Format_RGBA8888))
+                for (size, _yaw), rgba in zip(views, images)]
 
     def close(self):
         self.renderer.close()
@@ -141,10 +143,11 @@ def main():
                             or out.parent.name != 'staging'):
                         raise ValueError('Worker output must be generation staging')
                     out.mkdir(parents=True, exist_ok=True)
-                    for suffix, size, yaw in [('', job['size'], 0)] + [
-                            (f'-{yaw}', job['stills'], yaw) for yaw in YAWS]:
-                        png = (backend.render(assets, job['type'], size, yaw) if backend is not None
-                               else fake_png(assets, job['type'], size, yaw, data))
+                    suffixes = [''] + [f'-{yaw}' for yaw in YAWS]
+                    views = [(job['size'], 0)] + [(job['stills'], yaw) for yaw in YAWS]
+                    pngs = (backend.render(assets, job['type'], views) if backend is not None
+                            else [fake_png(assets, job['type'], size, yaw, data) for size, yaw in views])
+                    for suffix, png in zip(suffixes, pngs):
                         (out / f"{job['digest']}{suffix}.png").write_bytes(png)
                     result['ok'] = True
             except Exception as exc:

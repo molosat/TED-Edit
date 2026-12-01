@@ -22,8 +22,9 @@ def test_capture_object_fits_model_and_releases_scene():
             return np.zeros((height, width, 4), dtype=np.uint8)
     renderer = Capture()
     effects = SimpleNamespace(resolve=lambda name: SimpleNamespace(data=name.encode()))
-    image = render_capture.capture_object(renderer, effects, assets, 'HOUSE', 192, 90)
-    assert image.shape == (192, 192, 4) and (image[..., 3] == 255).all()
+    images = render_capture.capture_object(renderer, effects, assets, 'HOUSE', [(192, 90), (192, 180)])
+    assert len(images) == 2
+    assert all(image.shape == (192, 192, 4) and (image[..., 3] == 255).all() for image in images)
     assert renderer.captured
     for kind, resources in (('effect', renderer.effects), ('mesh', renderer.meshes),
                             ('texture', renderer.textures), ('block', renderer.blocks)):
