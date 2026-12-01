@@ -200,6 +200,27 @@ def test_an_edit_postpones_the_idle_page_prebuild(make_window, flat_map, app):
     assert set(panel.pages) == built | {pending[0]}
 
 
+def test_the_idle_page_prebuild_waits_for_the_arriving_objects(make_window, flat_map, monkeypatch, app):
+    """A page build while the map's objects load shares the GIL with them,
+    so the prebuild waits for the arrival and builds once it has ended."""
+    from tededit.ui.shells.right_panel import PREBUILT
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    panel = window.shell.right_panel
+    pending = [c for c in PREBUILT if c not in panel.pages]
+    assert pending, "the test needs a page left to prebuild"
+    built = set(panel.pages)
+    monkeypatch.setattr(window, "_objects_arriving", lambda: True)
+    panel._prebuild_timer.stop()
+    panel.prebuild()
+    assert set(panel.pages) == built and panel._prebuild_timer.isActive()
+    monkeypatch.setattr(window, "_objects_arriving", lambda: False)
+    panel._prebuild_timer.stop()
+    panel.prebuild()
+    assert set(panel.pages) == built | {pending[0]}
+
+
 def test_missing_tool_pages_build_once_and_pin_defers_details(make_window, flat_map, monkeypatch, app):
     from tededit.ui.shells import context_bar, right_panel
     from tededit.ui.theme import unthemed_widgets

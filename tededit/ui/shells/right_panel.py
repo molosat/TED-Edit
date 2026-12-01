@@ -1192,6 +1192,11 @@ class RightPanel(QWidget):
                 or window.document is None or (switcher is not None and switcher.pending is not None) \
                 or self._prebuild_timer.isActive():
             return      # a later open, switch or edit rescheduled it
+        if window._objects_arriving():
+            # The map's objects are still loading and uploading: a page build now
+            # shares the GIL with that work and stalls the GUI thread twice as long.
+            self._prebuild_timer.start()
+            return
         for controller_id in PREBUILT:
             if controller_id not in self.pages:
                 self._build_page(controller_id)          # built hidden; shown pages are always built

@@ -5,10 +5,12 @@ the frame built from them is the frame built without them."""
 import numpy as np
 from types import SimpleNamespace
 
-from tededit.d3d import terrain_passes
+from tededit.d3d import prims, terrain_passes
 from tededit.d3d.camera import EditorCamera
 from tededit.d3d.scene import TerrainScene, prepare_terrain
 from tededit.d3d.terrain_passes import chunk_pass_table, chunk_passes, chunk_counts
+from tededit.features import TrackInfo
+from test_d3d_prims import _kernel, track
 from test_d3d_scene import FakeRenderer
 from test_ui_smoke import synthetic_model
 
@@ -18,7 +20,7 @@ def larger_model():
     rows, cols = 67, 98   # three by four chunks, the last ones partial
     heights = (np.arange(rows * cols, dtype=np.float32).reshape(rows, cols) % 37) * 3
     layers = ((np.arange(rows)[:, None] // 9 + np.arange(cols)[None, :] // 13) % 5).astype(np.uint8)
-    return SimpleNamespace(heights=heights, layers=layers, layer_names=model.layer_names)
+    return SimpleNamespace(heights=heights, layers=layers, layer_names=model.layer_names, tracks=())
 
 
 def same_pass(a, b):
@@ -100,3 +102,17 @@ def test_prepare_terrain_fills_what_the_first_frame_reads(monkeypatch):
     # A model without terrain needs nothing.
     prepare_terrain(SimpleNamespace(heights=None, layers=None, layer_names=()), None)
     prepare_terrain(None, None)
+
+
+def test_prepare_terrain_samples_every_track_for_the_first_frame(monkeypatch):
+    _kernel()
+    prims._cached_samples.cache_clear()
+    sampled: list[TrackInfo] = []
+    original = prims._track_samples
+    monkeypatch.setattr(prims, "_track_samples", lambda item: sampled.append(item) or original(item))
+    model = larger_model()
+    model.tracks = (track(),)
+    prepare_terrain(model, None)
+    assert sampled == [track()]
+    prims.track_samples(track())     # the first frame's call reads the cache
+    assert sampled == [track()]

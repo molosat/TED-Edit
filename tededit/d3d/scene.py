@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ..gamedata import texture_path
+from .prims import track_samples
 from .renderer import UnknownParameterError
 from .terrain_lighting import cloud_planes, same_lighting, settings_revision, terrain_lighting
 from .terrain_passes import (baked_chunk_indices, changed_box, chunk_counts, chunk_geometry, chunk_pass_table,
@@ -66,15 +67,22 @@ def load_texture_bytes(gamedata, names):
 
 def prepare_terrain(model, document):
     """Fill, off the GUI thread, the caches the first frame of ``model``
-    reads: the editor normals of its heights and every chunk's passes for
+    reads: the editor normals of its heights, every chunk's passes for
     the document's hole and hard layers (TerrainScene._rebuild asks for the
-    same keys). Nothing is returned; a model without terrain needs nothing."""
+    same keys) and every track's spline samples (on the GUI thread they cost
+    ~0.45 s of the real map's first frame, mostly waiting for the GIL).
+    Nothing is returned; a model without terrain needs nothing."""
     if model is None or model.heights is None or min(model.heights.shape) < 2:
         return
     slots = np.zeros_like(model.heights, dtype=np.uint8) if model.layers is None else model.layers
     lighting = terrain_lighting(document, present_slots(slots), model.layer_names)
     editor_normals(model.heights)
     chunk_pass_table(slots, *TerrainScene._hole_and_hard(lighting), grid_shape=model.heights.shape)
+    for track in model.tracks or ():
+        try:
+            track_samples(track)
+        except ValueError:
+            pass   # A track that cannot be sampled: PrimScene reports it when it builds the ribbon.
 
 
 def box_corners(bounds: np.ndarray) -> np.ndarray:
