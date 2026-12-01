@@ -19,9 +19,10 @@ import winreg
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 from test_document_save import make_map  # noqa: F401  (fixture)
 from test_ui_shells import app, fake_3d, make_window  # noqa: F401  (fixtures)
 
@@ -48,6 +49,8 @@ INVENTORY_PATH = Path(__file__).resolve().parents[1] / "docs" / "testing" / "fea
 INVENTORY_ID_PATTERN = re.compile(r"^\| `([a-z_]+\.[a-z_]+)` ", re.MULTILINE)
 FIXTURE_MAP_CELLS = 14
 RUN_TIMEOUT_SECONDS = 60
+# Longer than an offscreen one-step run; a run still in exec() then is waiting on a prompt.
+HANG_GUARD_MS = 10_000
 OWNER_SETTINGS_ROOT_KEY = r"Software\tededit"
 VK_OEM_4_OPEN_BRACKET = 0xDB
 VK_OEM_6_CLOSE_BRACKET = 0xDD
@@ -257,6 +260,39 @@ def test_failure_outside_a_step_still_ends_the_run(map_window: MainWindow, monke
     assert wait_until(lambda: run.exit_code is not None, RUN_TIMEOUT_SECONDS)
     assert run.exit_code == runner.EXIT_ENVIRONMENT
     assert finished_calls == [True]
+
+
+def test_run_ending_with_unsaved_edits_closes_without_a_prompt(map_window: MainWindow,
+                                                                monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path) -> None:
+    """A failed step can leave edits unsaved. Qt 6's quit() closes the window first, so a
+    real unsaved-changes prompt there blocked exec() until the supervisor killed the editor."""
+    prompt_titles: list[str] = []
+
+    def refuse_close(_parent: QWidget, title: str, *_args: object) -> QMessageBox.StandardButton:
+        prompt_titles.append(title)
+        return QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, "question", refuse_close)
+    monkeypatch.setattr(MapDocument, "dirty", property(lambda _document: True))
+    monkeypatch.setattr(runner, "is_window_foreground", lambda _window: True)
+    monkeypatch.setattr(runner, "frozen_scene", no_freeze)
+    monkeypatch.setattr(runner, "prepare_journey_folder", lambda _journey_id: tmp_path / "isolated")
+    monkeypatch.setattr(runner, "make_isolated_window", lambda _root: map_window)
+    monkeypatch.setattr(runner, "prepare_window", do_nothing)
+    failing_steps: list[Step] = [Step("fails its proof", ("files.save",), do_nothing, fail_proof)]
+    monkeypatch.setattr(runner, "find_journey_module",
+                        lambda _journey_id: SimpleNamespace(build_steps=lambda: failing_steps))
+    # exit(), not quit(): quit() would ask the refusing window again and keep the loop running.
+    hang_guard = QTimer()
+    hang_guard.setSingleShot(True)
+    hang_guard.timeout.connect(QApplication.exit)
+    hang_guard.start(HANG_GUARD_MS)
+    try:
+        assert runner.run_journey("j99", tmp_path / "out") == runner.EXIT_FAILED
+    finally:
+        hang_guard.stop()
+    assert prompt_titles == [], "the run's end met a real unsaved-changes prompt"
 
 
 def test_setup_failure_records_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

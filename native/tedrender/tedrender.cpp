@@ -1407,8 +1407,15 @@ int validate_draws(const Draw* draws, int draw_count) {
             || (d.texture < -1 && d.texture != FRAME_TEXTURE) || d.texture_transform < -1
             || static_cast<size_t>(d.start_index) > count
             || (d.primitive_count >= 0 && static_cast<size_t>(d.primitive_count) > (count - d.start_index) / per)
-            || (d.primitive_count == -1 && d.start_index != 0))
-            return fail("Invalid draw index range", INVALID_ARGUMENT);
+            || (d.primitive_count == -1 && d.start_index != 0)) {
+            // Name the draw and the mesh it reached: a scene that kept a released mesh id
+            // reaches whichever mesh took the slot next.
+            std::snprintf(last_error, sizeof(last_error),
+                          "Invalid draw index range: draw %d (mesh %d, topology %d, start %d, count %d); "
+                          "the mesh has %u vertices, %u indices",
+                          i, d.mesh, d.topology, d.start_index, d.primitive_count, m.vertex_count, m.index_count);
+            return INVALID_ARGUMENT;
+        }
         if (d.block >= 0 && (static_cast<size_t>(d.block) >= param_blocks.size()
             || param_blocks[d.block].effect != d.effect))
             return fail("Invalid parameter block", INVALID_ARGUMENT);

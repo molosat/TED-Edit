@@ -31,6 +31,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from types import ModuleType, TracebackType
 from unittest.mock import patch
@@ -387,6 +388,13 @@ def close_discarding_changes(window: MainWindow) -> None:
         window.close()
 
 
+def close_and_quit(window: MainWindow, application: QApplication) -> None:
+    """Qt 6's quit() closes every window first: a failed step can leave edits unsaved, and
+    the unsaved-changes prompt that close raises must be answered here, not left waiting."""
+    close_discarding_changes(window)
+    application.quit()
+
+
 def _answer_discard(*_args: object, **_kwargs: object) -> str:
     return "Discard"
 
@@ -465,14 +473,13 @@ def run_journey(journey_id: str, out_folder: Path, waits_for_go: bool = False) -
         write_window_placed(window, out_folder)
         if waits_for_go:
             wait_for_go(out_folder)
-        run = JourneyRun(window, journey_id, steps, out_folder, application.quit)
+        run = JourneyRun(window, journey_id, steps, out_folder, partial(close_and_quit, window, application))
     except (EnvironmentFailure, OSError) as exc:
         return end_failed_setup(record, out_folder, window, VERDICT_ENVIRONMENT, exc)
     except Exception as exc:  # noqa: BLE001 - an editor exception during setup fails the run
         return end_failed_setup(record, out_folder, window, VERDICT_FAILED, exc)
     run.start()
     application.exec()
-    close_discarding_changes(window)
     if run.exit_code is None:
         print(f"journey {journey_id}: the event loop ended before the journey did", file=sys.stderr)
         return EXIT_FAILED

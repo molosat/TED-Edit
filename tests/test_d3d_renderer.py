@@ -149,7 +149,9 @@ def _native_prim_draws(renderer):
         renderer.capture(32, 32, [(effect, mesh, 0, 1, -1, 3, -1, -1, 0, -1)], (0, 0, 0))
     rgba = renderer.capture(32, 32, [(effect, lines, 0, 1, -1, 1, 2, -1, 1, -1)], (0, 0, 0))
     assert (rgba[..., 0] > 200).any() and not (rgba[..., 1] > 200).any()
-    with pytest.raises(module.RendererError):
+    # The refusal names the draw and its mesh's counts, so a stale mesh id is traceable.
+    with pytest.raises(module.RendererError, match=rf"Invalid draw index range: draw 0 \(mesh {lines}, "
+                       r"topology 1, start 0, count 2\); the mesh has 2 vertices, 0 indices"):
         renderer.capture(32, 32, [(effect, lines, 0, 2, -1, -1, -1, -1, 1, -1)], (0, 0, 0))
     renderer.release_mesh(mesh)
     renderer.release_mesh(lines)
