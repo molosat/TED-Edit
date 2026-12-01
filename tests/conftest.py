@@ -7,9 +7,17 @@ import sys
 from types import ModuleType
 
 import pytest
+from PySide6.QtCore import QThread
 
 import hang_guard
 import worker_deaths
+
+# Qt takes the first thread that touches it as the process's main thread, and the
+# suite builds its QApplication only when a test asks for one. An agent test's AnyIO
+# worker thread (QImage work) got there first in one xdist worker, and every
+# application event filter (Legacy's classic style, the switch's input blocker, the
+# menu bar's Alt release) then stayed silent for the rest of that worker.
+QThread.currentThread()
 
 # Read before isolated_session_state replaces it: the golden references live
 # in the real profile, and the comparison only reads them.

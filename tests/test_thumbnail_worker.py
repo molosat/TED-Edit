@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QEventLoop, QObject, QProcess, QTimer
+from PySide6.QtCore import QEventLoop, QObject, QProcess, QProcessEnvironment, QTimer
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -199,12 +199,16 @@ def test_worker_restores_redirected_streams(setup, tmp_path):
     source, output, error = (tmp_path / name for name in ('stdin', 'stdout', 'stderr'))
     source.write_text('worker protocol\n', encoding='utf-8')
     process = QProcess(manager)
+    # The gate lane runs without PYTHONPATH; pytest's pythonpath setting reaches only this process.
+    environment = QProcessEnvironment.systemEnvironment()
+    environment.insert('PYTHONPATH', str(Path(__file__).resolve().parents[1]))
+    process.setProcessEnvironment(environment)
     process.setStandardInputFile(str(source))
     process.setStandardOutputFile(str(output))
     process.setStandardErrorFile(str(error))
     process.start(str(Path(sys.executable).with_name('pythonw.exe')), [str(script)])
     wait_until(lambda: process.state() == QProcess.ProcessState.NotRunning)
-    assert process.exitCode() == 0
+    assert process.exitCode() == 0, error.read_text(encoding='utf-8')
     assert output.read_text(encoding='utf-8').strip() == 'worker protocol'
     assert error.read_text(encoding='utf-8').strip() == 'diagnostic'
 

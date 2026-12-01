@@ -19,6 +19,7 @@ from tededit.ui.classic.pane import PANE_WIDTH_PX
 from tededit.ui.main_window import MainWindow
 from tededit.ui.shells import legacy
 from tededit.ui.shells.modern import ModernShell
+from tededit.ui.shells.right_panel import PREBUILT
 from tededit.ui.terrain3d import Terrain3DView
 from tededit import brushes
 from tededit.brushes import Brush
@@ -103,6 +104,9 @@ def test_unchanged_modern_chrome_switch_work(map_window, app, monkeypatch):
     window.controllers.session_controller.set("tool", "Raise")
     assert switch(window, app, "modern") == (True, "")
     shell = window.shell
+    # Modern builds its hidden pages PREBUILD_DELAY_MS after a switch. On a loaded
+    # worker the switch helper's poll came later and counted that build as switch work.
+    run_until(app, lambda: all(controller_id in shell.right_panel.pages for controller_id in PREBUILT))
     groups = set(shell.overlay_groups)
     raises, enabled, pages_hidden = Counter(), Counter(), Counter()
     raise_widget, enable_widget, hide_widget = QWidget.raise_, QWidget.setEnabled, QWidget.hide
