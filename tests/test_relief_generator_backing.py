@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from dataclasses import replace
 from typing import Callable
 
 import numpy as np
@@ -184,3 +185,19 @@ def test_seated_separator_heaps_count_toward_the_learned_massifs(region: np.ndar
         region, profile, seed, sites, separators=tuple(_plan_front_heaps(site) for site in sites))
     assert layout.seated_separator_count > 0
     assert layout.count <= round(profile.massifs_per_km2 * region_km2)
+
+
+@pytest.mark.parametrize("seed", SEPARATOR_SEEDS)
+def test_a_reference_without_base_massifs_keeps_every_learned_massif(region: np.ndarray, seed: int) -> None:
+    """Shipped Endor's massifs all stand clear of its bases' approach rings, so its separator heaps are added to the
+    learned massifs instead of taking their place."""
+    sites: tuple[relief_generator.BaseSite, ...] = (
+        relief_generator.BaseSite(*BASE_COORDINATES_CELLS[0], BACK_BEARING_RADIANS - math.pi),
+        relief_generator.BaseSite(*BASE_COORDINATES_CELLS[1], BACK_BEARING_RADIANS))
+    profile: relief_profile.ReliefProfile = replace(relief_profile.FAMILY_RELIEF_PROFILES["temperate"],
+                                                    base_massif_share=0.0)
+    region_km2: float = float(region.sum()) * shaping.CELL ** 2 / relief_generator.SQUARE_WORLD_PER_KM2
+    layout: relief_generator.MassifLayout = relief_generator.build_massifs(
+        region, profile, seed, sites, separators=tuple(_plan_front_heaps(site) for site in sites))
+    assert layout.seated_separator_count > 0
+    assert layout.count == round(profile.massifs_per_km2 * region_km2) + layout.seated_separator_count

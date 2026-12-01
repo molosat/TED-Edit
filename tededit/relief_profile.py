@@ -160,6 +160,10 @@ class ReliefProfile:
     ridge_width_cv: float = 0.0
     ridge_crest_cv: float = 0.0
     massif_peak_log_sd: float = 0.0
+    # Share of the massifs that reach a base's approach ring, as separators or backing (agent.tools_relief measures it
+    # from the reference's Team markers): of the learned massifs, the share base-seated heaps stand in for. 1 for a
+    # family default, whose seated heaps all take learned massifs' places.
+    base_massif_share: float = 1.0
 
     @property
     def has_measured_rock(self) -> bool:

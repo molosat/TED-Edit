@@ -23,9 +23,10 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import fields, headless, landmarks, relief_generator, relief_profile, shaping, slope_rule
+from tededit import fields, headless, landmarks, relief_generator, relief_profile, relief_raster, shaping, slope_rule
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
+from tededit.templates import TemplateProvider
 
 from . import (base_backing, base_separators, census, layer_profiles, novelty_calibration, playability, reference,
                tools_reference)
@@ -158,7 +159,31 @@ def list_needle_problems(after: ReliefMetrics, reference_metrics: ReliefMetrics 
     return problems
 
 
-def learn_from_map(map_path: str, document: MapDocument, frame_type: census.FrameType) -> LearnedRelief:
+def measure_base_massif_share(heights_world: np.ndarray, region: np.ndarray,
+                              bases_world: list[tuple[float, float]]) -> float:
+    """Share of region's massifs (relief_profile.find_massifs) reaching a base's approach ring and its outer probe:
+    the separators and backing. Shipped maps read 0 of 11 (Endor) to 8 of 11 (Felucia); Tatooine 4 of 8."""
+    massifs: np.ndarray = relief_profile.find_massifs(heights_world, region)
+    labels: np.ndarray
+    count: int
+    labels, count = relief_raster.label_components(massifs)
+    if count == 0:
+        return 0.0
+    reach_world: float = (playability.BASE_APPROACH_RADIUS_WORLD
+                          + playability.APPROACH_RING_PROBE_CELLS * shaping.CELL)
+    rows: np.ndarray
+    cols: np.ndarray
+    rows, cols = np.indices(heights_world.shape)
+    near_base: np.ndarray = np.zeros(heights_world.shape, dtype=bool)
+    for x_world, y_world in bases_world:
+        near_base |= np.hypot(cols * shaping.CELL - x_world, rows * shaping.CELL - y_world) <= reach_world
+    return float(np.count_nonzero(np.unique(labels[near_base & massifs]))) / count
+
+
+def learn_from_map(map_path: str, document: MapDocument, frame_type: census.FrameType,
+                   provider: TemplateProvider | None = None) -> LearnedRelief:
+    """The relief learned from a reference map; with provider, its base massif share is read from its Team markers
+    (synthetic references in tests have none, and keep the profile's default)."""
     heights_world: np.ndarray = document.heights.astype(np.float64) * document.height_scale
     playable: np.ndarray = census._build_rim_playable_mask(document)
     region: np.ndarray = census.build_relief_region(document)
@@ -169,6 +194,9 @@ def learn_from_map(map_path: str, document: MapDocument, frame_type: census.Fram
         profile: relief_profile.ReliefProfile = relief_profile.measure_relief_profile(heights_world, region, band)
     except ValueError as error:
         raise AgentToolError(f"{map_path}: {error}; name another reference_map or a family") from error
+    if provider is not None:
+        profile = replace(profile, base_massif_share=measure_base_massif_share(
+            heights_world, region, base_backing.read_start_marker_positions(document, provider)))
     # tools_shelves imports this module for the reference metrics its budgets read, so it is imported where it is used.
     from . import tools_shelves
     return LearnedRelief(profile, map_path, frame_type, measure_relief_metrics(document), heights_world, region,
@@ -235,7 +263,8 @@ def read_learned_relief(context: AgentContext, arguments: dict[str, Any]) -> Lea
     learned: dict[str, LearnedRelief] = _LEARNED_RELIEF.setdefault(context.game.data, {})
     if found[0] not in learned:
         stock: headless.Game = reference.stock_context(context.game)
-        learned[found[0]] = learn_from_map(*found, tools_reference.read_census_frame_type(stock, *found))
+        learned[found[0]] = learn_from_map(*found, tools_reference.read_census_frame_type(stock, *found),
+                                           headless.provider_for(found[1], stock))
     return learned[found[0]]
 
 

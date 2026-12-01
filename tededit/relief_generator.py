@@ -1218,10 +1218,13 @@ def build_massifs(region: np.ndarray, profile: ReliefProfile, seed: int,
         for base in separators for heap in base.heaps)
     # Unchosen and unseated shapes keep their largest-first order, so the largest is placed by the seeds as before.
     remaining: list[_MassifShape] = [shape for index, shape in enumerate(shapes) if index not in seated_shape_indices]
-    # A seated separator heap is one of the learned massifs (the reference's own separators are counted in it), so it
-    # takes the place of the smallest seeded shape: added on top, an earlier forest test read 18 massifs against 13 and a p50
-    # area of 22 ha against 39, and desert's 15-16 small massifs spent the steep and fine relief its shelves need.
-    remaining = remaining[:max(len(remaining) - seated_separator_count - extra_ring_masses, 0)]
+    # A seated separator heap takes the place of the smallest seeded shape while the reference's base massif share of
+    # the learned massifs (backing seats first) has room, and is added on top past it: all added on top, an earlier forest test
+    # read 18 massifs against 13; all in place, Endor 8x8 kept about 2 interior massifs where shipped Endor's 11
+    # massifs all stand clear of its bases.
+    base_slot_count: int = max(round(profile.base_massif_share * wanted) - len(seated_shape_indices), 0)
+    replaced_count: int = min(seated_separator_count + extra_ring_masses, base_slot_count)
+    remaining = remaining[:max(len(remaining) - replaced_count, 0)]
     seeded_placement: _SeededPlacement = _SeededPlacement(available, remaining, spacing_cells, gap_cells, max_cells,
                                                  fringe_steps, outline, has_measured_support)
     placed = _place_seeded_massifs_evenly(region, profile, seed, placed, seeded_placement, generator)
