@@ -62,6 +62,9 @@ SHELF_PLACEMENT_ATTEMPTS_PER_SHELF = 40
 SHELF_MAX_KEPT_GROUND_RATIO = 0.5
 # Generated massifs reach this many cells past their mask with their softened feet; steep ground there is theirs.
 SHELF_HEAP_CLEARANCE_STEPS = 4
+# A shelf's steep face stands at its crest and its back slope falls away this far beyond it (_build_shelf_window):
+# how far a shelf reshapes the ground past its steep face.
+SHELF_REACH_CELLS: int = round(SHELF_BACK_WIDTH_WORLD / shaping.CELL)
 SHELF_ROCK_BLEND_WORLD = 20.0
 SHELF_PAINT_MARGIN_WORLD = 20.0
 # Foot dressing: one anchor and a small cluster of props a little beyond the face.
@@ -139,20 +142,20 @@ class ReferenceTypes:
     trees_per_hectare: dict[str, float] = field(default_factory=dict)
 
 
-def _measure_free_component_sizes(region: np.ndarray, excluded: np.ndarray) -> list[int]:
-    """Cell counts of the 8-connected components of region that hold no excluded cell."""
+def _find_free_components(region: np.ndarray, excluded: np.ndarray) -> list[list[tuple[int, int]]]:
+    """The cells of each 8-connected component of region that holds no excluded cell."""
     seen: np.ndarray = np.zeros(region.shape, dtype=bool)
-    sizes: list[int] = []
+    components: list[list[tuple[int, int]]] = []
     for start in zip(*np.nonzero(region)):
         if seen[start]:
             continue
         seen[start] = True
         frontier: list[tuple[int, int]] = [start]
-        size: int = 0
+        cells: list[tuple[int, int]] = []
         is_excluded: bool = False
         while frontier:
             row, col = frontier.pop()
-            size += 1
+            cells.append((row, col))
             is_excluded |= bool(excluded[row, col])
             for row_step, col_step in NEIGHBOUR_OFFSETS:
                 neighbour: tuple[int, int] = (row + row_step, col + col_step)
@@ -161,8 +164,8 @@ def _measure_free_component_sizes(region: np.ndarray, excluded: np.ndarray) -> l
                     seen[neighbour] = True
                     frontier.append(neighbour)
         if not is_excluded:
-            sizes.append(size)
-    return sizes
+            components.append(cells)
+    return components
 
 
 def _find_generated_heap_ground(document: MapDocument) -> np.ndarray:
@@ -184,14 +187,18 @@ def measure_shelf_density(document: MapDocument, area: np.ndarray | None = None)
     playable: np.ndarray = census._build_rim_playable_mask(document)
     if area is not None:
         playable &= area
-    steep: np.ndarray = (slope_rule.slope_plane(document.heights) >= reference.STEEP_SLOPE_MIN_DEGREES) & playable
-    sizes: np.ndarray = np.asarray(_measure_free_component_sizes(steep, _find_generated_heap_ground(document)),
+    sizes: np.ndarray = np.asarray([len(component) for component in _find_free_steep_components(document, playable)],
                                    dtype=np.int64)
     is_shelf: np.ndarray = (sizes >= SHELF_MIN_CELLS) & (sizes <= SHELF_MAX_CELLS)
     hectares: float = float(np.count_nonzero(playable)) * shaping.CELL ** 2 / SQUARE_METRES_PER_HECTARE
     density: float = float(np.count_nonzero(is_shelf)) / hectares * HECTARES_PER_DENSITY_UNIT if hectares else 0.0
     steep_share: float = float(sizes[is_shelf].sum() / sizes.sum()) if sizes.size else 0.0
     return ShelfDensity(int(np.count_nonzero(is_shelf)), density, steep_share)
+
+
+def _find_free_steep_components(document: MapDocument, playable: np.ndarray) -> list[list[tuple[int, int]]]:
+    steep: np.ndarray = (slope_rule.slope_plane(document.heights) >= reference.STEEP_SLOPE_MIN_DEGREES) & playable
+    return _find_free_components(steep, _find_generated_heap_ground(document))
 
 
 def _read_reference_density(document: MapDocument) -> float:
@@ -361,9 +368,10 @@ def find_session_massif_ground(document: MapDocument) -> np.ndarray:
     return find_reference_massif_ground(document) if heaps is None else heaps
 
 
-def measure_shelf_ground_fine_relief_rms_world(document: MapDocument, massifs: np.ndarray) -> float:
+def measure_shelf_ground_fine_relief_rms_world(document: MapDocument, massifs: np.ndarray,
+                                               left_out_ground: np.ndarray | None = None) -> float:
     """census.measure_fine_relief_rms_world_units read only on the ground a shelf may stand on: off massifs grown by
-    SHELF_HEAP_CLEARANCE_STEPS.
+    SHELF_HEAP_CLEARANCE_STEPS (and off left_out_ground).
 
     Map-wide, the census reading follows exposed massif flanks: it leaves out ground near cliffs, so a relief with
     gentler lumps let its flanks in (4.52 against Tatooine's 4.11, while the ground off the massifs
@@ -383,6 +391,8 @@ def measure_shelf_ground_fine_relief_rms_world(document: MapDocument, massifs: n
                             | census.rasterize_path_corridors(document, include_ground_following=False) | canyon_rims)
     near_massif: np.ndarray = relief_raster.grow_mask(massifs, SHELF_HEAP_CLEARANCE_STEPS)
     shelf_ground: np.ndarray = census._build_rim_playable_mask(document) & ~near_cliff & ~recorded & ~near_massif
+    if left_out_ground is not None:
+        shelf_ground &= ~left_out_ground
     # No ground off the massifs means no shelf can stand: a 0 budget on the reference side stops shelves at once.
     if not shelf_ground.any():
         return 0.0
@@ -395,6 +405,18 @@ def measure_session_fine_relief_rms_world(document: MapDocument) -> float:
 
 def measure_reference_fine_relief_rms_world(document: MapDocument) -> float:
     return measure_shelf_ground_fine_relief_rms_world(document, find_reference_massif_ground(document))
+
+
+def measure_reference_shelf_free_fine_relief_rms_world(document: MapDocument) -> float:
+    """measure_reference_fine_relief_rms_world with the reference's own shelves' ground (its free shelf-sized steep
+    components and the ground within SHELF_REACH_CELLS of them) left out: its open ground before shelves, the level
+    the generated relief leaves for place_rock_shelves (Tatooine about 2.7 against 3.9 with its shelves)."""
+    shelves: np.ndarray = np.zeros(document.heights.shape, dtype=bool)
+    for component in _find_free_steep_components(document, census._build_rim_playable_mask(document)):
+        if SHELF_MIN_CELLS <= len(component) <= SHELF_MAX_CELLS:
+            shelves[tuple(np.transpose(component))] = True
+    shelf_reach: np.ndarray = relief_raster.measure_distance_cells(shelves) <= SHELF_REACH_CELLS
+    return measure_shelf_ground_fine_relief_rms_world(document, find_reference_massif_ground(document), shelf_reach)
 
 
 def is_fine_relief_budget_reached(document: MapDocument) -> bool:

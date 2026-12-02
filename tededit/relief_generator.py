@@ -1769,27 +1769,35 @@ def build_rolling(region: np.ndarray, profile: ReliefProfile, heap_region: np.nd
     return RollingGround(layout, max(0.5 * (low + high), ROLLING_INTERIOR_MIN_DENSITY_RATIO))
 
 
-def solve_fine_room_mound_ratio(rolling: RollingGround, base_world: np.ndarray, open_cells: np.ndarray,
-                                room: ShelfRoom) -> float:
-    """The largest share (up to 1) of the mounds' solved height whose open ground (with base_world) stays at or under
-    the room's fine relief ceiling (bisection); 1 when the full mounds already do.
+def solve_fine_room_ratios(rolling: RollingGround, trend: np.ndarray, rest_world: np.ndarray, open_cells: np.ndarray,
+                           room: ShelfRoom) -> tuple[float, float]:
+    """The shares (each up to 1) of the mounds' solved height and of the trend whose open ground (with rest_world)
+    stays at or under the room's fine relief ceiling, by bisection: the mounds lower first, and only when no mounds
+    still leave it over the ceiling does the trend lower too.
 
     Height, not density: the edge zone and heap feet keep their own mound density, so thinning alone left the
-    synthetic family reliefs over their ceiling with no interior mounds at all."""
-    def measure_fine(mound_ratio: float) -> float:
-        return measure_fine_rms_world(base_world + rolling.compose(mound_ratio), open_cells, room.fine_scale_world)
+    synthetic family reliefs over their ceiling with no interior mounds at all. The trend's terrace flanks alone read
+    2.71-3.49 on Tatooine 6x6 against the reference's shelf-free 2.71, which left the shelves no room."""
+    def measure_fine(mound_ratio: float, trend_ratio: float) -> float:
+        return measure_fine_rms_world(trend_ratio * trend + rest_world + rolling.compose(mound_ratio), open_cells,
+                                      room.fine_scale_world)
 
-    if measure_fine(1.0) <= room.max_fine_rms_world:
-        return 1.0
-    low: float = 0.0
-    high: float = 1.0
-    for _ in range(FINE_ROOM_SOLVE_STEPS):
-        middle: float = 0.5 * (low + high)
-        if measure_fine(middle) <= room.max_fine_rms_world:
-            low = middle
-        else:
-            high = middle
-    return low
+    def solve_largest_ratio(measure_fine_at: Callable[[float], float]) -> float:
+        low: float = 0.0
+        high: float = 1.0
+        for _ in range(FINE_ROOM_SOLVE_STEPS):
+            middle: float = 0.5 * (low + high)
+            if measure_fine_at(middle) <= room.max_fine_rms_world:
+                low = middle
+            else:
+                high = middle
+        return low
+
+    if measure_fine(1.0, 1.0) <= room.max_fine_rms_world:
+        return 1.0, 1.0
+    if measure_fine(0.0, 1.0) <= room.max_fine_rms_world:
+        return solve_largest_ratio(lambda mound_ratio: measure_fine(mound_ratio, 1.0)), 1.0
+    return 0.0, solve_largest_ratio(lambda trend_ratio: measure_fine(0.0, trend_ratio))
 
 
 def _build_unit_apron(heap_mask: np.ndarray, width_world: float, variation: np.ndarray) -> np.ndarray:
@@ -1956,16 +1964,16 @@ def ease_massif_rise(relief_world: np.ndarray, body_rise_world: float,
                     relief_world)
 
 
-def _hold_relief_floor(roomy_world: np.ndarray, trend: np.ndarray, region: np.ndarray, strength_ratio: float,
-                       min_neighbour_rms_world: float, build_full_relief: Callable[[], np.ndarray]) -> np.ndarray:
-    """roomy_world (the relief under the shelf room) while the play area's neighbour RMS stays at the floor; otherwise
-    moved back toward build_full_relief's relief (no room: full lumps and mounds) just far enough to reach it."""
-    if measure_neighbour_rms_world(trend + strength_ratio * roomy_world, region) >= min_neighbour_rms_world:
+def _hold_relief_floor(roomy_world: np.ndarray, region: np.ndarray, min_neighbour_rms_world: float,
+                       build_full_heights: Callable[[], np.ndarray]) -> np.ndarray:
+    """roomy_world (the heights under the shelf room) while the play area's neighbour RMS stays at the floor;
+    otherwise moved back toward build_full_heights' heights (no room: full trend, lumps and mounds) just far enough to
+    reach it."""
+    if measure_neighbour_rms_world(roomy_world, region) >= min_neighbour_rms_world:
         return roomy_world
-    full_world: np.ndarray = build_full_relief()
+    full_world: np.ndarray = build_full_heights()
     # A floor even the unroomed relief misses is left to frame_map, which refuses the map loudly.
-    ratio: float = solve_relief_floor_ratio(trend + strength_ratio * roomy_world, trend + strength_ratio * full_world,
-                                            region, min_neighbour_rms_world)
+    ratio: float = solve_relief_floor_ratio(roomy_world, full_world, region, min_neighbour_rms_world)
     return roomy_world + ratio * (full_world - roomy_world)
 
 
@@ -2011,8 +2019,8 @@ def generate_relief(region: np.ndarray, profile: ReliefProfile, seed: int, stren
     changing the relief; the broad trend keeps the learned amplitude. heap_region (default region) is where massifs
     stand and where the bands and rolling share are solved: the area the profile was learned on. Open ground covers
     all of region. base_sites, yard_sites and separators are build_massifs'. shelf_room, when given, holds the steep
-    share and the open ground's fine relief over heap_region under its ceilings, except where its
-    min_neighbour_rms_world pulls the relief back toward the unroomed one.
+    share and the open ground's fine relief over heap_region under its ceilings (lowering the trend too when lowering
+    the mounds is not enough), except where its min_neighbour_rms_world pulls the relief back toward the unroomed one.
     """
     max_steep_share: float | None = None if shelf_room is None else shelf_room.max_steep_share
     heap_area: np.ndarray = region if heap_region is None else heap_region
@@ -2041,23 +2049,24 @@ def generate_relief(region: np.ndarray, profile: ReliefProfile, seed: int, stren
     # Lowered last, on everything else as it will be written: the swell solve would otherwise raise the swell to win
     # the open slope back, and the mounds' fine relief with it. Lower mounds leave less rolling ground; the shelves'
     # back slopes add rolling ground of their own.
+    trend_ratio: float = 1.0
     if shelf_room is not None and rolling is not None:
-        mound_ratio: float = solve_fine_room_mound_ratio(rolling, trend + massifs + swell,
-                                                         find_open_cells(heap_area, layout.mask), shelf_room)
+        mound_ratio: float
+        mound_ratio, trend_ratio = solve_fine_room_ratios(rolling, trend, massifs + swell,
+                                                          find_open_cells(heap_area, layout.mask), shelf_room)
         flanks = rolling.compose(mound_ratio)
-    relief_world: np.ndarray = massifs + flanks + swell
+    heights_world: np.ndarray = trend_ratio * trend + strength_ratio * (massifs + flanks + swell)
     if shelf_room is not None:
-        # The shelf room's mounds go back to full height; aprons have no room to give back.
+        # The shelf room's mounds and trend go back to full height; aprons have no room to give back.
         full_flanks: np.ndarray = flanks if rolling is None else rolling.compose()
 
-        def build_full_relief() -> np.ndarray:
-            return build_massif_relief(trend + full_flanks + swell, body_unit, lump_unit, layout.mask, heap_area,
-                                       profile) + full_flanks + swell
+        def build_full_heights() -> np.ndarray:
+            return trend + strength_ratio * (build_massif_relief(trend + full_flanks + swell, body_unit, lump_unit,
+                                                                 layout.mask, heap_area, profile) + full_flanks + swell)
 
-        relief_world = _hold_relief_floor(relief_world, trend, region, strength_ratio,
-                                          shelf_room.min_neighbour_rms_world, build_full_relief)
-    heights_world: np.ndarray = build_ring_yard_heights(trend + strength_ratio * relief_world, region,
-                                                   layout.ring_yards)
+        heights_world = _hold_relief_floor(heights_world, region, shelf_room.min_neighbour_rms_world,
+                                           build_full_heights)
+    heights_world = build_ring_yard_heights(heights_world, region, layout.ring_yards)
     heights_world -= heights_world[region].mean()
     areas_hectares: tuple[float, ...] = tuple(float(cells) * CELL_AREA_WORLD / SQUARE_WORLD_PER_HECTARE
                                               for cells in np.bincount(layout.labels.ravel())[1:])

@@ -164,6 +164,10 @@ class ReliefProfile:
     # from the reference's Team markers): of the learned massifs, the share base-seated heaps stand in for. 1 for a
     # family default, whose seated heaps all take learned massifs' places.
     base_massif_share: float = 1.0
+    # Fine relief (agent.tools_shelves.measure_reference_shelf_free_fine_relief_rms_world) on the ground shelves stand
+    # on, the reference's own shelves' ground left out: what its open ground reads before shelves (Tatooine about
+    # 2.7), the ceiling the relief keeps under for place_rock_shelves. 0 for a family default, which has no shelf room.
+    shelf_free_fine_relief_rms_world: float = 0.0
 
     @property
     def has_measured_rock(self) -> bool:

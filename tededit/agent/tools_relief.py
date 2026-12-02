@@ -14,7 +14,6 @@ and ends with fit_base_approaches' split pass (base_approaches.split_short_bases
 """
 from __future__ import annotations
 
-import math
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
@@ -120,8 +119,8 @@ class LearnedRelief:
     # 0.379); 0 for a family default, which has no shelf budget to leave room in.
     shelf_steep_share: float = 0.0
     # The reference's fine relief off its massifs, where shelves stand
-    # (tools_shelves.measure_reference_fine_relief_rms_world): the shelf budget's and the shelf room's fine relief
-    # level; 0 for a family default, which has no shelf budget.
+    # (tools_shelves.measure_reference_fine_relief_rms_world): the shelf budget's fine relief level; 0 for a family
+    # default, which has no shelf budget.
     shelf_ground_fine_relief_rms_world: float = 0.0
 
 
@@ -199,6 +198,8 @@ def learn_from_map(map_path: str, document: MapDocument, frame_type: census.Fram
             heights_world, region, base_backing.read_start_marker_positions(document, provider)))
     # tools_shelves imports this module for the reference metrics its budgets read, so it is imported where it is used.
     from . import tools_shelves
+    profile = replace(profile, shelf_free_fine_relief_rms_world=(
+        tools_shelves.measure_reference_shelf_free_fine_relief_rms_world(document)))
     return LearnedRelief(profile, map_path, frame_type, measure_relief_metrics(document), heights_world, region,
                          tools_shelves.measure_shelf_density(document).steep_share_in_shelves,
                          tools_shelves.measure_reference_fine_relief_rms_world(document))
@@ -209,9 +210,11 @@ def build_shelf_room(learned: LearnedRelief) -> relief_generator.ShelfRoom | Non
     (the reference's own steep share and fine relief off its massifs, shelves included); None for a family default,
     whose shelves have no budget.
 
-    The steep share keeps out the shelves' share of steep ground; fine relief is an RMS, and shelves add to its
-    energy (squares add), so it keeps out that share of the squared RMS: an earlier desert test's one shelf added 0.36 to it.
-    Under a mountain frame the play area's relief floor wins over both ceilings.
+    The steep share keeps out the shelves' share of steep ground; the fine relief ceiling is the reference's own,
+    measured on the same ground with its shelves' ground left out (ReliefProfile.shelf_free_fine_relief_rms_world).
+    Scaling the budget by the shelves' share of all steep cells mixed two cell populations: 3.07 on Tatooine against
+    its shelf-free 2.71, so the relief spent the shelves' room. Under a mountain frame the play area's relief floor
+    wins over both ceilings.
     """
     # Imported here: tools_frame imports this module.
     from .tools_frame import SHIPPED_MOUNTAIN_MIN_PLAYABLE_RELIEF_WORLD
@@ -222,7 +225,7 @@ def build_shelf_room(learned: LearnedRelief) -> relief_generator.ShelfRoom | Non
     relief_floor_world: float = (SHIPPED_MOUNTAIN_MIN_PLAYABLE_RELIEF_WORLD + SHELF_ROOM_RELIEF_FLOOR_MARGIN_WORLD
                                  if learned.frame_type == "mountain" else 0.0)
     return relief_generator.ShelfRoom(kept_ratio * learned.reference_metrics.playable_steep_share,
-                                      math.sqrt(kept_ratio) * learned.shelf_ground_fine_relief_rms_world,
+                                      learned.profile.shelf_free_fine_relief_rms_world,
                                       census.FINE_RELIEF_SCALE_WORLD, relief_floor_world)
 
 

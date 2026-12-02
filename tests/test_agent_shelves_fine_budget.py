@@ -1,5 +1,6 @@
 """place_rock_shelves' fine relief budget reads the session and the reference the same way: on one shipped map, its
-generated-heap reading (massifs recorded as generated) equals its reference reading; needs the stock game."""
+generated-heap reading (massifs recorded as generated) equals its reference reading, and its shelf-free reading
+leaves its own shelves out; needs the stock game."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -36,3 +37,9 @@ def test_session_and_reference_fine_relief_read_the_same_ground(tatooine: MapDoc
     assert session_world == reference_world
     # Off the massifs the reading leaves out the exposed flanks the map-wide census reading carries.
     assert reference_world < census.measure_fine_relief_rms_world_units(tatooine)
+
+
+def test_shelf_free_fine_relief_leaves_out_the_references_own_shelves(tatooine: MapDocument) -> None:
+    """The shelf room's ceiling: Tatooine's shelves carry most of the fine relief on the ground they stand on."""
+    shelf_free_world: float = tools_shelves.measure_reference_shelf_free_fine_relief_rms_world(tatooine)
+    assert 0.0 < shelf_free_world < tools_shelves.measure_reference_fine_relief_rms_world(tatooine)
