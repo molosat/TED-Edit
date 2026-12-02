@@ -80,17 +80,18 @@ TEDEDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "objects": ("placement_tools", "object_fields", "object_layers", "object_ops", "object_table",
                 "object_categories", "prefabs", "palette", "palettes_builtin", "scatter", "arrange",
                 "structure_facing", "footprints", "favourites", "templates", "catalogue", "space_backdrop",
-                "space_guides", "space_props", "splines", "blockers", "thumbnails"),
+                "space_guides", "space_props", "splines", "spline_groups", "blockers", "thumbnails"),
     "gameplay checks": ("lint", "gameplay", "balance", "symmetry_check", "openness", "slope_map", "drop_zones",
                         "tactical", "budget", "locomotion", "range_rings", "testgame"),
     "game files and assets": ("gamedata", "definitions", "alo", "particle_alo", "dds", "dds_write", "tga",
-                              "animation_assets", "animation_events", "map_preview", "preview", "user_library",
-                              "profiles"),
+                              "animation_assets", "animation_events", "map_preview", "preview", "rendered_preview",
+                              "user_library", "profiles"),
     "cinematics and replays": ("cinematic", "cinematic_actors", "cinematic_eval", "capture", "replay",
                                "replay_preview"),
     # "tools" here is the tededit/tools subpackage, not the top-level tools/ area.
     "view geometry and dev tools": ("terrain", "terrain_surface", "tint_drape", "camera_math", "compass",
-                                    "grid_lines", "feature_preview", "raster", "tools"),
+                                    "grid_lines", "feature_preview", "raster", "overlay_shapes", "overlay_style",
+                                    "tools"),
 }
 TEDEDIT_GROUP_BY_NAME: dict[str, str] = {name: group for group, names in TEDEDIT_GROUPS.items() for name in names}
 COLLECT_TIMEOUT_SECONDS = 900
