@@ -337,10 +337,11 @@ def tool_commands(registry, controller_id):
 
 
 # Page editors built at idle once a map is open: the Environment page's first
-# build (90 fields) is 250-300 ms natively, over the 150 ms first-open budget.
-# The first slice waits out the turns after an open or switch, whose first
-# frames and deferred refreshes it would otherwise compete with.
-PREBUILT = ("environment", "cinematics", "events")
+# build (90 fields) is 250-300 ms natively, over the 150 ms first-open budget,
+# and so are Texture's and Passability's on a big map (about 350 and 340 ms).
+# The first slice waits out the turns after an open or switch, whose
+# first frames and deferred refreshes it would otherwise compete with.
+PREBUILT = ("environment", "cinematics", "events", "texture", "passability")
 PREBUILD_DELAY_MS = 500
 
 
