@@ -105,6 +105,10 @@ LOAD_RESUME_FALLBACK_MS = 10_000
 # view and resumes this long after the last one ends, so a run of strokes
 # does not restart it between each.
 THUMBNAIL_RESUME_AFTER_GESTURE_MS = 1500
+# A map open pauses it too, until this long after the load ends: the GUI
+# thread's own post-load work (dock rebuild, water bake, scene index) takes
+# the GIL thousands of times and each take waits behind a busy worker.
+THUMBNAIL_RESUME_AFTER_LOAD_MS = 3000
 WINDOW_STATE_VERSION = 2
 # The window title's separator (A2): Modern keeps the em dash; Legacy sets a
 # plain hyphen while it is mounted (the recorded test results LC-D9, LC-D15).
@@ -382,11 +386,12 @@ class MainWindow(QMainWindow):
         self._thumbnail_resume_timer = QTimer(self)
         self._thumbnail_resume_timer.setSingleShot(True)
         self._thumbnail_resume_timer.timeout.connect(self._launch_parked_thumbnails)
-        # Its own timer: the load fallback above must neither launch nor be
-        # cancelled by a stroke's hold.
-        self._thumbnail_gesture_timer = QTimer(self)
-        self._thumbnail_gesture_timer.setSingleShot(True)
-        self._thumbnail_gesture_timer.timeout.connect(self._on_thumbnail_gesture_timer_timeout)
+        # Its own timer: the parked-thumbnail launch fallback above must
+        # neither launch nor be cancelled by a stroke's or a map load's hold.
+        # A stroke during a load replaces the load's hold with its own.
+        self._thumbnail_hold_timer = QTimer(self)
+        self._thumbnail_hold_timer.setSingleShot(True)
+        self._thumbnail_hold_timer.timeout.connect(self._on_thumbnail_hold_timer_timeout)
         # Set once the window accepts its close: no worker starts or reports after it.
         self._closed = False
         self._textures_requested = None
@@ -1977,6 +1982,10 @@ class MainWindow(QMainWindow):
         self._model_settings_revision = getattr(self.document, 'settings_revision', None)
         self._map_generation += 1
         self._drop_stale_map_tasks()
+        # Resumed by _load_progressed once the load ends, or by the fallback
+        # should the 3D view stop presenting first.
+        self.thumbnail_manager.set_paused(True)
+        self._thumbnail_hold_timer.start(LOAD_RESUME_FALLBACK_MS)
         self._textures_requested = None
         self._object_assets_requested = None
         self._particle_assets_requested = None
@@ -3307,7 +3316,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_terrain_edit_links"):
             self._terrain_edit_links.release()
             # A view retired mid-stroke never reports the stroke's end.
-            self._thumbnail_gesture_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
+            self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
         self._terrain_edit_links = Links()
         self._bind_object_visibility(view)
         if self.shell is not None:
@@ -3329,16 +3338,16 @@ class MainWindow(QMainWindow):
                 self._terrain_edit_links.connect(getattr(view, signal), slot)
 
     def _on_terrain_view_stroke_started(self, *_stroke: object) -> None:
-        self._thumbnail_gesture_timer.stop()
+        self._thumbnail_hold_timer.stop()
         self.thumbnail_manager.set_paused(True)
 
     def _on_terrain_view_stroke_finished(self) -> None:
-        self._thumbnail_gesture_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
+        self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
 
-    def _on_thumbnail_gesture_timer_timeout(self) -> None:
+    def _on_thumbnail_hold_timer_timeout(self) -> None:
         # An orbit or pan held past the hold keeps the thumbnails paused too.
         if self._user_gesture():
-            self._thumbnail_gesture_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
+            self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
             return
         self.thumbnail_manager.set_paused(False)
 
@@ -3367,6 +3376,8 @@ class MainWindow(QMainWindow):
             self._settle_timer.start(collector.delay_ms())
         if self._queued_tasks:
             self._task_start_timer.start(100)   # the held tasks look again
+        if not self._map_loading():
+            self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_LOAD_MS)
         self._resume_thumbnails()
 
     def _objects_arriving(self):

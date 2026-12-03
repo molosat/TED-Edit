@@ -124,6 +124,32 @@ def test_a_stroke_in_the_3d_view_pauses_the_thumbnails_until_the_hold_ends(
     assert pauses == [True, True, False]
 
 
+# The open test's quiet period after the load, short enough to wait out in a test.
+TEST_LOAD_HOLD_MS = 200
+PAST_THE_LOAD_HOLD_MS = TEST_LOAD_HOLD_MS * 2
+
+
+def test_a_map_open_pauses_the_thumbnails_until_after_the_load(
+        make_window: Callable[[], main_window.MainWindow], make_map: Callable, monkeypatch: pytest.MonkeyPatch,
+        app: QApplication) -> None:
+    monkeypatch.setattr(main_window, "THUMBNAIL_RESUME_AFTER_LOAD_MS", TEST_LOAD_HOLD_MS)
+    window = make_window()
+    pauses: list[bool] = []
+    monkeypatch.setattr(window.thumbnail_manager, "set_paused", pauses.append)
+    monkeypatch.setattr(window, "_start_task", lambda key, operation, at_once=False: None)
+    doc, _ = make_map(14, 14)
+    window.show_document(doc)
+    key = ("object_assets", window._game_generation, window._map_generation, ())
+    window._tasks[key] = object()
+    window._after_task(key)   # a delivery while the load goes on keeps the pause
+    QTest.qWait(PAST_THE_LOAD_HOLD_MS)
+    assert pauses == [True]
+    del window._tasks[key]
+    window._after_task(key)   # the last delivery ends the load
+    QTest.qWait(PAST_THE_LOAD_HOLD_MS)
+    assert pauses == [True, False]
+
+
 def test_a_native_map_open_prepares_the_terrain_at_once(make_window, make_map, monkeypatch):
     window = make_window()
     started = []
