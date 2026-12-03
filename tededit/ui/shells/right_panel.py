@@ -1,9 +1,12 @@
 """Pinnable schema details and view layers, retained while the shell is parked."""
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QAccessible
 from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..bindings import Binder, Links
@@ -207,6 +210,22 @@ COMMAND_GROUPS = {
     **dict.fromkeys(("objects.palette_add", "objects.palette_remove", "objects.palette_clear",
                      "objects.reroll_seed"), PALETTE),
 }
+
+
+@contextmanager
+def accessibility_paused() -> Iterator[None]:
+    """Pause Qt accessibility notifications while a hidden page is built.
+
+    While a Windows accessibility client is attached, every widget text change
+    raises an event, which made each number box cost ~0.8 ms instead of ~0.05 ms
+    (the Environment page builds over a hundred). No client can see a hidden page, and it
+    reads the page when it is shown, so nothing is lost."""
+    was_active: bool = QAccessible.isActive()
+    QAccessible.setActive(False)
+    try:
+        yield
+    finally:
+        QAccessible.setActive(was_active)
 
 
 def object_setting_group(key: str, setting: Setting) -> str:
@@ -1220,6 +1239,7 @@ class RightPanel(QWidget):
         self.stack_layout.addWidget(page)
         return page
 
+    @accessibility_paused()
     @theme_batch()
     def _build_page_tree(self, controller_id: str) -> QWidget:
         page: QWidget = QWidget(self.stack)

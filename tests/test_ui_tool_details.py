@@ -353,3 +353,27 @@ def test_switch_right_after_a_settings_edit_keeps_it(make_window, app, settings_
     assert editor._stale                                           # hidden: refresh pending
     assert switch(window, app, "legacy")[0]
     assert fields.read_value(doc, name, target) == new and list(doc.history.labels) == labels
+
+
+def test_hidden_page_builds_without_accessibility_notifications(modern_map, monkeypatch):
+    """An attached accessibility client made every number box on a hidden page
+    raise text events (~0.8 ms each); the build pauses them and then restores."""
+    from PySide6.QtGui import QAccessible
+    from tededit.document import MapDocument  # noqa: F401  (the annotation below)
+    from tededit.ui import settings_dock
+    active_during_build: list[bool] = []
+    original_configure = settings_dock.EnvironmentEditor._configure
+
+    def recording_configure(editor: settings_dock.EnvironmentEditor, document: "MapDocument | None") -> "bool | None":
+        active_during_build.append(QAccessible.isActive())
+        return original_configure(editor, document)
+
+    monkeypatch.setattr(settings_dock.EnvironmentEditor, "_configure", recording_configure)
+    was_active: bool = QAccessible.isActive()
+    QAccessible.setActive(True)
+    try:
+        modern_map.shell.right_panel._build_page("environment")
+        assert active_during_build and not any(active_during_build)
+        assert QAccessible.isActive()
+    finally:
+        QAccessible.setActive(was_active)
