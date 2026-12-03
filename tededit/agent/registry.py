@@ -1,7 +1,7 @@
 """Qt-free tool registration, argument validation and document transactions."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from copy import deepcopy
 import math
@@ -56,6 +56,8 @@ class AgentContext:
     capture_game_view: Callable[..., np.ndarray] | None = None
     render_diagnostics: list[str] = field(default_factory=list)
     render_deadline_seconds: float | None = None
+    # The GC layer runner supplies the brief's pool when the water tool needs a lake fallback.
+    campaign_pool: Sequence[Mapping[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

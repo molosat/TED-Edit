@@ -216,10 +216,10 @@ class ReviewState:
     required_view_labels: tuple[str, ...] = ()
     # The gates of each gate tool's last result, keyed by tool name; a new result replaces its tool's gates.
     gates: dict[str, tuple[GateResult, ...]] = field(default_factory=dict)
-    # The planet reference's check_map counts, read once per session by read_reference_check_counts; None until then
-    # and when there is no reference (no game, no planet or a space map).
+    # The reference's check_map counts are cached so each layer can reuse the same review budget.
     reference_checks: ReferenceCheckCounts | None = None
     has_read_reference_checks: bool = False
+    reference_check_request: tuple[str, str | None] | None = None
     # That reference's find_regular_shapes count per kind, measured once by read_reference_finding_counts.
     reference_finding_counts: dict[str, int] | None = None
 
@@ -368,39 +368,56 @@ def count_failing_check_rules(rule_severities: list[tuple[str, str]]) -> dict[st
 
 def prepare_reference_check_counts(context: AgentContext, arguments: dict[str, object]) -> None:
     """record_review's and save_reviewed_map's prepare hook: reference maps are read before the tool runs."""
-    read_reference_check_counts(context)
+    reference_map: str | None = cast(str | None, arguments.get("reference_map"))
+    if reference_map is None:
+        read_reference_check_counts(context)
+    else:
+        read_reference_check_counts(context, reference_map)
 
 
-def read_reference_check_counts(context: AgentContext) -> None:
-    """Remember, once per session, the check_map counts of the planet's shipped skirmish map nearest in size (as
-    compare_to_census picks it); without one, check gates are judged on their own."""
-    from .tools_terrain import open_planet_skirmish_reference
+def read_reference_check_counts(context: AgentContext, reference_map: str | None = None) -> None:
+    """Read check_map counts from a named map or the planet reference for the document's role."""
+    from .tools_relief import _open_named_reference
+    from .tools_terrain import open_planet_reference
 
     state: ReviewState = ensure_review_state(context.document)
-    if state.has_read_reference_checks:
+    role: str = layer_profiles.read_document_role(context.document)
+    previous: tuple[str, str | None] | None = state.reference_check_request
+    request: tuple[str, str | None] = (role, reference_map)
+    is_cached_request: bool = previous == request or (previous is None and reference_map is None)
+    if state.has_read_reference_checks and is_cached_request:
         return
-    state.has_read_reference_checks = True
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
-    if context.game is None or not planet or context.document.kind != "land":
-        return
-    side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
-    if found is None:
-        return
-    map_path, reference_document = found
-    assert reference_document.objects, f"{map_path}: a shipped skirmish map has markers, so its object count is not 0"
+    found: tuple[str, MapDocument] | None = None
+    if reference_map is not None:
+        if context.game is None or context.document.kind != "land":
+            raise AgentToolError("reference_map needs a land document and configured game")
+        found = _open_named_reference(context.game, reference_map)
+    elif context.game is not None and planet and context.document.kind == "land":
+        side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
+        found = open_planet_reference(context.game, planet, role, side_world=side_world)
+    counts: ReferenceCheckCounts | None = None
+    if found is not None:
+        assert context.game is not None, "reference check counts need a configured game"
+        counts = measure_reference_check_counts(context.game, *found)
+    state.reference_checks = counts
+    state.has_read_reference_checks = True
+    state.reference_check_request = request
+    state.reference_finding_counts = None
+
+
+def measure_reference_check_counts(game: headless.Game, map_path: str,
+                                   reference_document: MapDocument) -> ReferenceCheckCounts:
     rules: tuple[str, ...] = tuple(rule for rule in lint.RULES if rule not in REFERENCE_UNCHECKED_RULES)
-    provider: TemplateProvider = headless.provider_for(reference_document, context.game)
+    provider: TemplateProvider = headless.provider_for(reference_document, game)
     findings: tuple[lint.Finding, ...] = lint.check_map(
-        reference_document, provider, rules=rules, tactical_table=tactical.table(context.game.data, space=False))
+        reference_document, provider, rules=rules, tactical_table=tactical.table(game.data, space=False))
     counts: dict[str, int] = count_failing_check_rules([(finding.rule, finding.severity) for finding in findings])
     outside_types: Counter[str] = Counter(
         provider.type_name(placed).upper() for placed in reference_document.objects
         if not is_inside_playable(reference_document, placed.position[0], placed.position[1]))
-    state.reference_checks = ReferenceCheckCounts(map_path, len(reference_document.objects),
-                                                  {rule: counts[rule] for rule in rules},
-                                                  measure_playable_perimeter_world(reference_document),
-                                                  tuple(outside_types.most_common()))
+    return ReferenceCheckCounts(map_path, len(reference_document.objects), {rule: counts[rule] for rule in rules},
+                                measure_playable_perimeter_world(reference_document), tuple(outside_types.most_common()))
 
 
 def read_playable_rect(document: MapDocument) -> tuple[float, float, float, float]:
@@ -744,11 +761,11 @@ def register_review_tools() -> None:
     }
     evidence: tuple[str, ...] = ("gate_metric", "gate_value", "second_view")
     register(ToolSpec("record_review", "Record review", f"Record evidence and a score for each reviewed view after editing, naming the layer that carries the defect ({', '.join(LAYER_NAMES)}). A score below {MIN_SAVE_SCORE} counts only with evidence: gate_metric and gate_value of a failing gate on that layer, or second_view naming another row showing the same defect; otherwise it is stored unverified and does not block saving. A verified defect repeated after a fixing edit marks its layer not_at_g4 (report it and continue) instead of stopping. Include whole playable area (top) when compare_views produced it. Overview rows cannot score 4 or 5 or claim none with open find_regular_shapes findings or while a carved canyon wider than {CANYON_MIN_WIDTH_WORLD:g} is shallower than {CANYON_MIN_READABLE_DEPTH_WORLD:g} world units; base N rows cannot while that base's plate is pavement on a natural planet or a square plate. Repeating the previous review's worst_defect needs an edit since then with a tool that fixes it.",
-        {"type": "object", "properties": {"rows": {"type": "array", "minItems": 1,
+        {"type": "object", "properties": {"reference_map": text, "rows": {"type": "array", "minItems": 1,
          "items": {"type": "object", "properties": properties,
                    "required": [name for name in properties if name not in evidence],
                    "additionalProperties": False}}}, "required": ["rows"], "additionalProperties": False},
         False, record_review, prepare=prepare_reference_check_counts))
     register(ToolSpec("save_reviewed_map", "Save reviewed map", "Guarded live save transport; prefer save_map or save_map_as.",
-        {"type": "object", "properties": {"path": text, "unreviewed_reason": text, "session": text},
+        {"type": "object", "properties": {"path": text, "unreviewed_reason": text, "session": text, "reference_map": text},
          "additionalProperties": False}, False, save_reviewed_map, prepare=prepare_reference_check_counts))

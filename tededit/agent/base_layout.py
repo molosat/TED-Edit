@@ -22,9 +22,10 @@ from tededit.structure_facing import CANONICAL_TEAM_PREFIX, ExistingStructure, F
 from tededit.templates import TemplateProvider
 from tededit.terrain import sample_heights
 
+from .layer_profiles import read_document_role
 from . import census, playability, reference
 from .registry import AgentContext
-from .tools_terrain import RAMP_SIDE_FALLOFF_RATIO, open_planet_skirmish_reference, read_generated_heaps
+from .tools_terrain import RAMP_SIDE_FALLOFF_RATIO, open_planet_reference, read_generated_heaps
 
 # A gap between two structures wider than the largest shipped structure (the heavy factory, 298 units) could hold
 # another structure, so the farther one is not part of the cluster round the marker.
@@ -113,8 +114,8 @@ BASE_GROUND_MIN_TEXTURE_SHARE_RATIO = 0.03
 BASE_RELIEF_LOW_PERCENT = 5.0
 BASE_RELIEF_HIGH_PERCENT = 95.0
 
-_LAYOUT_CACHE: dict[tuple[int, str, float], BaseLayoutProfile] = {}
-_GROUND_CACHE: dict[tuple[int, str, float], BaseGroundProfile | None] = {}
+_LAYOUT_CACHE: dict[tuple[int, str, str, float], BaseLayoutProfile] = {}
+_GROUND_CACHE: dict[tuple[int, str, str, float], BaseGroundProfile | None] = {}
 
 
 @dataclass(frozen=True)
@@ -385,26 +386,28 @@ def read_shipped_layout() -> BaseLayoutProfile:
 def read_reference_base_layout(context: AgentContext, planet: str | None) -> BaseLayoutProfile:
     """The planet reference's layout, read before build_base_site opens its undo step (reference maps cannot load
     inside one); the shipped cohort's when no reference can be read."""
-    key: tuple[int, str, float] | None = _measure_reference_base(context, planet)
+    key: tuple[int, str, str, float] | None = _measure_reference_base(context, planet)
     return read_shipped_layout() if key is None else _LAYOUT_CACHE[key]
 
 
 def read_reference_base_ground(context: AgentContext, planet: str | None) -> BaseGroundProfile | None:
     """The planet reference's base ground, read like its layout; None when no reference can be read."""
-    key: tuple[int, str, float] | None = _measure_reference_base(context, planet)
+    key: tuple[int, str, str, float] | None = _measure_reference_base(context, planet)
     return None if key is None else _GROUND_CACHE[key]
 
 
-def _measure_reference_base(context: AgentContext, planet: str | None) -> tuple[int, str, float] | None:
+def _measure_reference_base(context: AgentContext, planet: str | None) -> tuple[int, str, str, float] | None:
     """Opens the planet reference once and caches its layout and base ground; returns the cache key, or None when
     no reference can be read."""
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key in _LAYOUT_CACHE:
         return key
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, role, side_world=side_world)
     if found is None:
         return None
     stock: headless.Game = reference.stock_context(context.game)

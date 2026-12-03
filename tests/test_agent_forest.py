@@ -14,10 +14,11 @@ import numpy as np
 import pytest
 
 from tededit import balance, forest_ground, headless, relief_generator, shaping, sites
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, base_backing, census, layer_profiles, playability, reference,
                            run_tool, tools_forest)
 from tededit.agent.results import ToolResult
-from tededit.agent.tools_terrain import BRIDGE_BEARING_OVERLAP_WORLD, open_planet_skirmish_reference
+from tededit.agent.tools_terrain import BRIDGE_BEARING_OVERLAP_WORLD, open_planet_reference
 from tededit.document import MapDocument
 from tededit.forest_ground import ForestProfile
 from test_agent_bridge import ARGUMENTS, DECK_CENTRE_ROW, bridge_context, model_data  # noqa: F401 (fixtures)
@@ -126,7 +127,8 @@ def close_and_undo(planet: str, seed: int) -> ForestCall:
 @pytest.mark.parametrize("planet", SHIPPED_FOREST_SHARE_RANGES)
 def test_shipped_forest_ground_reads_as_measured(shipped_game: headless.Game, planet: str) -> None:
     """Stage 0: the shipped band maps' forest share, infantry share and road shoulder."""
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(shipped_game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        shipped_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None, planet
     stock: headless.Game = reference.stock_context(shipped_game)
     profile: ForestProfile | None = census.measure_forest_layer(found[1], headless.provider_for(found[1], stock))

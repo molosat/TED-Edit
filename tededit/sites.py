@@ -7,11 +7,12 @@ import json
 import math
 import random
 from dataclasses import dataclass, replace
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from tededit import district, fields, gameplay, landmarks, masking, shaping, slope_rule, terrain_noise
+from tededit import district, fields, gameplay, kernel, landmarks, masking, shaping, slope_rule, terrain_noise
 
 if TYPE_CHECKING:
     from tededit.document import MapDocument
@@ -20,6 +21,13 @@ if TYPE_CHECKING:
 
 Point = tuple[float, float]
 Extent = tuple[float, float, float, float]
+
+BASE_STRUCTURE_TYPES = frozenset({
+    "in base special structure position",
+    "turbolaser structure position",
+    "power generator structure position",
+    "base shield structure position",
+})
 
 CLEARING_OUTLINE_POINT_COUNT = 72
 # Shipped base clearings are never discs or ovals (find_regular_shapes flags convex blobs): three- and
@@ -181,6 +189,26 @@ class BasePlateFacts:
     def is_square(self) -> bool:
         return (self.outline_straight_share_ratio is not None
                 and self.outline_straight_share_ratio >= PLATE_SQUARE_MIN_STRAIGHT_SHARE_RATIO)
+
+
+def read_campaign_marker_position(document: MapDocument, name: str) -> Point | None:
+    # Land marker reports omit campaign types, but their CRCs are available without a catalogue.
+    marker_crc: int = kernel.import_kernel_module("crc").eaw_crc32(name)
+    for placed in document.objects:
+        if placed.type_crc == marker_crc:
+            return float(placed.position[0]), float(placed.position[1])
+    return None
+
+
+def read_campaign_base_position(document: MapDocument) -> Point | None:
+    crc_module: ModuleType = kernel.import_kernel_module("crc")
+    structure_crcs: set[int] = {crc_module.eaw_crc32(name) for name in BASE_STRUCTURE_TYPES}
+    positions_world: list[Point] = [(float(placed.position[0]), float(placed.position[1]))
+                                    for placed in document.objects if placed.type_crc in structure_crcs]
+    if not positions_world:
+        return read_campaign_marker_position(document, gameplay.DEFENDER_NAME)
+    centroid_world: np.ndarray = np.mean(positions_world, axis=0)
+    return float(centroid_world[0]), float(centroid_world[1])
 
 
 def find_placed_base_footprints(document: MapDocument, provider: TemplateProvider, centre: Point, team: int,

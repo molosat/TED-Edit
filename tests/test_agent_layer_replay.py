@@ -5,15 +5,20 @@ apply_layout's purpose gate and playability_report. Needs TEDEDIT_GAME_ROOT; cen
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
-from tededit import headless, kernel, shaping
+from tededit import headless, kernel, landmarks, shaping
 from tededit.agent import (AgentContext, ToolResult, census, layer_profiles, playability, reference, run_tool, tools_forest,
                            tools_layout, tools_reference, tools_review)
+from tededit.agent.gc_skeleton import GcSkeleton
+from tededit.agent.map_brief import LAYER_NAMES, MapBrief, ResolvedBrief, parse_brief
+from tededit.agent.map_layers import (LayerAttempt, LayerBuilder, build_dressing, build_frame_canvas, build_look, build_paint,
+                                      build_relief, build_rim, build_water)
 from tededit.document import MapDocument
 from tededit.paint_profile import PaintProfile
+from tededit.sites import Point
 from test_agent_routes_layer import plan_with_fair_markers
 from test_agent_terrain_w7 import configured_game_root
 
@@ -28,9 +33,7 @@ REFERENCE_MAPS: dict[str, str] = {planet: f"DATA/ART/MAPS/_MP_LAND_{planet.upper
 # 4960 world units: big enough for two bases, a district and ponds, small enough for the hang guard.
 MAP_PATCHES = "8x8"
 SEED = 0
-PLAYABLE_INSET_SIDE_RATIO = 0.1
-DRESSING_DENSITY_PER_HECTARE = 0.1
-DRESSING_MIN_SPACING_WORLD = 30.0
+TRAIL_WEB_INSET_SIDE_RATIO = 0.1
 # The walled district takes a corner this share of the map side across, touching two edges like Mandalore's.
 DISTRICT_SIDE_RATIO = 0.35
 TRAIL_ROAD_RECIPE = "Dirt road"
@@ -39,7 +42,6 @@ TRAIL_ROAD_RECIPE = "Dirt road"
 BASE_POSITION_SIDE_RATIOS: tuple[tuple[float, float], ...] = ((0.25, 0.3), (0.75, 0.7))
 LANE_COUNT = 2
 CHOKE_COUNT = 1
-NO_FRAME = "none"
 # A label share is missing, not lost, while its dead end count is still read: by label-share metric prefix, that count.
 LABEL_SHARE_COUNT_METRICS: dict[str, str] = {
     "purpose_corridor_dead_end_label_shares_": "purpose_corridor_dead_end_count",
@@ -77,7 +79,6 @@ class ReplayState:
     context: AgentContext
     planet: str
     frame_type: str
-    relief_class: str
     paint: PaintProfile | None
     plan_arguments: dict[str, Any] = field(default_factory=dict)
     landmark_sites: list[list[float]] = field(default_factory=list)
@@ -102,7 +103,7 @@ def described_shipped_rows(game: headless.Game) -> list[census.CensusRow]:
 def shipped_game(game: headless.Game, described_shipped_rows: list[census.CensusRow],
                  monkeypatch: pytest.MonkeyPatch) -> headless.Game:
     """The game, with the layer tools and compare_to_census seeing only the described references."""
-    monkeypatch.setattr(layer_profiles, "read_shipped_land_rows", lambda _game: described_shipped_rows)
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", lambda _game, _role: described_shipped_rows)
     monkeypatch.setattr(census, "build_census", lambda *_arguments, **_options: census.CensusBuild(
         rows=described_shipped_rows, skipped=()))
     return game
@@ -117,33 +118,18 @@ def find_slot_index(document: MapDocument, texture: str | None) -> int | None:
     return names.index(texture.casefold()) if texture and texture.casefold() in names else None
 
 
-def build_frame_canvas(state: ReplayState) -> None:
-    """Layer 1 before relief: bounds, fields, the reference's textures by share and the two base markers."""
-    context: AgentContext = state.context
-    side: float = measure_side_world(context.document)
-    inset: float = side * PLAYABLE_INSET_SIDE_RATIO
-    run_tool(context, "set_playable_bounds", {"rect": [[inset, inset], [side - inset, side - inset]]})
-    assert state.paint is not None, f"{state.planet}'s reference has no measured paint layer"
-    textures: list[str] = [name for name, _share in sorted(state.paint.slot_shares, key=lambda item: -item[1])]
-    slot_count: int = len(context.document.layer_names or ())
-    run_tool(context, "set_map_fields", {"fields": [
-        {"name": "map.planet_name", "target": None, "value": state.planet},
-        *({"name": "terrain.layer_color", "target": {"slot": slot}, "value": texture}
-          for slot, texture in enumerate(textures[:slot_count]))]})
-    for team, (x_ratio, y_ratio) in enumerate(BASE_POSITION_SIDE_RATIOS):
-        run_tool(context, "place_marker", {"kind": "team", "player": team, "position": [x_ratio * side, y_ratio * side]})
-
-
-def build_relief(state: ReplayState) -> None:
-    """Layer 2 with the class's generator, then frame_map, which sizes the rim from the interior."""
-    is_tier: bool = state.relief_class == layer_profiles.RELIEF_CLASS_TIER
-    run_tool(state.context, "shape_reference_tiers" if is_tier else "shape_reference_relief", {"seed": SEED})
-    if state.frame_type != NO_FRAME:
-        run_tool(state.context, "frame_map", {"frame_type": state.frame_type, "seed": SEED})
-
-
-def build_water(state: ReplayState) -> None:
-    run_tool(state.context, "sink_ponds", {"seed": SEED})
+def adapt_replay(state: ReplayState) -> tuple[ResolvedBrief, GcSkeleton]:
+    """Give the GC builders the replay's existing skirmish references and marker positions."""
+    style_map: str = REFERENCE_MAPS[state.planet]
+    brief: MapBrief = parse_brief({"map_type": "gc_land", "planet": state.planet, "style_map": style_map, "seed": SEED})
+    side: float = measure_side_world(state.context.document)
+    base: Point
+    entry: Point
+    base, entry = [(x_ratio * side, y_ratio * side) for x_ratio, y_ratio in BASE_POSITION_SIDE_RATIOS]
+    resolved: ResolvedBrief = ResolvedBrief(brief, "skirmish replay", tuple(REFERENCE_MAPS.values()), style_map,
+                            landmarks.family_for_planet(state.planet), state.planet,
+                            int(MAP_PATCHES.split("x")[0]), state.planet, dict.fromkeys(LAYER_NAMES, SEED), {}, ())
+    return resolved, GcSkeleton(base, 0.0, entry, ())
 
 
 def plan_fair_markers(context: AgentContext) -> dict[str, Any]:
@@ -155,7 +141,7 @@ def plan_fair_markers(context: AgentContext) -> dict[str, Any]:
     return arguments
 
 
-def build_routes(state: ReplayState) -> None:
+def replay_routes(state: ReplayState) -> None:
     """Layer 8a then 4: plan_markers' captures and reinforcement points become markers, then the routes serve them."""
     assert state.paint is not None
     # A reference without a trail web (Tatooine, Mandalore) has no trail slot; its plate ground is the worn road.
@@ -178,30 +164,7 @@ def build_routes(state: ReplayState) -> None:
     state.has_purpose_gate = applied.data["trail_web"] is not None
 
 
-def build_paint(state: ReplayState) -> None:
-    run_tool(state.context, "paint_from_reference", {"seed": SEED})
-
-
-def build_dressing(state: ReplayState) -> None:
-    """Layer 6: forest ground first, then the temperate family's tree stands into it at the learned trees per forest
-    hectare, then rock outcrops."""
-    side: float = measure_side_world(state.context.document)
-    inset: float = side * PLAYABLE_INSET_SIDE_RATIO
-    playable: list[list[float]] = [[inset, inset], [side - inset, inset], [side - inset, side - inset],
-                                   [inset, side - inset]]
-    forest: ToolResult = run_tool(state.context, "close_forest_ground", {"seed": SEED})
-    print(f"{state.planet} dressing forest {forest.summary}; forest_gate {forest.data.get('forest_gate')}")
-    if state.planet == FAMILY_PLANETS["temperate"]:
-        run_tool(state.context, "scatter_objects", {
-            "polygon": playable, "preset": "forest_stand", "seed": SEED, "in_forest": True,
-            "density_per_hectare": forest.data["learned"]["trees_per_forest_hectare"],
-            "min_spacing": DRESSING_MIN_SPACING_WORLD})
-    run_tool(state.context, "scatter_objects", {"polygon": playable, "preset": "rock_outcrop", "seed": SEED,
-                                                "density_per_hectare": DRESSING_DENSITY_PER_HECTARE,
-                                                "min_spacing": DRESSING_MIN_SPACING_WORLD})
-
-
-def build_set_pieces(state: ReplayState) -> None:
+def replay_set_pieces(state: ReplayState) -> None:
     """Layer 7: a landmark on a plan_layout site and, on the urban reference, a walled corner district."""
     kinds: list[dict[str, Any]] = run_tool(state.context, "list_landmark_kinds", {}).data["kinds"]
     available: list[str] = [kind["kind"] for kind in kinds if kind["available"]]
@@ -211,14 +174,14 @@ def build_set_pieces(state: ReplayState) -> None:
     if state.planet != FAMILY_PLANETS["urban"]:
         return
     side: float = measure_side_world(state.context.document)
-    inset: float = side * PLAYABLE_INSET_SIDE_RATIO
-    left: float = side - inset - side * DISTRICT_SIDE_RATIO
-    top: float = inset + side * DISTRICT_SIDE_RATIO
-    corner: list[list[float]] = [[left, inset], [side - inset, inset], [side - inset, top], [left, top]]
+    (_, bottom), (right, _) = state.context.document.playable_bounds()
+    left: float = right - side * DISTRICT_SIDE_RATIO
+    top: float = bottom + side * DISTRICT_SIDE_RATIO
+    corner: list[list[float]] = [[left, bottom], [right, bottom], [right, top], [left, top]]
     run_tool(state.context, "build_district", {"area": corner, "composition": "walled", "seed": SEED})
 
 
-def build_gameplay(state: ReplayState) -> None:
+def replay_gameplay(state: ReplayState) -> None:
     """Layer 8b: each base site in the reference's plate slot (captures and reinforcement points went in at 8a)."""
     assert state.paint is not None
     pad_slot: int | None = find_slot_index(state.context.document, state.paint.plate_slot)
@@ -229,16 +192,10 @@ def build_gameplay(state: ReplayState) -> None:
         run_tool(state.context, "build_base_site", {"team": team, "pad_slot": pad_slot, "seed": SEED})
 
 
-def build_look(state: ReplayState) -> None:
-    run_tool(state.context, "copy_environment", {"reference_map": REFERENCE_MAPS[state.planet]})
-    run_tool(state.context, "bake_lighting", {"on": True})
-
-
-# The make_land_map build order; frame_map runs inside relief. Gates are read after each named layer.
-LAYER_BUILDERS: tuple[tuple[str, Callable[[ReplayState], None]], ...] = (
-    ("frame", build_frame_canvas), ("relief", build_relief), ("water", build_water), ("routes", build_routes),
-    ("paint", build_paint), ("dressing", build_dressing), ("set_pieces", build_set_pieces),
-    ("gameplay", build_gameplay), ("look", build_look))
+REPLAY_LAYERS: dict[str, tuple[LayerBuilder, ...]] = {
+    "frame": (build_frame_canvas,), "relief": (build_relief, build_rim), "water": (build_water,), "routes": (),
+    "paint": (build_paint,), "dressing": (build_dressing,), "set_pieces": (), "gameplay": (), "look": (build_look,),
+}
 
 
 def read_gates(state: ReplayState) -> GateSnapshot:
@@ -266,8 +223,26 @@ def replay_layers(state: ReplayState) -> list[tuple[str, GateSnapshot]]:
     readings: list[tuple[str, GateSnapshot]] = []
     deferred_layers: set[str] = set(GATE_READ_AFTER_LAYER)
     relief_bases: dict[int, playability.BaseApproach] = {}
-    for layer, build in LAYER_BUILDERS:
-        build(state)
+    resolved, skeleton = adapt_replay(state)
+    for layer, builders in REPLAY_LAYERS.items():
+        for build in builders:
+            attempt: LayerAttempt = build(state.context, resolved, skeleton, SEED)
+            assert not any(gate.metric.endswith("_refused") for gate in attempt.gates), attempt.notes
+        if layer == "frame":
+            if state.planet == FAMILY_PLANETS["temperate"]:
+                # The product's scaled frame bounds on Endor leave no landmark site for the trail web.
+                side_world: float = measure_side_world(state.context.document)
+                inset_world: float = side_world * TRAIL_WEB_INSET_SIDE_RATIO
+                far_world: float = side_world - inset_world
+                run_tool(state.context, "set_playable_bounds", {"rect": [[inset_world, inset_world], [far_world, far_world]]})
+            for team, position in enumerate((skeleton.base_site, skeleton.entry)):
+                run_tool(state.context, "place_marker", {"kind": "team", "player": team, "position": list(position)})
+        if layer == "routes":
+            replay_routes(state)
+        if layer == "set_pieces":
+            replay_set_pieces(state)
+        if layer == "gameplay":
+            replay_gameplay(state)
         if layer in ("relief", "routes", "dressing", "look"):
             bases: tuple[playability.BaseApproach, ...] = playability.measure_playability(
                 state.context.document, state.context.provider).bases
@@ -317,7 +292,7 @@ def test_later_layers_keep_earlier_gates(shipped_game: headless.Game, family: st
         context, reference_map=REFERENCE_MAPS[planet])[0]
     assert targets.reference is not None
     state: ReplayState = ReplayState(context, planet, tools_reference.read_census_frame_type(
-        shipped_game, REFERENCE_MAPS[planet]), targets.relief_class, targets.reference.paint)
+        shipped_game, REFERENCE_MAPS[planet]), targets.reference.paint)
     readings: list[tuple[str, GateSnapshot]] = replay_layers(state)
     at_layer: dict[str, GateReading] = find_gates_at_their_layer(readings)
     # A gate missing from the last reading lost its measurement (a web no longer found), which also counts as erased.

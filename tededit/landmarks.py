@@ -37,6 +37,22 @@ PLANET_FAMILIES: dict[str, str] = {
     "dagobah": FAMILY_SWAMP, "felucia": FAMILY_SWAMP,
     "shola": FAMILY_VOLCANIC, "mustafar": FAMILY_VOLCANIC,
     "mandalore": FAMILY_URBAN, "bespin": FAMILY_URBAN, "kamino": FAMILY_URBAN, "coruscant": FAMILY_URBAN,
+    # campaign: W_Temp*, w_temprock*, or W_Mud under blue, storm, desert, or murky skies.
+    "abregadorae": FAMILY_TEMPERATE, "atzerri": FAMILY_TEMPERATE, "bestine": FAMILY_TEMPERATE,
+    "carida": FAMILY_TEMPERATE, "eriadu": FAMILY_TEMPERATE, "kashyyyk": FAMILY_TEMPERATE,
+    "kuat": FAMILY_TEMPERATE, "muunilinst": FAMILY_TEMPERATE, "myrkr": FAMILY_TEMPERATE,
+    "thyferra": FAMILY_TEMPERATE, "wayland": FAMILY_TEMPERATE,
+    # campaign: W_Sand_* or W_GeoRockChannel under murky, storm, smog, or volcanic orange skies.
+    "byss": FAMILY_ARID, "fondor": FAMILY_ARID, "korriban": FAMILY_ARID, "rattatak": FAMILY_ARID,
+    # campaign: W_Snow_Sm under snow, blue, or storm skies.
+    "alzociii": FAMILY_FROZEN, "ilum": FAMILY_FROZEN,
+    # campaign: W_Dirt, W_Mud, or W_SmoothDirt under murky skies with rain.
+    "fresia": FAMILY_SWAMP, "jabiim": FAMILY_SWAMP, "nalhutta": FAMILY_SWAMP,
+    # campaign: W_Lava_* under evening desert skies with ash.
+    "aetenii": FAMILY_VOLCANIC, "sullust": FAMILY_VOLCANIC,
+    # campaign: W_Road or W_Urban_* paving under desert, murky, blue, or storm skies.
+    "anaxes": FAMILY_URBAN, "bonadan": FAMILY_URBAN, "corulag": FAMILY_URBAN,
+    "manaan": FAMILY_URBAN, "moncalimari": FAMILY_URBAN, "taris": FAMILY_URBAN,
 }
 
 LAYOUT_CLUSTER = "cluster"

@@ -735,8 +735,8 @@ def _find_reference_city(context: AgentContext) -> reference.UrbanModules | None
     if not planet:
         return None
     try:
-        profiles: tuple[reference.ReferenceProfile, ...] = reference.profile_planet(
-            context.game, planet, "both" if context.game.mod else "stock")
+        profiles: tuple[reference.ReferenceProfile, ...] = reference.profile_document_planet(
+            context.game, context.document, planet, "both" if context.game.mod else "stock")
     except ValueError:
         # A planet without reference maps has no city to learn from; the Mandalore fallbacks apply.
         return None

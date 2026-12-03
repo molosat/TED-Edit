@@ -11,9 +11,10 @@ import numpy as np
 import pytest
 
 from tededit import district, headless, masking, relief_generator, relief_profile, shaping, sites
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import AgentContext, AgentToolError, ToolResult, base_backing, base_layout, reference, run_tool, tools_sites
 from tededit.agent.tools_paint import BASE_PLATE_AREAS_KEY
-from tededit.agent.tools_terrain import GENERATED_HEAP_CELLS, open_planet_skirmish_reference
+from tededit.agent.tools_terrain import GENERATED_HEAP_CELLS, open_planet_reference
 from tededit.document import MapDocument
 from test_agent_sites import BASE_0, PAD_SLOT, ROAD_SLOT, site_context as site_context, stock_game as stock_game  # noqa: F401
 from test_relief_generator_backing import BACK_BEARING_RADIANS, BASE_COORDINATES_CELLS, region as region  # noqa: F401
@@ -59,7 +60,8 @@ def place_team_structure(context: AgentContext, suffix: str, distance_world: flo
 
 @pytest.mark.parametrize("planet", LEARNED_PLANETS)
 def test_reference_layout_splits_core_and_outbuildings(stock_game: headless.Game, planet: str) -> None:  # noqa: F811
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(stock_game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        stock_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None
     stock: headless.Game = reference.stock_context(stock_game)
     profile: base_layout.BaseLayoutProfile = base_layout.measure_base_layout(
@@ -214,7 +216,8 @@ def test_a_radius_390_base_places_every_reference_structure(site_context: AgentC
 def test_forest_reference_learns_a_core_gap_inside_the_general_keep_out(stock_game: headless.Game) -> None:  # noqa: F811
     """the general 90-unit marker keep-out refused every core site, though Endor's Command Centers stand
     24 and 93 units from their markers. The build keeps the reference's smallest gap instead."""
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(stock_game, FOREST_PLANET, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        stock_game, FOREST_PLANET, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None
     stock: headless.Game = reference.stock_context(stock_game)
     profile: base_layout.BaseLayoutProfile = base_layout.measure_base_layout(

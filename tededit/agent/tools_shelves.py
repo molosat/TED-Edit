@@ -430,8 +430,8 @@ def _read_reference_types(context: AgentContext, planet: str, available: dict[st
     if context.game is None or not planet:
         return ReferenceTypes(frozenset(), ())
     try:
-        profiles: tuple[reference.ReferenceProfile, ...] = reference.profile_planet(
-            context.game, planet, "both" if context.game.mod else "stock")
+        profiles: tuple[reference.ReferenceProfile, ...] = reference.profile_document_planet(
+            context.game, context.document, planet, "both" if context.game.mod else "stock")
     except ValueError:
         # A planet without reference maps has nothing of its own to learn; the family pool dresses the shelves.
         return ReferenceTypes(frozenset(), ())

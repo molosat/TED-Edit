@@ -13,12 +13,13 @@ reference heights or outlines are written into the session.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from itertools import combinations
 import json
 import math
 from pathlib import PurePath
+from statistics import median
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
@@ -42,7 +43,7 @@ from .tools_frame import read_frame_ground, read_play_rect
 from .tools_objects import is_deck_dressing
 from .tools_paint import protected_plate_mask, protected_road_mask
 from .tools_relief import _open_named_reference
-from .tools_terrain import (POLYGON, _apply_window, _measure_kept_ground_ratio, open_planet_skirmish_reference,
+from .tools_terrain import (POINT, POLYGON, _apply_window, _measure_kept_ground_ratio, open_planet_reference,
                             polygon_points, read_generated_heaps, read_generated_valley_skeleton,
                             read_recorded_river_crossings, require_land)
 
@@ -120,6 +121,8 @@ POND_MAX_ASPECT_RATIO = 1.8
 # Valley ponds stretch along the surrounding open pocket instead of repeatedly trying round outlines across it.
 HOLLOW_MAX_ASPECT_RATIO = 4.0
 HOLLOW_FIT_RADIUS_RATIO = 2.0
+# Give the lake room to shift into a nearby hollow without searching the whole playable area.
+LAKE_SEARCH_HALF_SIDE_RATIO = 3.0
 # A basin falls from the waterline to its depth over a run chosen so its learned share of cells stays shallow
 # (choose_bowl_run_world); never over less than this.
 MIN_BOWL_WIDTH_WORLD = 2 * shaping.CELL
@@ -158,6 +161,7 @@ MIN_WET_BLOCKED_SHARE_RATIO = 0.5
 # half the reference's.
 BED_SHARE_GATE_FACTOR_RATIO = census.REFERENCE_DEPARTURE_FACTOR_RATIO
 POND_COUNT_GATE_RATIO = census.MIN_POND_COUNT_REFERENCE_RATIO
+REQUESTED_LAKE_COUNT_METRIC = "requested_lake_count"
 # Novelty is judged on the whole pond layout: a window holding one bowl correlates near 1 with any other bowl, so
 # relief's windowed check cannot tell a new layout from a copied one. Layouts are compared blurred over this scale.
 LAYOUT_NOVELTY_BLUR_WORLD = 200.0
@@ -352,7 +356,8 @@ def _open_reference_document(context: AgentContext, arguments: dict[str, Any]) -
         return _open_named_reference(context.game, str(arguments["reference_map"]))[1]
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, layer_profiles.read_document_role(context.document), side_world=side_world)
     return found[1] if found is not None else None
 
 
@@ -386,7 +391,29 @@ def read_learned_water(context: AgentContext, arguments: dict[str, Any]) -> Lear
 
 def _prepare_sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> None:
     if context.document.kind == "land":
-        _PREPARED_WATER[context.document] = read_learned_water(context, arguments)
+        _PREPARED_WATER[context.document] = _read_sink_ponds_water(context, arguments)
+
+
+def _read_sink_ponds_water(context: AgentContext, arguments: dict[str, Any]) -> LearnedWater:
+    learned: LearnedWater = read_learned_water(context, arguments)
+    if "lake_at" not in arguments or learned.profile.pond_count_per_km2 > 0:
+        return learned
+    rows: Sequence[Mapping[str, Any]] = (context.campaign_pool if context.campaign_pool is not None else
+        layer_profiles.read_pool_rows(context.game, layer_profiles.ROLE_CAMPAIGN))
+    wet: list[WaterProfile] = []
+    for row in rows:
+        layers: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
+        if layers and layers.water and layers.water.pond_count_per_km2 > 0:
+            wet.append(layers.water)
+    if not wet:
+        message: str = "No pool map has a lake to learn from."
+        raise AgentToolError(message, result=ToolResult(message, {"gates": {
+            REQUESTED_LAKE_COUNT_METRIC: {"value": 0, "minimum": 1, "passed": False}}}))
+    lake_area_hectares: float = median(_measure_typical_pond_hectares(profile) for profile in wet)
+    profile: WaterProfile = replace(learned.profile, pond_area_hectares=(lake_area_hectares, lake_area_hectares),
+        pond_depth_world=median(profile.pond_depth_world for profile in wet),
+        shore_slope_degrees=median(profile.shore_slope_degrees for profile in wet))
+    return replace(learned, profile=profile, source="campaign pool maps with ponds")
 
 
 def _has_river_channels(document: MapDocument) -> bool:
@@ -1111,11 +1138,15 @@ def count_top_up_ponds(document: MapDocument, profile: WaterProfile, pond_bed_sh
                        region: np.ndarray) -> int:
     """Ponds of the learned typical size (the geometric middle of its area range) that cover pond_bed_share over
     region: a top-up spread over the density count would sink specks under MIN_WET_COMPONENT_HECTARES."""
-    typical_square_world: float = (math.sqrt(profile.pond_area_hectares[0] * profile.pond_area_hectares[1])
-                                   * HECTARE_SQUARE_WORLD)
+    typical_square_world: float = _measure_typical_pond_hectares(profile) * HECTARE_SQUARE_WORLD
     total_square_world: float = (pond_bed_share * document.heights.size * shaping.CELL ** 2
                                  * _measure_region_share(document, region))
     return max(1, round(total_square_world / typical_square_world))
+
+
+def _measure_typical_pond_hectares(profile: WaterProfile) -> float:
+    low_hectares, high_hectares = profile.pond_area_hectares
+    return math.sqrt(low_hectares * high_hectares)
 
 
 def _plan_ponds(document: MapDocument, profile: WaterProfile, pond_bed_share: float, requested_count: int,
@@ -1385,11 +1416,21 @@ def code_pond_water(document: MapDocument, plans: Sequence[PondPlan], level_worl
     return int(newly_coded.sum())
 
 
-def _choose_region(document: MapDocument, arguments: dict[str, Any]) -> np.ndarray:
+def _choose_region(document: MapDocument, arguments: dict[str, Any], lake_area_square_world: float) -> np.ndarray:
     playable: np.ndarray = reference.build_playable_mask(document)
-    if "polygon" not in arguments:
-        return playable
-    return playable & masking.polygon_plane(polygon_points(arguments["polygon"]), playable.shape)
+    if "polygon" in arguments:
+        playable &= masking.polygon_plane(polygon_points(arguments["polygon"]), playable.shape)
+    if "lake_at" in arguments:
+        centre_x: float
+        centre_y: float
+        centre_x, centre_y = arguments["lake_at"]
+        half_side_world: float = LAKE_SEARCH_HALF_SIDE_RATIO * math.sqrt(lake_area_square_world)
+        left: float = centre_x - half_side_world
+        right: float = centre_x + half_side_world
+        bottom: float = centre_y - half_side_world
+        top: float = centre_y + half_side_world
+        playable &= masking.polygon_plane(((left, bottom), (right, bottom), (right, top), (left, top)), playable.shape)
+    return playable
 
 
 def _crop_to_region(field: np.ndarray, region: np.ndarray) -> np.ndarray:
@@ -1467,12 +1508,14 @@ def _judge_gates(learned: LearnedWater, after: WaterProfile, after_bed_share: fl
     CHANNEL_BED_METRIC, 0 without a River) is reported apart and taken off the bed share, as census judges it."""
     target_bed_share: float = choose_target_bed_share(learned)
     judged_bed_share: float = after_bed_share - channel_share
-    is_bed_share_within: bool = (target_bed_share / BED_SHARE_GATE_FACTOR_RATIO <= judged_bed_share
-                                 <= target_bed_share * BED_SHARE_GATE_FACTOR_RATIO)
+    minimum_bed_share: float = target_bed_share / BED_SHARE_GATE_FACTOR_RATIO
+    maximum_bed_share: float = target_bed_share * BED_SHARE_GATE_FACTOR_RATIO
     minimum_count: float = learned.profile.pond_count_per_km2 * POND_COUNT_GATE_RATIO
     return {
         census.WATER_BED_METRIC: {"value": round(judged_bed_share, 4), "target": round(target_bed_share, 4),
-                                  "factor": BED_SHARE_GATE_FACTOR_RATIO, "passed": is_bed_share_within,
+                                  "factor": BED_SHARE_GATE_FACTOR_RATIO,
+                                  "minimum": minimum_bed_share, "maximum": maximum_bed_share,
+                                  "passed": minimum_bed_share <= judged_bed_share <= maximum_bed_share,
                                   census.CHANNEL_BED_METRIC: round(channel_share, 4)},
         census.POND_COUNT_METRIC: {"value": round(after.pond_count_per_km2, 4), "minimum": round(minimum_count, 4),
                                    "passed": after.pond_count_per_km2 >= minimum_count}}
@@ -1566,10 +1609,11 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
     """Sink the learned number of new ponds in open low ground, or top up the ponds already sunk, until the ponds
     outside every River's reach reach the reference's pond share; paint their shores and record them; one undo entry."""
     document: MapDocument = require_land(context)
-    learned: LearnedWater = _PREPARED_WATER.pop(document, None) or read_learned_water(context, arguments)
+    learned: LearnedWater = _PREPARED_WATER.pop(document, None) or _read_sink_ponds_water(context, arguments)
     profile: WaterProfile = learned.profile
     channel_note: str = _describe_channels(profile)
-    if profile.pond_count_per_km2 == 0:
+    is_lake_requested: bool = "lake_at" in arguments
+    if not is_lake_requested and profile.pond_count_per_km2 == 0:
         is_dry: bool = choose_target_bed_share(learned) <= census.DRY_MAP_MAX_WATER_BED_SHARE
         dry_table_action: str = _hide_water_for_dry_target(document, learned) if is_dry else TABLE_KEPT
         table_note: str = "" if dry_table_action == TABLE_KEPT else f"; water {dry_table_action}, so none shows"
@@ -1578,7 +1622,11 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
                            "pond_count": 0, "water_table": dry_table_action, "profile": _round_profile(profile)})
     seed: int = int(arguments.get("seed", DEFAULT_SEED))
     rng: np.random.Generator = np.random.default_rng(seed)
-    region: np.ndarray = _choose_region(document, arguments)
+    lake_area_square_world: float = (_measure_typical_pond_hectares(profile) * HECTARE_SQUARE_WORLD
+                                     if is_lake_requested else 0.0)
+    region: np.ndarray = _choose_region(document, arguments, lake_area_square_world)
+    if is_lake_requested and not region.any():
+        raise AgentToolError("The requested lake area does not overlap playable ground")
     bed_share_before: float = reference.measure_water_bed_share(document)
     flat_share_before: float = measure_playable_flat_share(document)
     approaches_before: dict[int, playability.BaseApproach] = playability.read_team_approaches(document,
@@ -1586,13 +1634,14 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
     rim_rise_before_world: float | None = census.measure_limited_rim_rise_world_units(document)
     level_world: float
     table_action: str
-    target_bed_share: float = choose_target_bed_share(learned)
+    lake_share: float = lake_area_square_world / (document.heights.size * shaping.CELL ** 2)
+    target_bed_share: float = lake_share if is_lake_requested else choose_target_bed_share(learned)
     level_world, table_action = _ensure_water_table(document, target_bed_share)
     # Ponds get the reference's own pond layer whatever channels hold; only water already standing in ponds outside
     # every River's reach comes off it. r49b forest charged a river holding 4.1% of the map to Endor's 4.2% water
     # share and sank no pond.
     existing_pond_share: float = measure_pond_share_outside_rivers(document)
-    if is_pond_share_reached(existing_pond_share, profile.pond_bed_share):
+    if not is_lake_requested and is_pond_share_reached(existing_pond_share, profile.pond_bed_share):
         return ToolResult(f"No ponds sunk: ponds outside any River's reach already cover {existing_pond_share:.3f} of "
                           f"the map, within {1 - POND_SHARE_REACHED_RATIO:.0%} of the reference's "
                           f"{profile.pond_bed_share:.3f} pond share; undo_edit the earlier sink_ponds to sink them "
@@ -1600,14 +1649,22 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
                           {"changed": table_action != TABLE_KEPT, "profile_source": learned.source, "pond_count": 0,
                            "water_table": table_action, "existing_pond_bed_share": round(existing_pond_share, 4),
                            "pond_bed_share_budget": 0.0, "profile": _round_profile(profile)})
+    if is_lake_requested:
+        playable_km2: float = (float(reference.build_playable_mask(document).sum()) * shaping.CELL ** 2
+                               / SQUARE_KILOMETRE_SQUARE_WORLD)
+        target_bed_share = existing_pond_share + lake_share
+        profile = replace(profile, pond_count_per_km2=1 / playable_km2, pond_bed_share=target_bed_share)
+        learned = replace(learned, profile=profile, reference_water_bed_share=target_bed_share)
     pond_bed_share: float = profile.pond_bed_share - existing_pond_share
-    # A map already holding ponds is topped up with ponds of the learned size, not another density's worth.
-    is_top_up: bool = existing_pond_share > 0.0
-    requested_count: int = (count_top_up_ponds(document, profile, pond_bed_share, region) if is_top_up
-                            else count_requested_ponds(document, profile, region))
+    requested_count: int = 1 if is_lake_requested else (
+        count_top_up_ponds(document, profile, pond_bed_share, region) if existing_pond_share > 0.0
+        else count_requested_ponds(document, profile, region))
+    # The planner scales its budget by the region's share; a requested lake keeps its learned area.
+    plan_bed_share: float = (pond_bed_share / _measure_region_share(document, region)
+                             if is_lake_requested else pond_bed_share)
     bases: list[tuple[float, float]] = read_start_marker_positions(document, context.provider)
     kept_ponds: list[PondPlan] = _read_recorded_pond_plans(document)
-    planning: PondPlanning = _plan_ponds(document, profile, pond_bed_share, requested_count, level_world, region,
+    planning: PondPlanning = _plan_ponds(document, profile, plan_bed_share, requested_count, level_world, region,
                                          bases, kept_ponds, rng, context.provider, learned.corridor_width_world)
     plans: list[PondPlan] = planning.plans
     if not plans:
@@ -1625,9 +1682,9 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
     result: ToolResult = _write_basins(
         document, carve_basins_world(heights_world, plans, level_world, profile.shore_slope_degrees,
                                      profile.pond_shallow_share))
-    top_up_plans: list[PondPlan] = _top_up_ponds(document, profile, level_world, region, bases,
-                                                 [*kept_ponds, *plans], rng, context.provider,
-                                                 learned.corridor_width_world)
+    top_up_plans: list[PondPlan] = [] if is_lake_requested else _top_up_ponds(
+        document, profile, level_world, region, bases, [*kept_ponds, *plans], rng, context.provider,
+        learned.corridor_width_world)
     sunk_plans: list[PondPlan] = [*plans, *top_up_plans]
     cleared_dressing_ids: list[int] = _clear_dressing_in_ponds(context, sunk_plans)
     painted: list[str]
@@ -1651,6 +1708,12 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
                     f"{existing_pond_share:.3f} in ponds outside any River's reach), pond share outside rivers "
                     f"{existing_pond_share:.3f} -> {pond_share_after:.3f}, water bed share {bed_share_before:.3f} -> "
                     f"{bed_share_after:.3f}, flat share {flat_share_before:.3f} -> {flat_share_after:.3f}{channel_note}")
+    gates: dict[str, dict[str, object]] = _judge_gates(
+        learned, after, bed_share_after, census.measure_river_channel_bed_share(document).get(census.CHANNEL_BED_METRIC, 0.0))
+    if novelty:
+        correlation: float = novelty["max_reference_correlation"]
+        limit: float = novelty["novelty_warning_correlation"]
+        gates["max_reference_correlation"] = {"value": correlation, "maximum": limit, "passed": correlation <= limit}
     data: dict[str, object] = {
         **result.data, "profile_source": learned.source, "profile": _round_profile(profile), "seed": seed,
         "pond_count": len(sunk_plans), "top_up_pond_count": len(top_up_plans), "requested_pond_count": requested_count,
@@ -1663,8 +1726,7 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
         "before": {census.WATER_BED_METRIC: round(bed_share_before, 4), FLAT_SHARE_METRIC: round(flat_share_before, 4)},
         "after": {census.WATER_BED_METRIC: round(bed_share_after, 4), FLAT_SHARE_METRIC: round(flat_share_after, 4),
                   **_round_profile(after)},
-        "gates": _judge_gates(learned, after, bed_share_after, census.measure_river_channel_bed_share(document).get(
-            census.CHANNEL_BED_METRIC, 0.0)), **novelty}
+        "gates": gates, **novelty}
     if warnings:
         data["warnings"] = warnings
     return ToolResult(summary, data)
@@ -1676,7 +1738,8 @@ def register_water_tools() -> None:
         "pond sizes, depth, shore slope, the share of ponds in the inner playable area, and the bed and shore "
         "textures. Learns from the planet's shipped skirmish map as compare_to_census picks it, else the planet "
         "family's pool (its median density; a family whose median map is dry sinks nothing). A reference without "
-        "ponds sinks nothing and says so; channels are left to carve_path recipe River. Over a dry reference or "
+        "ponds sinks nothing by default; lake_at requests one lake even with a dry reference. "
+        "Channels are left to carve_path recipe River. Over a dry reference or "
         "family median it leaves no water showing, as the reference has it: water turned off, or a table under the "
         "lowest ground for a reference that renders water, unless River channels rely on the table. When water "
         "does not render "
@@ -1709,5 +1772,7 @@ def register_water_tools() -> None:
                            "description": "Learn from this planet family's pool of shipped maps instead."},
                 "polygon": {**POLYGON, "description": "Area to sink ponds in; default the playable area. The pond "
                             "count and water share scale with its share of the playable area."},
+                "lake_at": {**POINT, "description": "Request one lake near this world position. A dry reference "
+                            "uses the median pond area, depth and shore slope of campaign pool maps with ponds."},
                 "seed": {"type": "integer"}}},
         True, sink_ponds, prepare=_prepare_sink_ponds, stage_on_worker=True))

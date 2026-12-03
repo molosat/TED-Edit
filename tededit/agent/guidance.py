@@ -14,7 +14,6 @@ from .tools_relief import MAX_RELIEF_RERUNS
 from .tools_review import LAYER_NAMES, MAX_REVIEW_SCORE, MIN_REVIEW_SCORE, MIN_SAVE_SCORE
 from .tools_water import BED_SHARE_GATE_FACTOR_RATIO, POND_COUNT_GATE_RATIO
 
-PROMPT_NAMES = ("make_land_map", "make_space_map")
 NOTES_PROMPT_NAME = "map_design_notes"
 # Hard cap on the land workflow's length: a review sized the layered method at about 1,200 words, replacing about
 # 4,400 words of planet recipes that agents skimmed.
@@ -27,32 +26,34 @@ MAX_LAYER_GATE_RERUNS = MAX_RELIEF_RERUNS
 KERNEL_CELLS_PER_PATCH = 31
 WORLD_UNITS_PER_PATCH = KERNEL_CELLS_PER_PATCH * GRID_SPACING_WORLD_UNITS
 QUALITY_AND_SAFETY = """
-Quality bar G4: the generated map must look at least as good as Petroglyph's
-shipped maps. An ugly map is a failure even if it is valid.
+An ugly map is a failure even if it is valid.
 Avoid procedural-looking maps: flat empty ground, one texture tiled everywhere,
 props in grids or evenly spaced, hard texture seams, and terrain that rises like
 noise rather than Petroglyph's landforms.
 Preserve the user's work: save with backups and keep each edit undoable.
-Build a requested map from new_land_map or new_space_map. Open shipped and mod
-maps only to study them; never save one as the result unless the user asked to
-modify or derive from that map (save_map_as then needs derived_from_reference).
 Use only validated map-editing tools, never arbitrary code inside TED-Edit.
 Read game and mod assets; write only user-named maps, sidecars and backups or
 TED-Edit's own map folders. Do not modify the game install, registry, arbitrary
 files or network. Registration is a separate user setup action.
 Keep Modern and Legacy behavior and timing unchanged for users without an agent;
 do not add chrome beyond the small connection indicator.
-Ask whether to work live or in the background if the user has not specified.
-Read game_folders before beginning; live needs the editor and Agent bridge on.
-Use standard FoC skirmish conventions. Re-read state after concurrent user edits.
-check_map must show no errors. Warnings also produced by shipped reference maps
-of the same type are acceptable; FoC land normally has two consecutive team base
-markers even with map.num_players set to 4, 6 or 8 (E3 warning).
+Read game_folders before beginning. Re-read state after concurrent user edits.
 After a failed tool call, read its error, inspect the relevant state, correct the
 arguments and retry. A refused tool call changes nothing: change the one argument it names, and
 after two refusals use the fallback the workflow gives. Keep iterating instead of stopping.
 Every warning names what to do; do it, or state in one sentence why not, before the next
 tool call. Repeating a call that warned the same way is a failure.
+"""
+SKIRMISH_REQUIREMENTS = """
+Quality bar G4: the generated map must look at least as good as Petroglyph's shipped maps.
+Build a requested map from new_land_map or new_space_map. Open shipped and mod
+maps only to study them; never save one as the result unless the user asked to
+modify or derive from that map (save_map_as then needs derived_from_reference).
+Ask whether to work live or in the background if the user has not specified.
+Live needs the editor and Agent bridge on. Use standard FoC skirmish conventions.
+check_map must show no errors. Warnings also produced by shipped reference maps
+of the same type are acceptable; FoC land normally has two consecutive team base
+markers even with map.num_players set to 4, 6 or 8 (E3 warning).
 Do not hand-draw base-to-base roads with carve_path when plan_layout and apply_layout can plan them;
 use carve_path for rivers and short connectors, generate_canyon for canyons.
 write_plane is for repairs of a few vertices; never rewrite terrain regions with it.
@@ -246,6 +247,31 @@ SPACE_WORKFLOW = f"""
 9. Save with save_map_as or save_map (backups preserved). Offer to test in game;
    ask the user first before calling test_in_game on the saved, clean map.
 """
+GC_WORKFLOW = """
+Write a brief with map_type gc_land from the user's description. Include their planet or
+environment family and any requested features, size, gameplay counts, style map, seeds or name.
+Ask only for fields that have no default, such as the planet or family when neither was given.
+Call preview_brief. Show the summary and every default it resolved, including the reference pool,
+planet tag, style map, dimensions, feature locations, gameplay counts, map name and seeds.
+
+On approval, call build_map with the brief. Poll read_build by build_id until it finishes or fails.
+Use the returned session to review the working map.
+
+The GC quality bar is the build scorecard, check_map errors, and how the generated map looks beside
+its shipped style map. Report layers short of the bar with their failing measures and report any
+check_map errors. Compare game-camera views against the style map with compare_views, then record
+the visual findings with record_review. To fix a problem, edit the brief and build again, for
+example by changing the style map, a feature or one layer's seed. The skeleton follows the brief seed.
+Review the new build before saving under the user's chosen name with save_map_as.
+"""
+
+PROMPT_WORKFLOWS: dict[str, tuple[str, str]] = {
+    "make_land_map": ("Build a complete land skirmish map to G4.", SKIRMISH_REQUIREMENTS + LAND_WORKFLOW),
+    "make_space_map": ("Build a complete space skirmish map to G4.",
+                       SKIRMISH_REQUIREMENTS + SPACE_WORKFLOW + design_notes.notes_for("space")),
+    "make_map": ("Build a Galactic Conquest land map from a description.", GC_WORKFLOW),
+}
+PROMPT_NAMES: tuple[str, ...] = tuple(PROMPT_WORKFLOWS)
 
 
 def list_prompts() -> types.ListPromptsResult:
@@ -254,10 +280,10 @@ def list_prompts() -> types.ListPromptsResult:
         arguments=[types.PromptArgument(name="kind", required=False,
                                         description="land, space or all (default all)")])
     return types.ListPromptsResult(prompts=[
-        *(types.Prompt(name=name, description=f"Build a complete {name.split('_')[1]} skirmish map to G4.",
+        *(types.Prompt(name=name, description=description,
                        arguments=[types.PromptArgument(name="description", required=True,
                                                        description="The user's map description")])
-          for name in PROMPT_NAMES),
+          for name, (description, _) in PROMPT_WORKFLOWS.items()),
         notes_prompt,
     ])
 
@@ -267,13 +293,11 @@ def get_prompt(name: str, arguments: dict[str, str]) -> types.GetPromptResult:
         if set(arguments) - {"kind"}:
             raise ValueError("map_design_notes takes only kind")
         return _user_message(design_notes.notes_for(arguments.get("kind", "all")))
-    if name not in PROMPT_NAMES:
+    if name not in PROMPT_WORKFLOWS:
         raise ValueError(f"Unknown prompt {name!r}")
     if set(arguments) != {"description"} or not arguments["description"].strip():
         raise ValueError("Supply the user's non-empty description")
-    # Land design notes are observations, not build steps: the layered workflow carries the method and agents fetch
-    # the notes on demand through map_design_notes. The space prompt keeps its notes.
-    workflow: str = LAND_WORKFLOW if name == "make_land_map" else SPACE_WORKFLOW + design_notes.notes_for("space")
+    workflow: str = PROMPT_WORKFLOWS[name][1]
     return _user_message(QUALITY_AND_SAFETY + workflow + "\nUser description:\n" + arguments["description"])
 
 

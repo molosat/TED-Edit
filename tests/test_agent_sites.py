@@ -13,6 +13,7 @@ from editing_helpers import make_editable_map
 
 from tededit import (balance, district, gameplay, headless, landmarks, masking, placement_tools, relief_raster,
                      sites)
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.agent import tools_gameplay, tools_paint, tools_sites, tools_render, tools_terrain
 from tededit.agent.views import AUTHORED_LANDMARKS_KEY
@@ -244,7 +245,8 @@ def test_capture_takes_the_planet_reference_type(site_context: AgentContext, mon
     """The synthetic map holds no planet name, so the planet's shipped map is opened as the tool opens it."""
     side_world: float = (MAP_SIDE_VERTICES - 1) * CELL_WORLD
     monkeypatch.setattr(tools_gameplay, "_open_playability_reference", lambda context, arguments: (
-        tools_gameplay.open_planet_skirmish_reference(context.game, FROZEN_PLANET, side_world)))
+        tools_gameplay.open_planet_reference(
+            context.game, FROZEN_PLANET, ROLE_SKIRMISH, side_world=side_world)))
     result: ToolResult = run_tool(site_context, "place_marker", {"kind": "capture", "position": LANDMARK_OFF_AXIS})
     assert result.data["type"].upper() == HOTH_CAPTURE_TYPE
 

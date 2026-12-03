@@ -143,6 +143,24 @@ notification. From there the listeners redraw the same way they do after an edit
 - [`tededit/changes.py`](../tededit/changes.py): what a notification says has changed.
 - [`tededit/session.py`](../tededit/session.py): the listener that passes each edit on to the controllers and docks.
 
+## Making a map
+
+The MCP prompt `make_map` turns a description into a Galactic Conquest land map. The agent
+writes a brief that names a planet or environment family and includes any features or other
+details you asked for. It uses `preview_brief` to show you the defaults, including the
+shipped style map, map size, gameplay counts and seeds.
+
+Once you approve the brief, `build_map` starts a new background session. The build places
+the campaign markers and uses the style map to guide the terrain, textures, scenery and
+lighting. `read_build` shows the current layer while it runs. When it finishes, you get a
+working `.ted` file in TED-Edit's maps folder, an overview image, a scorecard that lists
+measurements that fell short, and any map check errors.
+
+The agent compares the new map with the style map using `compare_views` and logs its
+findings with `record_review`. To revise the map, the agent can change the style map, a
+feature or a layer's seed in the brief and build again. The agent reviews the build before
+saving it under your chosen name.
+
 ## Saving without damage
 
 <picture>

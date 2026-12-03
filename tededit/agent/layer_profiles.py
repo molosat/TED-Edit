@@ -1,12 +1,15 @@
 """Per-layer learned profiles of land maps for the layered map method, and the targets a session is judged against.
 
 Owns LayerProfiles with its per-layer profile dataclasses, the measured relief class, pooling per-map profiles into
-family targets (median and interquartile range per field), and choosing a session's targets: its planet's shipped
-skirmish map, else the planet family's pool, else every shipped land skirmish map. It does not measure layers: census
+family targets (median and interquartile range per field), reading the shipped land pools (skirmish maps, or the
+numbered campaign maps), and choosing a session's targets: its planet's shipped map, else the planet family's pool,
+else the whole pool. It does not measure layers: census
 measures every land row's LayerProfiles, and each layer's measurer lives with that layer.
 """
 from __future__ import annotations
 
+import functools
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -15,7 +18,8 @@ from typing import Any
 
 import numpy as np
 
-from tededit import fields as map_fields, headless, landmarks, relief_profile, relief_raster, shaping, tier_profile
+from tededit import fields as map_fields, gameplay, headless, kernel, landmarks, relief_profile, relief_raster, shaping, tier_profile
+from tededit.document import MapDocument
 from tededit.forest_ground import NO_FOREST_PROFILE, ForestProfile
 from tededit.route_profile import PurposeProfile, RouteProfile
 from tededit.tier_profile import TierProfile
@@ -49,11 +53,18 @@ POOL_QUARTILES_PERCENT: tuple[float, float, float] = (25.0, 50.0, 75.0)
 # Every shipped land skirmish map is named _MP_LAND_*. Describing only these keeps a cold first call to about a
 # tenth of the full stock census, under the agent tool timeout; rows are still filtered by kind, role and source.
 SHIPPED_LAND_SKIRMISH_PATTERN = "DATA/ART/MAPS/_MP_LAND_*.TED"
+SHIPPED_LAND_CAMPAIGN_PATTERN = "DATA/ART/MAPS/_LAND_PLANET_*.TED"
+ROLE_SKIRMISH = "skirmish"
+ROLE_CAMPAIGN = "campaign"
+# Numbered maps form the campaign pool because their role and planet tags can be missing or inaccurate.
+CAMPAIGN_LAND_MAP_NAME: re.Pattern[str] = re.compile(r"_LAND_PLANET_([A-Z]+)_(\d+)\.TED", re.IGNORECASE)
 SOURCE_PLANET_REFERENCE = "planet reference"
 SOURCE_FAMILY = "family"
-SOURCE_COHORT = "cohort of all shipped land skirmish maps"
-SOURCE_NONE = ("no measured shipped land skirmish maps (is a game configured?); relief class defaults to "
-               + DEFAULT_RELIEF_CLASS)
+SOURCE_COHORT_TEMPLATE = "cohort of all shipped land {role} maps"
+SOURCE_NONE_TEMPLATE = ("no measured shipped land {role} maps (is a game configured?); relief class defaults to "
+                        + DEFAULT_RELIEF_CLASS)
+SOURCE_COHORT = SOURCE_COHORT_TEMPLATE.format(role=ROLE_SKIRMISH)
+SOURCE_NONE = SOURCE_NONE_TEMPLATE.format(role=ROLE_SKIRMISH)
 
 
 @dataclass(frozen=True)
@@ -214,41 +225,60 @@ def choose_forest_profile(targets: LayerTargets) -> ForestProfile:
     return pool_forest_profile(targets.pool)
 
 
+def planet_from_map_name(map_path: str) -> str | None:
+    match: re.Match[str] | None = CAMPAIGN_LAND_MAP_NAME.fullmatch(Path(map_path.replace("\\", "/")).name)
+    return match.group(1).casefold() if match is not None else None
+
+
+def pool_planet(row: Mapping[str, Any]) -> str:
+    # A campaign map's file name names its planet; its planet tag can be blank or misspelled.
+    return planet_from_map_name(row["map"]) or row["planet"] or ""
+
+
+def find_planet_pool_row(rows: Sequence[Mapping[str, Any]], planet: str,
+                         side_world: float) -> Mapping[str, Any] | None:
+    planet_key: str = planet.strip().casefold()
+    matches: list[Mapping[str, Any]] = [row for row in rows if planet_key and pool_planet(row).casefold() == planet_key]
+    return min(matches, key=lambda row: (abs(max(row["size_world_units"]) - side_world), row["map"]),
+               default=None)
+
+
 def _find_reference_row(rows: Sequence[Mapping[str, Any]], planet: str, side_world: float,
-                        reference_map: str | None) -> Mapping[str, Any] | None:
+                        reference_map: str | None, role: str) -> Mapping[str, Any] | None:
     """The named reference_map's row, else the planet's map nearest in size, as compare_to_census picks it."""
     if reference_map is not None:
         wanted: str = reference_map.replace("\\", "/").casefold()
         named: list[Mapping[str, Any]] = [row for row in rows if row["map"].casefold() == wanted
                                           or Path(row["map"]).name.casefold() == wanted]
         if not named:
-            raise AgentToolError(f"No shipped land skirmish map matches reference_map {reference_map!r}; "
+            raise AgentToolError(f"No shipped land {role} map matches reference_map {reference_map!r}; "
                                  "list_reference_maps names them")
         return named[0]
-    matches: list[Mapping[str, Any]] = [row for row in rows if planet and (row["planet"] or "").casefold() == planet]
-    return min(matches, key=lambda row: (abs(max(row["size_world_units"]) - side_world), row["map"]),
-               default=None)
+    return find_planet_pool_row(rows, planet, side_world)
 
 
 def choose_layer_targets(rows: Sequence[Mapping[str, Any]], planet: str, side_world: float,
-                         family: str | None = None, reference_map: str | None = None) -> tuple[LayerTargets, str]:
-    """Targets from shipped land skirmish census rows plus their source label. A named family wins, then a named
-    reference_map, then the planet's map, then the planet's family pool, then the whole cohort. A planet without a
+                         family: str | None = None, reference_map: str | None = None, *,
+                         role: str = ROLE_SKIRMISH) -> tuple[LayerTargets, str]:
+    """Targets from a shipped land census pool plus their source label. A named reference_map wins, then a named
+    family, then the planet's map, then the planet's family pool, then the whole cohort. A planet without a
     reference never raises; an unknown named reference_map does."""
     measured: list[Mapping[str, Any]] = [row for row in rows if read_row_layers(row) is not None]
     planet_key: str = planet.strip().casefold()
-    found: Mapping[str, Any] | None = (None if family is not None
-                                       else _find_reference_row(measured, planet_key, side_world, reference_map))
+    found: Mapping[str, Any] | None = (
+        _find_reference_row(measured, planet_key, side_world, reference_map, role)
+        if reference_map is not None or family is None else None)
     if found is not None:
         return (LayerTargets(read_row_layers(found), None, (found["map"],)),
                 f"{SOURCE_PLANET_REFERENCE} {found['map']}")
     pool_family: str | None = family or landmarks.family_for_planet(planet_key)
     members: list[Mapping[str, Any]] = [row for row in measured if pool_family is not None
-                                        and landmarks.family_for_planet(row["planet"]) == pool_family]
+                                        and landmarks.family_for_planet(pool_planet(row)) == pool_family]
     label: str = f"{SOURCE_FAMILY} {pool_family} ({len(members)} maps)"
     if not members:
         members = measured
-        label = f"{SOURCE_COHORT} ({len(members)} maps)" if members else SOURCE_NONE
+        cohort: str = SOURCE_COHORT_TEMPLATE.format(role=role)
+        label = f"{cohort} ({len(members)} maps)" if members else SOURCE_NONE_TEMPLATE.format(role=role)
     pool: FamilyLayerTargets = pool_family_profiles([read_row_layers(row) for row in members])
     return LayerTargets(None, pool, tuple(row["map"] for row in members)), label
 
@@ -262,7 +292,38 @@ def read_shipped_land_rows(game: headless.Game | None) -> list[Mapping[str, Any]
 
     rows: list[census.CensusRow] = census.build_census(game, "stock",
                                                        map_pattern=SHIPPED_LAND_SKIRMISH_PATTERN).rows
-    return [row for row in rows if row["kind"] == "land" and row["role"] == "skirmish" and row["source"] == "shipped"]
+    return [row for row in rows if row["kind"] == "land" and row["role"] == ROLE_SKIRMISH and row["source"] == "shipped"]
+
+
+def read_campaign_pool_rows(game: headless.Game | None) -> list[Mapping[str, Any]]:
+    if game is None:
+        return []
+    # Census uses layer profiles to measure rows, so importing it here avoids a circular import.
+    from . import census
+
+    rows: list[census.CensusRow] = census.build_census(game, "stock", map_pattern=SHIPPED_LAND_CAMPAIGN_PATTERN).rows
+    shipped_land: list[census.CensusRow] = [row for row in rows if row["kind"] == "land" and row["source"] == "shipped"]
+    return [row for row in shipped_land if planet_from_map_name(row["map"]) is not None]
+
+
+def read_pool_rows(game: headless.Game | None, role: str) -> list[Mapping[str, Any]]:
+    if role == ROLE_SKIRMISH:
+        return read_shipped_land_rows(game)
+    if role == ROLE_CAMPAIGN:
+        return read_campaign_pool_rows(game)
+    raise ValueError(f"Unsupported land map pool role: {role!r}")
+
+
+@functools.cache
+def _read_attacker_entry_crc() -> int:
+    # Placed types store the CRC of their canonical name even when no game catalogue is configured.
+    return kernel.import_kernel_module("crc").eaw_crc32(gameplay.ENTRY_NAME)
+
+
+def read_document_role(document: MapDocument) -> str:
+    attacker_entry_crc: int = _read_attacker_entry_crc()
+    # An Attacker Entry Position identifies a campaign map, which switches every reference pool to campaign maps.
+    return ROLE_CAMPAIGN if any(placed.type_crc == attacker_entry_crc for placed in document.objects) else ROLE_SKIRMISH
 
 
 def read_layer_targets(context: AgentContext, family: str | None = None,
@@ -271,4 +332,5 @@ def read_layer_targets(context: AgentContext, family: str | None = None,
     cohort; see choose_layer_targets."""
     planet: str = str(map_fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    return choose_layer_targets(read_shipped_land_rows(context.game), planet, side_world, family, reference_map)
+    role: str = read_document_role(context.document)
+    return choose_layer_targets(read_pool_rows(context.game, role), planet, side_world, family, reference_map, role=role)

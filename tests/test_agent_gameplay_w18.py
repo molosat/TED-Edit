@@ -9,8 +9,9 @@ import pytest
 
 from gameplay_helpers import gameplay_map, provider_for, record
 from tededit import headless, paths, slope_map
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import AgentContext, ToolResult, playability, run_tool, tools_review
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from test_agent_sites import stock_game as stock_game
 
@@ -151,7 +152,8 @@ def test_report_gates_reach_the_review_state() -> None:
 
 @pytest.mark.parametrize("planet", SHIPPED_PLANETS)
 def test_shipped_map_meets_its_own_reference(stock_game: headless.Game, planet: str) -> None:
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(stock_game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        stock_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None
     document: MapDocument = found[1]
     headless.attach_game(document, stock_game)

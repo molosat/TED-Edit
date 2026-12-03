@@ -31,7 +31,7 @@ from .census_symmetry import XY_DIMENSIONS, REFLECTIONS, SymmetryResult, compute
 from .regularity import RegularityMetrics, find_regular_shapes
 from .reference_spatial import nearest_distances
 
-CACHE_VERSION = 52
+CACHE_VERSION = 53
 ALL_MAPS_PATTERN = "DATA/ART/MAPS/*.TED"
 # Uncached maps are described in worker processes from this many on: each worker first
 # loads the install's names and XML (~5 s), which a short build does not repay.
@@ -358,6 +358,14 @@ class LayoutPoint(TypedDict):
     position_ratio: list[float]
 
 
+class PlayableInsetRow(TypedDict):
+    # Distances in from each map edge (reference.PlayableInset), not coordinates: max_x is the far-edge inset.
+    min_x: float
+    min_y: float
+    max_x: float
+    max_y: float
+
+
 class CensusRow(TypedDict):
     map: str
     kind: str
@@ -367,6 +375,7 @@ class CensusRow(TypedDict):
     source: str
     role: str
     size_world_units: list[float]
+    playable_inset_world: NotRequired[PlayableInsetRow | None]
     area_hectares: float
     num_players: int | None
     terrain: dict[str, Any] | None
@@ -1098,7 +1107,7 @@ def measure_layout_similarity(current: CensusRow, candidate: CensusRow) -> float
             continue
         total_score: float = 0.0
         types: set[str] = {point["type"] for point in current_family_points + candidate_family_points}
-        for name in types:
+        for name in sorted(types):
             current_positions: np.ndarray = np.asarray(
                 [point["position_ratio"] for point in current_family_points if point["type"] == name])
             candidate_positions: np.ndarray = np.asarray(
@@ -1314,7 +1323,7 @@ def _count_landmark_clusters(points: np.ndarray, is_debris: np.ndarray, is_large
 
 
 def choose_biome_cohort(current: CensusRow, rows: list[CensusRow]) -> tuple[list[CensusRow], str]:
-    shipped: list[CensusRow] = [row for row in rows if _is_shipped_skirmish_peer(row, current)]
+    shipped: list[CensusRow] = [row for row in rows if _is_shipped_peer(row, current)]
     if current["kind"] != "land":
         return shipped, "all shipped space"
     planet: str = (current["planet"] or "").casefold()
@@ -1673,9 +1682,12 @@ def describe_document(document: MapDocument, provider: TemplateProvider,
     base_dressing: dict[str, float] = measure_base_dressing(document, provider) if metadata.kind == "land" else {}
     urban: reference.UrbanModules | None = profile.urban_modules[0] if profile.urban_modules else None
     urban_density: UrbanDensity = measure_urban_density(document, provider, urban)
+    inset: reference.PlayableInset | None = (reference.measure_playable_inset_world(document)
+                                             if metadata.kind == "land" else None)
     return CensusRow(map=path, kind=metadata.kind, planet=metadata.planet,
         environments=list(metadata.environments), skydomes=list(metadata.skydomes), source=source,
         role=role, size_world_units=list(metadata.size_world_units), area_hectares=profile.area_hectares,
+        playable_inset_world=cast(PlayableInsetRow, asdict(inset)) if inset is not None else None,
         num_players=players, terrain=terrain, gameplay_layout=asdict(profile.gameplay_layout.maps[0]),
         symmetry=symmetry, texture_palette=palette, categories=categories,
         layout_points=layout_points,
@@ -2173,9 +2185,7 @@ def _profile_samples(current: CensusRow, rows: list[CensusRow], name: str,
                      frame_type: FrameType | None = None) -> list[float]:
     shipped: list[CensusRow] = []
     for row in rows:
-        is_shipped_land: bool = row["source"] == "shipped" and row["kind"] == "land"
-        is_measured_skirmish: bool = row["role"] == "skirmish" and name in (row["terrain"] or {})
-        if is_shipped_land and is_measured_skirmish:
+        if _is_shipped_peer(row, current) and name in (row["terrain"] or {}):
             shipped.append(row)
     same_planet: list[CensusRow] = [row for row in shipped if current["planet"]
         and (row["planet"] or "").casefold() == current["planet"].casefold()]
@@ -2233,14 +2243,14 @@ def _update_profile_comparison(name: str, value: float, values: list[float],
 
 
 def _is_gameplay_peer(current: CensusRow, candidate: CensusRow) -> bool:
-    is_shipped_skirmish: bool = candidate["source"] == "shipped" and candidate["role"] == "skirmish"
-    is_same_layout: bool = candidate["kind"] == current["kind"] and candidate["num_players"] == current["num_players"]
+    # The campaign pool includes maps whose player headers are missing or inaccurate.
+    is_same_layout: bool = (_is_land_campaign(current) or candidate["num_players"] == current["num_players"])
     side_world_units: float = max(current["size_world_units"])
     candidate_side_world_units: float = max(candidate["size_world_units"])
     is_similar_size: bool = (side_world_units / DEFAULT_COMPARISON_SIZE_RATIO <= candidate_side_world_units
                             <= side_world_units * DEFAULT_COMPARISON_SIZE_RATIO)
     has_measurements: bool = "objects" in candidate["gameplay_layout"]
-    return all((is_shipped_skirmish, is_same_layout, is_similar_size, has_measurements))
+    return all((_is_shipped_peer(candidate, current), is_same_layout, is_similar_size, has_measurements))
 
 
 def compare_gameplay(current: CensusRow, rows: list[CensusRow]) -> GameplayComparison:
@@ -2339,8 +2349,16 @@ def _require_team_reinforcement_points(current: CensusRow, cohort: list[CensusRo
     return requirements
 
 
-def _is_shipped_skirmish_peer(row: CensusRow, current: CensusRow) -> bool:
-    return row["source"] == "shipped" and row["role"] == "skirmish" and row["kind"] == current["kind"]
+def _is_land_campaign(row: CensusRow) -> bool:
+    return row["kind"] == "land" and row["role"] == layer_profiles.ROLE_CAMPAIGN
+
+
+def _is_shipped_peer(row: CensusRow, current: CensusRow) -> bool:
+    if row["source"] != "shipped" or row["kind"] != current["kind"]:
+        return False
+    if _is_land_campaign(current):
+        return layer_profiles.planet_from_map_name(row["map"]) is not None
+    return row["role"] == layer_profiles.ROLE_SKIRMISH
 
 
 def _select_cohort_values(name: str, current: CensusRow, rows: list[CensusRow],
@@ -2352,7 +2370,7 @@ def _select_cohort_values(name: str, current: CensusRow, rows: list[CensusRow],
         measured_rows: list[CensusRow] = [row for row in rows if name in measured_peers[id(row)]]
         peers, label = choose_biome_cohort(current, measured_rows)
     else:
-        peers = [row for row in rows if _is_shipped_skirmish_peer(row, current)]
+        peers = [row for row in rows if _is_shipped_peer(row, current)]
         label = "all shipped " + current["kind"]
     values: list[float] = [measured_peers[id(row)][name] for row in peers if name in measured_peers[id(row)]]
     comparison["cohort"] = label
@@ -2376,7 +2394,7 @@ def _compare_detail_metric(name: str, value: float, values: list[float], compari
 
 def _select_planet_reference(current: CensusRow, rows: list[CensusRow],
                              reference_map: str | None) -> CensusRow | None:
-    shipped: list[CensusRow] = [row for row in rows if _is_shipped_skirmish_peer(row, current)]
+    shipped: list[CensusRow] = [row for row in rows if _is_shipped_peer(row, current)]
     if reference_map is not None:
         normalized: str = reference_map.replace("\\", "/").casefold()
         matches: list[CensusRow] = [row for row in shipped
@@ -2602,7 +2620,7 @@ def _choose_water_bed_target(current: CensusRow, rows: list[CensusRow],
     if reference_row is not None:
         reference_share: float | None = measure_row(reference_row).get(WATER_BED_METRIC)
         return (reference_share, reference_row["map"]) if reference_share is not None else None
-    peers: list[CensusRow] = [row for row in rows if _is_shipped_skirmish_peer(row, current)]
+    peers: list[CensusRow] = [row for row in rows if _is_shipped_peer(row, current)]
     family: str | None = landmarks.family_for_planet(current["planet"])
     family_peers: list[CensusRow] = [row for row in peers
                                      if family is not None and landmarks.family_for_planet(row["planet"]) == family]
@@ -2763,7 +2781,13 @@ def _judge_against_reference_city(name: str, reference_map: str, reference_value
              f"Keep within a factor of {REFERENCE_DEPARTURE_FACTOR_RATIO:g}. " + _comparison_hint(name, verdict)))
 
 
-def compare_rows(current: CensusRow, rows: list[CensusRow], options: ComparisonOptions) -> CensusComparison:
+def compare_rows(current: CensusRow, rows: list[CensusRow], options: ComparisonOptions, *,
+                 document_role: str = layer_profiles.ROLE_SKIRMISH) -> CensusComparison:
+    current = dict(current, role=document_role)
+    if _is_land_campaign(current):
+        # The file-name pool defines campaign membership even if the map header says otherwise.
+        rows = [dict(row, role=document_role, planet=layer_profiles.pool_planet(row))
+                for row in rows if _is_shipped_peer(row, current)]
     frame_type: FrameType | None = options.get("frame_type")
     if frame_type is not None and frame_type not in get_args(FrameType):
         raise ValueError("frame_type must be mountain, plateau or none")
@@ -2773,7 +2797,7 @@ def compare_rows(current: CensusRow, rows: list[CensusRow], options: ComparisonO
     size_ratio: float = options.get("size_ratio", DEFAULT_COMPARISON_SIZE_RATIO)
     if size_ratio < 1:
         raise ValueError("size_ratio must be at least 1")
-    filters: CensusFilters = {"kind": current["kind"], "role": options.get("role", "skirmish")}
+    filters: CensusFilters = {"kind": current["kind"], "role": options.get("role", document_role)}
     if options.get("match_size", True):
         filters.update(min_size_world_units=longer_side_world_units / size_ratio,
                        max_size_world_units=longer_side_world_units * size_ratio)
@@ -2831,7 +2855,7 @@ def compare_rows(current: CensusRow, rows: list[CensusRow], options: ComparisonO
             departures.extend(_update_profile_comparison(name, value, shipped_values, comparison))
             continue
         if name == "object_clustering_worst_ratio":
-            values = [row[name] for row in rows if _is_shipped_skirmish_peer(row, current) and row.get(name) is not None]
+            values = [row[name] for row in rows if _is_shipped_peer(row, current) and row.get(name) is not None]
             departures.extend(_update_profile_comparison(name, value, values, comparison))
             continue
         if len(values) < MIN_COMPARISON_MAPS:

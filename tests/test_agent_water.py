@@ -12,11 +12,12 @@ import pytest
 
 from tededit import (headless, kernel, masking, paths, relief_generator, relief_profile, relief_raster, shaping,
                      slope_rule, water_profile)
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, census, layer_profiles, reference, run_tool, tools_paint,
                            tools_paint_reference, tools_terrain, tools_water)
 from tededit.agent.layer_profiles import LayerProfiles
 from tededit.agent.results import ToolResult
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from tededit.water_profile import WaterProfile
 from test_agent_compare_census import make_row
@@ -925,7 +926,8 @@ def shipped_game() -> headless.Game:
 
 
 def _measure_shipped(game: headless.Game, planet: str) -> WaterProfile:
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None, planet
     return tools_water.measure_document_water(found[1])
 
@@ -934,7 +936,8 @@ def test_endor_water_learned(shipped_game: headless.Game) -> None:
     """Learned water (water_profile, 2026-11-11): Endor 10 ponds, 6.1-19.7 ha, depth 20.2, shore 7.9 degrees, bed
     Mud then Sand, pond bed share 0.032; Mandalore one 2 ha pond plus channels 179-322 wide (its water is
     channels); Dagobah a swamp channel over 65% of the map plus specks; Tatooine dry."""
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(shipped_game, "Endor", SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        shipped_game, "Endor", ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None
     endor: WaterProfile = tools_water.measure_document_water(found[1])
     playable_km2: float = (float(reference.build_playable_mask(found[1]).sum()) * shaping.CELL ** 2
@@ -953,8 +956,8 @@ def test_endor_water_learned(shipped_game: headless.Game) -> None:
 def measured_rows(shipped_game: headless.Game) -> list[census.CensusRow]:
     rows: list[census.CensusRow] = []
     for map_path, planet in ((ENDOR_MAP, "Endor"), (TATOOINE_MAP, "Tatooine")):
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(shipped_game, planet,
-                                                                               SHIPPED_SIDE_WORLD)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            shipped_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
         assert found is not None and found[0] == map_path
         rows.append(make_row(map=map_path, planet=planet, size_world_units=[SHIPPED_SIDE_WORLD, SHIPPED_SIDE_WORLD],
                              layers=asdict(census.measure_layer_profiles(found[1]))))

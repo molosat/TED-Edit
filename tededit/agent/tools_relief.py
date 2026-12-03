@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -31,10 +31,10 @@ from . import (base_backing, base_separators, census, layer_profiles, novelty_ca
                tools_reference)
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
-from .tools_sites_pockets import read_reference_approach_range
+from .tools_sites_pockets import measure_reference_approach_range, read_reference_approach_range
 from .tools_terrain import (GENERATED_HEAP_CELLS, GENERATED_VALLEY_SKELETONS, KEPT_GROUND_FADE_WORLD, PLATEAU_TITLE,
                             POLYGON, RELIEF_FALLOFF_SCHEMA, _apply_window, _measure_kept_ground_ratio, _relief_window,
-                            hold_kept_ground, open_planet_skirmish_reference, read_generated_heaps,
+                            hold_kept_ground, open_planet_reference, read_generated_heaps,
                             read_generated_valley_skeleton, require_land, write_generated_relief_record)
 
 DEFAULT_STRENGTH_RATIO = 1.0
@@ -106,6 +106,18 @@ class ReliefMetrics:
     playable_cliff_share: float          # share at or over reference.CLIFF_SLOPE_DEGREES
 
 
+class ReliefGate(TypedDict):
+    value: float
+    minimum: float | None
+    maximum: float | None
+    passed: bool
+
+
+def _measure_gate(value: float, minimum: float | None = None, maximum: float | None = None) -> ReliefGate:
+    return {"value": value, "minimum": minimum, "maximum": maximum,
+            "passed": (minimum is None or value >= minimum) and (maximum is None or value <= maximum)}
+
+
 @dataclass(frozen=True)
 class LearnedRelief:
     """A profile and where it came from; the reference fields are None for a family default."""
@@ -141,18 +153,28 @@ def measure_relief_metrics(document: MapDocument) -> ReliefMetrics:
         float(heights_world.std()), float(np.mean(slopes_degrees >= reference.CLIFF_SLOPE_DEGREES)))
 
 
+def _measure_needle_gates(after: ReliefMetrics, reference_metrics: ReliefMetrics | None) -> dict[str, ReliefGate]:
+    if reference_metrics is None:
+        return {}
+    kurtosis_limit: float = min(census.RELIEF_BLOB_KURTOSIS_MAX,
+                                census.RELIEF_BLOB_KURTOSIS_MAX_REFERENCE_RATIO * reference_metrics.relief_blob_kurtosis)
+    cliff_limit: float = MAX_CLIFF_SHARE_REFERENCE_RATIO * reference_metrics.playable_cliff_share
+    return {"relief_blob_kurtosis": _measure_gate(after.relief_blob_kurtosis, maximum=kurtosis_limit),
+            "playable_cliff_share": _measure_gate(after.playable_cliff_share, maximum=cliff_limit)}
+
+
 def list_needle_problems(after: ReliefMetrics, reference_metrics: ReliefMetrics | None) -> list[str]:
     """Where the generated relief stands as needles against the reference: blob kurtosis or cliff share over its
     limit; nothing for a family default, which has no reference map."""
-    if reference_metrics is None:
+    gates: dict[str, ReliefGate] = _measure_needle_gates(after, reference_metrics)
+    if not gates:
         return []
     problems: list[str] = []
-    kurtosis_limit: float = min(census.RELIEF_BLOB_KURTOSIS_MAX,
-                                census.RELIEF_BLOB_KURTOSIS_MAX_REFERENCE_RATIO * reference_metrics.relief_blob_kurtosis)
-    if after.relief_blob_kurtosis > kurtosis_limit:
+    kurtosis_limit: float | None = gates["relief_blob_kurtosis"]["maximum"]
+    if not gates["relief_blob_kurtosis"]["passed"]:
         problems.append(f"blob kurtosis {after.relief_blob_kurtosis:.1f} over {kurtosis_limit:.1f}")
-    cliff_limit: float = MAX_CLIFF_SHARE_REFERENCE_RATIO * reference_metrics.playable_cliff_share
-    if after.playable_cliff_share > cliff_limit:
+    cliff_limit: float | None = gates["playable_cliff_share"]["maximum"]
+    if not gates["playable_cliff_share"]["passed"]:
         problems.append(f"ground over {reference.CLIFF_SLOPE_DEGREES:g} degrees {after.playable_cliff_share:.1%} "
                         f"over {cliff_limit:.1%}")
     return problems
@@ -232,9 +254,13 @@ def build_shelf_room(learned: LearnedRelief) -> relief_generator.ShelfRoom | Non
 def _open_named_reference(game: headless.Game, name: str) -> tuple[str, MapDocument]:
     stock: headless.Game = reference.stock_context(game)
     wanted: str = name.replace("\\", "/").casefold()
-    for candidate in reference.list_reference_maps(stock.data, kind="land"):
-        if candidate.map.casefold() == wanted or Path(candidate.map).name.casefold() == wanted:
-            return candidate.map, MapDocument.from_bytes(stock.data.read(candidate.map), persist_cache=False)
+    # Reference discovery filters for skirmish player counts, which exclude ordinary campaign style maps.
+    for path in stock.data.list("DATA/ART/MAPS/*.TED"):
+        if path.casefold() != wanted and Path(path).name.casefold() != wanted:
+            continue
+        document: MapDocument = MapDocument.from_bytes(stock.data.read(path), persist_cache=False)
+        if document.kind == "land":
+            return path, document
     raise AgentToolError(f"No shipped land map matches reference_map {name!r}; list_reference_maps names them")
 
 
@@ -248,19 +274,20 @@ def _family_default(family: str | None) -> LearnedRelief:
 
 
 def read_learned_relief(context: AgentContext, arguments: dict[str, Any]) -> LearnedRelief:
-    """family if named; else reference_map if named; else the planet's shipped skirmish map nearest in size; else
+    """reference_map if named; else family if named; else the planet's nearest-size map in the role's pool; else
     the planet family's default. A shipped map is measured once and cached in _LEARNED_RELIEF."""
-    if "family" in arguments:
-        return _family_default(str(arguments["family"]))
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     found: tuple[str, MapDocument] | None = None
     if "reference_map" in arguments:
         if context.game is None:
             raise AgentToolError("reference_map reads a shipped map; configure the game first")
         found = _open_named_reference(context.game, str(arguments["reference_map"]))
+    elif "family" in arguments:
+        return _family_default(str(arguments["family"]))
     elif context.game is not None and planet:
         side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-        found = open_planet_skirmish_reference(context.game, planet, side_world)
+        found = open_planet_reference(
+            context.game, planet, layer_profiles.read_document_role(context.document), side_world=side_world)
     if found is None:
         return _family_default(landmarks.family_for_planet(planet))
     learned: dict[str, LearnedRelief] = _LEARNED_RELIEF.setdefault(context.game.data, {})
@@ -374,21 +401,34 @@ def describe_learned_massifs(profile: relief_profile.ReliefProfile, heap_region:
                         profile.massif_solidity_p50, profile.massif_enclosed_open_share)
 
 
+def _measure_massif_gates(measured: MassifReport, learned: MassifReport) -> dict[str, ReliefGate]:
+    gates: dict[str, ReliefGate] = {}
+    if measured.largest_massif_hectares is not None:
+        gates["largest_massif_hectares"] = _measure_gate(
+            measured.largest_massif_hectares, maximum=MAX_LARGEST_MASSIF_P90_RATIO * learned.massif_area_p90_hectares)
+    if learned.massif_count > 0:
+        gates["massif_count"] = _measure_gate(measured.massif_count, learned.massif_count / MASSIF_COUNT_FACTOR_RATIO,
+                                             learned.massif_count * MASSIF_COUNT_FACTOR_RATIO)
+    if learned.corridor_p50_world > 0:
+        gates["corridor_p50_world"] = _measure_gate(measured.corridor_p50_world,
+            learned.corridor_p50_world / CORRIDOR_WIDTH_FACTOR_RATIO, learned.corridor_p50_world * CORRIDOR_WIDTH_FACTOR_RATIO)
+    return gates
+
+
 def list_massif_problems(measured: MassifReport, learned: MassifReport) -> list[str]:
     """The construction checks a measured relief fails against the learned massifs, as readable phrases."""
     problems: list[str] = []
-    largest_limit_hectares: float = MAX_LARGEST_MASSIF_P90_RATIO * learned.massif_area_p90_hectares
-    if measured.largest_massif_hectares is not None and measured.largest_massif_hectares > largest_limit_hectares:
+    gates: dict[str, ReliefGate] = _measure_massif_gates(measured, learned)
+    largest: ReliefGate | None = gates.get("largest_massif_hectares")
+    if largest is not None and not largest["passed"]:
         problems.append(f"largest massif {measured.largest_massif_hectares:.0f} ha against the learned 90th "
-                        f"percentile {learned.massif_area_p90_hectares:.0f} ha (limit {largest_limit_hectares:.0f}): "
+                        f"percentile {learned.massif_area_p90_hectares:.0f} ha (limit {largest['maximum']:.0f}): "
                         "massifs merged")
-    count_low: float = learned.massif_count / MASSIF_COUNT_FACTOR_RATIO
-    count_high: float = learned.massif_count * MASSIF_COUNT_FACTOR_RATIO
-    if learned.massif_count > 0 and not count_low <= measured.massif_count <= count_high:
+    count: ReliefGate | None = gates.get("massif_count")
+    if count is not None and not count["passed"]:
         problems.append(f"{measured.massif_count} massifs against the learned {learned.massif_count} for this area")
-    corridor_low_world: float = learned.corridor_p50_world / CORRIDOR_WIDTH_FACTOR_RATIO
-    corridor_high_world: float = learned.corridor_p50_world * CORRIDOR_WIDTH_FACTOR_RATIO
-    if learned.corridor_p50_world > 0 and not corridor_low_world <= measured.corridor_p50_world <= corridor_high_world:
+    corridor: ReliefGate | None = gates.get("corridor_p50_world")
+    if corridor is not None and not corridor["passed"]:
         problems.append(f"valley corridor {measured.corridor_p50_world:.0f} world units against the learned "
                         f"{learned.corridor_p50_world:.0f}")
     return problems
@@ -464,7 +504,7 @@ def _measure_novelty(context: AgentContext, learned: LearnedRelief, generated_wo
         null_correlation = novelty_calibration.read_reference_null_correlation(
             context.game, novelty_calibration.RELIEF_HEIGHTS_KIND, learned.source,
             (learned.reference_heights_world, learned.reference_region), build_relief_raster,
-            relief_profile.measure_max_reference_correlation)
+            relief_profile.measure_max_reference_correlation, role=layer_profiles.read_document_role(context.document))
     return novelty_calibration.describe_novelty(correlation, null_correlation)
 
 
@@ -582,14 +622,14 @@ class SeparatedRelief:
 def _generate_separated_relief(context: AgentContext, learned: LearnedRelief, window: shaping.Window,
                                held: shaping.Window, region: np.ndarray, heap_region: np.ndarray, mode: str,
                                seed: int, strength_ratio: float, base_sites: tuple[base_backing.TeamBaseSite, ...],
-                               yard_sites: tuple[base_backing.TeamBaseSite, ...],
+                               reserved_yards: tuple[relief_generator.BaseSite, ...],
                                separators: tuple[relief_generator.BaseSeparators, ...],
                                approach_range: tuple[int, int],
                                separation: base_separators.BaseSeparation) -> SeparatedRelief:
     document: MapDocument = context.document
     generated: relief_generator.GeneratedRelief = relief_generator.generate_relief(region, learned.profile, seed,
-        strength_ratio, heap_region, tuple(base.site for base in base_sites), tuple(base.site for base in yard_sites),
-        separators, build_shelf_room(learned))
+        strength_ratio, heap_region, base_sites=tuple(base.site for base in base_sites), yard_sites=reserved_yards,
+        separators=separators, shelf_room=build_shelf_room(learned))
     relief_world: np.ndarray = generated.heights_world[window.rows, window.cols]
     current_world: np.ndarray = document.heights[window.rows, window.cols].astype(np.float64) * document.height_scale
     # Replace keeps the polygon's mean height so the interior neither sinks nor rises against its surroundings.
@@ -634,8 +674,6 @@ def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> 
     strength_ratio: float = float(arguments.get("strength_ratio", DEFAULT_STRENGTH_RATIO))
     seed: int = int(arguments.get("seed", DEFAULT_SEED))
     learned: LearnedRelief = read_learned_relief(context, arguments)
-    approach_range: tuple[int, int] = read_reference_approach_range(
-        context, str(fields.read_value(document, "map.planet_name") or ""))
     relief_class: str
     relief_class_warning: str | None
     relief_class, relief_class_warning = describe_relief_class(learned)
@@ -653,8 +691,23 @@ def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> 
     massifs_before: MassifReport = measure_massif_report(document)
     held: shaping.Window = hold_kept_ground(document, window)
     planet: str = str(fields.read_value(document, "map.planet_name") or "")
-    separation: base_separators.BaseSeparation = base_separators.read_base_separation(context, planet)
-    yard: base_backing.ReferenceYard | None = base_backing.read_reference_yard(context, planet)
+    approach_range: tuple[int, int]
+    separation: base_separators.BaseSeparation
+    yard: base_backing.ReferenceYard | None
+    if "reference_map" in arguments:
+        assert context.game is not None, "shape_reference_relief requires a configured game for a named reference"
+        map_path: str
+        reference_document: MapDocument
+        map_path, reference_document = _open_named_reference(context.game, learned.source)
+        provider: TemplateProvider = headless.provider_for(reference_document, reference.stock_context(context.game))
+        approach_range = measure_reference_approach_range(reference_document, provider)
+        separation = (base_separators.measure_base_separation(reference_document, provider, map_path)
+                      or base_separators.SHIPPED_BASE_SEPARATION)
+        yard = base_backing.measure_reference_yard(map_path, reference_document, provider)
+    else:
+        approach_range = read_reference_approach_range(context, planet)
+        separation = base_separators.read_base_separation(context, planet)
+        yard = base_backing.read_reference_yard(context, planet)
     # A base whose reference team stands in a ring keeps that team's yard clear and gets a shelf and rim masses round
     # it; the others keep the shipped median yard and one heap behind.
     rings: dict[int, base_backing.RingPlan] = base_separators.plan_team_rings(context, yard, separation)
@@ -662,6 +715,10 @@ def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> 
         context, heap_region, skip_backed=mode != RELIEF_MODE_REPLACE, rings=rings)
     yard_sites: tuple[base_backing.TeamBaseSite, ...] = base_backing.read_base_sites(
         context, heap_region, skip_backed=False, rings=rings)
+    reserved_yards: tuple[relief_generator.BaseSite, ...] = tuple(base.site for base in yard_sites)
+    arrival_yard: relief_generator.BaseSite | None = base_backing.read_campaign_arrival_yard(document)
+    if arrival_yard is not None:
+        reserved_yards += (arrival_yard,)
     # A ring base's shelf leaves it the one opening it plans, so separator heaps split only the other bases' rings.
     separated_sites: tuple[base_backing.TeamBaseSite, ...] = tuple(base for base in base_sites if base.site.wrap is None)
     heap_counts: dict[int, int] = base_separators.list_starting_heap_counts(separated_sites, separation, approach_range)
@@ -672,7 +729,7 @@ def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> 
         separators: tuple[relief_generator.BaseSeparators, ...] = base_separators.plan_base_separators(
             context, separated_sites, separation, heap_counts, seed, attempt)
         candidate: SeparatedRelief = _generate_separated_relief(context, learned, window, held, region, heap_region,
-            mode, seed, strength_ratio, base_sites, yard_sites, separators, approach_range, separation)
+            mode, seed, strength_ratio, base_sites, reserved_yards, separators, approach_range, separation)
         if best is None or candidate.separation_misses < best.separation_misses:
             best = candidate
         # Without separators every attempt generates the same relief, so one is enough.
@@ -755,6 +812,12 @@ def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> 
                     f"against {massifs_learned.corridor_p50_world:.0f}); mean slope "
                     f"{before.playable_mean_slope_degrees:.2f} -> {after.playable_mean_slope_degrees:.2f} degrees, "
                     f"flat share {before.playable_flat_share:.0%} -> {after.playable_flat_share:.0%}")
+    gates: dict[str, ReliefGate] = {**_measure_needle_gates(after, learned.reference_metrics),
+                                   **_measure_massif_gates(massifs_after, massifs_learned)}
+    correlation: object = novelty.get("max_reference_correlation")
+    if correlation is not None:
+        gates["max_reference_correlation"] = _measure_gate(float(correlation),
+            maximum=float(novelty["novelty_warning_correlation"]))
     data: dict[str, object] = {
         **result.data, "profile_source": learned.source, "relief_class": relief_class, "region": scope,
         "reference_frame_type": learned.frame_type, "base_backing": backing,
@@ -769,7 +832,7 @@ def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> 
                                    document.heights.astype(np.float64) * document.height_scale, heap_region), 1),
                                "learned": round(learned.profile.floor_height_world, 1),
                                "set_on_learned_datum": is_on_floor_datum},
-        "reference": _round_metrics(learned.reference_metrics),
+        "reference": _round_metrics(learned.reference_metrics), "gates": gates,
         "shelf_room": _round_shelf_room(learned),
         "massifs": {"before": _round_massifs(massifs_before), "after": _round_massifs(massifs_after),
                     "learned": _round_massifs(massifs_learned)}, **novelty}

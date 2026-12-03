@@ -24,11 +24,12 @@ from tededit import (balance, brushes, fields, frame_builder, gameplay, paths, r
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 
+from .layer_profiles import read_document_role
 from . import census, playability, reference, regularity, tools_review
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
 from .tools_relief import _open_named_reference
-from .tools_terrain import open_planet_skirmish_reference, require_land
+from .tools_terrain import open_planet_reference, require_land
 
 FRAME_TYPES: tuple[str, ...] = ("mountain", "plateau", "dunes", "none")
 # Frame types built from lobed hill masses with spurs and gaps, rather than a plateau band.
@@ -586,7 +587,7 @@ def check_interior(interior: InteriorRelief) -> None:
 
 
 def open_frame_reference(context: AgentContext, arguments: dict[str, Any]) -> tuple[str, MapDocument] | None:
-    """reference_map if named, else the planet's shipped skirmish map nearest in size, as compare_to_census picks it;
+    """reference_map if named, else the planet's nearest-size map in the document's role;
     None without a configured game or a planet, where only the shipped cohort bounds the frame."""
     if "reference_map" in arguments:
         if context.game is None:
@@ -596,7 +597,8 @@ def open_frame_reference(context: AgentContext, arguments: dict[str, Any]) -> tu
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    return open_planet_skirmish_reference(context.game, planet, side_world)
+    return open_planet_reference(
+        context.game, planet, read_document_role(context.document), side_world=side_world)
 
 
 # Opening a shipped map cannot join the tool's single undo entry (document.SCRIPT_REFUSAL), so the prepare hook reads
@@ -608,7 +610,7 @@ def _prepare_frame_map(context: AgentContext, arguments: dict[str, Any]) -> None
     if context.document.kind == "land" and arguments.get("frame_type") != "none":
         _PREPARED_FRAME_REFERENCES[context.document] = read_frame_reference(context, arguments)
         # The uncovered stretches' fill counts share the C1 budget, which the gate's reference counts set.
-        tools_review.read_reference_check_counts(context)
+        tools_review.prepare_reference_check_counts(context, arguments)
 
 
 def read_frame_reference(context: AgentContext, arguments: dict[str, Any]) -> FrameReference | None:
@@ -1854,7 +1856,7 @@ def register_frame_tools() -> None:
         "regions, stored route beds, channels, gameplay markers and the vehicle ground within "
         f"{BASE_GROUND_HOLD_RADIUS_WORLD:g} world units of each base clear, opens a gap at each river mouth and "
         "rim-exit trail end, and refuses when a base would lose an approach. With a planet reference "
-        "(reference_map, else the planet's shipped skirmish map nearest in size) the rim's border p90 and mean rise "
+        "(reference_map, else the planet's nearest-size map in the document's role) the rim's border p90 and mean rise "
         f"over the play median stay within {REFERENCE_RIM_AIM_FACTOR_RATIO:g} times the reference's (warned past "
         f"{REFERENCE_RIM_FACTOR_RATIO:g}), and the mean slope and rolling share of the play area's edge strip within "
         f"{REFERENCE_RIM_FACTOR_RATIO:g} times. Mountain hills are benched (level treads, short steeper faces) until "
@@ -1866,8 +1868,8 @@ def register_frame_tools() -> None:
         "changes and stored routes it pushed over the climb limit."),
         {"type": "object", "properties": {
             "reference_map": {"type": "string",
-                              "description": "Shipped reference path or filename; defaults to the current planet's "
-                                             "nearest-size shipped skirmish map."},
+                              "description": "Shipped path or filename. Defaults to the planet's nearest-size "
+                                             "reference in the document's role."},
             "frame_type": {"type": "string", "enum": list(FRAME_TYPES),
                            "description": "Frame geometry to build. Dunes use the mountain comparison cohort; "
                                           "otherwise pass the same frame_type to compare_to_census."},

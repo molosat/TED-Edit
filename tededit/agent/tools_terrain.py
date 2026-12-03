@@ -3,7 +3,7 @@ Geometry stays in the existing Qt-free cores; authored non-slope codes and prote
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 import json
 import math
@@ -279,10 +279,10 @@ GENERATED_VALLEY_SKELETONS: WeakKeyDictionary[MapDocument, np.ndarray] = WeakKey
 # A carved corridor's shoulder sits a quarter width beyond its bed edge, on the bank (report r28 C4).
 CORRIDOR_SHOULDER_WIDTH_RATIO = 0.75
 # Shipped fine relief per planet and map side, measured once per game install; never serialized.
-_REFERENCE_FINE_RELIEF: WeakKeyDictionary[GameData, dict[tuple[str, float], float | None]] = WeakKeyDictionary()
+_REFERENCE_FINE_RELIEF: WeakKeyDictionary[GameData, dict[tuple[str, str, float], float | None]] = WeakKeyDictionary()
 # The median excursion over chord of the planet reference's river tracks per planet and map side, measured once per
 # game install as _REFERENCE_FINE_RELIEF; None where the reference holds no river track. Never serialized.
-_REFERENCE_RIVER_EXCURSION: WeakKeyDictionary[GameData, dict[tuple[str, float], float | None]] = WeakKeyDictionary()
+_REFERENCE_RIVER_EXCURSION: WeakKeyDictionary[GameData, dict[tuple[str, str, float], float | None]] = WeakKeyDictionary()
 # Shipped river tracks carry W_River_* textures (Naboo W_River_07, Dantooine W_River_12, Mandalore W_River_01).
 RIVER_TRACK_TEXTURE_NAME_PART = "river"
 # A River's learned bends draw again with another seed, at most this many times in all, while the course holds a
@@ -605,7 +605,8 @@ def _read_landform_steep_limit(context: AgentContext) -> float:
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     if context.game is not None and planet:
         try:
-            profiles: tuple[reference.ReferenceProfile, ...] = reference.profile_planet(context.game, planet, "stock")
+            profiles: tuple[reference.ReferenceProfile, ...] = reference.profile_document_planet(
+                context.game, context.document, planet)
         except ValueError as error:
             if not str(error).startswith("No reference maps match"):
                 raise
@@ -1521,19 +1522,32 @@ def _read_reference_fine_relief_world(context: AgentContext) -> float | None:
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    measured: dict[tuple[str, float], float | None] = _REFERENCE_FINE_RELIEF.setdefault(context.game.data, {})
-    key: tuple[str, float] = (planet.casefold(), side_world)
+    measured: dict[tuple[str, str, float], float | None] = _REFERENCE_FINE_RELIEF.setdefault(context.game.data, {})
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[str, str, float] = (role, planet.casefold(), side_world)
     if key in measured:
         return measured[key]
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, role, side_world=side_world)
     measured[key] = census.measure_fine_relief_rms_world_units(found[1]) if found is not None else None
     return measured[key]
 
 
-def open_planet_skirmish_reference(game: headless.Game, planet: str,
-                                   side_world: float) -> tuple[str, MapDocument] | None:
-    """The planet's shipped skirmish map nearest in size (path, document), as compare_to_census picks it."""
+def open_planet_reference(game: headless.Game, planet: str, role: str, *,
+                          side_world: float = 0.0,
+                          campaign_rows: Sequence[Mapping[str, Any]] | None = None) -> tuple[str, MapDocument] | None:
+    """Open the planet's reference nearest the requested side, or the smallest when no size is given."""
+    if role not in (layer_profiles.ROLE_SKIRMISH, layer_profiles.ROLE_CAMPAIGN):
+        raise ValueError(f"Unsupported land map pool role: {role!r}")
     stock: headless.Game = reference.stock_context(game)
+    if role == layer_profiles.ROLE_CAMPAIGN:
+        rows: Sequence[Mapping[str, Any]] = (
+            layer_profiles.read_pool_rows(game, role) if campaign_rows is None else campaign_rows)
+        match: Mapping[str, Any] | None = layer_profiles.find_planet_pool_row(rows, planet, side_world)
+        if match is None:
+            return None
+        map_path: str = match["map"]
+        return map_path, MapDocument.from_bytes(stock.data.read(map_path), persist_cache=False)
     candidates: list[reference.ReferenceMap] = sorted(
         reference.list_reference_maps(stock.data, kind="land", planet=planet),
         key=lambda item: (abs(max(item.size_world_units) - side_world), item.map))
@@ -1725,10 +1739,12 @@ def _read_learned_river_excursion_ratio(context: AgentContext) -> float:
     if context.game is None or not planet:
         return water_profile.NATURAL_RIVER_EXCURSION_CHORD_RATIO
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    measured: dict[tuple[str, float], float | None] = _REFERENCE_RIVER_EXCURSION.setdefault(context.game.data, {})
-    key: tuple[str, float] = (planet.casefold(), side_world)
+    measured: dict[tuple[str, str, float], float | None] = _REFERENCE_RIVER_EXCURSION.setdefault(context.game.data, {})
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[str, str, float] = (role, planet.casefold(), side_world)
     if key not in measured:
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            context.game, planet, role, side_world=side_world)
         measured[key] = _measure_river_track_excursion_ratio(found[1]) if found is not None else None
     learned_ratio: float | None = measured[key]
     return learned_ratio if learned_ratio is not None else water_profile.NATURAL_RIVER_EXCURSION_CHORD_RATIO
@@ -1988,15 +2004,16 @@ class RiverReference:
 def _read_river_reference(context: AgentContext) -> RiverReference:
     from .tools_water import MIN_SHORE_SLOPE_DEGREES, choose_learned_water_profile  # deferred: imports this module
 
-    rows: list[census.CensusRow] = layer_profiles.read_shipped_land_rows(context.game)
+    role: str = layer_profiles.read_document_role(context.document)
+    rows: list[Mapping[str, Any]] = layer_profiles.read_pool_rows(context.game, role)
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    targets: layer_profiles.LayerTargets = layer_profiles.choose_layer_targets(rows, planet, side_world)[0]
+    targets: layer_profiles.LayerTargets = layer_profiles.choose_layer_targets(rows, planet, side_world, role=role)[0]
     shore_slope_degrees: float = max(choose_learned_water_profile(targets).shore_slope_degrees,
                                      MIN_SHORE_SLOPE_DEGREES)
     if targets.reference is None:
         return RiverReference(shore_slope_degrees, None)
-    reference_row: census.CensusRow = next(row for row in rows if row["map"] == targets.maps[0])
+    reference_row: census.CensusRow = cast(census.CensusRow, next(row for row in rows if row["map"] == targets.maps[0]))
     return RiverReference(shore_slope_degrees, census.read_relief_evenness_band(reference_row))
 
 

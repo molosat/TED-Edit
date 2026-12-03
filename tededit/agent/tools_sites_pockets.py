@@ -10,9 +10,10 @@ import numpy as np
 from tededit import balance, headless, paths, shaping, sites
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
+from .layer_profiles import read_document_role
 from . import playability, reference
 from .registry import AgentContext
-from .tools_terrain import open_planet_skirmish_reference, read_generated_heaps
+from .tools_terrain import open_planet_reference, read_generated_heaps
 from .playability import APPROACH_CLASS, BaseApproach, MAX_APPROACH_RING_OPEN_SHARE_RATIO, SHIPPED_BASE_APPROACH_COUNT_RANGE, measure_base_approach
 
 if TYPE_CHECKING:
@@ -22,7 +23,7 @@ EXIT_MERGE_DEGREES = 25.0
 # A road crossing this radius round the base marker leaves the base there: the crossing is one of its exits.
 BASE_EXIT_RADIUS_WORLD = 500.0
 # Reference approach ranges by (game data id, planet, map side); shipped maps never change within a session.
-_APPROACH_RANGE_CACHE: dict[tuple[int, str, float], tuple[int, int]] = {}
+_APPROACH_RANGE_CACHE: dict[tuple[int, str, str, float], tuple[int, int]] = {}
 
 
 class PocketReport(TypedDict):
@@ -119,18 +120,23 @@ def read_reference_approach_range(context: AgentContext, planet: str | None) -> 
     if context.game is None or not planet:
         return SHIPPED_BASE_APPROACH_COUNT_RANGE
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key in _APPROACH_RANGE_CACHE:
         return _APPROACH_RANGE_CACHE[key]
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, role, side_world=side_world)
     if found is None:
         return SHIPPED_BASE_APPROACH_COUNT_RANGE
     stock: headless.Game = reference.stock_context(context.game)
-    measured: playability.PlayabilityMeasurement = playability.measure_playability(
-        found[1], headless.provider_for(found[1], stock))
-    counts: list[int] = [base.approach_count for base in measured.bases]
-    _APPROACH_RANGE_CACHE[key] = (min(counts), max(counts)) if counts else SHIPPED_BASE_APPROACH_COUNT_RANGE
+    _APPROACH_RANGE_CACHE[key] = measure_reference_approach_range(found[1], headless.provider_for(found[1], stock))
     return _APPROACH_RANGE_CACHE[key]
+
+
+def measure_reference_approach_range(document: MapDocument, provider: TemplateProvider) -> tuple[int, int]:
+    measured: playability.PlayabilityMeasurement = playability.measure_playability(document, provider)
+    counts: list[int] = [base.approach_count for base in measured.bases]
+    return (min(counts), max(counts)) if counts else SHIPPED_BASE_APPROACH_COUNT_RANGE
 
 
 def build_approach_crossable(document: MapDocument, provider: TemplateProvider) -> np.ndarray:

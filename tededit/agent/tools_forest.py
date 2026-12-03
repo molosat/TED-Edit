@@ -28,7 +28,7 @@ from .tools_objects import classify_dressing_category, find_forest_ground
 from .tools_paint import ROUTE_CORE_SLOT_KEY
 from .tools_sites import GAMEPLAY_KEEP_CLEAR_RADIUS_WORLD
 from .tools_sites_pockets import build_approach_crossable, read_base_exits, read_reference_approach_range
-from .tools_terrain import open_planet_skirmish_reference, require_land
+from .tools_terrain import open_planet_reference, require_land
 
 CLOSE_FOREST_TITLE = "Close forest ground"
 # A reinforcement point keeps its drop ring plus two cells: the blocker guard refuses any edit crowding the ring.
@@ -61,9 +61,9 @@ YARD_SEARCH_MAX_WORLD = playability.BASE_APPROACH_RADIUS_WORLD
 # Learned profiles are read before the undo step opens (the reference's base approaches open a map document).
 _PREPARED_FOREST: WeakKeyDictionary[MapDocument, LearnedForest] = WeakKeyDictionary()
 # Reference separators by (game data id, planet, map side); shipped maps never change within a session.
-_SEPARATOR_CACHE: dict[tuple[int, str, float], LearnedSeparators] = {}
+_SEPARATOR_CACHE: dict[tuple[int, str, str, float], LearnedSeparators] = {}
 # Reference yard radii, keyed like _SEPARATOR_CACHE.
-_YARD_CACHE: dict[tuple[int, str, float], float] = {}
+_YARD_CACHE: dict[tuple[int, str, str, float], float] = {}
 
 
 @dataclass(frozen=True)
@@ -127,10 +127,12 @@ def read_reference_yard_radius_world(context: AgentContext, planet: str) -> floa
     if context.game is None or not planet:
         return relief_generator.BASE_YARD_RADIUS_WORLD
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key in _YARD_CACHE:
         return _YARD_CACHE[key]
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, role, side_world=side_world)
     if found is None:
         return relief_generator.BASE_YARD_RADIUS_WORLD
     document: MapDocument = found[1]
@@ -175,10 +177,12 @@ def read_reference_separators(context: AgentContext, planet: str) -> LearnedSepa
     if context.game is None or not planet:
         return ENDOR_SEPARATORS
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key in _SEPARATOR_CACHE:
         return _SEPARATOR_CACHE[key]
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, role, side_world=side_world)
     if found is None:
         return ENDOR_SEPARATORS
     path, document = found
@@ -378,9 +382,14 @@ def list_unreachable_markers(context: AgentContext) -> list[str]:
     return unreachable
 
 
-def is_within_factor(value: float, learned: float) -> bool:
+def _measure_learned_gate(value: float, learned: float, digits: int | None = None, *,
+                          note: str | None = None) -> dict[str, object]:
     factor: float = tools_layout.PURPOSE_GATE_FACTOR_RATIO
-    return learned / factor <= value <= learned * factor
+    minimum: float = learned / factor
+    maximum: float = learned * factor
+    is_passing: bool | None = minimum <= value <= maximum if note is None else None
+    return {**tools_layout._gate(tools_layout.GATE_LEARNED, round(value, digits), round(learned, digits),
+                                 is_passing, note), "minimum": minimum, "maximum": maximum}
 
 
 def judge_corridor_agreement(context: AgentContext) -> dict[str, object] | None:
@@ -436,24 +445,21 @@ def judge_forest_gate(context: AgentContext, learned: LearnedForest, measured: F
     unreachable: list[str] = list_unreachable_markers(context)
     rings: list[float] = [round(ring.free_share_ratio, ROUND_DIGITS)
                           for ring in sites.measure_team_drop_rings(context.document, context.provider)]
+    minimum_ring_share: float = sites.MIN_TEAM_DROP_FREE_SHARE_RATIO
     gate: dict[str, dict[str, object]] = {
         "markers_reachable": tools_layout._gate(invariant, unreachable, [], not unreachable),
-        "drop_rings_free": tools_layout._gate(invariant, rings, sites.MIN_TEAM_DROP_FREE_SHARE_RATIO,
-                                              all(share >= sites.MIN_TEAM_DROP_FREE_SHARE_RATIO for share in rings)),
+        "drop_rings_free": {**tools_layout._gate(invariant, rings, minimum_ring_share,
+                                                 all(share >= minimum_ring_share for share in rings)),
+                            "minimum": minimum_ring_share},
         **judge_base_approaches(context, learned, approaches_before)}
     agreement: dict[str, object] | None = judge_corridor_agreement(context)
     if agreement is not None:
         gate["corridor_agreement"] = agreement
-    learned_check: str = tools_layout.GATE_LEARNED
     profile: ForestProfile = learned.profile
-    gate["forest_share"] = tools_layout._gate(learned_check, round(measured.forest_share, ROUND_DIGITS),
-                                              round(profile.forest_share, ROUND_DIGITS),
-                                              is_within_factor(measured.forest_share, profile.forest_share))
+    gate["forest_share"] = _measure_learned_gate(measured.forest_share, profile.forest_share, ROUND_DIGITS)
     shoulder_note: str | None = None if profile.has_trail_bands else "grove mode keeps no learned road shoulder"
-    gate["shoulder_p50"] = tools_layout._gate(
-        learned_check, round(measured.shoulder_p50_world), round(profile.shoulder_p50_world),
-        is_within_factor(measured.shoulder_p50_world, profile.shoulder_p50_world) if profile.has_trail_bands else None,
-        shoulder_note)
+    gate["shoulder_p50"] = _measure_learned_gate(
+        measured.shoulder_p50_world, profile.shoulder_p50_world, note=shoulder_note)
     return gate
 
 

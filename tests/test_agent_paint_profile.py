@@ -49,11 +49,12 @@ import pytest
 
 from editing_helpers import make_editable_map
 from tededit import fields, headless, landmarks, paint_profile, relief_profile, route_profile, shaping, slope_rule
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, layer_profiles, reference, regularity,
                            run_tool)
 from tededit.agent import novelty_calibration, tools_paint, tools_paint_reference
 from tededit.agent.layer_profiles import LayerProfiles, PaintProfile
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from test_agent_look_w10 import far_metrics, tone_row
 from test_agent_routes_layer import plan_with_fair_markers
@@ -596,7 +597,8 @@ def _game_context(game: headless.Game, planet: str | None) -> AgentContext:
 
 
 def _reference_profile(game: headless.Game, planet: str) -> PaintProfile:
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None, planet
     stock: headless.Game = reference.stock_context(game)
     profile: PaintProfile | None = census.measure_paint_layer(found[1], stock.data,
@@ -627,7 +629,8 @@ def test_endor_paint_learned(stock_game: headless.Game) -> None:
 def test_rock_floor_is_learned_from_the_reference(stock_game: headless.Game, planet: str) -> None:
     """rock painted on all the reference's ground at or over its learned floor holds the share its
     rock slots hold, and shipped rock reaches well under the old fixed 18-degree floor."""
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(stock_game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        stock_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None, planet
     profile: PaintProfile = _reference_profile(stock_game, planet)
     floor_degrees: float | None = profile.rock_floor_slope_degrees
@@ -871,7 +874,8 @@ def test_zone_paint_fills_one_body_on_one_side() -> None:
 @pytest.mark.parametrize("planet", (DANTOOINE_PLANET, ENDOR_PLANET))
 def test_dantooine_paints_a_ground_zone_and_endor_a_trail_web(stock_game: headless.Game, planet: str) -> None:
     """Shipped Dantooine's dirt and sand half reads as patch ground with no route profile; Endor keeps its web."""
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(stock_game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        stock_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None, planet
     document: MapDocument = found[1]
     profile: PaintProfile = _reference_profile(stock_game, planet)

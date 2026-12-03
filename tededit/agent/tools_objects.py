@@ -205,13 +205,13 @@ class ReferenceDressingReport(TypedDict):
 # document, which compute_scatter must not) and taken by compute_scatter.
 _PREPARED_PROP_CONTEXTS: weakref.WeakKeyDictionary[MapDocument, dict[str, AnchorContext]] = weakref.WeakKeyDictionary()
 # Prop contexts by (game data id, planet, map side); shipped maps never change within a session.
-_PROP_CONTEXT_CACHE: dict[tuple[int, str, float], dict[str, AnchorContext]] = {}
+_PROP_CONTEXT_CACHE: dict[tuple[int, str, str, float, str | None], dict[str, AnchorContext]] = {}
 # reference_dressing's learned types, read and taken as _PREPARED_PROP_CONTEXTS; None when the planet has no
 # shipped skirmish map.
 _PREPARED_REFERENCE_DRESSING: weakref.WeakKeyDictionary[MapDocument, ReferenceDressing | None] = (
     weakref.WeakKeyDictionary())
 # Learned before filtering to the session's catalogue, keyed as _PROP_CONTEXT_CACHE.
-_REFERENCE_DRESSING_CACHE: dict[tuple[int, str, float], ReferenceDressing | None] = {}
+_REFERENCE_DRESSING_CACHE: dict[tuple[int, str, str, float, str | None], ReferenceDressing | None] = {}
 
 
 @dataclass(frozen=True)
@@ -501,13 +501,13 @@ def classify_dressing_category(name: str) -> str:
     return "props"
 
 
-def _build_preset_layers(context: AgentContext, preset: str) -> tuple[ScatterLayer, ...]:
+def _build_preset_layers(context: AgentContext, preset: str, reference_map: str | None = None) -> tuple[ScatterLayer, ...]:
     if context.document.kind != "land" or context.game is None:
         raise AgentToolError("Dressing presets require a land map and configured game reference profiles")
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
-    if not planet:
+    if not planet and reference_map is None:
         raise AgentToolError("Set map.planet_name before choosing a dressing preset")
-    profiles: tuple[reference.ReferenceProfile, ...] = _read_planet_profiles(context, planet)
+    profiles: tuple[reference.ReferenceProfile, ...] = _read_planet_profiles(context, planet, reference_map)
     populations: dict[str, int] = {}
     available: set[str] = {choice.name.upper() for choice in context.provider.choices()}
     for profile in profiles:
@@ -522,7 +522,8 @@ def _build_preset_layers(context: AgentContext, preset: str) -> tuple[ScatterLay
         if category in groups:
             groups[category].append(WeightedType(type=name, weight=max(WEIGHT_MIN, min(WEIGHT_MAX, count))))
     is_temperate: bool = landmarks.PLANET_FAMILIES.get(planet.casefold()) == landmarks.FAMILY_TEMPERATE
-    if preset == "rock_outcrop" and not groups["rocks"] and is_temperate:
+    use_temperate_fallback: bool = is_temperate and reference_map is None
+    if preset == "rock_outcrop" and not groups["rocks"] and use_temperate_fallback:
         groups["rocks"] = [WeightedType(type=name, weight=WEIGHT_MIN) for name in TEMPERATE_ROCK_FALLBACK_TYPES
                            if name.upper() in available]
     if preset in FLOOR_PRESETS:
@@ -560,10 +561,17 @@ def _build_preset_layers(context: AgentContext, preset: str) -> tuple[ScatterLay
     return tuple(layers)
 
 
-def _read_planet_profiles(context: AgentContext, planet: str) -> tuple[reference.ReferenceProfile, ...]:
+def _read_planet_profiles(context: AgentContext, planet: str,
+                          reference_map: str | None) -> tuple[reference.ReferenceProfile, ...]:
     assert context.game is not None, "planet reference profiles need configured game data"
+    if reference_map is not None:
+        from .tools_relief import _open_named_reference
+
+        map_path, _ = _open_named_reference(context.game, reference_map)
+        return (reference.profile_map(reference.stock_context(context.game), map_path),)
     try:
-        return reference.profile_planet(context.game, planet, "both" if context.game.mod else "stock")
+        return reference.profile_document_planet(context.game, context.document, planet,
+                                                  "both" if context.game.mod else "stock")
     except ValueError as error:
         raise AgentToolError(str(error)) from error
 
@@ -576,18 +584,26 @@ def calculate_preset_base_density(density: float, layers: tuple[ScatterLayer, ..
     return density * (1 - anchor_share_ratio) / ratio_total
 
 
-def learn_prop_contexts(context: AgentContext) -> dict[str, AnchorContext]:
-    """Per prop type (upper case) the planet's shipped skirmish map nearest in size places: its count per hectare of
-    that map and the slope bins under it; cached per game, planet and map size, empty without such a map."""
-    from .tools_terrain import open_planet_skirmish_reference  # deferred: tools_terrain imports this module
+def open_dressing_reference(game: headless.Game, planet: str, role: str, side_world: float,
+                             reference_map: str | None) -> tuple[str, MapDocument] | None:
+    from .tools_relief import _open_named_reference
+    from .tools_terrain import open_planet_reference  # deferred: tools_terrain imports this module
 
+    if reference_map is not None:
+        return _open_named_reference(game, reference_map)
+    return open_planet_reference(game, planet, role, side_world=side_world)
+
+
+def learn_prop_contexts(context: AgentContext, reference_map: str | None = None) -> dict[str, AnchorContext]:
+    """For each prop in the reference, learn its density and the distribution of slopes under it."""
     assert context.game is not None, "prop contexts need configured game data"
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[int, str, str, float, str | None] = (id(context.game.data), role, planet.casefold(), side_world, reference_map)
     if key in _PROP_CONTEXT_CACHE:
         return _PROP_CONTEXT_CACHE[key]
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_dressing_reference(context.game, planet, role, side_world, reference_map)
     if found is None:
         return {}
     document: MapDocument = found[1]
@@ -644,17 +660,16 @@ def sample_slopes_degrees(slopes_degrees: np.ndarray, points_world: np.ndarray) 
     return slopes_degrees[row_indices, column_indices]
 
 
-def learn_reference_dressing(context: AgentContext) -> ReferenceDressing | None:
-    """reference_dressing's types from the planet's shipped skirmish map nearest in size, kept to the session's
-    catalogue; None without such a map."""
-    from .tools_terrain import open_planet_skirmish_reference  # deferred: tools_terrain imports this module
-
+def learn_reference_dressing(context: AgentContext, reference_map: str | None = None) -> ReferenceDressing | None:
+    """Learn the reference's dressing types that are available in the session's catalogue."""
     assert context.game is not None, "reference dressing needs configured game data"
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[int, str, str, float, str | None] = (id(context.game.data), role, planet.casefold(), side_world, reference_map)
     if key not in _REFERENCE_DRESSING_CACHE:
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+        found: tuple[str, MapDocument] | None = open_dressing_reference(
+            context.game, planet, role, side_world, reference_map)
         _REFERENCE_DRESSING_CACHE[key] = None if found is None else bind_dressing_to_features(
             found[0], found[1], headless.provider_for(found[1], reference.stock_context(context.game)))
     learned: ReferenceDressing | None = _REFERENCE_DRESSING_CACHE[key]
@@ -772,18 +787,22 @@ def describe_reference_dressing(dressing: ReferenceDressing, featureless_bound_t
 
 def _prepare_scatter(context: AgentContext, arguments: dict[str, object]) -> None:
     # tools_review imports this module through blockers, so it is imported where it is used.
-    from .tools_review import read_reference_check_counts
+    from .tools_review import prepare_reference_check_counts
 
     # Props outside the playable bounds share the C1 budget, which the gate's reference counts set.
     if arguments.get("allow_outside_playable") and context.document.kind == "land":
-        read_reference_check_counts(context)
+        prepare_reference_check_counts(context, arguments)
     preset: object = arguments.get("preset")
     if preset is None or context.document.kind != "land" or context.game is None:
         return
+    reference_map: str | None = cast(str | None, arguments.get("reference_map"))
     if preset == REFERENCE_DRESSING_PRESET:
-        _PREPARED_REFERENCE_DRESSING[context.document] = learn_reference_dressing(context)
+        _PREPARED_REFERENCE_DRESSING[context.document] = (
+            learn_reference_dressing(context, reference_map) if reference_map is not None
+            else learn_reference_dressing(context))
         return
-    _PREPARED_PROP_CONTEXTS[context.document] = learn_prop_contexts(context)
+    _PREPARED_PROP_CONTEXTS[context.document] = (
+        learn_prop_contexts(context, reference_map) if reference_map is not None else learn_prop_contexts(context))
 
 
 def refuse_past_outside_budget(document: MapDocument, positions: tuple[tuple[float, float], ...]) -> None:
@@ -1006,12 +1025,13 @@ def describe_anchor_placement(layers: tuple[ScatterLayer, ...], caps: dict[str, 
     return tuple(reports)
 
 
-def _measure_reference_density_per_hectare(context: AgentContext, type_names: set[str]) -> float | None:
+def _measure_reference_density_per_hectare(context: AgentContext, type_names: set[str],
+                                           reference_map: str | None) -> float | None:
     """Objects of these types per hectare across the planet's land reference maps; None without game data."""
     if context.game is None:
         return None
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
-    land_profiles: list[reference.ReferenceProfile] = [profile for profile in _read_planet_profiles(context, planet)
+    land_profiles: list[reference.ReferenceProfile] = [profile for profile in _read_planet_profiles(context, planet, reference_map)
                                                        if profile.kind == "land"]
     area_hectares: float = sum(profile.area_hectares for profile in land_profiles)
     count: int = sum(population.count for profile in land_profiles for population in profile.prop_types
@@ -1019,10 +1039,11 @@ def _measure_reference_density_per_hectare(context: AgentContext, type_names: se
     return count / area_hectares if area_hectares else None
 
 
-def _describe_excess_density(context: AgentContext, preset: str, type_names: set[str], added_count: int) -> str | None:
+def _describe_excess_density(context: AgentContext, preset: str, type_names: set[str], added_count: int,
+                             reference_map: str | None) -> str | None:
     """A warning when the map's objects of the preset's types exceed MAX_PRESET_REFERENCE_DENSITY_RATIO times the
     planet reference's count per hectare; the whole map is compared because one stand is rightly denser locally."""
-    reference_per_hectare: float | None = _measure_reference_density_per_hectare(context, type_names)
+    reference_per_hectare: float | None = _measure_reference_density_per_hectare(context, type_names, reference_map)
     if not reference_per_hectare:
         return None
     document: MapDocument = context.document
@@ -1071,6 +1092,7 @@ MAX_AGENT_SCATTER_OBJECTS = 16384
 
 def compute_scatter(context: AgentContext, arguments: dict[str, object]) -> ScatterPreview:
     preset: str | None = cast(str | None, arguments.get("preset"))
+    reference_map: str | None = cast(str | None, arguments.get("reference_map"))
     if preset is not None and "types_with_weights" in arguments:
         raise AgentToolError("Choose preset or types_with_weights, not both")
     if preset != REFERENCE_DRESSING_PRESET and "density_per_hectare" not in arguments:
@@ -1090,7 +1112,7 @@ def compute_scatter(context: AgentContext, arguments: dict[str, object]) -> Scat
         preset_layers = build_reference_dressing_layers(reference_dressing)
         layers = preset_layers
     elif preset is not None:
-        preset_layers = _build_preset_layers(context, preset)
+        preset_layers = _build_preset_layers(context, preset, reference_map)
         contexts: dict[str, AnchorContext] = _PREPARED_PROP_CONTEXTS.pop(context.document, {})
         foreign_type_warning = describe_foreign_preset_types(preset, preset_layers, contexts)
         if preset == "rock_outcrop":
@@ -1118,7 +1140,7 @@ def compute_scatter(context: AgentContext, arguments: dict[str, object]) -> Scat
     learned_trees_per_forest_hectare: float | None = None
     if in_forest:
         filters = replace(filters, codes=frozenset({forest_ground.INFANTRY_ONLY_CODE}))
-        learned_trees_per_forest_hectare = read_learned_trees_per_forest_hectare(context)
+        learned_trees_per_forest_hectare = read_learned_trees_per_forest_hectare(context, reference_map)
     revision: int = document.revision
     ground: scatter.Ground = scatter.Ground.of(document)
     if document.kind == "space":
@@ -1324,7 +1346,7 @@ def compute_scatter(context: AgentContext, arguments: dict[str, object]) -> Scat
     density_warning: str | None = None
     if preset is not None:
         preset_type_names: set[str] = {entry["type"].upper() for layer in preset_layers for entry in layer.weighted}
-        density_warning = _describe_excess_density(context, preset, preset_type_names, len(positions))
+        density_warning = _describe_excess_density(context, preset, preset_type_names, len(positions), reference_map)
     dressing_report: ReferenceDressingReport | None = None
     if reference_dressing is not None:
         dressing_report = describe_reference_dressing(reference_dressing, featureless_bound_types)
@@ -1344,11 +1366,21 @@ def find_forest_ground(document: MapDocument) -> np.ndarray:
             & reference.build_playable_mask(document))
 
 
-def read_learned_trees_per_forest_hectare(context: AgentContext) -> float:
+def read_learned_trees_per_forest_hectare(context: AgentContext, reference_map: str | None = None) -> float:
     """The reference's trees per forest hectare; raises on a map without forest ground, where in_forest has nowhere
     to stand."""
     if not find_forest_ground(context.document).any():
         raise AgentToolError("This map holds no forest ground: call close_forest_ground first, or drop in_forest")
+    if reference_map is not None:
+        from .census import measure_forest_layer
+        from .tools_relief import _open_named_reference
+
+        if context.game is None:
+            raise AgentToolError("reference_map reads a shipped map; configure the game first")
+        _, document = _open_named_reference(context.game, reference_map)
+        provider: TemplateProvider = headless.provider_for(document, reference.stock_context(context.game))
+        forest: forest_ground.ForestProfile | None = measure_forest_layer(document, provider)
+        return forest.trees_per_forest_hectare if forest is not None else 0.0
     targets: layer_profiles.LayerTargets = layer_profiles.read_layer_targets(context)[0]
     return layer_profiles.choose_forest_profile(targets).trees_per_forest_hectare
 
@@ -1563,6 +1595,7 @@ def register_object_tools() -> None:
          "cluster_radius_world": POSITIVE_WORLD, "cluster_falloff": {"type": "number", "minimum": 0},
          "playable_margin_world": {"type": "number", "minimum": 0},
          "allow_outside_playable": {"type": "boolean"},
+         "reference_map": {"type": "string", "description": "Shipped map path or filename to learn the preset from."},
          "polygon": {"type": "array", "minItems": MIN_POLYGON_CORNERS, "items": POINT},
          "density_per_hectare": {"type": "number", "minimum": 0}, "min_spacing": {"type": "number", "minimum": 0},
          "slope_max": {"type": "number", "minimum": 0}, "height_range": POINT, "seed": {"type": "integer"},

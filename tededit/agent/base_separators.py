@@ -17,10 +17,11 @@ from tededit import balance, headless, paths, relief_generator, shaping, slope_r
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 
+from .layer_profiles import read_document_role
 from . import base_backing, playability, reference
 from .registry import AgentContext
 from .tools_sites_pockets import build_approach_crossable, read_carved_base_exits
-from .tools_terrain import open_planet_skirmish_reference
+from .tools_terrain import open_planet_reference
 
 SEPARATOR_CLASS_STEEP = "steep"
 SEPARATOR_CLASS_PASSABILITY = "passability"
@@ -46,7 +47,7 @@ SHIPPED_FALLBACK_SOURCE = "shipped Tatooine and Endor (no planet reference)"
 # missing reference: relief seating misses a ring less open than this.
 SHIPPED_MIN_RING_OPEN_SHARE_RATIO = 0.47
 # Learned separations by (game data id, planet, map side); shipped maps never change within a session.
-_SEPARATION_CACHE: dict[tuple[int, str, float], BaseSeparation] = {}
+_SEPARATION_CACHE: dict[tuple[int, str, str, float], BaseSeparation] = {}
 
 
 @dataclass(frozen=True)
@@ -125,10 +126,12 @@ def read_base_separation(context: AgentContext, planet: str | None) -> BaseSepar
     if context.game is None or not planet:
         return SHIPPED_BASE_SEPARATION
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key in _SEPARATION_CACHE:
         return _SEPARATION_CACHE[key]
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, role, side_world=side_world)
     measured: BaseSeparation | None = None
     if found is not None:
         stock: headless.Game = reference.stock_context(context.game)

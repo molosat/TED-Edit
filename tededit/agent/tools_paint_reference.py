@@ -38,7 +38,7 @@ from .tools_paint import (BAND_FEATURE_SCALE_WORLD, BAND_SLOPE_JITTER_DEGREES, M
                           NATURAL_RULE_MIN_SLOPE_DEGREES, _land_document, judge_border_rock_share,
                           list_road_paint_slots, protected_plate_mask, protected_road_mask, record_generated_paint)
 from .tools_relief import _open_named_reference, read_learned_relief
-from .tools_terrain import open_planet_skirmish_reference
+from .tools_terrain import open_planet_reference
 from .tools_water import rasterize_pond_water, read_pond_shore_textures
 
 PAINT_TITLE = "Paint from reference"
@@ -421,7 +421,7 @@ def read_tone_null_correlation(context: AgentContext, learned: LearnedPaint) -> 
     return novelty_calibration.read_reference_null_correlation(
         context.game, novelty_calibration.PAINT_TONE_KIND, learned.reference_map,
         (learned.reference_luminance, learned.reference_region), build_tone_raster,
-        relief_profile.measure_max_reference_correlation)
+        relief_profile.measure_max_reference_correlation, role=layer_profiles.read_document_role(context.document))
 
 
 def _learn_cached(game: headless.Game, map_path: str, document: MapDocument, source: str) -> LearnedPaint | None:
@@ -434,23 +434,27 @@ def _learn_cached(game: headless.Game, map_path: str, document: MapDocument, sou
     return learned[map_path]
 
 
-def _learn_pool(game: headless.Game, family: str | None) -> LearnedPaint | None:
-    """The family's (else the whole cohort's) shipped land skirmish map with the median texture edge contrast."""
+def _learn_pool(game: headless.Game, family: str | None, role: str) -> LearnedPaint | None:
+    """The family's (else the whole cohort's) map with the median texture edge contrast."""
     stock: headless.Game = reference.stock_context(game)
-    candidates: list[reference.ReferenceMap] = [
-        item for item in reference.list_reference_maps(stock.data, kind="land")
-        if family is None or landmarks.family_for_planet(item.planet or "") == family]
+    map_paths: list[str]
+    if role == layer_profiles.ROLE_CAMPAIGN:
+        map_paths = [row["map"] for row in layer_profiles.read_pool_rows(game, role)
+                     if family is None or landmarks.family_for_planet(layer_profiles.pool_planet(row)) == family]
+    else:
+        map_paths = [item.map for item in reference.list_reference_maps(stock.data, kind="land")
+                     if family is None or landmarks.family_for_planet(item.planet or "") == family]
     label: str = (f"{layer_profiles.SOURCE_FAMILY} {family}" if family is not None
-                  else layer_profiles.SOURCE_COHORT)
-    if family is not None and not candidates:
-        return _learn_pool(game, None)
+                  else layer_profiles.SOURCE_COHORT_TEMPLATE.format(role=role))
+    if family is not None and not map_paths:
+        return _learn_pool(game, None, role)
     members: list[LearnedPaint] = []
-    for candidate in candidates:
-        document: MapDocument = MapDocument.from_bytes(stock.data.read(candidate.map), persist_cache=False)
-        if (document.num_players() or 0) < reference.MIN_SKIRMISH_PLAYERS:
+    for map_path in map_paths:
+        document: MapDocument = MapDocument.from_bytes(stock.data.read(map_path), persist_cache=False)
+        if role == layer_profiles.ROLE_SKIRMISH and (document.num_players() or 0) < reference.MIN_SKIRMISH_PLAYERS:
             continue
-        found: LearnedPaint | None = _learn_cached(game, candidate.map, document,
-                                                   f"{layer_profiles.SOURCE_PLANET_REFERENCE} {candidate.map}")
+        found: LearnedPaint | None = _learn_cached(game, map_path, document,
+                                                   f"{layer_profiles.SOURCE_PLANET_REFERENCE} {map_path}")
         if found is not None and found.reference_edge_contrast is not None:
             members.append(found)
     if not members:
@@ -462,22 +466,23 @@ def _learn_pool(game: headless.Game, family: str | None) -> LearnedPaint | None:
 
 
 def read_learned_paint(context: AgentContext, arguments: dict[str, Any]) -> LearnedPaint | None:
-    """family if named; else reference_map if named; else the planet's shipped skirmish map nearest in size; else
+    """reference_map if named; else family if named; else the planet's nearest-size map in the role's pool; else
     the planet family's median member; else the cohort's. None without a configured game."""
     if context.game is None:
         return None
-    if "family" in arguments:
-        return _learn_pool(context.game, str(arguments["family"]))
     if "reference_map" in arguments:
         map_path, document = _open_named_reference(context.game, str(arguments["reference_map"]))
         return _learn_cached(context.game, map_path, document, f"{layer_profiles.SOURCE_PLANET_REFERENCE} {map_path}")
+    role: str = layer_profiles.read_document_role(context.document)
+    if "family" in arguments:
+        return _learn_pool(context.game, str(arguments["family"]), role)
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    found: tuple[str, MapDocument] | None = (open_planet_skirmish_reference(context.game, planet, side_world)
-                                             if planet else None)
+    found: tuple[str, MapDocument] | None = (
+        open_planet_reference(context.game, planet, role, side_world=side_world) if planet else None)
     if found is not None:
         return _learn_cached(context.game, found[0], found[1], f"{layer_profiles.SOURCE_PLANET_REFERENCE} {found[0]}")
-    return _learn_pool(context.game, landmarks.family_for_planet(planet))
+    return _learn_pool(context.game, landmarks.family_for_planet(planet), role)
 
 
 def _find_free_slots(document: MapDocument) -> list[int]:
@@ -2351,7 +2356,7 @@ def register_paint_reference_tools() -> None:
                    "description": "Learn from this planet family's median shipped map instead."}}
     register(ToolSpec("paint_from_reference", PAINT_TITLE,
         "Generate the ground paint layer in one step from the learned paint profile of the reference (by default the "
-        "planet's shipped skirmish map; else the median member of the planet family's maps, labelled a family "
+        "planet's nearest-size map in the document's role; else the median member of the planet family's maps, labelled a family "
         "gate). Loads the reference's ground textures into free slots, repaints the open ground with its base, "
         "paints its rock slots to the reference's rock share in each slope band (rock that held ground blocks moves "
         f"to gentler ground beside other rock; crisp {ROCK_BLEND_WORLD:g}-unit rims), the border from the reference "

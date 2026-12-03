@@ -32,7 +32,7 @@ from .results import RenderedImage, ToolResult
 from .tools_frame import read_play_rect
 from .tools_render import encode_png
 from .tools_terrain import (HEAP_KIND, PATH_ORGANIC_DEFAULTS, OrganicPathDefaults, POINT, POLYGON,
-                            find_widest_accepted_bridge, mint_path_names, open_planet_skirmish_reference,
+                            find_widest_accepted_bridge, mint_path_names, open_planet_reference,
                             read_generated_heaps,
                             read_generated_valley_skeleton, read_kept_ground, require_land)
 
@@ -198,7 +198,7 @@ class TrailShareTarget:
 
 # Trail web shares measured on shipped references per game install and (planet, map side); None records a reference
 # without a web. Never serialized.
-_LEARNED_TRAIL_SHARES: WeakKeyDictionary[GameData, dict[tuple[str, float], TrailShareTarget | None]] = (
+_LEARNED_TRAIL_SHARES: WeakKeyDictionary[GameData, dict[tuple[str, str, float], TrailShareTarget | None]] = (
     WeakKeyDictionary())
 
 # Base approach count ranges measured on shipped references per game install and reference map path; None records
@@ -224,10 +224,12 @@ def read_learned_trail_share(context: AgentContext) -> TrailShareTarget | None:
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    learned: dict[tuple[str, float], TrailShareTarget | None] = _LEARNED_TRAIL_SHARES.setdefault(context.game.data, {})
-    key: tuple[str, float] = (planet.casefold(), side_world)
+    learned: dict[tuple[str, str, float], TrailShareTarget | None] = _LEARNED_TRAIL_SHARES.setdefault(context.game.data, {})
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[str, str, float] = (role, planet.casefold(), side_world)
     if key not in learned:
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            context.game, planet, role, side_world=side_world)
         share: float = reference.measure_trail_web_share(found[1]) if found is not None else 0.0
         learned[key] = TrailShareTarget(share, found[0]) if found is not None and share > 0 else None
     return learned[key]
@@ -1067,7 +1069,8 @@ def measure_destination_novelty(context: AgentContext, plan: layout_planner.Layo
     null_correlation: float | None = novelty_calibration.read_reference_null_correlation(
         context.game, novelty_calibration.DESTINATION_PATTERN_KIND, map_path,
         _rasterize_served_places(context, reference_document),
-        lambda document: _rasterize_served_places(context, document), tools_water.measure_layout_correlation)
+        lambda document: _rasterize_served_places(context, document), tools_water.measure_layout_correlation,
+        role=layer_profiles.read_document_role(context.document))
     return novelty_calibration.describe_novelty(correlation, null_correlation)
 
 
@@ -1087,7 +1090,7 @@ def measure_web_novelty(context: AgentContext, document: MapDocument, request: l
     assert map_path is not None, "an opened reference map came from a planet reference source"
     null_correlation: float | None = novelty_calibration.read_reference_null_correlation(
         context.game, novelty_calibration.TRAIL_WEB_KIND, map_path, reference_web, _rasterize_reference_web,
-        tools_water.measure_layout_correlation)
+        tools_water.measure_layout_correlation, role=layer_profiles.read_document_role(context.document))
     return novelty_calibration.describe_novelty(correlation, null_correlation)
 
 

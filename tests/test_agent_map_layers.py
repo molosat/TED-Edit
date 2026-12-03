@@ -1,0 +1,337 @@
+"""Exercise the GC layer builders and their scorecards without building a full map."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, replace
+from typing import Any
+
+import pytest
+
+from tededit import headless, scatter, shaping
+from tededit.agent import (AgentContext, ToolResult, census, layer_profiles, reference, registry, tools_objects,
+                           tools_reference, tools_water)
+from tededit.agent import map_layers
+from tededit.agent.gc_skeleton import GcSkeleton, place_skeleton_markers
+from tededit.agent.map_brief import LAYER_NAMES, Feature, ResolvedBrief, derive_seed, parse_brief, resolve_brief
+from tededit.agent.tools_relief import MAX_RELIEF_RERUNS
+from tededit.document import MapDocument
+from tededit.water_profile import DRY_WATER_PROFILE, WaterProfile
+from test_agent_terrain_w7 import configured_game_root
+
+SIDE_PATCHES = 8
+SEED = 7
+NEARBY_ANCHORS_WORLD = 10.0
+CENSUS_GATE_LIMIT = 10.0
+TOOL_GATE_LIMIT = 1.0
+STYLE_MAP = "DATA/ART/MAPS/_LAND_PLANET_TATOOINE_02.TED"
+TIER_MAP = "DATA/ART/MAPS/_LAND_PLANET_DANTOOINE_02.TED"
+TREELESS_MAP = "DATA/ART/MAPS/_LAND_PLANET_GEONOSIS_02.TED"
+SKELETON = GcSkeleton(base_site=(3200.0, 3200.0), base_radius_world=100.0, entry=(1000.0, 1000.0),
+                      reinforcement_anchors=())
+REPLAY_BUILDERS = ("build_frame_canvas", "build_relief", "build_rim", "build_water", "build_paint",
+                   "build_dressing", "build_look")
+
+
+def test_replay_uses_the_product_builders() -> None:
+    import test_agent_layer_replay as replay
+
+    for name in REPLAY_BUILDERS:
+        assert getattr(replay, name) is getattr(map_layers, name)
+    assert tuple(map_layers.LAYER_BUILDERS) == LAYER_NAMES
+
+
+@pytest.fixture
+def context() -> AgentContext:
+    document: MapDocument = MapDocument.new("land", patches=f"{SIDE_PATCHES}x{SIDE_PATCHES}")
+    return AgentContext(document, None, headless.provider_for(document, None))
+
+
+@pytest.fixture
+def resolved() -> ResolvedBrief:
+    return ResolvedBrief(parse_brief({"map_type": "gc_land", "planet": "Tatooine"}), "Tatooine campaign",
+                         (STYLE_MAP,), STYLE_MAP, "arid", "Tatooine", SIDE_PATCHES, "Tatooine test",
+                         dict.fromkeys(LAYER_NAMES, SEED), {}, ())
+
+
+@pytest.fixture
+def pool(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any]]:
+    rows: list[Mapping[str, Any]] = [{"map": STYLE_MAP, "layers": {"relief_class": layer_profiles.RELIEF_CLASS_NONE}}]
+    monkeypatch.setattr(tools_reference, "compare_to_census",
+                        lambda _context, _arguments, *, pool: ToolResult("", {"far_outside_iqr": [], "metrics": {}}))
+    return rows
+
+
+def test_seed_independent_failure_is_not_rerun(context: AgentContext, resolved: ResolvedBrief,
+                                               pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    seeds: list[int] = []
+
+    def paint(_context: AgentContext, name: str, arguments: dict[str, Any]) -> ToolResult:
+        assert name == "paint_from_reference"
+        assert arguments["reference_map"] == STYLE_MAP
+        seeds.append(arguments["seed"])
+        return ToolResult("", {"gates": [{"metric": "paint_share", "value": 0.0, "minimum": TOOL_GATE_LIMIT,
+                                          "passed": False}]})
+
+    monkeypatch.setattr(registry, "run_tool", paint)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "paint", resolved, SKELETON, pool)
+    assert seeds == [SEED]
+    assert outcome.status == "short_of_bar"
+    assert outcome.attempts == 1
+    assert outcome.failing == (map_layers.FailingMeasure("paint_share", 0.0, TOOL_GATE_LIMIT, None),)
+
+
+def test_rim_gates_are_read_after_water(context: AgentContext, resolved: ResolvedBrief,
+                                        pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    rows: list[Mapping[str, Any]] = pool
+
+    def build_water(_context: AgentContext, _resolved: ResolvedBrief, _skeleton: GcSkeleton,
+                    _seed: int) -> map_layers.LayerAttempt:
+        events.append("water")
+        return map_layers.LayerAttempt((), False)
+
+    def compare(_context: AgentContext, _arguments: dict[str, object], *,
+                pool: list[Mapping[str, Any]]) -> ToolResult:
+        assert pool is rows
+        events.append("census")
+        return ToolResult("", {"far_outside_iqr": [{"metric": "rim_area_share"}], "metrics": {
+            "rim_area_share": {"value": 0.0, "minimum_allowed": TOOL_GATE_LIMIT}}})
+
+    monkeypatch.setitem(map_layers.LAYER_BUILDERS, "water", build_water)
+    monkeypatch.setattr(tools_reference, "compare_to_census", compare)
+    rim: map_layers.LayerOutcome = map_layers.run_layer(context, "rim", resolved, SKELETON, pool)
+    assert not events
+    water: map_layers.LayerOutcome = map_layers.run_layer(context, "water", resolved, SKELETON, pool)
+    assert events == ["water", "census"]
+    assert water.status == "passed"
+    assert rim.status == "passed"
+    assert rim.failing == ()
+    assert water.rim_failing == (map_layers.FailingMeasure("rim_area_share", 0.0, TOOL_GATE_LIMIT, None),)
+    completed: map_layers.LayerOutcome = map_layers.complete_rim_outcome(rim, water.rim_failing)
+    assert completed.status == "short_of_bar"
+    assert completed.failing == water.rim_failing
+
+
+def test_dressing_over_budget_uses_style_rock_density(context: AgentContext, resolved: ResolvedBrief,
+                                                      pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    rock_density_per_hectare: float = 0.25
+    rock: tools_objects.AnchorContext = tools_objects.AnchorContext(
+        "PROP_ROCK_CLUSTER_03", rock_density_per_hectare, (), (), 0.0, 0.0, 0.0)
+    dressing: tools_objects.ReferenceDressing = tools_objects.ReferenceDressing(STYLE_MAP, (rock,), {})
+    calls: list[dict[str, object]] = []
+
+    def scatter_objects(_context: AgentContext, name: str, arguments: dict[str, object]) -> ToolResult:
+        assert name == "scatter_objects"
+        assert arguments["reference_map"] == STYLE_MAP
+        calls.append(arguments)
+        if arguments["preset"] == tools_objects.REFERENCE_DRESSING_PRESET:
+            raise registry.AgentToolError("Scatter exceeded its probe budget") from scatter.AreaTooLarge("Probe budget")
+        return ToolResult("", {})
+
+    monkeypatch.setattr(registry, "run_tool", scatter_objects)
+    monkeypatch.setattr(tools_objects, "learn_reference_dressing", lambda _context, _style_map: dressing)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "dressing", resolved, SKELETON, pool)
+    assert outcome.status == "passed"
+    assert len(calls) == 2
+    assert calls[-1]["preset"] == "rock_outcrop"
+    assert calls[-1]["density_per_hectare"] == rock_density_per_hectare
+
+
+def test_short_layer_keeps_last_attempt_and_lists_failing_measures(
+    context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    measurements: list[float] = []
+    census_readings: list[float] = []
+    original: object = context.document.playable_bounds()
+
+    def build(current: AgentContext, name: str, arguments: dict[str, Any]) -> ToolResult:
+        assert name == "shape_reference_relief"
+        assert arguments["reference_map"] == STYLE_MAP
+        assert current.document.playable_bounds() == original
+        inset_world: float = shaping.CELL * (len(measurements) + 1)
+        edge_world: float = (current.document.heights.shape[0] - 1) * shaping.CELL - inset_world
+        measurements.append(inset_world)
+        current.document.set_playable_bounds(((inset_world, inset_world), (edge_world, edge_world)))
+        return ToolResult("", {"gates": {"massif_count": {"value": inset_world, "maximum": TOOL_GATE_LIMIT,
+                                                           "passed": False}}})
+
+    def compare(_context: AgentContext, _arguments: dict[str, object], *,
+                pool: list[Mapping[str, Any]]) -> ToolResult:
+        assert pool == rows
+        census_readings.append(measurements[-1])
+        return ToolResult("", {"far_outside_iqr": [{"metric": "relief_blob_kurtosis"}], "metrics": {
+            "relief_blob_kurtosis": {"value": measurements[-1], "maximum_allowed": CENSUS_GATE_LIMIT}}})
+
+    rows: list[Mapping[str, Any]] = [{**pool[0], "layers": {"relief_class": layer_profiles.RELIEF_CLASS_HEAP}}]
+    monkeypatch.setattr(registry, "run_tool", build)
+    monkeypatch.setattr(tools_reference, "compare_to_census", compare)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "relief", resolved, SKELETON, rows)
+    assert outcome.status == "short_of_bar"
+    assert outcome.attempts == len(measurements) == 1 + MAX_RELIEF_RERUNS
+    assert census_readings == [measurements[-1]]
+    assert outcome.seeds == (SEED, *(derive_seed(SEED, "relief", index) for index in range(1, outcome.attempts)))
+    assert context.document.playable_bounds()[0][0] == measurements[-1]
+    assert set(outcome.failing) == {
+        map_layers.FailingMeasure("massif_count", measurements[-1], None, TOOL_GATE_LIMIT),
+        map_layers.FailingMeasure("relief_blob_kurtosis", measurements[-1], None, CENSUS_GATE_LIMIT),
+    }
+
+
+def test_unmeetable_where_uses_nearest_course_and_notes_it(
+    context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request: ResolvedBrief = replace(resolved, brief=parse_brief({"map_type": "gc_land", "planet": "Tatooine",
+        "features": [{"kind": "canyon", "where": "between_entry_and_base"}]}))
+    entry_x_world, entry_y_world = SKELETON.entry
+    nearby: GcSkeleton = replace(SKELETON, base_site=(entry_x_world + NEARBY_ANCHORS_WORLD, entry_y_world))
+    course: list[list[float]] = []
+
+    def canyon(_context: AgentContext, name: str, arguments: dict[str, Any]) -> ToolResult:
+        assert name == "generate_canyon"
+        course.extend(arguments["points"])
+        return ToolResult("", {})
+
+    monkeypatch.setattr(registry, "run_tool", canyon)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "relief", request, nearby, pool)
+    assert outcome.status == "passed"
+    assert len({point[0] for point in course}) > 2 and len({point[1] for point in course}) > 2
+    assert any("between_entry_and_base" in note and "nearest" in note for note in outcome.notes)
+
+
+@pytest.mark.parametrize(("layer", "kind", "other_tool"), (
+    ("relief", "canyon", "shape_reference_relief"), ("water", "river", "sink_ponds"),
+))
+def test_blocked_course_retries_without_dropping_other_work(
+    context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+    layer: str, kind: str, other_tool: str,
+) -> None:
+    request: ResolvedBrief = replace(resolved, brief=replace(resolved.brief, features=(Feature(kind),)))
+    rows: list[Mapping[str, Any]] = [{**pool[0], "layers": {"relief_class": layer_profiles.RELIEF_CLASS_HEAP}}]
+    blocked: GcSkeleton = replace(SKELETON, base_radius_world=context.document.placement_bounds()[1])
+    calls: list[str] = []
+
+    def record(_context: AgentContext, name: str, _arguments: dict[str, object]) -> ToolResult:
+        calls.append(name)
+        return ToolResult("", {})
+
+    monkeypatch.setattr(registry, "run_tool", record)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, layer, request, blocked, rows)
+    assert calls == [other_tool] * (1 + MAX_RELIEF_RERUNS)
+    assert outcome.failing == (map_layers.FailingMeasure(f"{kind}_course", 1.0, None, 0.0),)
+    assert any("clears the skeleton" in note for note in outcome.notes)
+
+
+@pytest.fixture
+def lake_brief(resolved: ResolvedBrief) -> ResolvedBrief:
+    return replace(resolved, brief=replace(resolved.brief, features=(Feature("lake", "centre"),)))
+
+
+def test_dry_pool_reports_requested_lake_failure(
+    context: AgentContext, lake_brief: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dry: tools_water.LearnedWater = tools_water.LearnedWater(DRY_WATER_PROFILE, STYLE_MAP, None, None, None, None)
+    monkeypatch.setattr(tools_water, "read_learned_water", lambda _context, _arguments: dry)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "water", lake_brief, SKELETON, pool)
+    assert outcome.status == "short_of_bar"
+    assert outcome.attempts == 1
+    assert outcome.failing == (map_layers.FailingMeasure("requested_lake_count", 0.0, 1.0, None),)
+    assert any("No pool map has a lake to learn from" in note for note in outcome.notes)
+
+
+@pytest.fixture(scope="module")
+def game() -> headless.Game:
+    return headless.load_game(configured_game_root())
+
+
+@pytest.fixture(scope="module")
+def style_rows(game: headless.Game) -> list[census.CensusRow]:
+    stock: headless.Game = reference.stock_context(game)
+    return [census.describe_map(stock, path) for path in (STYLE_MAP, TIER_MAP, TREELESS_MAP)]
+
+
+@pytest.fixture
+def stock_context(game: headless.Game, style_rows: list[census.CensusRow],
+                  context: AgentContext, monkeypatch: pytest.MonkeyPatch) -> AgentContext:
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", lambda _game, _role: style_rows)
+    monkeypatch.setattr(census, "build_census", lambda *_arguments, **_options: census.CensusBuild(style_rows))
+    headless.attach_game(context.document, game)
+    configured: AgentContext = AgentContext(context.document, game, headless.provider_for(context.document, game))
+    place_skeleton_markers(configured, SKELETON)
+    return configured
+
+
+def test_tier_style_map_uses_tier_relief(stock_context: AgentContext, style_rows: list[census.CensusRow],
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    tier: census.CensusRow = next(row for row in style_rows if row["map"] == TIER_MAP)
+    assert tier["layers"]["relief_class"] == "tier"
+    resolved: ResolvedBrief = resolve_brief(stock_context.game, parse_brief({"map_type": "gc_land",
+        "planet": "Dantooine", "style_map": TIER_MAP}))
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def record(_context: AgentContext, name: str, arguments: dict[str, object]) -> ToolResult:
+        calls.append((name, arguments))
+        return ToolResult("", {})
+
+    monkeypatch.setattr(registry, "run_tool", record)
+    map_layers.build_relief(stock_context, resolved, SKELETON, SEED)
+    assert calls == [("shape_reference_tiers", {"seed": SEED, "reference_map": tier["map"]})]
+
+
+def test_treeless_style_map_skips_woodland_with_note(stock_context: AgentContext, style_rows: list[census.CensusRow],
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    resolved: ResolvedBrief = resolve_brief(stock_context.game, parse_brief({"map_type": "gc_land",
+        "planet": "Geonosis", "style_map": TREELESS_MAP}))
+    calls: list[dict[str, Any]] = []
+
+    def record(_context: AgentContext, name: str, arguments: dict[str, Any]) -> ToolResult:
+        assert name == "scatter_objects"
+        calls.append(arguments)
+        return ToolResult("", {})
+
+    monkeypatch.setattr(registry, "run_tool", record)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(stock_context, "dressing", resolved, SKELETON, style_rows)
+    assert all(call["preset"] != "forest_stand" for call in calls)
+    assert any("no forest" in note for note in outcome.notes)
+
+
+def test_textures_loaded_before_relief(stock_context: AgentContext, style_rows: list[census.CensusRow]) -> None:
+    resolved: ResolvedBrief = resolve_brief(stock_context.game, parse_brief({"map_type": "gc_land",
+        "planet": "Tatooine", "style_map": STYLE_MAP}))
+    frame: map_layers.LayerAttempt = map_layers.build_frame_canvas(stock_context, resolved, SKELETON, SEED)
+    assert not frame.gates, frame.notes
+    stock: headless.Game = reference.stock_context(stock_context.game)
+    source: MapDocument = MapDocument.from_bytes(stock.data.read(STYLE_MAP), persist_cache=False)
+    assert stock_context.document.layer_names == source.layer_names
+    width_world: float = stock_context.document.placement_bounds()[1]
+    source_width_world: float = source.placement_bounds()[1]
+    assert stock_context.document.playable_bounds()[0][0] / width_world == pytest.approx(
+        source.playable_bounds()[0][0] / source_width_world)
+
+
+def test_explicit_lake_is_built_from_wet_members_of_the_brief_pool(
+    context: AgentContext, lake_brief: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dry: tools_water.LearnedWater = tools_water.LearnedWater(DRY_WATER_PROFILE, STYLE_MAP, None, None, None, None)
+    shallow: WaterProfile = replace(DRY_WATER_PROFILE, pond_count_per_km2=1.0, pond_area_hectares=(4.0, 9.0),
+                                    pond_depth_world=12.0, shore_slope_degrees=10.0)
+    deep: WaterProfile = replace(shallow, pond_area_hectares=(9.0, 36.0), pond_depth_world=22.0,
+                                 shore_slope_degrees=20.0)
+    rows: list[Mapping[str, Any]] = [*pool, *(
+        {"map": path, "layers": {"relief_class": layer_profiles.RELIEF_CLASS_NONE, "water": asdict(profile)}}
+        for path, profile in ((TIER_MAP, shallow), (TREELESS_MAP, deep)))]
+    run_tool: Callable[[AgentContext, str, dict[str, object]], ToolResult] = registry.run_tool
+    profiles: list[dict[str, object]] = []
+
+    def sink(current: AgentContext, name: str, arguments: dict[str, object]) -> ToolResult:
+        result: ToolResult = run_tool(current, name, arguments)
+        profiles.append(result.data["profile"])
+        return result
+
+    monkeypatch.setattr(tools_water, "read_learned_water", lambda _context, _arguments: dry)
+    monkeypatch.setattr(registry, "run_tool", sink)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "water", lake_brief, SKELETON, rows)
+    assert tools_water.read_recorded_ponds(context.document), outcome
+    assert profiles[-1]["pond_area_hectares"] == (12.0, 12.0)
+    assert profiles[-1]["pond_depth_world"] == 17.0
+    assert profiles[-1]["shore_slope_degrees"] == 15.0

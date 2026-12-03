@@ -11,8 +11,9 @@ import numpy as np
 import pytest
 
 from tededit import district, headless, masking, shaping, sites, slope_map, slope_rule
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import base_layout, playability, reference, tools_sites
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from test_agent_sites import stock_game as stock_game  # noqa: F401
 
@@ -139,7 +140,8 @@ def test_only_a_core_wider_than_the_plate_reach_makes_a_yard(stock_game: headles
     stock: headless.Game = reference.stock_context(stock_game)
     reach_by_planet: dict[str, float | None] = {}
     for planet in ("Hoth", "Endor"):
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(stock_game, planet, SHIPPED_SIDE_WORLD)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            stock_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
         assert found is not None
         profile: base_layout.BaseLayoutProfile = base_layout.measure_base_layout(
             found[0], found[1], headless.provider_for(found[1], stock))

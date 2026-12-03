@@ -12,11 +12,12 @@ import numpy as np
 import pytest
 
 from tededit import headless, kernel, layout_planner, relief_profile, route_profile, shaping
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, census, layer_profiles, reference, regularity, run_tool, tools_layout,
                            tools_water)
 from tededit.agent.results import ToolResult
 from tededit.agent.layer_profiles import LayerProfiles
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from tededit.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
 from gameplay_helpers import catalogue
@@ -312,7 +313,8 @@ def shipped_game() -> headless.Game:
 
 
 def _measure_shipped(game: headless.Game, planet: str) -> RouteProfile:
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None, planet
     return census.measure_route_layer(found[1])
 

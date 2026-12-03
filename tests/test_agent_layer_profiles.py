@@ -10,9 +10,10 @@ import pytest
 
 from tededit import forest_ground, headless, tier_profile, water_profile, woodland
 from tededit.route_profile import NO_ROUTE_PROFILE
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import AgentContext, census, layer_profiles, reference, tools_reference
 from tededit.agent.layer_profiles import LayerProfiles, LayerTargets
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 from test_agent_compare_census import make_row
@@ -100,7 +101,8 @@ def test_relief_class_is_measured() -> None:
         "Mandalore": (layer_profiles.RELIEF_CLASS_TIER,),
         "Yavin": (layer_profiles.RELIEF_CLASS_TIER, layer_profiles.RELIEF_CLASS_MASSIF)}
     for planet, allowed in expected_classes.items():
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(game, planet, SHIPPED_SIDE_WORLD)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
         assert found is not None, planet
         assert census.measure_layer_profiles(found[1]).relief_class in allowed, planet
     mandalore: reference.ReferenceProfile = next(profile for profile in reference.profile_planet(game, "Mandalore")

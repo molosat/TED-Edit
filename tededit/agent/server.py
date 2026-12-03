@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
 from functools import partial
 
@@ -20,6 +21,8 @@ from .results import (REPLY_BUDGET_CHARACTERS, SUMMARY_TEXT_MAX_CHARACTERS, Resu
                       ToolResult, measure_key_characters, outline_result, read_result_page)
 from .sessions import SessionTable
 from . import guidance
+from .map_brief import BRIEF_INPUT_SCHEMA
+from .map_builder import build_map, read_build, refuse_build_session
 from .register_clients import (
     RegistrationPlan, apply_registration, installed_server_executable,
     planned_registration, production_roaming_root,
@@ -28,11 +31,19 @@ from .tools_render import register_render_tools
 from .tools_sessions import SESSION_HANDLERS, register_session_tools
 
 READ_RESULT_TOOL = "read_result"
+READ_BUILD_TOOL = "read_build"
+TABLE_HANDLERS: dict[str, Callable[[SessionTable, dict[str, object]], ToolResult]] = {
+    **SESSION_HANDLERS, "build_map": build_map, READ_BUILD_TOOL: read_build,
+}
 
 
 # _on_mcp_tool_called answers read_result through read_stored_result: only the server holds the ResultStore.
 def _require_server_store(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
     raise AgentToolError("read_result must be called through the MCP server")
+
+
+def _require_server_build(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
+    raise AgentToolError("build_map and read_build must be called through the MCP server")
 
 
 def register_read_result_tool() -> None:
@@ -52,17 +63,31 @@ def register_read_result_tool() -> None:
 register_session_tools()
 register_render_tools()
 register_read_result_tool()
+register(ToolSpec(
+    "build_map", "Build map",
+    "Start a background Galactic Conquest land map build from a brief. Use read_build to follow it.",
+    {"type": "object", "properties": {"brief": BRIEF_INPUT_SCHEMA},
+     "required": ["brief"], "additionalProperties": False},
+    False, _require_server_build,
+))
+register(ToolSpec(
+    READ_BUILD_TOOL, "Read build",
+    "Read a map build's current layer or its finished scorecard, working path and overview.",
+    {"type": "object", "properties": {"build_id": {"type": "string"}},
+     "required": ["build_id"], "additionalProperties": False},
+    False, _require_server_build,
+))
 
 # These queries read configured game data; the temporary context is never a map session.
 SESSION_OPTIONAL_TOOLS = frozenset((
     "list_reference_maps", "reference_profile", "map_census", "list_bridges", "list_terrain_textures",
-    "list_palettes", "list_backdrop_types", "object_catalogue",
+    "list_palettes", "list_backdrop_types", "object_catalogue", "preview_brief",
 ))
 
 
 def tool_schema(name: str) -> dict[str, object]:
     schema: dict[str, object] = TOOLS[name].resolve_schema()
-    if name not in SESSION_HANDLERS and name != READ_RESULT_TOOL:
+    if name not in TABLE_HANDLERS and name != READ_RESULT_TOOL:
         properties: dict[str, object] = dict(schema.get("properties", {}))
         properties["session"] = {"type": "string"}
         schema["properties"] = properties
@@ -87,8 +112,10 @@ def call_tool(
         raise AgentToolError(f"Unknown tool {name!r}")
     _validate(arguments, tool_schema(name), name)
     try:
-        if name in SESSION_HANDLERS:
-            return SESSION_HANDLERS[name](table, arguments)
+        if "session" in arguments:
+            refuse_build_session(table, str(arguments["session"]))
+        if name in TABLE_HANDLERS:
+            return TABLE_HANDLERS[name](table, arguments)
         if name in SESSION_OPTIONAL_TOOLS and "session" not in arguments:
             return run_tool(table.reference_context(), name, arguments)
         session_id: str = str(arguments["session"])
@@ -171,6 +198,9 @@ def create_server(table: SessionTable | None = None) -> Server:
             if params.name == READ_RESULT_TOOL:
                 # Paging only reads the store, which the event loop alone touches, so it needs no worker or lock.
                 result = read_stored_result(stored_results, params.arguments or {})
+            elif params.name == READ_BUILD_TOOL:
+                # Polling only reads the build registry, whose lock the worker releases between updates.
+                result = call_tool(sessions, READ_BUILD_TOOL, params.arguments or {})
             else:
                 # Background renders and verification must leave the MCP event loop
                 # free to drain replies and handle other requests in the same batch.

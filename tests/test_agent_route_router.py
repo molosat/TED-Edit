@@ -16,11 +16,12 @@ import pytest
 
 from tededit import (headless, layout_planner, relief_profile, relief_raster, route_profile, shaping, sites, slope_map,
                      slope_rule)
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, base_backing, census, layer_profiles, playability, reference, regularity, run_tool,
                            tools_layout, tools_water)
 from tededit.agent.registry import AgentToolError
 from tededit.agent.results import ToolResult
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from tededit.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
 from test_agent_routes_layer import (DAGOBAH_MAP, DIRT_SLOT, ENDOR_MAP, ENDOR_PURPOSE, ENDOR_ROUTES, SAND_SLOT,
@@ -997,7 +998,8 @@ def test_trails_and_destinations_are_new(shipped_game: headless.Game, described_
 @pytest.mark.parametrize(("planet", "is_network"), [*((planet, True) for planet in NETWORK_PLANETS),
                                                     *((planet, False) for planet in NO_NETWORK_PLANETS)])
 def test_one_network_rule_reads_the_shipped_maps(shipped_game: headless.Game, planet: str, is_network: bool) -> None:
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(shipped_game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        shipped_game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None, planet
     assert reference.find_trail_network(found[1]).any() == is_network
 

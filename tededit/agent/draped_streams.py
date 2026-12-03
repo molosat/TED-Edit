@@ -12,7 +12,7 @@ basin own it).
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 import json
 import math
@@ -135,9 +135,9 @@ class RecordedWaterfallSite(TypedDict):
 
 
 # The learned ribbons and waterfalls per game install and (planet, side): measured once, never serialized.
-_LEARNED_STREAMS: WeakKeyDictionary[GameData, dict[tuple[str, float], LearnedStream | None]] = WeakKeyDictionary()
+_LEARNED_STREAMS: WeakKeyDictionary[GameData, dict[tuple[str, str, float], LearnedStream | None]] = WeakKeyDictionary()
 # The planet reference's ribbon style per game install and (planet, side), measured once, never serialized.
-_REFERENCE_RIBBON_STYLES: WeakKeyDictionary[GameData, dict[tuple[str, float], RibbonStyle | None]] = (
+_REFERENCE_RIBBON_STYLES: WeakKeyDictionary[GameData, dict[tuple[str, str, float], RibbonStyle | None]] = (
     WeakKeyDictionary())
 
 
@@ -217,14 +217,18 @@ def _read_tier_levels_world(context: AgentContext) -> tuple[float, ...]:
 
 
 def _open_family_references(context: AgentContext, families: tuple[str, ...], side_world: float) -> list[MapDocument]:
-    """The shipped skirmish map nearest side_world of every planet in families."""
-    from .tools_terrain import open_planet_skirmish_reference  # deferred: tools_terrain imports this module
+    """The role's map nearest side_world for each planet in the requested families."""
+    from .tools_terrain import open_planet_reference  # deferred: tools_terrain imports this module
 
     assert context.game is not None, "streams are learned from a configured game"
+    role: str = layer_profiles.read_document_role(context.document)
+    campaign_rows: list[Mapping[str, Any]] | None = (
+        layer_profiles.read_pool_rows(context.game, role) if role == layer_profiles.ROLE_CAMPAIGN else None)
     members: list[MapDocument] = []
     for member_planet, member_family in landmarks.PLANET_FAMILIES.items():
         member: tuple[str, MapDocument] | None = (
-            open_planet_skirmish_reference(context.game, member_planet, side_world)
+            open_planet_reference(
+                context.game, member_planet, role, side_world=side_world, campaign_rows=campaign_rows)
             if member_family in families else None)
         if member is not None:
             members.append(member[1])
@@ -234,10 +238,11 @@ def _open_family_references(context: AgentContext, families: tuple[str, ...], si
 def _measure_planet_stream(context: AgentContext, planet: str, side_world: float) -> LearnedStream | None:
     """The planet reference's river and waterfall tracks, else those of its family's shipped skirmish maps, else
     those of every natural family (NATURAL_STREAM_FAMILIES: Hoth's frozen family ships no river track)."""
-    from .tools_terrain import open_planet_skirmish_reference  # deferred: tools_terrain imports this module
+    from .tools_terrain import open_planet_reference  # deferred: tools_terrain imports this module
 
     assert context.game is not None, "streams are learned from a configured game"
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, layer_profiles.read_document_role(context.document), side_world=side_world)
     learned: LearnedStream | None = (_measure_learned_stream([found[1]], f"planet reference {found[0]}")
                                      if found is not None else None)
     family: str | None = landmarks.family_for_planet(planet)
@@ -257,8 +262,8 @@ def read_learned_stream(context: AgentContext) -> LearnedStream | None:
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    measured: dict[tuple[str, float], LearnedStream | None] = _LEARNED_STREAMS.setdefault(context.game.data, {})
-    key: tuple[str, float] = (planet.casefold(), side_world)
+    measured: dict[tuple[str, str, float], LearnedStream | None] = _LEARNED_STREAMS.setdefault(context.game.data, {})
+    key: tuple[str, str, float] = (layer_profiles.read_document_role(context.document), planet.casefold(), side_world)
     if key not in measured:
         measured[key] = _measure_planet_stream(context, planet, side_world)
     learned_stream: LearnedStream | None = measured[key]
@@ -282,16 +287,18 @@ def read_reference_ribbon_style(context: AgentContext) -> RibbonStyle | None:
     """The planet reference's main river ribbon style (texture and RIBBON_COPIED_PROPERTIES); None without game data,
     a planet reference or a river track on it. No family pool: a family's ribbons differ per planet (Naboo's
     W_River_07 against Dantooine's W_River_12), so carve_path falls back to its family table instead."""
-    from .tools_terrain import open_planet_skirmish_reference  # deferred: tools_terrain imports this module
+    from .tools_terrain import open_planet_reference  # deferred: tools_terrain imports this module
 
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    measured: dict[tuple[str, float], RibbonStyle | None] = _REFERENCE_RIBBON_STYLES.setdefault(context.game.data, {})
-    key: tuple[str, float] = (planet.casefold(), side_world)
+    measured: dict[tuple[str, str, float], RibbonStyle | None] = _REFERENCE_RIBBON_STYLES.setdefault(context.game.data, {})
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[str, str, float] = (role, planet.casefold(), side_world)
     if key not in measured:
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            context.game, planet, role, side_world=side_world)
         measured[key] = (_measure_main_ribbon_style(found[1], f"planet reference {found[0]}")
                          if found is not None else None)
     return measured[key]

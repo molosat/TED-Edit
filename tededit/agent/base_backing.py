@@ -12,15 +12,19 @@ import numpy as np
 
 from tededit import balance, gameplay, headless, relief_generator, shaping, slope_rule
 from tededit.document import MapDocument
+from tededit.sites import Point, read_campaign_base_position, read_campaign_marker_position
 from tededit.templates import TemplateProvider
 
+from .layer_profiles import ROLE_CAMPAIGN, read_document_role
 from . import playability, reference
 from .registry import AgentContext, AgentToolError
-from .tools_terrain import open_planet_skirmish_reference
+from .tools_terrain import open_planet_reference
 
 # Shipped bases stand a median 560 world units inside the playable edge.
 SHIPPED_BASE_EDGE_INSET_WORLD = 560.0
 CENTRE_RATIO = 0.5
+# Relief indexes the defending side independently of the campaign marker owner.
+CAMPAIGN_DEFENDER_TEAM = 1
 # A seat shrunk below half its drawn shape no longer backs the base like the reference's 86th-percentile massif.
 MIN_SEATED_TARGET_SHARE_RATIO = 0.5
 # Local copy of sites.FULL_TURN_DEGREES: this module names its base lists `sites`.
@@ -70,7 +74,7 @@ YARD_QUARTILE_PERCENTS: tuple[float, float] = (25.0, 75.0)
 # A normal distribution's interquartile range in standard deviations.
 NORMAL_INTERQUARTILE_SD_RATIO = 1.349
 # Learned yards by (game data id, planet, map side); shipped maps never change within a session.
-_YARD_CACHE: dict[tuple[int, str, float], ReferenceYard | None] = {}
+_YARD_CACHE: dict[tuple[int, str, str, float], ReferenceYard | None] = {}
 
 
 @dataclass(frozen=True)
@@ -275,9 +279,11 @@ def read_reference_yard(context: AgentContext, planet: str | None) -> ReferenceY
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key not in _YARD_CACHE:
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            context.game, planet, role, side_world=side_world)
         _YARD_CACHE[key] = None if found is None else measure_reference_yard(
             found[0], found[1], headless.provider_for(found[1], reference.stock_context(context.game)))
     return _YARD_CACHE[key]
@@ -296,6 +302,9 @@ class BaseBacking(TypedDict):
 
 
 def read_team_markers(document: MapDocument, provider: TemplateProvider | None) -> tuple[TeamMarker, ...]:
+    if document.kind == "land" and read_document_role(document) == ROLE_CAMPAIGN:
+        base_position_world: Point | None = read_campaign_base_position(document)
+        return () if base_position_world is None else (TeamMarker(CAMPAIGN_DEFENDER_TEAM, base_position_world),)
     if provider is None:
         return ()
     report: gameplay.MarkerReport = gameplay.marker_report(document, provider)
@@ -314,9 +323,17 @@ def build_vehicle_crossable(context: AgentContext) -> np.ndarray:
              & reference.build_playable_mask(context.document))
 
 
+def read_campaign_arrival_yard(document: MapDocument) -> relief_generator.BaseSite | None:
+    arrival_world: Point | None = read_campaign_marker_position(document, gameplay.ENTRY_NAME)
+    if arrival_world is None:
+        return None
+    return relief_generator.BaseSite(row_cell=arrival_world[1] / shaping.CELL,
+                                     col_cell=arrival_world[0] / shaping.CELL, back_bearing_radians=0.0)
+
+
 def read_base_sites(context: AgentContext, region: np.ndarray, *, skip_backed: bool,
                     rings: dict[int, RingPlan] | None = None) -> tuple[TeamBaseSite, ...]:
-    """Each Team marker in region as a relief base site backed away from the other teams, with the shipped median yard
+    """Team starts or the campaign base in region, backed away from the opposing side, with the shipped yard
     (relief_generator.BASE_YARD_RADIUS_WORLD) kept clear round it, or for a team in rings its reference team's yard and
     ring; skip_backed leaves out markers whose ring is already closed."""
     markers: tuple[TeamMarker, ...] = read_team_markers(context.document, context.provider)
@@ -332,6 +349,9 @@ def read_base_sites(context: AgentContext, region: np.ndarray, *, skip_backed: b
     playable_rows, playable_cols = np.nonzero(reference.build_playable_mask(context.document))
     centre_world: np.ndarray = np.array((playable_cols.min() + playable_cols.max(),
                                          playable_rows.min() + playable_rows.max())) * shaping.CELL * CENTRE_RATIO
+    # A campaign base's enemy arrives at the attacker entry, so backing faces away from it.
+    arrival_world: Point | None = read_campaign_marker_position(context.document, gameplay.ENTRY_NAME)
+    lone_origin_world: np.ndarray = centre_world if arrival_world is None else np.asarray(arrival_world)
     crossable: np.ndarray | None = build_vehicle_crossable(context) if skip_backed else None
     sites: list[TeamBaseSite] = []
     for marker in markers:
@@ -345,9 +365,9 @@ def read_base_sites(context: AgentContext, region: np.ndarray, *, skip_backed: b
             playability.measure_base_approach(crossable, marker.team, marker.position_world))
         if measured is not None and measured.approach_ring_open_share <= playability.MAX_APPROACH_RING_OPEN_SHARE_RATIO:
             continue
-        # Backing faces away from the enemy: the bearing from the other teams' mean position (playable centre if alone).
+        # Backing faces away from the enemy: the bearing from the other teams' mean position (lone origin if alone).
         other_positions_world: list[tuple[float, float]] = [other.position_world for other in markers if other.team != marker.team]
-        origin_world: np.ndarray = np.mean(other_positions_world, axis=0) if other_positions_world else centre_world
+        origin_world: np.ndarray = np.mean(other_positions_world, axis=0) if other_positions_world else lone_origin_world
         direction_world: np.ndarray = np.asarray(marker.position_world) - origin_world
         bearing_radians: float = math.atan2(float(direction_world[1]), float(direction_world[0]))
         ring: RingPlan | None = (rings or {}).get(marker.team)

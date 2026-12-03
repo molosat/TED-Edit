@@ -24,14 +24,14 @@ from tededit.structure_facing import CANONICAL_TEAM_PREFIX, read_front_profile, 
 from tededit.templates import TemplateChoice, TemplateProvider
 from tededit.terrain import sample_heights
 
-from . import census, compositions, playability, reference, regularity
+from . import census, compositions, layer_profiles, playability, reference, regularity
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
 from .tools_objects import find_forest_ground, resolve_type
 from .tools_district import DISTRICT_MIN_BLOCK_SIZE_DETAIL, is_paving_texture
 from .tools_paint import BASE_PLATE_AREAS_KEY, POINT_SCHEMA, paint_texture, protected_road_mask, record_base_plate_area
 from .tools_shelves import select_planet_types
-from .tools_terrain import (_apply_window, hold_kept_ground, open_planet_skirmish_reference, plateau,
+from .tools_terrain import (_apply_window, hold_kept_ground, open_planet_reference, plateau,
                             read_generated_heaps, require_land)
 from .tools_water import POND_TABLE_FREEBOARD_WORLD
 from .views import record_landmark
@@ -383,7 +383,7 @@ class RoadTarget:
     source: str
 
 
-_BASE_DRESSING_CACHE: dict[tuple[int, str], BaseDressingProfile] = {}
+_BASE_DRESSING_CACHE: dict[tuple[int, str, str], BaseDressingProfile] = {}
 
 
 class BuildPadReport(TypedDict):
@@ -403,9 +403,9 @@ class SupportReport(TypedDict):
 
 
 # Build pad profiles by (game data id, planet, map side); None when the planet's skirmish map gives none.
-_BUILD_PAD_CACHE: dict[tuple[int, str, float], BuildPadProfile | None] = {}
+_BUILD_PAD_CACHE: dict[tuple[int, str, str, float], BuildPadProfile | None] = {}
 # Support structure profiles, keyed and read like the build pads'.
-_SUPPORT_CACHE: dict[tuple[int, str, float], SupportProfile | None] = {}
+_SUPPORT_CACHE: dict[tuple[int, str, str, float], SupportProfile | None] = {}
 
 
 def _find_base_marker(context: AgentContext, arguments: dict[str, Any]) -> BaseMarker:
@@ -479,19 +479,27 @@ def _count_close_base_dressing(document: MapDocument, provider: TemplateProvider
     return counts
 
 
-def measure_base_dressing(game: headless.Game, planet: str) -> BaseDressingProfile:
+def measure_base_dressing(context: AgentContext, planet: str) -> BaseDressingProfile:
     """Planet reference palettes near base markers and within 100 units of their structures."""
-    key: tuple[int, str] = (id(game.data), planet.casefold())
+    assert context.game is not None, "base dressing needs configured game data"
+    role: str = layer_profiles.read_document_role(context.document)
+    planet_key: str = planet.casefold()
+    key: tuple[int, str, str] = (id(context.game.data), role, planet_key)
     if key in _BASE_DRESSING_CACHE:
         return _BASE_DRESSING_CACHE[key]
-    stock: headless.Game = reference.stock_context(game)
-    maps: tuple[reference.ReferenceMap, ...] = tuple(
-        item for item in reference.list_reference_maps(stock.data, kind="land", planet=planet) if item.source == "shipped")
+    stock: headless.Game = reference.stock_context(context.game)
+    map_paths: tuple[str, ...]
+    if role == layer_profiles.ROLE_CAMPAIGN:
+        map_paths = tuple(row["map"] for row in layer_profiles.read_pool_rows(context.game, role)
+                          if layer_profiles.pool_planet(row).casefold() == planet_key)
+    else:
+        map_paths = tuple(item.map for item in reference.list_reference_maps(stock.data, kind="land", planet=planet)
+                          if item.source == "shipped")
     totals: Counter[str] = Counter()
     close_totals: Counter[str] = Counter()
     base_count: int = 0
-    for item in maps:
-        document: MapDocument = MapDocument.from_bytes(stock.data.read(item.map), persist_cache=False)
+    for map_path in map_paths:
+        document: MapDocument = MapDocument.from_bytes(stock.data.read(map_path), persist_cache=False)
         provider: TemplateProvider = headless.provider_for(document, stock)
         counts: Counter[str]
         bases: int
@@ -501,7 +509,7 @@ def measure_base_dressing(game: headless.Game, planet: str) -> BaseDressingProfi
         base_count += bases
         del document
     profile: BaseDressingProfile = BaseDressingProfile(
-        {name: count for name, count in totals.items() if count}, base_count, tuple(item.map for item in maps), dict(close_totals))
+        {name: count for name, count in totals.items() if count}, base_count, map_paths, dict(close_totals))
     _BASE_DRESSING_CACHE[key] = profile
     return profile
 
@@ -551,7 +559,7 @@ def _choose_base_dressing(context: AgentContext, arguments: dict[str, Any], fami
         weights: dict[str, float] = {entry["type"]: float(entry.get("weight", 1.0)) for entry in arguments["dressing_types"]}
         return _dressing_from_weights(context, weights, choices), "dressing_types", None
     if context.game is not None and planet:
-        profile: BaseDressingProfile = measure_base_dressing(context.game, planet)
+        profile: BaseDressingProfile = measure_base_dressing(context, planet)
         weights: dict[str, float] = {name: float(count) for name, count in
                                     (Counter(profile.type_counts) + Counter(profile.close_type_counts)).items()}
         # Family crate/barrel prefixes remain available where the reference palette is mostly grass.
@@ -1933,7 +1941,7 @@ def _prepare_build_base_site(context: AgentContext, arguments: dict[str, Any]) -
     ground into their caches before any undo step opens (reference maps cannot load inside one)."""
     _, planet = _resolve_family(context, arguments)
     if context.game is not None and planet and "dressing_types" not in arguments:
-        measure_base_dressing(context.game, planet)
+        measure_base_dressing(context, planet)
     read_reference_approach_range(context, planet)
     read_reference_base_layout(context, planet)
     read_reference_base_ground(context, planet)
@@ -1948,9 +1956,11 @@ def read_reference_build_pads(context: AgentContext, planet: str | None) -> Buil
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key not in _BUILD_PAD_CACHE:
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            context.game, planet, role, side_world=side_world)
         _BUILD_PAD_CACHE[key] = None if found is None else measure_build_pad_profile(
             found[0], found[1], headless.provider_for(found[1], reference.stock_context(context.game)))
     return _BUILD_PAD_CACHE[key]
@@ -1962,9 +1972,11 @@ def read_reference_supports(context: AgentContext, planet: str | None) -> Suppor
     if context.game is None or not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    role: str = layer_profiles.read_document_role(context.document)
+    key: tuple[int, str, str, float] = (id(context.game.data), role, planet.casefold(), side_world)
     if key not in _SUPPORT_CACHE:
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            context.game, planet, role, side_world=side_world)
         _SUPPORT_CACHE[key] = None if found is None else measure_support_profile(
             found[0], found[1], headless.provider_for(found[1], reference.stock_context(context.game)))
     return _SUPPORT_CACHE[key]

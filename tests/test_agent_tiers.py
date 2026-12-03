@@ -11,10 +11,11 @@ import numpy as np
 import pytest
 
 from tededit import headless, kernel, relief_profile, relief_raster, shaping, tier_cliffs, tier_generator, tier_profile
+from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, layer_profiles, reference, run_tool,
                            tools_tiers, tools_water)
 from tededit.agent.layer_profiles import LayerProfiles
-from tededit.agent.tools_terrain import open_planet_skirmish_reference
+from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from gameplay_helpers import catalogue
 from tededit.tier_profile import TierProfile
@@ -462,7 +463,8 @@ def test_stored_tuples_survive_the_census_cache() -> None:
 def test_mandalore_tiers_learned(game: headless.Game) -> None:
     """Mandalore counts two levels about 100 apart at the 12% share rule; its third terrace (~275) holds 4% of the area
     as flat ground, so it is measured as mesas standing ~130 above the top level, not as a level."""
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(game, "Mandalore", SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        game, "Mandalore", ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None
     tiers: TierProfile | None = census.measure_layer_profiles(found[1]).tiers
     assert tiers is not None
@@ -476,7 +478,8 @@ def test_mandalore_tiers_learned(game: headless.Game) -> None:
 
 
 def test_yavin_learns_its_own_tiers(shipped_game: headless.Game) -> None:
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(shipped_game, "Yavin", SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        shipped_game, "Yavin", ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None
     tiers: TierProfile | None = census.measure_layer_profiles(found[1]).tiers
     assert tiers is not None
@@ -503,7 +506,8 @@ def test_tiers_match_profile_and_are_new(shipped_game: headless.Game, planet: st
 @pytest.mark.parametrize("planet", ("Mandalore", "Yavin"))
 def test_edge_variation_and_surface_learned(game: headless.Game, planet: str) -> None:
     """Shipped tier maps' cliffs vary along their edges, with ramps, and their levels carry heaps and swells."""
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(game, planet, SHIPPED_SIDE_WORLD)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
     assert found is not None
     tiers: TierProfile | None = census.measure_layer_profiles(found[1]).tiers
     assert tiers is not None
@@ -520,7 +524,8 @@ def test_dantooine_learns_its_sunk_basin_and_mandalore_none(game: headless.Game)
     """Dantooine's water lies a spacing under its lowest level along the edge; Mandalore's water canyons run inland and
     are carve_path River's."""
     for planet, has_basin in (("Dantooine", True), ("Mandalore", False)):
-        found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(game, planet, SHIPPED_SIDE_WORLD)
+        found: tuple[str, MapDocument] | None = open_planet_reference(
+            game, planet, ROLE_SKIRMISH, side_world=SHIPPED_SIDE_WORLD)
         assert found is not None
         document: MapDocument = found[1]
         heights_world: np.ndarray = document.heights.astype(np.float64) * document.height_scale

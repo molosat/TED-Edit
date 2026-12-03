@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from pathlib import PurePosixPath
 from typing import Any, cast
@@ -16,6 +17,7 @@ from . import layer_profiles, reference, regularity
 from .census import (DEFAULT_COMPARISON_SIZE_RATIO, FAR_OUTSIDE_IQR_RATIO, RELIEF_BLOB_KURTOSIS_MAX,
                      RELIEF_BLOB_KURTOSIS_MAX_REFERENCE_RATIO, TEXTURE_EDGE_CONTRAST_MIN_REFERENCE_RATIO,
                      FrameType, infer_frame_type, measure_layer_profiles, measure_rim_profile)
+from .map_brief import BRIEF_INPUT_SCHEMA, preview_brief
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
 from .tools_review import CENSUS_GATE_SOURCE, read_census_gates, remember_gates
@@ -326,7 +328,8 @@ COMPARISON_FIELD_DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def compare_to_census(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
+def compare_to_census(context: AgentContext, arguments: dict[str, object], *,
+                      pool: Sequence[Mapping[str, Any]] | None = None) -> ToolResult:
     from . import census
 
     game: Game = _configured_game(context)
@@ -336,14 +339,32 @@ def compare_to_census(context: AgentContext, arguments: dict[str, object]) -> To
         context.check_cancelled()
     current: census.CensusRow = census.describe_document(context.document, context.provider,
                                                          texture_data=game.data)
-    build: census.CensusBuild = census.build_census(game, options["source"], check_cancelled=context.check_cancelled)
-    comparison_rows: list[census.CensusRow] = list(build.rows)
-    # The gameplay cohort needs shipped maps even when comparing against mods.
-    if options["source"] == "mod":
-        comparison_rows.extend(census.build_census(game, "stock", check_cancelled=context.check_cancelled).rows)
-    comparison: census.CensusComparison = census.compare_rows(current, comparison_rows, options)
+    role: str = layer_profiles.read_document_role(context.document)
+    is_land_campaign: bool = role == layer_profiles.ROLE_CAMPAIGN and context.document.kind == "land"
+    if pool is None and is_land_campaign:
+        pool = layer_profiles.read_pool_rows(game, role)
+    build: census.CensusBuild
+    comparison_rows: list[census.CensusRow]
+    if pool is None:
+        build = census.build_census(game, options["source"], check_cancelled=context.check_cancelled)
+        comparison_rows = list(build.rows)
+        # The gameplay cohort needs shipped maps even when comparing against mods.
+        if options["source"] == "mod":
+            comparison_rows.extend(census.build_census(game, "stock", check_cancelled=context.check_cancelled).rows)
+    else:
+        comparison_rows = cast(list[census.CensusRow], list(pool))
+        build = census.CensusBuild(comparison_rows)
+    comparison: census.CensusComparison = census.compare_rows(current, comparison_rows, options, document_role=role)
+    descriptions: dict[str, str] = COMPARISON_FIELD_DESCRIPTIONS
+    if is_land_campaign:
+        descriptions = {**descriptions,
+            "filters": "Effective kind and role with optional planet, player and longer-side bounds. "
+                       "Campaign pool planets come from the map filenames.",
+            "gameplay_completeness": f"Independent shipped campaign cohort with longest side within "
+                                     f"{DEFAULT_COMPARISON_SIZE_RATIO:g} times the current map. Requirements give "
+                                     "category counts, quartiles, deficits, concrete types and placement hints."}
     result_data: dict[str, object] = {**comparison, "source": options["source"],
-        "skipped": [asdict(item) for item in build.skipped], "field_descriptions": COMPARISON_FIELD_DESCRIPTIONS}
+        "skipped": [asdict(item) for item in build.skipped], "field_descriptions": descriptions}
     limitation: str | None = comparison["gameplay_completeness"]["limitation"]
     result_data["gameplay_limitation"] = limitation
     count: int = comparison["comparison_count"]
@@ -463,7 +484,8 @@ def register_reference_tools() -> None:
         {"type": "object", "properties": {
             "source": {"type": "string", "enum": ["stock", "mod", "both"],
                        "description": "Default both with a configured mod, otherwise stock."},
-            "role": {"type": "string", "enum": ["skirmish", "campaign", "other"], "description": "Default skirmish."},
+            "role": {"type": "string", "enum": [layer_profiles.ROLE_SKIRMISH, layer_profiles.ROLE_CAMPAIGN, "other"],
+                     "description": "Defaults to the open document's role."},
             "planet": {"type": "string", "description": "Optional exact planet tag, case-insensitive."},
             "reference_map": {"type": "string", "description": "Shipped reference path or filename; defaults to the current planet's nearest-size shipped map."},
             "num_players": {"type": "integer", "minimum": 0, "description": "Optional exact header player count."},
@@ -517,6 +539,21 @@ def register_reference_tools() -> None:
             commit=_commit_reference_result,
         )
     )
+    register(ToolSpec(
+        "preview_brief",
+        "Preview map brief",
+        "Resolve a Galactic Conquest land map brief against shipped campaign maps and show its defaults. Read-only.",
+        {
+            "type": "object",
+            "properties": {"brief": BRIEF_INPUT_SCHEMA},
+            "required": ["brief"],
+            "additionalProperties": False,
+        },
+        False,
+        preview_brief,
+        compute=preview_brief,
+        commit=_commit_reference_result,
+    ))
     register(
         ToolSpec(
             "reference_profile",

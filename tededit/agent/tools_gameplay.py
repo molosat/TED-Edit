@@ -25,6 +25,7 @@ from tededit.document import MapDocument, MirrorResult
 from tededit.structure_facing import is_structure_type, resolve_placement_heading
 from tededit.templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
 
+from .layer_profiles import read_document_role
 from . import marker_inset, playability, reference, tools_reference
 from .catalogue_match import closest_types
 from .registry import AgentContext, AgentToolError, ToolSpec, register
@@ -32,7 +33,7 @@ from .results import ToolResult, json_value
 from .tools_frame import read_frame_footprint
 from .tools_relief import _open_named_reference
 from .tools_review import remember_gates
-from .tools_terrain import open_planet_skirmish_reference
+from .tools_terrain import open_planet_reference
 
 POSITION_COORDINATES = 2
 MAX_POSITION_COORDINATES = 3
@@ -349,7 +350,8 @@ def _open_playability_reference(context: AgentContext,
         return _open_named_reference(context.game, str(arguments["reference_map"]))
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    return open_planet_skirmish_reference(context.game, planet, side_world) if planet else None
+    return open_planet_reference(
+        context.game, planet, read_document_role(context.document), side_world=side_world) if planet else None
 
 
 def register_gameplay_tools() -> None:

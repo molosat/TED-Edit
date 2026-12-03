@@ -37,6 +37,7 @@ from tededit.canyon_measurements import CrossingSuggestion
 from tededit.document import MapDocument
 from tededit.terrain import sample_heights
 
+from .layer_profiles import read_document_role
 from . import census, reference, regularity, tools_terrain
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
@@ -45,7 +46,7 @@ from .tools_paint import protected_plate_mask, protected_road_mask
 from .tools_terrain import (
     POINT,
     mint_path_names,
-    open_planet_skirmish_reference,
+    open_planet_reference,
     require_land,
 )
 
@@ -347,9 +348,8 @@ def _open_canyon_paint_reference(context: AgentContext) -> MapDocument | None:
     if not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(
-        context.game, planet, side_world
-    )
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, read_document_role(context.document), side_world=side_world)
     return found[1] if found is not None else None
 
 

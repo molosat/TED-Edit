@@ -24,11 +24,12 @@ from uuid import uuid4
 from tededit import fields, headless, shaping
 from tededit.document import MapDocument
 
+from .layer_profiles import read_document_role
 from . import census, playability, reference, tools_review
 from .background import BackgroundSession
 from .registry import AgentContext, AgentToolError, run_tool
 from .results import ToolResult
-from .tools_terrain import open_planet_skirmish_reference
+from .tools_terrain import open_planet_reference
 
 # Two values are the same measurement within this share of the larger one (or this absolute floor near zero); the
 # paths run the same arithmetic, so anything wider is a different input, not float noise.
@@ -340,7 +341,8 @@ def describe_reference_choices(map_path: str, context: AgentContext,
     # Picked as tools_review.read_reference_check_counts and playability_report pick it.
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, read_document_role(context.document), side_world=side_world)
     picked: str | None = None if found is None else found[0]
     if picked != map_path:
         notes.append(f"{map_path}: check_map and playability_report default reference {picked}")

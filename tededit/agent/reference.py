@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -12,7 +13,7 @@ from statistics import median
 from os import stat_result
 from pathlib import Path
 from types import ModuleType
-from typing import TypeVar, cast
+from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary
 from xml.etree.ElementTree import Element, ParseError
 
@@ -28,6 +29,7 @@ from tededit.document import MapDocument
 from tededit.gamedata import GameData
 from tededit.templates import TemplateProvider, XmlCatalogue
 
+from . import layer_profiles
 from .layer_profiles import LayerProfiles
 from .reference_spatial import DistanceTargets, build_distance_tree, nearest_distances
 
@@ -1957,3 +1959,17 @@ def profile_planet(game: headless.Game, planet: str, source: str = "stock") -> t
         raise ValueError("No reference maps match that planet or environment in the selected source")
     cache.planet_profiles[key] = tuple(profiles)
     return cache.planet_profiles[key]
+
+
+def profile_document_planet(game: headless.Game, document: MapDocument, planet: str,
+                            source: str = "stock") -> tuple[ReferenceProfile, ...]:
+    """Keep the legacy planet aggregate for skirmish tools and select a campaign map by size for campaign tools."""
+    role: str = layer_profiles.read_document_role(document)
+    if role == layer_profiles.ROLE_SKIRMISH:
+        return profile_planet(game, planet, source)
+    side_world: float = (max(document.heights.shape) - 1) * shaping.CELL
+    rows: list[Mapping[str, Any]] = layer_profiles.read_pool_rows(game, role)
+    match: Mapping[str, Any] | None = layer_profiles.find_planet_pool_row(rows, planet, side_world)
+    if match is None:
+        raise ValueError("No reference maps match that planet in the campaign pool")
+    return (profile_map(stock_context(game), match["map"]),)

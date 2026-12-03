@@ -24,11 +24,12 @@ from tededit import (
 from tededit.document import MapDocument
 from tededit.templates import TemplateChoice, TemplateProvider
 
+from .layer_profiles import read_document_role
 from . import census, playability, reference, tools_forest, tools_frame, tools_objects, tools_review
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
 from .tools_relief import _open_named_reference
-from .tools_terrain import open_planet_skirmish_reference, require_land
+from .tools_terrain import open_planet_reference, require_land
 
 TERRAIN_INSET_WORLD = 140.0
 OCCUPIED_CLEARANCE_WORLD = 60.0
@@ -69,9 +70,9 @@ def read_learned_woodland(
         found = _open_named_reference(context.game, str(arguments["reference_map"]))
     else:
         planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
-        found = open_planet_skirmish_reference(
-            context.game, planet, max(context.document.heights.shape) * shaping.CELL
-        )
+        side_world: float = max(context.document.heights.shape) * shaping.CELL
+        found = open_planet_reference(
+            context.game, planet, read_document_role(context.document), side_world=side_world)
     if found is None:
         raise AgentToolError("No forest reference found; supply reference_map")
     source: str
@@ -100,7 +101,7 @@ def read_learned_woodland(
 def prepare_woodland(context: AgentContext, arguments: dict[str, Any]) -> None:
     _PREPARED_WOODLAND[context.document] = read_learned_woodland(context, arguments)
     # The outer margin shares the C1 budget, which the gate's reference counts set.
-    tools_review.read_reference_check_counts(context)
+    tools_review.prepare_reference_check_counts(context, arguments)
 
 
 def find_kept_vehicle_ground(context: AgentContext) -> np.ndarray:

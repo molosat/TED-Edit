@@ -15,9 +15,10 @@ from tededit import fields, gameplay, headless, relief_generator, shaping, sites
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 
+from .layer_profiles import read_document_role
 from . import base_backing, base_separators, reference
 from .registry import AgentContext, AgentToolError, EditGuard, register_edit_guard
-from .tools_terrain import open_planet_skirmish_reference
+from .tools_terrain import open_planet_reference
 
 MARKER_INSET_GUARD_NAME = "team_marker_inset"
 # A Team marker may stand this much nearer its playable edge than its reference team's: the shipped cohort's spread of
@@ -27,7 +28,7 @@ MARKER_INSET_GUARD_NAME = "team_marker_inset"
 MARKER_INSET_TOLERANCE_WORLD = 8 * shaping.CELL
 
 # Learned insets by (GameData id, planet, map side); None when the planet's skirmish map gives none.
-_MARKER_INSET_CACHE: dict[tuple[int, str, float], MarkerInsetProfile | None] = {}
+_MARKER_INSET_CACHE: dict[tuple[int, str, str, float], MarkerInsetProfile | None] = {}
 
 # A Team marker by object id: its team and position, as the edit guard captures them.
 TeamMarkers = dict[int, tuple[int, sites.Point]]
@@ -93,7 +94,8 @@ def read_marker_inset(context: AgentContext) -> MarkerInsetProfile | None:
     if not planet:
         return None
     side_world: float = (max(context.document.heights.shape) - 1) * shaping.CELL
-    key: tuple[int, str, float] = (id(context.game.data), planet.casefold(), side_world)
+    key: tuple[int, str, str, float] = (id(context.game.data), read_document_role(context.document),
+                                        planet.casefold(), side_world)
     if key not in _MARKER_INSET_CACHE:
         _MARKER_INSET_CACHE[key] = _measure_marker_inset_profile(context, planet, side_world)
     return _MARKER_INSET_CACHE[key]
@@ -107,7 +109,8 @@ def _has_game_folder(game: headless.Game | None) -> bool:
 
 def _measure_marker_inset_profile(context: AgentContext, planet: str, side_world: float) -> MarkerInsetProfile | None:
     assert context.game is not None, "only a configured game has shipped references"
-    found: tuple[str, MapDocument] | None = open_planet_skirmish_reference(context.game, planet, side_world)
+    found: tuple[str, MapDocument] | None = open_planet_reference(
+        context.game, planet, read_document_role(context.document), side_world=side_world)
     if found is None:
         return None
     insets_world: tuple[float, ...] | None = measure_team_marker_insets(
