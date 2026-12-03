@@ -200,9 +200,9 @@ def test_an_edit_postpones_the_idle_page_prebuild(make_window, flat_map, app):
     assert set(panel.pages) == built | {pending[0]}
 
 
-def test_the_idle_page_prebuild_waits_for_the_arriving_objects(make_window, flat_map, monkeypatch, app):
-    """A page build while the map's objects load shares the GIL with them,
-    so the prebuild waits for the arrival and builds once it has ended."""
+def test_the_idle_page_prebuild_waits_for_the_map_load(make_window, flat_map, monkeypatch, app):
+    """A page build while the map loads shares the GIL with the load's
+    workers, so the prebuild waits for the load and builds once it has ended."""
     from tededit.ui.shells.right_panel import PREBUILT
     window = make_window()
     window.show_document(flat_map)
@@ -211,11 +211,11 @@ def test_the_idle_page_prebuild_waits_for_the_arriving_objects(make_window, flat
     pending = [c for c in PREBUILT if c not in panel.pages]
     assert pending, "the test needs a page left to prebuild"
     built = set(panel.pages)
-    monkeypatch.setattr(window, "_objects_arriving", lambda: True)
+    monkeypatch.setattr(window, "_map_loading", lambda: True)
     panel._prebuild_timer.stop()
     panel.prebuild()
     assert set(panel.pages) == built and panel._prebuild_timer.isActive()
-    monkeypatch.setattr(window, "_objects_arriving", lambda: False)
+    monkeypatch.setattr(window, "_map_loading", lambda: False)
     panel._prebuild_timer.stop()
     panel.prebuild()
     assert set(panel.pages) == built | {pending[0]}
