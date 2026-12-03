@@ -11,6 +11,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtWidgets import QApplication
+
 from tededit.ui import main_window
 from tededit.ui.view_host import WORKSPACE_2D, WORKSPACE_3D, index_of
 from test_ui_interface_switch import switch
@@ -51,6 +53,50 @@ def test_modern_start_remembers_3d_for_legacy(make_window, app):
     assert window.shell.name == "modern"
     assert switch(window, app, "legacy") == (True, "")
     assert at(window) == (WORKSPACE_3D, 0)
+
+
+def start_as_main_does(saved_interface: str) -> main_window.MainWindow:
+    """tededit/__main__.py's order: build (in Legacy), show, then enter the
+    saved interface, with no event-loop turn in between."""
+    window = main_window.MainWindow()
+    window.settings.setValue("interface", saved_interface)
+    window.resize(1280, 800)
+    window.show()
+    window.apply_saved_interface()
+    return window
+
+
+def close_started_window(window: main_window.MainWindow, app: QApplication) -> None:
+    window.idle_verifier.detach()
+    window._detach_document()
+    window.autosave.close()
+    window.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.usefixtures("make_window")   # its patches and isolated settings; the test builds its own window
+def test_a_modern_start_builds_no_legacy_tool_page(app: QApplication) -> None:
+    """The Legacy shell built at startup only to hand over to Modern never
+    builds its tool pane's page (a third of a second nobody sees)."""
+    window = start_as_main_does("modern")
+    try:
+        settle(window, app)
+        assert window.shell.name == "modern"
+        assert window.interface_switcher.parked["legacy"].tool_pane.pages == {}
+    finally:
+        close_started_window(window, app)
+
+
+@pytest.mark.usefixtures("make_window")
+def test_a_legacy_start_builds_its_tool_page_once_shown(app: QApplication) -> None:
+    window = start_as_main_does("legacy")
+    try:
+        settle(window, app)
+        pane = window.shell.tool_pane
+        assert window.shell.name == "legacy"
+        assert pane.current_page_id in pane.pages
+    finally:
+        close_started_window(window, app)
 
 
 def test_no_renderer_opens_on_2d(make_window, app, monkeypatch):

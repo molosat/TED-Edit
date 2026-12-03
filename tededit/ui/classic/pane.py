@@ -963,6 +963,9 @@ class ToolPane(QDockWidget):
         from ..timers import call_later
         if self.shell.window.interface_switcher.pending is None:
             call_later(0, self, self.shell.apply_initial_layout)
+        # Build the page skipped while hidden; if startup has since asked for
+        # Modern, the parked pane builds none.
+        call_later(0, self, self.sync)
         super().showEvent(event)
 
     def _register_handlers(self) -> None:
@@ -1037,7 +1040,10 @@ class ToolPane(QDockWidget):
         # in Modern or inside the request-to-readiness timing window.
         window: MainWindow = self.shell.window
         is_mounted_or_starting: bool = window.shell is None or window.shell is self.shell
-        can_build: bool = is_mounted_or_starting and not self.shell._parked and switcher.pending is None
+        # Startup builds Legacy before the window shows and then mounts the saved
+        # interface: a page is a third of a second nobody sees unless Legacy stays.
+        can_build: bool = (is_mounted_or_starting and not self.shell._parked and switcher.pending is None
+                           and self.isVisible())
         built_page: bool = page_id not in self.pages and can_build
         if built_page:
             self._build_page(page_id)
