@@ -1,0 +1,15 @@
+# Builds the optional CPython TED reader as an extension module.
+[package]
+name = "ted_native"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "_ted_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
+
+[profile.release]
+lto = true

@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 
+from . import _native
 from .ted_format import ChunkBody, CopyOnWrite, MiniBody, RawBody, TedFile
 from .ted_objects import ObjectListUnreadable, _object_records, _transform_minis
 from .ted_shift import _mini, _one, _path, _raw
@@ -35,6 +36,8 @@ def _constant(bits):
     return struct.unpack('<f', struct.pack('<I', bits))[0]
 
 
+# S, HS, the 10000.0 sun reach, the 1e-4 determinant cut and _isclose's tolerances are
+# copied in kernel/native/ted_native/src/shadow.rs; change both or the bakes disagree.
 S = 20.0
 INV = _constant(0x3D4CCCCD)
 HS = _constant(0x3D480000)
@@ -340,11 +343,16 @@ def _numpy():
     return numpy
 
 
+def _sun_direction(azimuth: float, tilt: float) -> tuple[float, float, float]:
+    """The unit vector toward the sun, shared by every bake so they march identical rays."""
+    return (math.cos(tilt) * math.sin(azimuth), -math.cos(tilt) * math.cos(azimuth), math.sin(tilt))
+
+
 def _light_python(payload, grid, mode, water, z, tilt):
     """The reference bake: one segment per vertex marched through
     _ray_cells, triangles tested with _triangle_hit, then the raster blur."""
     n = len(grid)
-    d = (math.cos(tilt) * math.sin(z), -math.cos(tilt) * math.cos(z), math.sin(tilt))
+    d = _sun_direction(z, tilt)
     mesh = [[(x * S, y * S, h * HS) for x, h in enumerate(row)]
             for y, row in enumerate(grid)]
     maxima = [[max(mesh[y][x][2], mesh[y][x + 1][2],
@@ -490,7 +498,7 @@ def _isclose(np, a, b):
 def _light_numpy(np, payload, heights, mode, water, z, tilt):
     """_light_python for an (n, n) integer height array, vectorised."""
     n = heights.shape[0]
-    d = (math.cos(tilt) * math.sin(z), -math.cos(tilt) * math.cos(z), math.sin(tilt))
+    d = _sun_direction(z, tilt)
     coords = np.arange(n, dtype=np.float64) * S
     vx = np.tile(coords, n)
     vy = np.repeat(coords, n)
@@ -661,11 +669,17 @@ def compute_terrain_shadows(ted: TedFile, *, in_place: bool = True,
     n = math.isqrt(len(payload) // 4)
     if n == 0 or len(payload) != 4 * n * n:
         raise ValueError('terrain grid length must be 4*N*N for positive integer N')
-    lighting = _lighting_inputs(ted)
+    lighting: tuple[int, float, float, float] = _lighting_inputs(ted)
     _shadow_flag(ted)  # refuse a malformed flag before any work
     result = bytearray(payload)
-    np = _numpy()
-    if np is None:
+    # An accelerator built before the bake was added still parses; numpy bakes then.
+    bake_shadow_plane: Callable[[bytes, int, int, float, tuple[float, float, float]], bytes] | None
+    bake_shadow_plane = getattr(_native.native, 'bake_shadow_plane', None)
+    if bake_shadow_plane is not None:
+        mode, water, azimuth, tilt = lighting
+        result[3::4] = bake_shadow_plane(bytes(payload), n, mode, water,
+                                         _sun_direction(azimuth, tilt))
+    elif (np := _numpy()) is None:
         _light_python(result, _height_grid(payload, n), *lighting)
     else:
         heights = np.frombuffer(payload, dtype='<i2')[0::2].reshape(n, n).astype(np.int64)

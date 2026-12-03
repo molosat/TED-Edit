@@ -23,7 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from eaw_formats import ted_edit, ted_format  # noqa: E402
+from eaw_formats import _native, ted_edit, ted_format  # noqa: E402
 from eaw_formats.ted_format import (  # noqa: E402
     CHECKPOINT_UNITS, WIDE_RUN, ChunkBody, MiniBody, MiniNode, RawBody, SealedTreeError,
     TedParseError, TedWriteError, is_sealed)
@@ -401,7 +401,10 @@ def _with_changed_mini(raw):
 
 
 @pytest.mark.timing
-def test_without_a_hook_verify_full_costs_the_same():
+def test_without_a_hook_verify_full_costs_the_same(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The checkpointed passes are Python; compare them with the Python plain passes, not
+    # the native accelerator's (about 2x faster on this map).
+    monkeypatch.setattr(_native, "native", None)
     raw = _real_map("corellia")
     after, _ = _local(raw)
 

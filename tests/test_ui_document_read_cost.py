@@ -65,16 +65,18 @@ def test_configured_game_open_work(make_window, app, dense_large_map, tmp_path,
             run_until(app, lambda: window.game_data is not None)
         fmt = kernel.import_kernel_module("ted_format")
         counts = dict(parse=0, encode=0, archive_main=0, hints=0)
-        parse, encode, archive = fmt._build_node, fmt.TedFile.to_bytes, GameData._archive_index
+        parse, encode, archive = fmt._parse, fmt.TedFile.to_bytes, GameData._archive_index
+        map_bytes: int = dense_large_map.stat().st_size
         hints = kernel.import_kernel_module("ted_hint_zones")
         parse_hints = hints.parse
         from tededit import features
         monkeypatch.setattr(features, "_zone_cache", [None, ()])   # a cold open, whatever ran before
 
-        def counted_parse(*args, **kwargs):
-            if args[6] == (("c", 1),):
+        # Counted at _parse, which the Python and native readers share; only whole-map parses count.
+        def counted_parse(data, grammar):
+            if len(data) == map_bytes:
                 counts["parse"] += 1
-            return parse(*args, **kwargs)
+            return parse(data, grammar)
 
         def counted_encode(tree, **kwargs):
             counts["encode"] += 1
@@ -89,7 +91,7 @@ def test_configured_game_open_work(make_window, app, dense_large_map, tmp_path,
                 counts["archive_main"] += 1
             return archive(data, path)
 
-        monkeypatch.setattr(fmt, "_build_node", counted_parse)
+        monkeypatch.setattr(fmt, "_parse", counted_parse)
         monkeypatch.setattr(fmt.TedFile, "to_bytes", counted_encode)
         monkeypatch.setattr(hints, "parse", counted_hints)
         monkeypatch.setattr(GameData, "_archive_index", counted_archive)

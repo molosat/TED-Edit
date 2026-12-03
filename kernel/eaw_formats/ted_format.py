@@ -14,7 +14,7 @@ import operator
 import struct
 import weakref
 from dataclasses import dataclass, field, fields
-from typing import Literal, NamedTuple, Union
+from typing import Callable, Literal, NamedTuple, Union
 
 PathElem = tuple[Literal["c", "m"], int]
 Path = tuple[PathElem, ...]
@@ -274,6 +274,12 @@ class TedFile(_TedFileFields):
         unmodified; there is no invalidation tracking (s8.1)."""
         if use_cache and self._source is not None:
             return self._source
+        # A subclass may define its own roots or tail; only these two are known to the native writer.
+        file_type: type[TedFile] = type(self)
+        if file_type is TedFile or file_type is _SealedTedFile:
+            encoded: bytes | None = _try_encode_roots(self.roots, getattr(self, "tail", None))
+            if encoded is not None:
+                return encoded
         out = bytearray()
         for root in self.roots:
             out += _encode_chunk(root, (("c", root.type_id),))
@@ -743,8 +749,7 @@ def _degradation_walk(node: ChunkNode, path: Path, grammar: Grammar,
             _degradation_walk(child, path + (("c", child.type_id),), grammar, out)
 
 
-def _parse(data: bytes, grammar: Grammar) -> TedFile:
-    sealed = grammar.sealed
+def _parse_python_roots(data: bytes, grammar: Grammar) -> tuple[list[ChunkNode], int]:
     roots: list[ChunkNode] = []
     pos = 0
     n = len(data)
@@ -757,6 +762,23 @@ def _parse(data: bytes, grammar: Grammar) -> TedFile:
                                  (("c", type_id),), grammar))
         assert body_end > pos
         pos = body_end
+    return roots, pos
+
+
+def _parse(data: bytes, grammar: Grammar) -> TedFile:
+    # The loader's first-use check calls the reference walk above.
+    from . import _native
+
+    sealed: bool = grammar.sealed
+    has_native_grammar: bool = grammar is V1_GRAMMAR or grammar is _SEALED_V1_GRAMMAR
+    roots: list[ChunkNode] | None
+    pos: int
+    if _native.native is not None and type(data) is bytes and has_native_grammar:
+        roots, pos = _native.native.parse_roots(data, _native.make_context(grammar))
+        if roots is None:
+            raise TedParseError("root-level chunk body overruns EOF", pos, ())
+    else:
+        roots, pos = _parse_python_roots(data, grammar)
     ted = TedFile(roots=roots, tail=bytes(data[pos:]),
                   degradations=_collect_degradations(roots, grammar))
     ted._source = bytes(data)  # cached source for to_bytes(use_cache=True)
@@ -977,8 +999,45 @@ def decode_chunk(data: bytes, offset: int, path: Path) -> ChunkNode:
                        path, V1_GRAMMAR)
 
 
+class _EncodeClasses(NamedTuple):
+    chunk_node: tuple[type[ChunkNode], type[ChunkNode]]
+    chunk_body: tuple[type[ChunkBody], type[ChunkBody]]
+    mini_node: tuple[type[MiniNode], type[MiniNode]]
+    mini_body: tuple[type[MiniBody], type[MiniBody]]
+    raw_body: tuple[type[RawBody], type[RawBody]]
+    sealed_tuple: type[_Sealed]
+
+
+def _try_encode_roots(
+    roots: list[ChunkNode] | tuple[ChunkNode, ...], tail: bytes | None,
+) -> bytes | None:
+    from . import _native
+
+    # An accelerator built before the encoder was added still parses; Python encodes then.
+    native_encode: Callable[..., bytes | None] | None = getattr(
+        _native.native, "encode_roots", None,
+    )
+    if native_encode is None:
+        return None
+    classes: _EncodeClasses = _EncodeClasses(
+        chunk_node=(ChunkNode, _SealedChunkNode),
+        chunk_body=(ChunkBody, _SealedChunkBody),
+        mini_node=(MiniNode, _SealedMiniNode),
+        mini_body=(MiniBody, _SealedMiniBody),
+        raw_body=(RawBody, _SealedRawBody),
+        sealed_tuple=_Sealed,
+    )
+    return native_encode(roots, tail, classes)
+
+
 def encode_chunk(node: ChunkNode, path: Path) -> bytes:
     """Encode one chunk as ``TedFile.to_bytes`` encodes it at ``path``."""
+    # ``path`` only names nodes in TedWriteError, which the Python writer raises on fallback;
+    # a path that is not a tuple keeps the Python writer's own TypeError.
+    if type(path) is tuple:
+        encoded: bytes | None = _try_encode_roots([node], b"")
+        if encoded is not None:
+            return encoded
     return _encode_chunk(node, path)
 
 

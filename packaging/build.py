@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from importlib.machinery import EXTENSION_SUFFIXES
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -12,9 +13,8 @@ from tededit.kernel import locate_kernel
 
 # Audited package-local runtime assets. Keep this list explicit so tests,
 # evidence corpora, maps and repository tooling cannot enter a release.
-# The current kernel package contains Python sources only. ted_stages' optional
-# CLI evidence pins live outside the package and are not used by TED-Edit.
-RUNTIME_DATA = ()
+TED_NATIVE_MODULE = f"_ted_native{EXTENSION_SUFFIXES[0]}"
+RUNTIME_DATA = (TED_NATIVE_MODULE,)
 
 GIT_TIMEOUT_SECONDS = 10
 KERNEL_VERSION_UNKNOWN = "unknown"
@@ -70,7 +70,13 @@ def require_renderer(root: Path) -> Path:
 
 def main() -> int:
     require_renderer(ROOT)
-    stage_kernel(locate_kernel(), ROOT / "packaging" / "staging" / "kernel")
+    kernel_folder: Path = locate_kernel()
+    accelerator: Path = kernel_folder / "eaw_formats" / TED_NATIVE_MODULE
+    if not accelerator.is_file():
+        raise FileNotFoundError(
+            f'Missing {accelerator}. Run kernel/native/ted_native/build.cmd "{sys.executable}" first.'
+        )
+    stage_kernel(kernel_folder, ROOT / "packaging" / "staging" / "kernel")
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm",
                     "--distpath", str(ROOT / "dist"), "--workpath", str(ROOT / "build"),
                     str(ROOT / "packaging" / "tededit.spec")], cwd=ROOT, check=True)

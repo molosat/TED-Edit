@@ -20,3 +20,7 @@ native/tedrender/*.obj
 native/tedrender/*.exp
 native/tedrender/*.lib
 native/tedrender/*.pdb
+
+# kernel native accelerator: built by kernel/native/ted_native/build.cmd
+kernel/eaw_formats/*.pyd
+kernel/native/ted_native/target/
