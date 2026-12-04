@@ -2,7 +2,7 @@
 fingerprinting and the collector's sweep wait until its assets are delivered
 and uploaded."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,8 +11,11 @@ from PySide6.QtCore import Signal
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from tededit import collector
-from tededit.ui import main_window
+from tededit import collector, gamedata
+from tededit.d3d.particle_scene import ParticleRequest
+from tededit.d3d.sky import SKY_ASSETS_KEY, SkyRequest
+from tededit.document import MapDocument
+from tededit.ui import background, main_window
 from test_ui_shells import FakeTerrainView, app, fake_3d, make_map, make_window  # noqa: F401
 
 
@@ -30,6 +33,71 @@ def loading_window(make_window, monkeypatch):
 def deliver_sources(window, sources):
     window._apply_task_result(("thumbnail_sources", window._game_generation, window.thumbnail_manager.generation),
                               sources)
+
+
+@pytest.mark.parametrize("raw_slots", [False, True])
+def test_map_jobs_keep_the_loose_walks_from_their_open(
+    make_window: Callable[[], main_window.MainWindow],
+    make_map: Callable[..., tuple[MapDocument, bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    raw_slots: bool,
+) -> None:
+    root = tmp_path / "game"
+    (root / "Data").mkdir(parents=True)
+    window = make_window()
+    window.view_host.show_workspace("3d")
+    view = window.terrain_view
+    if raw_slots:
+        monkeypatch.setattr(view, "raw_texture_slots", (), raising=False)
+        monkeypatch.setattr(view, "sky_request", lambda document: SkyRequest("land", ("", "")), raising=False)
+    monkeypatch.setattr(view, "object_request", lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(view, "particle_request", lambda: ParticleRequest(()), raising=False)
+    window.game_data = gamedata.GameData(root)
+    map_side_vertices = 14
+    document, _ = make_map(map_side_vertices, map_side_vertices, lighting=True)
+    queued: dict[str, Callable[[], object]] = {}
+
+    def capture_task(key: tuple[object, ...], operation: Callable[[], object], *, at_once: bool = False) -> None:
+        queued[str(key[0])] = operation
+
+    monkeypatch.setattr(window, "_start_task", capture_task)
+    constructed: list[tuple[gamedata.LooseWalks | None, bool]] = []
+    game_data = gamedata.GameData
+
+    def record_game_data(
+        root: str | Path, *, patches: bool = True, mods: Iterable[str | Path] | None = None,
+        loose_walks: gamedata.LooseWalks | None = None,
+    ) -> gamedata.GameData:
+        constructed.append((loose_walks, patches))
+        return game_data(root, patches=patches, mods=mods, loose_walks=loose_walks)
+
+    monkeypatch.setattr(gamedata, "GameData", record_game_data)
+    monkeypatch.setattr(background, "GameData", record_game_data)
+    map_jobs = {"textures": (True,), "object_assets": (True, False),
+                "particle_assets": (True, False), "footprints": (True,)}
+    opens: list[tuple[gamedata.LooseWalks, dict[str, Callable[[], object]]]] = []
+    for _ in ("first open", "second open"):
+        queued.clear()
+        assert window.open_map(document.path)
+        # This fixture has no placed objects, so request the footprint job directly.
+        with monkeypatch.context() as footprint:
+            footprint.setattr(window.template_provider, "xml", SimpleNamespace(definitions={}))
+            window._resolve_footprints(())
+        opens.append((window._loose_walks, queued.copy()))
+
+    assert opens[0][0] is not opens[-1][0]
+    for memo, jobs in opens:
+        for name, policies in map_jobs.items():
+            constructed.clear()
+            result = jobs[name]()
+            assert constructed == [(memo, patches) for patches in policies]
+            if name == "textures" and raw_slots:
+                assert isinstance(result, tuple)
+                assert SKY_ASSETS_KEY in result[0]
+        constructed.clear()
+        jobs["slot_thumbnails"]()
+        assert constructed == [(None, True)]
 
 
 def test_fingerprinting_waits_for_the_map_load_tasks(make_window, monkeypatch):

@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .agent_bridge import AgentBridge
     from ..d3d.objects import ObjectAssets, ObjectRequest
+    from ..d3d.particle_scene import ParticleAssets
+    from ..d3d.sky import SkyAssets
     from ..gamedata import GameData
 
 import numpy as np
@@ -39,7 +41,7 @@ from ..changes import FULL, object_delta
 from ..autosave import AutosaveDeferred, AutosaveStore
 from ..document import UNVERIFIED, MapDocument, SaveRefused
 from ..definitions import forget_parsed_xml
-from ..gamedata import find_game_roots
+from ..gamedata import LooseWalks, find_game_roots
 from ..kernel import error_message
 from ..feature_preview import composite_features, decal_image, feature_previews
 from ..model import MapModel
@@ -355,6 +357,7 @@ class MainWindow(QMainWindow):
         self._track_selection = (-1, -1)
         self.game_data = self._game_root = None
         self._mods = ()
+        self._loose_walks = LooseWalks()
         self.texture_catalog = None
         self._game_generation = self._map_generation = 0
         self._tasks = {}
@@ -1935,9 +1938,12 @@ class MainWindow(QMainWindow):
         if self._map_load_overlay_timer.isActive() and not self._map_loading():
             self._hide_map_load_overlay()
 
-    def _show_document(self, document):
+    def _show_document(self, document: MapDocument) -> None:
         self.controllers.end_stroke()
         self._detach_document()
+        # Each Data folder's first walk supplies its loose paths to this map's
+        # jobs. The next map load walks the folders again.
+        self._loose_walks = LooseWalks()
         # The previous map was saved, unchanged or discarded on the way here.
         self._clear_autosave()
         collector.sweep_soon()
@@ -1994,9 +2000,10 @@ class MainWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
 
-    def show_model(self, model: MapModel):
+    def show_model(self, model: MapModel) -> None:
         """Keep the viewer snapshot entry point for read-only callers and tests."""
         self._detach_document()
+        self._loose_walks = LooseWalks()
         self._show_snapshot(model)
         self._configure_tools(None, {})
         self.template_provider.document = None
@@ -3278,7 +3285,7 @@ class MainWindow(QMainWindow):
         cache = getattr(self, "_occupancies", {})
         return tuple(sorted(t for t in types if self._footprint_key(t) not in cache))
 
-    def _resolve_footprints(self, types):
+    def _resolve_footprints(self, types: tuple[int, ...]) -> None:
         from ..gamedata import GameData
         from ..placement_tools import obstacle_footprint, occupancy
         catalogue, root, mods = self.template_provider.xml, getattr(self.game_data, "root", None), self._mods
@@ -3288,11 +3295,12 @@ class MainWindow(QMainWindow):
         if key in self._tasks:
             return
         crc = kernel.import_kernel_module("crc").eaw_crc32
+        loose_walks = self._loose_walks
 
-        def resolve():
+        def resolve() -> dict[int, tuple[object, object]]:
             # Its own GameData: the window's is used on the GUI thread. Each
             # type's 2D footprint and its runtime occupancy (models parsed).
-            data = GameData(root, mods=list(mods)) if mods else GameData(root)
+            data = GameData(root, mods=mods, loose_walks=loose_walks)
             names = {crc(name): name for name in catalogue.definitions}
             return {t: (obstacle_footprint(data, catalogue, names, t), occupancy(data, catalogue, names, t))
                     for t in types}
@@ -4038,6 +4046,8 @@ class MainWindow(QMainWindow):
             self.controllers.gameplay.mod_folder_changed()     # Check map's C10 input
             if self._game_root is not None:
                 self.set_game_folder(self._game_root)
+            else:
+                self._loose_walks = LooseWalks()
         return path
 
     def mod_folder(self):
@@ -4065,6 +4075,7 @@ class MainWindow(QMainWindow):
         if self._game_root is not None:
             self.set_game_folder(self._game_root)
         else:
+            self._loose_walks = LooseWalks()
             self.statusBar().showMessage("Mod folder cleared")
 
     def set_terrain_renderer(self, choice):
@@ -4122,10 +4133,11 @@ class MainWindow(QMainWindow):
             return False
         return self.test_again()
 
-    def _mod_folder_may_have_changed(self, before):
+    def _mod_folder_may_have_changed(self, before: str) -> None:
         """The Test in Game dialog stores the mod folder Settings > Choose
         mod folder sets too; Check map's C10 reads it."""
         if self.settings.value("modFolder", "") != before:
+            self._loose_walks = LooseWalks()
             self.controllers.gameplay.mod_folder_changed()
 
     def _test_again_settings(self, doc):
@@ -4528,6 +4540,7 @@ class MainWindow(QMainWindow):
         return self._game_generation
 
     def set_game_folder(self, root: str | Path | None) -> None:
+        self._loose_walks = LooseWalks()
         self._hide_map_load_overlay()
         self.thumbnail_manager.reset_install()
         self._game_generation += 1
@@ -5223,7 +5236,7 @@ class MainWindow(QMainWindow):
             return atlas, images, failures, feature_previews(atlas, images, decals, tracks)
         self._start_task(key, load)
 
-    def _request_textures(self):
+    def _request_textures(self) -> None:
         if self.game_data is None or self.model is None or self.terrain_view is None or not self.view_host.three_d_active():
             return
         raw_slots = getattr(self.terrain_view, "raw_texture_slots", None)
@@ -5241,16 +5254,16 @@ class MainWindow(QMainWindow):
             return
         self._textures_requested = key
         root = self.game_data.root
-        options = {"mods": self._mods} if self._mods else {}
+        mods, loose_walks = self._mods, self._loose_walks
         self.statusBar().showMessage("Loading terrain slot textures…")
         if raw_slots is not None:
             from ..d3d.scene import load_texture_bytes
             from ..d3d.sky import SKY_ASSETS_KEY, load_sky_assets
             from ..gamedata import GameData
 
-            def load():
+            def load() -> "tuple[dict[int | str | tuple[int, str], bytes | SkyAssets], list[str]]":
                 # ALOs are parsed here, off the GUI thread (pass43).
-                gamedata = GameData(root, **options)
+                gamedata = GameData(root, mods=mods, loose_walks=loose_walks)
                 textures, failures = load_texture_bytes(gamedata, names)
                 if sky is None:  # a view without a sky scene
                     return textures, failures
@@ -5261,7 +5274,7 @@ class MainWindow(QMainWindow):
             if hasattr(self.terrain_view, "expect_textures"):
                 self.terrain_view.expect_textures()
         else:
-            self._start_task(key, lambda: load_slot_images(root, names, **options))
+            self._start_task(key, partial(load_slot_images, root, names, mods, loose_walks=loose_walks))
 
     def _request_object_assets(self) -> None:
         """Resolve the map's object types, ALOs and textures off the GUI thread
@@ -5332,15 +5345,16 @@ class MainWindow(QMainWindow):
             catalogue = self.template_provider.xml
             self._object_asset_cache = ObjectAssetCache(catalogue.definitions if catalogue is not None else None)
         cache, root = self._object_asset_cache, self.game_data.root
-        options = {"mods": self._mods} if self._mods else {}
+        mods, loose_walks = self._mods, self._loose_walks
 
         def load() -> "ObjectAssets":
             # Types come from the unpatched XML, as the Add Object list (pass38 section 7).
-            return load_object_assets(GameData(root, **options), request, cache,
-                                      xml_gamedata=GameData(root, patches=False, **options))
+            gamedata = GameData(root, mods=mods, loose_walks=loose_walks)
+            xml_gamedata = GameData(root, patches=False, mods=mods, loose_walks=loose_walks)
+            return load_object_assets(gamedata, request, cache, xml_gamedata=xml_gamedata)
         self._start_task(key, load)
 
-    def _request_particle_assets(self):
+    def _request_particle_assets(self) -> None:
         """Resolve the particle systems the objects' and domes' proxies and
         the weather name, off the GUI thread (pass53), once the object and
         sky assets they come from have arrived; the shared cache parses each
@@ -5361,11 +5375,12 @@ class MainWindow(QMainWindow):
         if self._particle_asset_cache is None:
             self._particle_asset_cache = ParticleAssetCache()
         cache, root = self._particle_asset_cache, self.game_data.root
-        options = {"mods": self._mods} if self._mods else {}
+        mods, loose_walks = self._mods, self._loose_walks
 
-        def load():
-            return load_particle_assets(GameData(root, **options), request, cache,
-                                        xml_gamedata=GameData(root, patches=False, **options))
+        def load() -> "ParticleAssets":
+            gamedata = GameData(root, mods=mods, loose_walks=loose_walks)
+            xml_gamedata = GameData(root, patches=False, mods=mods, loose_walks=loose_walks)
+            return load_particle_assets(gamedata, request, cache, xml_gamedata=xml_gamedata)
         self._start_task(key, load)
 
     def update_readout(self, gx: float, gy: float) -> None:

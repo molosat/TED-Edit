@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import fnmatch
+from collections.abc import Iterable
 from contextvars import ContextVar
 import hashlib
 import json
@@ -21,7 +22,7 @@ import struct
 import tempfile
 import threading
 from time import monotonic
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any
 import xml.etree.ElementTree as ET
 import zlib
@@ -318,8 +319,37 @@ def _path(path: str) -> str:
     return "/".join(parts).upper()
 
 
+def _walk_loose_files(data: Path) -> dict[str, Path]:
+    paths: list[Path] = []
+    for path in data.rglob("*"):
+        _wait_for_background()
+        paths.append(path)
+    loose: dict[str, Path] = {}
+    for path in sorted(paths):
+        _wait_for_background()
+        if path.is_file():
+            loose[_path("Data/" + path.relative_to(data).as_posix())] = path
+    return loose
+
+
+class LooseWalks:
+    """Share a read-only loose-file listing per Data folder among workers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._folders: dict[Path, MappingProxyType[str, Path]] = {}
+
+    def get_or_walk(self, data: Path) -> MappingProxyType[str, Path]:
+        # One lock for every folder: the first job walks, later jobs wait for
+        # its listing instead of walking the same tree in parallel.
+        with self._lock:
+            if data not in self._folders:
+                self._folders[data] = MappingProxyType(_walk_loose_files(data))
+            return self._folders[data]
+
+
 class GameData:
-    """A lazy virtual filesystem. Construct a new instance to refresh an install.
+    """A lazy virtual filesystem with a fresh loose-file walk by default.
 
     Missing reads raise FileNotFoundError. A MEG's file table is read when a
     lookup first needs it and shared by every instance in the process, keyed by
@@ -328,11 +358,15 @@ class GameData:
     Retail patches mount by default; ``patches=False`` gives the editor's view.
     ``mods`` mount above both game installs in list order (last wins), each
     with its own loose tree and ordered MEGs.
+    ``loose_walks`` can share the loose-file listings across related jobs.
     ``collisions`` records (CRC, kept name, other name) from type-name
     indexing: two different names with one CRC.
     """
 
-    def __init__(self, root: str | Path, *, patches: bool = True, mods=None, cache_root=None):
+    def __init__(
+        self, root: str | Path, *, patches: bool = True, mods: Iterable[str | Path] | None = None,
+        cache_root: str | Path | None = None, loose_walks: LooseWalks | None = None,
+    ) -> None:
         _wait_for_background()
         self.root = Path(root).expanduser().resolve()
         self.mods = tuple(Path(mod).expanduser().resolve() for mod in (mods or ()))
@@ -365,15 +399,7 @@ class GameData:
             data = _child(layer, "Data")
             if data is None or not data.is_dir():
                 raise FileNotFoundError(f"No Data directory in {layer}")
-            paths = []
-            for path in data.rglob("*"):
-                _wait_for_background()
-                paths.append(path)
-            loose = {}
-            for path in sorted(paths):
-                _wait_for_background()
-                if path.is_file():
-                    loose[_path("Data/" + path.relative_to(data).as_posix())] = path
+            loose = _walk_loose_files(data) if loose_walks is None else loose_walks.get_or_walk(data)
             manifest = loose.get("DATA/MEGAFILES.XML")
             if manifest is not None:
                 tree = ET.fromstring(manifest.read_bytes())

@@ -1,10 +1,14 @@
 """Qt worker tasks: disk/archive work stays outside the GUI thread."""
 
+from collections.abc import Sequence
+from pathlib import Path
+
+import numpy as np
 import shiboken6
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
 from ..dds import decode_dds, decode_tga
-from ..gamedata import GameData, background_ready, texture_path, type_names
+from ..gamedata import GameData, LooseWalks, background_ready, texture_path, type_names
 from ..catalogue import build_xml_catalogue  # noqa: F401  (moved there for the CLI; re-exported)
 
 
@@ -76,11 +80,16 @@ def thumbnail_sources(root, mods=(), cache_root=None):
     return GameData(root, **options), GameData(root, patches=False, **options)
 
 
-def load_slot_images(root, names, mods=()):
+def load_slot_images(
+    root: str | Path, names: Sequence[str], mods: Sequence[str | Path] = (),
+    *, loose_walks: LooseWalks | None = None,
+) -> tuple[dict[int, np.ndarray], list[str]]:
     # Each job owns its archive cache; switching installs or indexing names can
     # never mutate the same GameData concurrently.
-    data = GameData(root, **_mod_options(mods))
-    images, failures = {}, []
+    data = (GameData(root, **_mod_options(mods)) if loose_walks is None
+            else GameData(root, mods=mods, loose_walks=loose_walks))
+    images: dict[int, np.ndarray] = {}
+    failures: list[str] = []
     for slot, name in enumerate(names):
         if not name:
             continue

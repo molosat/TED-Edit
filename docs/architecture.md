@@ -1,5 +1,7 @@
 # Architecture map
 
+- **Loose-file walks** (`tededit/gamedata.py`, `tededit/ui/main_window.py`) are shared by the map's terrain and sky, object, particle and footprint jobs. Each job owns its archive bookkeeping. The first walk fixes the loose paths per Data folder until another map opens or the game folder or mod changes.
+
 - **Map load overlay** (`tededit/ui/main_window.py`, `tededit/ui/view_host.py`) covers the shared viewport stack on open or revert and consumes input aimed there. It uses the host's native sibling layering for D3D9. Map task delivery, the renderer's existing upload-complete signal and workspace changes check for completion. A single timer (`MAP_LOAD_OVERLAY_MAX_MS`) bounds the input hold.
 
 - **Native inventory and execution** (`tools/run_natives.py`) collects the whole file and both tiers in separate processes for each file. Up to two files collect concurrently by default. The coordinator allocates result folders, merges records in file order and joins all workers before either interactive tier starts. During each tier, the runner wakes on child exit or at the next 0.5-second hang check, with each wait bounded by the remaining process timeout.
