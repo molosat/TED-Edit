@@ -3404,9 +3404,20 @@ class MainWindow(QMainWindow):
         if self._queued_tasks:
             self._task_start_timer.start(100)   # the held tasks look again
         if not self._map_loading():
+            self._settle_under_map_load_overlay()
             self._hide_map_load_overlay()
             self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_LOAD_MS)
         self._resume_thumbnails()
+
+    def _settle_under_map_load_overlay(self) -> None:
+        # The open's full sweep (~0.2 s on the real map) otherwise lands a
+        # couple of seconds after the overlay lifts, often under the first
+        # gesture; while the overlay still ignores map input it costs nothing
+        # the user can feel. A gesture or dialog makes settle decline, and the
+        # timer retries as before.
+        if self._map_load_overlay_timer.isActive() and self._settle_timer.isActive():
+            self._settle_timer.stop()
+            self._settled()
 
     def _objects_arriving(self):
         """The 3D view's objects are on their way: their assets are loading,

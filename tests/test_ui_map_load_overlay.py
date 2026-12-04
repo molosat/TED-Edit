@@ -184,3 +184,27 @@ def test_revert_starts_overlay_and_game_change_clears_it(
     assert overlay.isVisible()
     window.set_game_folder(None)
     assert overlay.isHidden() and not window._map_load_overlay_timer.isActive()
+
+
+def test_the_open_settles_before_the_overlay_lifts(
+    loading_window: MainWindow, make_map: Callable[..., tuple[MapDocument, bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The open's full sweep runs while map input is still held, not under
+    the user's first gesture after it."""
+    window: MainWindow = loading_window
+    overlay_visible_at_settle: list[bool] = []
+    real_settle: Callable[..., bool] = main_window.collector.settle
+
+    def recording_settle(*, may_sweep: bool) -> bool:
+        overlay_visible_at_settle.append(window.view_host.map_load_overlay.isVisible())
+        return real_settle(may_sweep=may_sweep)
+
+    monkeypatch.setattr(main_window.collector, "settle", recording_settle)
+    document, _ = make_map(TEST_MAP_GRID_VERTICES, TEST_MAP_GRID_VERTICES)
+    assert window.open_map(document.path)
+    assert window._settle_timer.isActive()
+    for family in LOAD_TASKS:
+        window._task_finished((family, window.game_generation, window._map_generation), None)
+    assert overlay_visible_at_settle == [True]
+    assert window.view_host.map_load_overlay.isHidden() and not window._settle_timer.isActive()
