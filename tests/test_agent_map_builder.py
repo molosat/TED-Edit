@@ -4,35 +4,47 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
+from math import dist
 from pathlib import Path
 from threading import Event
-from types import ModuleType
 from typing import cast
 
 import pytest
 
 from tededit import fields, gamedata, headless
-from tededit.agent import AgentContext, AgentToolError, ToolResult, reference
+from tededit.agent import (
+    AgentContext, AgentToolError, ToolResult, census, layer_profiles, map_brief, map_builder, reference, run_tool,
+)
 from tededit.agent.background import GameFolders
+from tededit.agent.base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
 from tededit.agent.bridge_protocol import endpoint_directory
+from tededit.agent.gc_layout import GcArrangementProfile, measure_gc_arrangement
 from tededit.agent.gc_skeleton import DEFENDER_NAME, ENTRY_NAME, GcSkeleton
 from tededit.agent.map_builder import MAX_LAYER_NOTES
-from tededit.agent.map_brief import BRIEF_INPUT_SCHEMA, LAYER_NAMES, ResolvedBrief, parse_brief
+from tededit.agent.map_brief import (
+    BRIEF_INPUT_SCHEMA, GAMEPLAY_LAYOUT_PREFIXES, LAYER_NAMES, ResolvedBrief, parse_brief,
+)
 from tededit.agent.map_layers import FailingMeasure, LayerOutcome
 from tededit.agent.results import REPLY_BUDGET_CHARACTERS, RenderedImage
 from tededit.agent.server import call_tool, tool_schema
 from tededit.agent.sessions import SessionTable
 from tededit.document import MapDocument
+from tededit.gameplay import GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES, REINFORCEMENT_PREFIX
 from tededit.sites import Point
 from tededit.templates import TemplateProvider, XmlCatalogue
+from editing_helpers import object_map, retype_provider
+from test_agent_objects import SCATTER_ARGUMENTS
 from test_agent_terrain_w7 import configured_game_root
 
+STYLE_MAP = "DATA/ART/MAPS/_LAND_PLANET_TATOOINE_02.TED"
+DESERT_REINFORCEMENT_COUNT = 3
 DESERT_BRIEF: dict[str, object] = {
     "map_type": "gc_land", "family": "arid", "features": [{"kind": "canyon"}],
+    "gameplay": {"reinforcement_points": DESERT_REINFORCEMENT_COUNT},
 }
-STYLE_MAP = "DATA/ART/MAPS/_LAND_PLANET_TATOOINE_02.TED"
 STUB_SIDE_PATCHES = 4
 STUB_TIMEOUT_SECONDS = 10
 POLL_INTERVAL_SECONDS = 0.02
@@ -40,6 +52,12 @@ DESERT_TIMEOUT_SECONDS = 1800
 LONG_NOTE_CHARACTERS = REPLY_BUDGET_CHARACTERS
 RIM_FAILURE = FailingMeasure("rim_rise_world_units", 40.0, None, 20.0)
 COURSE_NOTE = "canyon could not fit centre; used the nearest valid course."
+GAMEPLAY_NOTES = (*(f"Arrangement fallback {index}" for index in range(MAX_LAYER_NOTES)),
+                  "placed 2 of 4 turbolaser: no standable ground for the rest")
+CAMPAIGN_WARNING: dict[str, object] = {
+    "rule": "C15", "title": "Campaign markers", "severity": "warning",
+    "message": "Reinforcement marker needs a cap type", "position": None, "objectids": [],
+}
 SKELETON = GcSkeleton(base_site=(1600.0, 1600.0), base_radius_world=100.0,
                       entry=(400.0, 400.0), reinforcement_anchors=())
 
@@ -56,8 +74,6 @@ def wait_for_build(table: SessionTable, build_id: str, timeout_seconds: float) -
 
 @pytest.fixture
 def stub_table(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SessionTable:
-    from tededit.agent import map_builder
-
     (tmp_path / "Data").mkdir()
     game: headless.Game = headless.Game(gamedata.GameData(tmp_path), {}, XmlCatalogue({}, [], (), {}))
     resolved: ResolvedBrief = ResolvedBrief(
@@ -88,8 +104,6 @@ def stub_layer(
 def test_build_runs_in_background_and_read_build_returns_result(
     stub_table: SessionTable, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tededit.agent import map_builder
-
     entered: Event = Event()
     release: Event = Event()
     calls: list[str] = []
@@ -105,6 +119,8 @@ def test_build_runs_in_background_and_read_build_returns_result(
         if layer == "relief":
             ordinary_notes: tuple[str, ...] = tuple(f"Warning {index}" for index in range(MAX_LAYER_NOTES))
             return replace(outcome, notes=(*ordinary_notes, COURSE_NOTE))
+        if layer == "gameplay":
+            return replace(outcome, notes=GAMEPLAY_NOTES)
         return outcome
 
     def plan_skeleton(_document: MapDocument, _resolved: ResolvedBrief,
@@ -112,8 +128,15 @@ def test_build_runs_in_background_and_read_build_returns_result(
         assert calls == ["frame"]
         return SKELETON
 
+    def run_with_campaign_warning(context: AgentContext, name: str, arguments: dict[str, object]) -> ToolResult:
+        result: ToolResult = run_tool(context, name, arguments)
+        if name == "check_map":
+            result.data["findings"].append(CAMPAIGN_WARNING)
+        return result
+
     monkeypatch.setattr(map_builder, "run_layer", hold_frame)
     monkeypatch.setattr(map_builder, "plan_brief_skeleton", plan_skeleton)
+    monkeypatch.setattr(map_builder, "run_tool", run_with_campaign_warning)
     started: ToolResult = call_tool(stub_table, "build_map", {"brief": DESERT_BRIEF})
     build_id: str = str(started.data["build_id"])
     session: str = str(started.data["session"])
@@ -141,6 +164,9 @@ def test_build_runs_in_background_and_read_build_returns_result(
     relief_notes: list[str] = cast(list[str], relief["notes"])
     assert len(relief_notes) == MAX_LAYER_NOTES
     assert relief_notes[0] == COURSE_NOTE
+    assert next(row for row in scorecard if row["layer"] == "gameplay")["notes"] == list(GAMEPLAY_NOTES)
+    assert finished.data["check_map"]["campaign_findings"] == [CAMPAIGN_WARNING]
+    assert CAMPAIGN_WARNING not in finished.data["check_map"]["errors"]
     assert finished.data["brief_as_built"]["seeds_used"]["water"] == [1]
     path: Path = Path(str(finished.data["working_path"]))
     assert path.parent == endpoint_directory() / "maps"
@@ -152,8 +178,6 @@ def test_build_runs_in_background_and_read_build_returns_result(
 
 
 def test_second_build_refused_while_running(stub_table: SessionTable, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tededit.agent import map_builder
-
     release: Event = Event()
 
     def hold_frame(context: AgentContext, layer: str, resolved: ResolvedBrief, skeleton: GcSkeleton | None,
@@ -184,8 +208,6 @@ def test_build_tools_take_session_free_arguments() -> None:
 
 
 def test_worker_failure_is_reported(stub_table: SessionTable, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tededit.agent import map_builder
-
     def fail_layer(context: AgentContext, layer: str, resolved: ResolvedBrief, skeleton: GcSkeleton | None,
                    pool: list[Mapping[str, object]]) -> LayerOutcome:
         raise RuntimeError("Relief cache unreadable")
@@ -204,20 +226,67 @@ def test_reply_stays_under_budget(stub_table: SessionTable) -> None:
     assert len(result.summary + "\n" + json.dumps(result.data)) < REPLY_BUDGET_CHARACTERS
 
 
+@pytest.mark.parametrize("cluster_count", (0, 1))
+def test_scatter_exclusion_zones_keep_dressing_clear(cluster_count: int) -> None:
+    document: MapDocument = object_map()
+    context: AgentContext = AgentContext(document, None, retype_provider(document))
+    arguments: dict[str, object] = {**SCATTER_ARGUMENTS, "cluster_count": cluster_count}
+    original: ToolResult = run_tool(context, "scatter_objects", arguments)
+    marker_pos: list[float] = list(document.object(original.data["ids"][0]).position[:2])
+    assert document.undo()
+
+    protected: ToolResult = run_tool(context, "scatter_objects", {
+        **arguments, "exclusion_zones": {"centres": [marker_pos], "radius_world": BUILD_PAD_STRUCTURE_CLEARANCE_WORLD},
+    })
+    assert protected.data["ids"]
+    for object_id in protected.data["ids"]:
+        assert dist(document.object(object_id).position[:2], marker_pos) >= BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
+
+
+def _patch_desert_pool(game: headless.Game, monkeypatch: pytest.MonkeyPatch) -> list[census.CensusRow]:
+    # Describe a single real reference so every build subprocess can start with an isolated cache.
+    rows: list[census.CensusRow] = [census.describe_map(reference.stock_context(game), STYLE_MAP)]
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", lambda _game, _role: rows)
+    monkeypatch.setattr(map_brief, "read_pool_rows", layer_profiles.read_pool_rows)
+    monkeypatch.setattr(map_builder, "read_pool_rows", layer_profiles.read_pool_rows)
+    monkeypatch.setattr(census, "build_census", lambda *_arguments, **_options: census.CensusBuild(rows))
+    return rows
+
+
+def _assert_gameplay_counts(counts: Counter[str], profile: GcArrangementProfile, notes: list[str]) -> None:
+    brief_counts: Mapping[str, int] = parse_brief(DESERT_BRIEF).gameplay
+    for kind, measured in profile.kinds.items():
+        type_name: str = GC_MARKER_TYPES[kind].casefold()
+        placed: int = counts[type_name]
+        if any(f" {kind.replace('_', ' ')}:" in note and " of " in note for note in notes):
+            continue
+        brief_key: str | None = next((key for key, prefix in GAMEPLAY_LAYOUT_PREFIXES.items()
+                                     if prefix == type_name), None)
+        if brief_key is not None and brief_key in brief_counts:
+            assert placed == brief_counts[brief_key], (kind, placed)
+        else:
+            assert min(measured.counts) <= placed <= max(measured.counts), (kind, placed, measured.counts)
+
+
+def _assert_marker_clearance(document: MapDocument, provider: TemplateProvider) -> None:
+    marker_names: set[str] = {name.casefold() for name in (ENTRY_NAME, *GC_MARKER_TYPES.values(),
+                                                        *REINFORCEMENT_CAP_TYPES)}
+    markers: list[Point] = []
+    props: list[Point] = []
+    for placed in document.objects:
+        positions: list[Point] = markers if provider.type_name(placed).casefold() in marker_names else props
+        positions.append((placed.position[0], placed.position[1]))
+    for prop in props:
+        assert all(dist(prop, marker) >= BUILD_PAD_STRUCTURE_CLEARANCE_WORLD for marker in markers), prop
+
+
 @pytest.mark.hang_timeout(DESERT_TIMEOUT_SECONDS)
-def test_desert_brief_builds_a_campaign_map(
-    monkeypatch: pytest.MonkeyPatch, tests_conftest: ModuleType,
-) -> None:
+def test_desert_brief_builds_a_playable_campaign_map(monkeypatch: pytest.MonkeyPatch) -> None:
     game_root: Path = configured_game_root()
     table: SessionTable = SessionTable(lambda: GameFolders(game_root))
-    # The fixtures isolate build output. Load the game against the regular census cache.
-    with monkeypatch.context() as cache_environment:
-        if tests_conftest._PROFILE is not None:
-            cache_environment.setenv("LOCALAPPDATA", tests_conftest._PROFILE)
-        else:
-            cache_environment.delenv("LOCALAPPDATA", raising=False)
-        game: headless.Game | None = table.configured_game()
+    game: headless.Game | None = table.configured_game()
     assert game is not None
+    rows: list[census.CensusRow] = _patch_desert_pool(game, monkeypatch)
 
     started: ToolResult = call_tool(table, "build_map", {"brief": DESERT_BRIEF})
     result: ToolResult = wait_for_build(table, str(started.data["build_id"]), DESERT_TIMEOUT_SECONDS)
@@ -244,6 +313,26 @@ def test_desert_brief_builds_a_campaign_map(
     assert set(filter(None, document.layer_names)) == set(filter(None, style.layer_names))
     scorecard: list[dict[str, object]] = cast(list[dict[str, object]], result.data["scorecard"])
     assert [row["layer"] for row in scorecard] == list(LAYER_NAMES)
+    # The campaign layers this milestone adds must never refuse a tool, whatever the layer or tool name.
     for row in scorecard:
-        assert row["status"] == ("short_of_bar" if row["failing"] else "passed")
+        if row["layer"] not in ("gameplay", "routes"):
+            continue
+        failures: list[dict[str, object]] = cast(list[dict[str, object]], row["failing"])
+        assert not any(str(failure["metric"]).endswith("_refused") for failure in failures), row
+    counts: Counter[str] = Counter(provider.type_name(placed).casefold() for placed in document.objects)
+    assert counts[ENTRY_NAME.casefold()] == 1
+    caps: set[str] = {name.casefold() for name in REINFORCEMENT_CAP_TYPES}
+    reinforcements: set[str] = {name for name in counts if name.startswith(REINFORCEMENT_PREFIX.casefold())}
+    assert reinforcements <= caps
+    gameplay_notes: list[str] = cast(list[str], next(row["notes"] for row in scorecard if row["layer"] == "gameplay"))
+    if not any(" reinforcement point:" in note and " of " in note for note in gameplay_notes):
+        assert sum(counts[name] for name in reinforcements) == DESERT_REINFORCEMENT_COUNT
+    _assert_gameplay_counts(counts, measure_gc_arrangement([("arid", rows)]), gameplay_notes)
+    checked: ToolResult = call_tool(table, "check_map", {"session": result.data["session"]})
+    campaign_errors: list[dict[str, object]] = [
+        finding for finding in checked.data["findings"]
+        if finding["rule"] in ("C13", "C14") and finding["severity"] == "error"
+    ]
+    assert not campaign_errors, [finding["message"] for finding in campaign_errors]
+    _assert_marker_clearance(document, provider)
     assert len(result.summary + "\n" + json.dumps(result.data)) < REPLY_BUDGET_CHARACTERS

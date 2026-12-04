@@ -76,7 +76,7 @@ def full_polygon(document: MapDocument) -> list[list[float]]:
 @pytest.mark.parametrize("width_world", ROUND_24_CANYON_WIDTHS_WORLD)
 def test_round_24_canyon_warns_at_half_width(width_world: float) -> None:
     context: AgentContext = make_context()
-    warnings: list[str] = tools_terrain._path_shape_warnings(
+    warnings: list[str] = tools_terrain.path_shape_warnings(
         context.document, np.asarray(ROUND_24_CANYON_POINTS_WORLD), width_world)
     assert warnings and "half the width" in warnings[0]
 
@@ -84,7 +84,7 @@ def test_round_24_canyon_warns_at_half_width(width_world: float) -> None:
 @pytest.mark.parametrize("points", ROUND_24_RIDGES_WORLD)
 def test_round_24_border_ridges_warn(points: tuple[tuple[float, float], ...]) -> None:
     context: AgentContext = make_context()
-    assert tools_terrain._path_shape_warnings(context.document, np.asarray(points), ROUND_24_RIDGE_WIDTH_WORLD)
+    assert tools_terrain.path_shape_warnings(context.document, np.asarray(points), ROUND_24_RIDGE_WIDTH_WORLD)
 
 
 @pytest.mark.parametrize("tool,kind", (("shape_landform", "ridges"), ("shape_landform", "canyon"), ("carve_path", "Cliff")))

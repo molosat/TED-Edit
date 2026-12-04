@@ -214,8 +214,8 @@ def test_table_is_a_check_input(make_window, app, monkeypatch):
 
 
 def test_cli_includes_c12(tmp_path, capsys, monkeypatch):
-    """Review Focus 5: ``lint`` runs C12 last in RULES, its table from --game."""
-    assert lint.RULES[-1] == "C12" and lint.TITLES["C12"] == "Opening camera"
+    """Review Focus 5: ``lint`` runs C12 by default and reads its table from --game."""
+    assert lint.TITLES["C12"] == "Opening camera"
     assert lint.CONFIDENCE["C12"] == "OBSERVED (E8, E9)"
     assert lint.RULE_INPUTS["C12"] == ("frame", "objects", "height")
     path = tmp_path / "corner.ted"

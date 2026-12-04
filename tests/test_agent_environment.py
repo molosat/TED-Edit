@@ -387,7 +387,7 @@ def test_environment_singleton_and_fog_advisories_apply_only_to_land(kind: str) 
 
 
 def test_editor_lint_rules_are_unchanged() -> None:
-    assert lint.RULES[-1] == "C12"
+    assert lint.RULES[-1] == "C15"
 
 
 @pytest.mark.parametrize("kind", ["land", "space"])

@@ -1,6 +1,7 @@
 """Check map (Phase 7 W6): the rules C1-C10 over one map (Decision 15),
 C11, the symmetry checker (Phase 8 X6), while a live mirror mode is set,
-and C12, each start's opening camera view (Phase 8 X11).
+C12, each start's opening camera view (Phase 8 X11), and C13-C15,
+the campaign entry, ground reachability and reinforcement caps.
 
 ``check_map`` reads the current map, its settings preview and the loaded
 catalogue and returns findings; it changes nothing. Each finding names its
@@ -12,6 +13,7 @@ starts "Skipped" and gives the reason.
 Qt-free; the Check panel runs it as a background task.
 """
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -24,11 +26,16 @@ if TYPE_CHECKING:
     from .document import MapDocument
     from .model import ObjectInfo
 
-RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12")
+CAMPAIGN_RULES = ("C13", "C14", "C15")
+RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", *CAMPAIGN_RULES)
 SEVERITIES = ("error", "warning", "info")
 BURIED_TOLERANCE = 5.0     # setting check_buried_tolerance's default (units)
 FLOATING_LIMIT = 50.0      # C2: higher above the ground than this is an info finding
 WATER = 0x20               # the code apply_river_passability writes
+_CAP_SUFFIX = "_CAP"
+# C14 checks the markers units must walk to. Shipped campaign maps (76 checked) leave structure slots and build pads
+# off the entry's ground component, raised in walled yards or on blocked structure ground, so those are not checked.
+CAMPAIGN_REACHABILITY_KINDS = ("defender_position", "bunker")
 
 TITLES = {
     "C1": "Outside the playable bounds",
@@ -43,6 +50,9 @@ TITLES = {
     "C10": "Lobby preview",
     "C11": "Symmetry",
     "C12": "Opening camera",
+    "C13": "Attacker entry",
+    "C14": "Unreachable from the entry",
+    "C15": "Campaign markers",
 }
 
 CONFIDENCE = {
@@ -58,6 +68,9 @@ CONFIDENCE = {
     "C10": "OBSERVED",
     "C11": "OBSERVED (geometry)",
     "C12": "OBSERVED (E8, E9)",     # each warning carries its opening's own
+    "C13": "OBSERVED",
+    "C14": "OBSERVED (graph)",
+    "C15": "OBSERVED (in game)",
 }
 
 Cancelled = balance.Cancelled
@@ -107,7 +120,8 @@ TERRAIN_INPUTS = ("height", "passability")
 # the M6 plan's a review record.
 RULE_INPUTS = {"C1": ("frame", "objects"), "C2": ("frame", "objects", "height"), "C3": ("objects",),
                "C4": ("objects",), "C5": ("objects",), "C6": ("frame", "objects", "height", "passability"),
-               "C8": ("frame", "passability"), "C12": ("frame", "objects", "height")}
+               "C8": ("frame", "passability"), "C12": ("frame", "objects", "height"),
+               "C13": ("objects",), "C14": ("frame", "objects", "passability"), "C15": ("objects",)}
 
 
 def input_unreadable(document, *keys):
@@ -808,8 +822,87 @@ def _c12(ctx):
     return out
 
 
+def _attacker_entries(document: "MapDocument") -> list["ObjectInfo"]:
+    entry_crc: int = kernel.import_kernel_module("crc").eaw_crc32(gameplay.ENTRY_NAME)
+    return [placed for placed in document.objects if placed.type_crc == entry_crc]
+
+
+def _campaign_destinations(ctx: Context) -> Iterator[tuple["ObjectInfo", str]]:
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    # Known marker CRCs work even when no game XML or name catalogue is loaded.
+    known_names: dict[int, str] = {
+        crc(name): name for name in (
+            *(gameplay.GC_MARKER_TYPES[kind] for kind in CAMPAIGN_REACHABILITY_KINDS),
+            "Reinforcement_Point", *gameplay.REINFORCEMENT_CAP_TYPES, *gameplay.FACTION_POINT_NAMES,
+        )
+    }
+    for placed in ctx.document.objects:
+        known_name: str | None = known_names.get(placed.type_crc)
+        if known_name is not None:
+            yield placed, known_name
+            continue
+        name: str | None = ctx.types.lookup(placed.type_crc)[0]
+        # Team_NN_Reinforcement_Point markers belong to the skirmish layout, so the campaign rules skip them.
+        if name and name.upper().startswith(gameplay.REINFORCEMENT_PREFIX):
+            yield placed, name
+
+
+def _c13(ctx: Context) -> list[Finding]:
+    entries: list["ObjectInfo"] = _attacker_entries(ctx.document)
+    if len(entries) == 1:
+        return []
+    return [_object_finding("C13", "error", CONFIDENCE["C13"],
+                            f"Expected exactly one {gameplay.ENTRY_NAME}, found {len(entries)}", entries)]
+
+
+def _c14(ctx: Context) -> list[Finding]:
+    entries: list["ObjectInfo"] = _attacker_entries(ctx.document)
+    if len(entries) != 1:
+        # C13 reports why there is no unique origin for the reachability check.
+        return []
+    passability: np.ndarray | None = ctx.document.passability
+    if passability is None:
+        return [_skipped("C14", "the map stores no passability grid")]
+    destinations: list[tuple["ObjectInfo", str]] = list(_campaign_destinations(ctx))
+    if not destinations:
+        return []
+
+    mask: np.ndarray = balance.crossable(passability, balance.DEFAULT_CLASS)
+    source: tuple[int, int] | None = balance.attach(mask, *entries[0].position[:2])
+    labels: np.ndarray | None = None
+    component = -1
+    if source is not None:
+        labels = _labels(mask)
+        component = int(labels[source[1], source[0]])
+    ctx.check()
+    findings: list[Finding] = []
+    for placed, name in destinations:
+        x_world, y_world = placed.position[:2]
+        message: str = f"{name} at ({x_world:g}, {y_world:g}) is unreachable from the attacker entry"
+        if labels is not None:
+            vertex: tuple[int, int] | None = balance.attach(mask, x_world, y_world)
+            if vertex is not None and _reaches(mask, labels, (), vertex, component):
+                continue
+        else:
+            message += f" (no crossable vertex within {balance.ATTACH_RADIUS:g} world units of the entry)"
+        findings.append(_object_finding("C14", "error", CONFIDENCE["C14"], message, (placed,)))
+    return findings
+
+
+def _c15(ctx: Context) -> list[Finding]:
+    findings: list[Finding] = []
+    # The game reads the reinforcement cap from the type name (generic or faction, Plus1 to Plus10), so only a type
+    # without the _Cap suffix has none.
+    for placed, name in _campaign_destinations(ctx):
+        type_name: str = name.upper()
+        if type_name.startswith(gameplay.REINFORCEMENT_PREFIX) and not type_name.endswith(_CAP_SUFFIX):
+            findings.append(_object_finding("C15", "warning", CONFIDENCE["C15"],
+                                           f"{name} has no recognized campaign reinforcement cap", (placed,)))
+    return findings
+
+
 CHECKS = {"C1": _c1, "C2": _c2, "C3": _c3, "C4": _c4, "C5": _c5, "C6": _c6, "C7": _c7, "C8": _c8,
-          "C9": _c9, "C10": _c10, "C11": _c11, "C12": _c12}
+          "C9": _c9, "C10": _c10, "C11": _c11, "C12": _c12, "C13": _c13, "C14": _c14, "C15": _c15}
 
 
 def check_map(document, provider, *, mod_root=None, rules=RULES, cancelled=lambda: False, types=None,
@@ -842,6 +935,10 @@ def ordered(rules):
 def run_rule(ctx, rule):
     """The findings of one rule (the Check panel runs one per idle turn)."""
     ctx.check()
+    # Space campaign maps hold a Defending Forces Position but never an attacker entry; the campaign rules are land's.
+    is_land_campaign: bool = ctx.kind != "space" and gameplay.campaign_map(ctx.document)
+    if rule in CAMPAIGN_RULES and not is_land_campaign:
+        return []
     reason = input_unreadable(ctx.document, *RULE_INPUTS.get(rule, ()))
     if reason:
         return [_unreadable(rule, reason)]

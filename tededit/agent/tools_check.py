@@ -58,6 +58,7 @@ UNRECORDED_WATER_CONFIDENCE = "OBSERVED (heights under the rendered table, sidec
 
 def check_map(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
     full: bool = cast(bool, arguments.get("full", False))
+    # C14 uses only the stored terrain grid, so campaign lint stays in the default check.
     rules: tuple[str, ...] = lint.RULES if full else tuple(rule for rule in lint.RULES if rule != "C6")
     game: Game | None = context.game
     findings: list[lint.Finding] = list(lint.check_map(

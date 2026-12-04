@@ -562,7 +562,7 @@ def _warn_or_refuse_straight_ramp(document: MapDocument, points: np.ndarray) -> 
             "along a bending polyline; the next long ramp in this session is refused."]
 
 
-def _path_shape_warnings(document: MapDocument, points: np.ndarray, width_world: float = 0.0) -> list[str]:
+def path_shape_warnings(document: MapDocument, points: np.ndarray, width_world: float = 0.0) -> list[str]:
     side: float = min(document.heights.shape[0] - 1, document.heights.shape[1] - 1) * shaping.CELL
     chord: np.ndarray = points[-1] - points[0]
     length: float = float(np.linalg.norm(chord))
@@ -580,7 +580,7 @@ def _path_shape_warnings(document: MapDocument, points: np.ndarray, width_world:
 
 
 def _warn_or_refuse_straight_path(document: MapDocument, points: np.ndarray, width_world: float) -> list[str]:
-    warnings: list[str] = _path_shape_warnings(document, points, width_world)
+    warnings: list[str] = path_shape_warnings(document, points, width_world)
     if not warnings:
         return []
     polyline: tuple[tuple[float, float], ...] = tuple((float(x), float(y)) for x, y in points)
@@ -595,7 +595,7 @@ def _warn_or_refuse_straight_path(document: MapDocument, points: np.ndarray, wid
 
 
 def _record_straight_path_warning(document: MapDocument, points: np.ndarray, width_world: float) -> None:
-    if not _path_shape_warnings(document, points, width_world):
+    if not path_shape_warnings(document, points, width_world):
         return
     polyline: tuple[tuple[float, float], ...] = tuple((float(x), float(y)) for x, y in points)
     _WARNED_POLYLINES.setdefault(document, set()).add(min(polyline, polyline[::-1]))

@@ -16,10 +16,12 @@ import numpy as np
 from tededit import forest_ground, headless, landmarks, paths, scatter, shaping
 from tededit.document import MapDocument
 from tededit.forest_ground import ForestProfile
+from tededit.gameplay import ENTRY_NAME, GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
 from tededit.sites import Point
 from tededit.water_profile import WaterProfile
 
 from . import census, layer_profiles, reference, registry, tools_objects, tools_reference, tools_review
+from .base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
 from .gc_skeleton import GcSkeleton
 from .map_brief import LAYER_NAMES, Feature, ResolvedBrief, derive_seed
 from .registry import AgentContext, AgentToolError
@@ -34,6 +36,11 @@ COURSE_BEND_SIDE_RATIO = 0.12
 COURSE_STEP_SIDE_RATIO = 0.025
 COURSE_CLEARANCE_WORLD = 200.0
 DRESSING_MIN_SPACING_WORLD = 30.0
+# Dressing keeps the stand rule's clearance around every campaign marker.
+DRESSING_MARKER_CLEARANCE_WORLD = BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
+_CAMPAIGN_MARKER_NAMES: frozenset[str] = frozenset(
+    name.casefold() for name in (ENTRY_NAME, *GC_MARKER_TYPES.values(), *REINFORCEMENT_CAP_TYPES)
+)
 # shape_reference_relief enforces this rerun cap per document.
 MAX_LAYER_RERUNS = MAX_RELIEF_RERUNS
 NEAREST_COURSE_NOTE = "used the nearest valid course."
@@ -73,7 +80,7 @@ LayerBuilder = Callable[[AgentContext, ResolvedBrief, GcSkeleton, int], LayerAtt
 _STYLE_ROW: ContextVar[Mapping[str, Any] | None] = ContextVar("layer_style_row", default=None)
 
 
-def _read_style_row(context: AgentContext, resolved: ResolvedBrief) -> Mapping[str, Any]:
+def read_style_row(context: AgentContext, resolved: ResolvedBrief) -> Mapping[str, Any]:
     style: Mapping[str, Any] | None = _STYLE_ROW.get()
     if style is not None and style["map"].casefold() == resolved.style_map.casefold():
         return style
@@ -107,8 +114,9 @@ def _read_tool_gates(result: ToolResult) -> tuple[FailingMeasure, ...]:
     return tuple(gates)
 
 
-def _run_layer_tool(context: AgentContext, name: str, arguments: dict[str, object],
-                    gates: list[FailingMeasure], notes: list[str]) -> ToolResult | None:
+def run_layer_tool(
+    context: AgentContext, name: str, arguments: dict[str, object], gates: list[FailingMeasure], notes: list[str],
+) -> ToolResult | None:
     try:
         result: ToolResult = registry.run_tool(context, name, arguments)
     except AgentToolError as error:
@@ -138,17 +146,19 @@ def build_frame_canvas(context: AgentContext, resolved: ResolvedBrief, _skeleton
                   if texture != document.layer_names[slot])
     gates: list[FailingMeasure] = []
     notes: list[str] = []
-    _run_layer_tool(context, "set_map_fields", {"fields": fields}, gates, notes)
+    run_layer_tool(context, "set_map_fields", {"fields": fields}, gates, notes)
     if inset is not None:
         _, style_width, _, style_height = style.placement_bounds()
         _, width, _, height = document.placement_bounds()
         rect: list[list[float]] = [[inset.min_x / style_width * width, inset.min_y / style_height * height],
                                   [width - inset.max_x / style_width * width, height - inset.max_y / style_height * height]]
-        _run_layer_tool(context, "set_playable_bounds", {"rect": rect, "reference_map": resolved.style_map}, gates, notes)
+        run_layer_tool(
+            context, "set_playable_bounds", {"rect": rect, "reference_map": resolved.style_map}, gates, notes,
+        )
     return LayerAttempt(tuple(gates), False, tuple(notes))
 
 
-def _read_playable_corners(document: MapDocument) -> tuple[Point, Point]:
+def read_playable_corners(document: MapDocument) -> tuple[Point, Point]:
     corners: tuple[Point, Point] | None = document.playable_bounds()
     if corners is not None:
         return corners
@@ -158,7 +168,7 @@ def _read_playable_corners(document: MapDocument) -> tuple[Point, Point]:
 
 def _feature_target(document: MapDocument, feature: Feature, skeleton: GcSkeleton, seed: int) -> tuple[Point, int]:
     """Return the target and the axis the course crosses (0 = x, 1 = y)."""
-    low, high = _read_playable_corners(document)
+    low, high = read_playable_corners(document)
     if feature.where == "between_entry_and_base":
         entry, base = skeleton.entry, skeleton.base_site
         return ((entry[0] + base[0]) * MIDDLE_RATIO, (entry[1] + base[1]) * MIDDLE_RATIO), int(
@@ -229,7 +239,7 @@ def _plan_course(document: MapDocument, feature: Feature, skeleton: GcSkeleton, 
 
 
 def build_relief(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkeleton, seed: int) -> LayerAttempt:
-    row: Mapping[str, Any] = _read_style_row(context, resolved)
+    row: Mapping[str, Any] = read_style_row(context, resolved)
     profiles: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
     assert profiles is not None, f"Missing relief class for {resolved.style_map}"
     gates: list[FailingMeasure] = []
@@ -238,7 +248,7 @@ def build_relief(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSke
     if has_relief:
         tool: str = ("shape_reference_tiers" if profiles.relief_class == layer_profiles.RELIEF_CLASS_TIER
                      else "shape_reference_relief")
-        _run_layer_tool(context, tool, {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
+        run_layer_tool(context, tool, {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
     canyons: tuple[Feature, ...] = tuple(feature for feature in resolved.brief.features if feature.kind == "canyon")
     style_family: str | None = landmarks.family_for_planet(layer_profiles.pool_planet(row))
     for feature in canyons:
@@ -247,18 +257,18 @@ def build_relief(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSke
             continue
         landform: str = ("stepped_canyon" if profiles.relief_class == layer_profiles.RELIEF_CLASS_TIER else
                          "broad_desert_valley" if style_family == landmarks.FAMILY_ARID else "narrow_bedrock_gorge")
-        _run_layer_tool(context, "generate_canyon", {"points": points, "landform_class": landform, "seed": seed},
+        run_layer_tool(context, "generate_canyon", {"points": points, "landform_class": landform, "seed": seed},
                         gates, notes)
     return LayerAttempt(tuple(gates), bool(gates), tuple(notes))
 
 
 def build_rim(context: AgentContext, resolved: ResolvedBrief, _skeleton: GcSkeleton, seed: int) -> LayerAttempt:
-    row: Mapping[str, Any] = _read_style_row(context, resolved)
+    row: Mapping[str, Any] = read_style_row(context, resolved)
     frame_type: census.FrameType = census.infer_frame_type(row.get("terrain") or {})
     gates: list[FailingMeasure] = []
     notes: list[str] = []
     if frame_type != "none":
-        _run_layer_tool(context, "frame_map", {"reference_map": resolved.style_map, "frame_type": frame_type,
+        run_layer_tool(context, "frame_map", {"reference_map": resolved.style_map, "frame_type": frame_type,
                                               "seed": seed}, gates, notes)
     return LayerAttempt(tuple(gates), bool(gates), tuple(notes))
 
@@ -279,7 +289,7 @@ def _river_recipe(document: MapDocument, profiles: layer_profiles.LayerProfiles)
 
 
 def build_water(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkeleton, seed: int) -> LayerAttempt:
-    row: Mapping[str, Any] = _read_style_row(context, resolved)
+    row: Mapping[str, Any] = read_style_row(context, resolved)
     profiles: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
     assert profiles is not None, f"Missing water profile for {resolved.style_map}"
     gates: list[FailingMeasure] = []
@@ -293,14 +303,14 @@ def build_water(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkel
             if points is None:
                 continue
             recipe: dict[str, object] = _river_recipe(context.document, profiles)
-            _run_layer_tool(context, "carve_path", {**recipe, "points": points, "seed": seed}, gates, notes)
+            run_layer_tool(context, "carve_path", {**recipe, "points": points, "seed": seed}, gates, notes)
         if feature.kind == "lake":
             lake_requested = True
             centre, _ = _feature_target(context.document, feature, skeleton, seed)
-            _run_layer_tool(context, "sink_ponds", {"reference_map": resolved.style_map, "seed": seed,
+            run_layer_tool(context, "sink_ponds", {"reference_map": resolved.style_map, "seed": seed,
                                                   "lake_at": list(centre)}, gates, notes)
     if not lake_requested:
-        _run_layer_tool(context, "sink_ponds", {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
+        run_layer_tool(context, "sink_ponds", {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
     can_resample: bool = bool(water_features) or bool(profiles.water and profiles.water.pond_count_per_km2)
     has_seed_failure: bool = can_resample and any(gate.metric != REQUESTED_LAKE_COUNT_METRIC for gate in gates)
     return LayerAttempt(tuple(gates), has_seed_failure, tuple(notes))
@@ -309,7 +319,7 @@ def build_water(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkel
 def build_paint(context: AgentContext, resolved: ResolvedBrief, _skeleton: GcSkeleton, seed: int) -> LayerAttempt:
     gates: list[FailingMeasure] = []
     notes: list[str] = []
-    _run_layer_tool(context, "paint_from_reference", {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
+    run_layer_tool(context, "paint_from_reference", {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
     return LayerAttempt(tuple(gates), False, tuple(notes))
 
 
@@ -329,19 +339,25 @@ def _scatter_reference_dressing(context: AgentContext, style_map: str, arguments
             _record_tool_refusal("scatter_objects", error, gates, notes)
             return
         notes.append(f"Reference dressing exceeded the scatter budget. Used {style_map}'s rock density instead.")
-        _run_layer_tool(context, "scatter_objects", {**arguments, "preset": "rock_outcrop",
+        run_layer_tool(context, "scatter_objects", {**arguments, "preset": "rock_outcrop",
             "density_per_hectare": rock_density}, gates, notes)
         return
     gates.extend(_read_tool_gates(result))
 
 
 def build_dressing(context: AgentContext, resolved: ResolvedBrief, _skeleton: GcSkeleton, seed: int) -> LayerAttempt:
-    row: Mapping[str, Any] = _read_style_row(context, resolved)
+    row: Mapping[str, Any] = read_style_row(context, resolved)
     profiles: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
     assert profiles is not None, f"Missing dressing profile for {resolved.style_map}"
-    (left, bottom), (right, top) = _read_playable_corners(context.document)
+    (left, bottom), (right, top) = read_playable_corners(context.document)
     scatter_arguments: dict[str, object] = {"polygon": [[left, bottom], [right, bottom], [right, top], [left, top]],
         "seed": seed, "reference_map": resolved.style_map, "min_spacing": DRESSING_MIN_SPACING_WORLD}
+    marker_positions: list[list[float]] = [list(placed.position[:2]) for placed in context.document.objects
+                                           if context.provider.type_name(placed).casefold() in _CAMPAIGN_MARKER_NAMES]
+    if marker_positions:
+        scatter_arguments["exclusion_zones"] = {
+            "centres": marker_positions, "radius_world": DRESSING_MARKER_CLEARANCE_WORLD,
+        }
     gates: list[FailingMeasure] = []
     notes: list[str] = []
     forest: ForestProfile | None = profiles.forest
@@ -351,11 +367,13 @@ def build_dressing(context: AgentContext, resolved: ResolvedBrief, _skeleton: Gc
         notes.append(f"Skipped woodland because {resolved.style_map} has no forest to reproduce.")
     else:
         assert forest is not None
-        closed: ToolResult | None = _run_layer_tool(context, "close_forest_ground",
+        closed: ToolResult | None = run_layer_tool(context, "close_forest_ground",
             {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
         if closed is not None and closed.data.get("forest_hectares", 0):
-            _run_layer_tool(context, "scatter_objects", {**scatter_arguments, "preset": "forest_stand", "in_forest": True,
-                "density_per_hectare": forest.trees_per_forest_hectare}, gates, notes)
+            run_layer_tool(context, "scatter_objects", {
+                **scatter_arguments, "preset": "forest_stand", "in_forest": True,
+                "density_per_hectare": forest.trees_per_forest_hectare,
+            }, gates, notes)
         elif closed is not None:
             notes.append(closed.summary)
     _scatter_reference_dressing(context, resolved.style_map, scatter_arguments, gates, notes)
@@ -365,13 +383,27 @@ def build_dressing(context: AgentContext, resolved: ResolvedBrief, _skeleton: Gc
 def build_look(context: AgentContext, resolved: ResolvedBrief, _skeleton: GcSkeleton, _seed: int) -> LayerAttempt:
     gates: list[FailingMeasure] = []
     notes: list[str] = []
-    _run_layer_tool(context, "copy_environment", {"reference_map": resolved.style_map}, gates, notes)
-    _run_layer_tool(context, "bake_lighting", {"on": True}, gates, notes)
+    run_layer_tool(context, "copy_environment", {"reference_map": resolved.style_map}, gates, notes)
+    run_layer_tool(context, "bake_lighting", {"on": True}, gates, notes)
     return LayerAttempt(tuple(gates), False, tuple(notes))
 
 
+def build_gameplay_layer(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkeleton,
+                         seed: int) -> LayerAttempt:
+    # gc_gameplay and gc_routes import this module for LayerAttempt, so they are imported when their layer runs.
+    from .gc_gameplay import build_gameplay
+    return build_gameplay(context, resolved, skeleton, seed)
+
+
+def build_routes_layer(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkeleton,
+                       seed: int) -> LayerAttempt:
+    from .gc_routes import build_routes
+    return build_routes(context, resolved, skeleton, seed)
+
+
 LAYER_BUILDERS: Mapping[str, LayerBuilder] = dict(zip(LAYER_NAMES, (
-    build_frame_canvas, build_relief, build_rim, build_water, build_paint, build_dressing, build_look,
+    build_frame_canvas, build_relief, build_rim, build_water, build_paint, build_gameplay_layer, build_routes_layer,
+    build_dressing, build_look,
 ), strict=True))
 
 
@@ -419,7 +451,11 @@ def run_layer(context: AgentContext, layer: str, resolved: ResolvedBrief, skelet
             attempt = LayerAttempt((FailingMeasure(f"{layer}_refused", 1.0, None, 0.0),), False, (str(error),))
         finally:
             _STYLE_ROW.reset(style_token)
-        notes.extend(attempt.notes)
+        if layer == "gameplay":
+            # A shortfall from a rolled-back attempt doesn't describe the placed markers.
+            notes[:] = attempt.notes
+        else:
+            notes.extend(attempt.notes)
         if not attempt.gates or not attempt.seed_dependent_failure or index == MAX_LAYER_RERUNS:
             break
         # Own-transaction tools can commit individually; roll back every entry made by this attempt.
@@ -431,7 +467,8 @@ def run_layer(context: AgentContext, layer: str, resolved: ResolvedBrief, skelet
             document.undo()
     failing: tuple[FailingMeasure, ...] = attempt.gates
     rim_failing: tuple[FailingMeasure, ...] = ()
-    if layer not in ("frame", "rim"):
+    # Gameplay and routes already compare their own placements and paths against their gates.
+    if layer not in ("frame", "rim", "gameplay", "routes"):
         compare_options: dict[str, object] = {}
         # A brief may borrow style from outside its comparison pool.
         if style_row is not None:

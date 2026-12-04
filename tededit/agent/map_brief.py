@@ -25,7 +25,7 @@ MAP_TYPES = ("gc_land",)
 FEATURE_KINDS = ("canyon", "river", "lake")
 FEATURE_PLACES = ("centre", "north", "south", "east", "west", "between_entry_and_base", "off_centre", "anywhere")
 SIZE_NAMES = ("small", "medium", "large")
-LAYER_NAMES = ("frame", "relief", "rim", "water", "paint", "dressing", "look")
+LAYER_NAMES = ("frame", "relief", "rim", "water", "paint", "gameplay", "routes", "dressing", "look")
 SIZE_PERCENTILES: dict[str, int] = dict(zip(SIZE_NAMES, (25, 50, 75), strict=True))
 WORLD_UNITS_PER_PATCH = kernel.LAND_PATCH_CELLS * kernel.TERRAIN_CELL_WORLD_UNITS
 DEFAULT_SIZE = "medium"
@@ -260,7 +260,7 @@ def preview_brief(context: AgentContext, arguments: dict[str, object]) -> ToolRe
         summary += f" It includes {features}."
     counts: str = ", ".join(f"{count} {key.replace('_', ' ')}" for key, count in resolved.gameplay.items())
     seeds: str = ", ".join(f"{layer} {seed}" for layer, seed in resolved.layer_seeds.items())
-    summary += (f" A later gameplay step will place the planned {counts}."
+    summary += (f" The build places one attacker entry and {counts}."
                 f" The map seed is {brief.seed}, with layer seeds {seeds}.")
     return ToolResult(f"{summary} {' '.join(resolved.notes)}", {
         "brief": brief_to_document(filled_brief),

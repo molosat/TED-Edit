@@ -285,18 +285,40 @@ A Galactic Conquest land map is built in one call. The `make_map` prompt has the
 brief that names a planet or environment family and any features you asked for, and
 `preview_brief` shows the defaults: the shipped style map, map size, gameplay counts and a seed
 per layer. Once you approve it, `build_map` starts a background session. It runs the frame, then
-places the campaign skeleton (the defender yard, the attacker entry and the reinforcement chain)
-inside the playable bounds, then the remaining layers, guided by the style map. `read_build` shows
-the current layer, and at the end the scorecard, any `check_map` errors, a working `.ted` in
+sets the defender yard and reinforcement anchors and places the attacker entry and first defender
+position. Relief, rim, water and paint run before gameplay and routes. Dressing follows routes,
+leaving 40 world units around each marker, and the look layer applies the environment and lighting.
+`read_build` shows the current layer, and at the end the scorecard, `check_map` errors and campaign findings, a working `.ted` in
 TED-Edit's maps folder and an overview. The same brief and seed build the same map, so to revise
 it the agent changes the style map, a feature or one layer's seed and builds again, then reviews
 the result before saving it under your chosen name.
+
+The campaign arrangement profile measures marker counts and positions relative to the defender
+yard or the line from the entry to the base. It looks first at the planet's campaign maps, then
+at maps in the environment family, then across the campaign pool. When a kind is missing from
+a narrower pool, the profile records where it found samples. The gameplay layer draws counts
+and positions from those measurements and uses any counts you set in the brief. It moves each
+target to nearby standable ground, gives defender structure slots explicit headings, and places
+reinforcement points on ground vehicles can reach from the entry. The scorecard records any
+markers that could not be placed.
+
+The campaign route layer reads those markers from the map. The main road links the attacker
+entry and the placed reinforcement points, then stops at the edge of the defender yard.
+Spurs lead to bunkers and build-pad clusters. The layer bends the roads while keeping their
+centre lines clear of structure slots and checks that vehicles can reach every road end.
+
+The campaign rules in `check_map` require exactly one attacker entry (C13), check reachability
+from that entry to reinforcement points, defending forces positions and bunkers (C14), and flag
+reinforcement markers whose type lacks the `_Cap` suffix (C15).
 
 **Where to look**
 
 - [`tededit/agent/guidance.py`](../tededit/agent/guidance.py): the `make_land_map` prompt, with the layers, their tools and their gates.
 - [`tededit/agent/census.py`](../tededit/agent/census.py): the cached measurements of every shipped map and the comparison against them.
 - [`tededit/agent/layer_profiles.py`](../tededit/agent/layer_profiles.py): the learned profile per layer and how the reference is chosen.
+- [`tededit/agent/gc_layout.py`](../tededit/agent/gc_layout.py) measures campaign marker arrangements.
+- [`tededit/agent/gc_gameplay.py`](../tededit/agent/gc_gameplay.py) places the campaign gameplay markers.
+- [`tededit/agent/gc_routes.py`](../tededit/agent/gc_routes.py) plans and carves the campaign roads.
 - [`tededit/agent/tools_relief.py`](../tededit/agent/tools_relief.py): a typical layer tool, from profile to generated relief and its report.
 - [`tededit/agent/tools_review.py`](../tededit/agent/tools_review.py): review records, layer gates and the guarded save.
 - [`tededit/agent/map_builder.py`](../tededit/agent/map_builder.py): the Galactic Conquest background build, from brief to scorecard.

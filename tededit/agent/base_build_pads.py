@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import math
 import statistics
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
 from tededit import district, gameplay, shaping, sites, slope_rule
 from tededit.document import MapDocument
+from tededit.sites import Point
 from tededit.templates import TemplateProvider
 
 from . import reference
@@ -22,6 +24,8 @@ MAX_BUILD_PAD_SLOPE_DEGREES = 8.0
 # Pads keep this far from any team structure footprint and from the playable edge.
 BUILD_PAD_STRUCTURE_CLEARANCE_WORLD = 40.0
 BUILD_PAD_EDGE_INSET_WORLD = 40.0
+# Trying one terrain cell per step samples the same grid that supplies passability and slope.
+PAD_SEARCH_STEP_WORLD = shaping.CELL
 # A pad (39.73 world units square) keeps this far from every object's pivot, so it never stands on dressing that has
 # no occupancy footprint of its own.
 BUILD_PAD_OBJECT_CLEARANCE_WORLD = 40.0
@@ -115,14 +119,32 @@ def _list_bearings_degrees(inward_degrees: float) -> list[float]:
 
 
 class PadGround:
-    """Where a pad may stand on one map: inside the playable bounds, on Clear, flat ground above the water table,
-    clear of every team structure and nearer its own base marker than any other."""
+    """Where a pad or marker can stand: coded Clear, above water, at most MAX_BUILD_PAD_SLOPE_DEGREES, inside the
+    inset playable bounds and BUILD_PAD_STRUCTURE_CLEARANCE_WORLD from structures; a skirmish pad also stands nearer
+    its own team's marker than any other."""
 
-    def __init__(self, document: MapDocument, provider: TemplateProvider) -> None:
-        self.markers: dict[int, sites.Point] = _read_team_markers(document, provider)
-        self.structures: tuple[district.Polygon, ...] = tuple(
-            footprint for team, marker in self.markers.items()
+    def __init__(self, document: MapDocument, markers: dict[int, Point],
+                 structures: tuple[district.Polygon, ...], structure_points: Sequence[Point]) -> None:
+        self.markers: dict[int, Point] = markers
+        self.structures: tuple[district.Polygon, ...] = structures
+        self._structure_points: tuple[Point, ...] = tuple(structure_points)
+        self._read_terrain(document)
+
+    @classmethod
+    def for_team_bases(cls, document: MapDocument, provider: TemplateProvider) -> PadGround:
+        """Skirmish ground: every team's base marker and its placed structures' real footprints."""
+        markers: dict[int, Point] = _read_team_markers(document, provider)
+        structures: tuple[district.Polygon, ...] = tuple(
+            footprint for team, marker in markers.items()
             for footprint in sites.find_placed_base_footprints(document, provider, marker, team, include_pads=False))
+        return cls(document, markers, structures, ())
+
+    @classmethod
+    def for_points(cls, document: MapDocument, structure_points: Sequence[Point]) -> PadGround:
+        """Terrain-only ground with the caller's structure positions as keep-outs and no team territory."""
+        return cls(document, {}, (), structure_points)
+
+    def _read_terrain(self, document: MapDocument) -> None:
         bounds: tuple[tuple[float, float], tuple[float, float]] | None = document.playable_bounds()
         xmin, xmax, ymin, ymax = document.placement_bounds()
         if bounds is not None:
@@ -138,7 +160,7 @@ class PadGround:
         xmin, ymin, xmax, ymax = self.bounds
         return xmin <= point[0] <= xmax and ymin <= point[1] <= ymax
 
-    def can_stand(self, team: int, point: sites.Point) -> bool:
+    def _can_stand_on_terrain(self, point: Point) -> bool:
         if not self.is_inside_bounds(point):
             return False
         row: int = round(point[1] / shaping.CELL)
@@ -146,13 +168,45 @@ class PadGround:
         is_clear: bool = self.passability is None or int(self.passability[row, column]) == slope_rule.CLEAR
         is_dry: bool = self.water_level_world is None or self.heights_world[row, column] > self.water_level_world
         is_flat: bool = float(self.slopes_degrees[row, column]) <= MAX_BUILD_PAD_SLOPE_DEGREES
-        if not (is_clear and is_dry and is_flat):
+        return is_clear and is_dry and is_flat
+
+    def can_stand(self, team: int, point: sites.Point) -> bool:
+        if not self._can_stand_on_terrain(point):
             return False
         own_distance_world: float = math.dist(point, self.markers[team])
         if any(math.dist(point, marker) < own_distance_world for marker in self.markers.values()):
             return False
+        # Skirmish measures clearance from actual footprints. A bare team marker has no footprint.
+        return self._clears_structure_footprints(point)
+
+    def _clears_structure_footprints(self, point: Point) -> bool:
         return not self.structures or (sites.structure_distance_world(point, self.structures)
                                        >= BUILD_PAD_STRUCTURE_CLEARANCE_WORLD)
+
+    def can_stand_clear_of_structures(self, point: Point) -> bool:
+        """The terrain rule plus clearance from both the structure points and the structure footprints."""
+        clears_structure_points: bool = all(math.dist(point, structure) >= BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
+                                            for structure in self._structure_points)
+        return (self._can_stand_on_terrain(point) and clears_structure_points
+                and self._clears_structure_footprints(point))
+
+
+def find_standing_spot(ground: PadGround, target: Point, taken: Sequence[Point], min_spacing_world: float,
+                       search_radius_world: float) -> Point | None:
+    """Search outward from the target in distance order, breaking ties by angle from the positive x axis."""
+    search_radius_cells: float = search_radius_world / PAD_SEARCH_STEP_WORLD
+    max_offset: int = math.floor(search_radius_cells)
+    offsets: list[tuple[int, int]] = [
+        (column, row) for row in range(-max_offset, max_offset + 1)
+        for column in range(-max_offset, max_offset + 1) if column ** 2 + row ** 2 <= search_radius_cells ** 2
+    ]
+    offsets.sort(key=lambda offset: (offset[0] ** 2 + offset[1] ** 2, math.atan2(offset[1], offset[0])))
+    for column, row in offsets:
+        candidate: Point = (target[0] + column * PAD_SEARCH_STEP_WORLD, target[1] + row * PAD_SEARCH_STEP_WORLD)
+        is_spaced: bool = all(math.dist(candidate, point) >= min_spacing_world for point in taken)
+        if is_spaced and ground.can_stand_clear_of_structures(candidate):
+            return candidate
+    return None
 
 
 def plan_build_pads(profile: BuildPadProfile, ground: PadGround, team: int, existing: list[sites.Point],

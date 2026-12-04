@@ -2083,8 +2083,9 @@ def _place_team_build_pads(context: AgentContext, base: BaseMarker,
                                      BUILD_PAD_OBJECT_CLEARANCE_WORLD)
                        for placed in context.document.objects
                        if math.dist(placed.position[:2], base.position) <= reach_world)
-    plan: PadPlan = plan_build_pads(profile, PadGround(context.document, context.provider), base.team, existing,
-                                    keep_outs)
+    plan: PadPlan = plan_build_pads(
+        profile, PadGround.for_team_bases(context.document, context.provider), base.team, existing, keep_outs,
+    )
     ids: list[int] = []
     if plan.positions:
         choice: TemplateChoice = resolve_type(context, find_build_pad_name(base.team))

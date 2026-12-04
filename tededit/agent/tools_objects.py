@@ -140,6 +140,11 @@ POSITION: dict[str, object] = {**POINT, "maxItems": MAX_POSITION_DIMENSIONS}
 POSITIVE_WORLD: dict[str, object] = {"type": "number", "exclusiveMinimum": 0}
 
 
+class _ScatterExclusionZones(TypedDict):
+    centres: list[list[float]]
+    radius_world: float
+
+
 class WeightedType(TypedDict):
     type: str
     weight: int
@@ -1220,14 +1225,25 @@ def compute_scatter(context: AgentContext, arguments: dict[str, object]) -> Scat
     all_names: set[int] = {scatter.name_crc(entry["type"]) for layer in layers for entry in layer.weighted}
     spacing: scatter.SpacingIndex = scatter.SpacingIndex(
         [placed.position[:POSITION_DIMENSIONS] for placed in document.objects if placed.type_crc in all_names], spacing_world)
-    def accept_forest_centre(points: np.ndarray) -> np.ndarray:
-        return scatter.accept_mask(points, ground, filters)
+    zones: _ScatterExclusionZones | None = cast(_ScatterExclusionZones | None, arguments.get("exclusion_zones"))
+    # Exclusion zones filter eligible ground, so they use a separate index from the one for placed objects.
+    exclusions: scatter.SpacingIndex | None = (
+        scatter.SpacingIndex(zones["centres"], zones["radius_world"]) if zones is not None else None)
+
+    def accept_ground(points: np.ndarray) -> np.ndarray:
+        mask: np.ndarray = scatter.accept_mask(points, ground, filters)
+        if exclusions is not None:
+            # Test the coordinates that will be stored in the map's float32 object records.
+            stored_points: np.ndarray = points.astype(np.float32)
+            mask &= np.fromiter((not exclusions.near(float(x), float(y)) for x, y in stored_points),
+                                dtype=bool, count=len(points))
+        return mask
 
     try:
         if cluster_count:
             # Stands kept to forest ground draw their cluster centres there too, so no cluster falls on open ground.
             centres = scatter.sample_cluster_centres(rng, shape, cluster_count,
-                                                     accept_forest_centre if in_forest else None)
+                                                     accept_ground if in_forest else None)
         for layer in layers:
             palette: Palette = Palette(tuple((entry["type"], entry["weight"]) for entry in layer.weighted))
             choices: dict[str, TemplateChoice] = {name.upper(): resolve_type(context, name) for name in palette.names}
@@ -1241,7 +1257,7 @@ def compute_scatter(context: AgentContext, arguments: dict[str, object]) -> Scat
                                                    feature_bound_props.build_distance_acceptance(
                                                        binding, area_feature_distances_world))
             def accept(points: np.ndarray) -> np.ndarray:
-                mask: np.ndarray = scatter.accept_mask(points, ground, filters)
+                mask: np.ndarray = accept_ground(points)
                 if dressing_free_plates is not None:
                     mask &= ~feature_bound_props.sample_plane_at_points(dressing_free_plates, points)
                 # slope_acceptance is None exactly when anchor is; both are named for the type checker's narrowing.
@@ -1302,8 +1318,8 @@ def compute_scatter(context: AgentContext, arguments: dict[str, object]) -> Scat
                     max_per_centre=MAX_OUTCROP_ANCHORS_PER_CLUSTER if layer.category == "anchors" else None,
                     max_objects=MAX_AGENT_SCATTER_OBJECTS)
             else:
-                sample = scatter.fill_area(rng, shape, base_density, spacing_world, spacing, ground, filters,
-                                           max_objects=MAX_AGENT_SCATTER_OBJECTS)
+                sample = scatter.area_points(rng, shape, base_density, spacing_world, spacing, accept_ground,
+                                             max_objects=MAX_AGENT_SCATTER_OBJECTS)
             total_target += sample.target
             total_existing += sample.existing
             for point, pick in zip(sample.points, sample.picks):
@@ -1599,7 +1615,12 @@ def register_object_tools() -> None:
          "polygon": {"type": "array", "minItems": MIN_POLYGON_CORNERS, "items": POINT},
          "density_per_hectare": {"type": "number", "minimum": 0}, "min_spacing": {"type": "number", "minimum": 0},
          "slope_max": {"type": "number", "minimum": 0}, "height_range": POINT, "seed": {"type": "integer"},
-         "in_forest": {"type": "boolean"}},
+         "in_forest": {"type": "boolean"},
+         "exclusion_zones": {"type": "object", "additionalProperties": False,
+                             "properties": {
+                                 "centres": {"type": "array", "items": POINT}, "radius_world": POSITIVE_WORLD,
+                             },
+                             "required": ["centres", "radius_world"]}},
          ["polygon", "min_spacing", "seed"], scatter_objects),
         ("place_along_spline", "Place along spline", {"type": {"type": "string"},
          "points": {"type": "array", "minItems": POSITION_DIMENSIONS, "items": POINT}, "spacing": POSITIVE_WORLD,

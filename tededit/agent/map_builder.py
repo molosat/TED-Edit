@@ -17,6 +17,7 @@ from weakref import WeakKeyDictionary
 
 from tededit import headless
 from tededit.document import SaveResult
+from tededit.lint import CAMPAIGN_RULES
 
 from .background import BackgroundSession
 from .bridge_protocol import endpoint_directory
@@ -139,7 +140,10 @@ def _build_working_map(build: Build, context: AgentContext, resolved: ResolvedBr
         build.layer = "check_map"
     checked: ToolResult = run_tool(context, "check_map", {})
     findings: list[dict[str, Any]] = checked.data["findings"]
-    errors: list[dict[str, Any]] = [finding for finding in findings if finding["severity"] == "error"]
+    reported_findings: list[dict[str, Any]] = [
+        finding for finding in findings
+        if finding["severity"] == "error" or finding["rule"] in CAMPAIGN_RULES
+    ]
     with _BUILD_LOCK:
         build.layer = "save"
     working_path: Path = endpoint_directory().resolve() / "maps" / f"build-{build.build_id}.ted"
@@ -154,20 +158,24 @@ def _build_working_map(build: Build, context: AgentContext, resolved: ResolvedBr
     overview: ToolResult = render_view(context, {
         "view": "top", "whole_playable_area": True, "target": [mean(bounds[:2]), mean(bounds[2:])],
     })
-    return _build_result(build, resolved, outcomes, working_path, errors, overview)
+    return _build_result(build, resolved, outcomes, working_path, reported_findings, overview)
 
 
 def _build_result(build: Build, resolved: ResolvedBrief, outcomes: dict[str, LayerOutcome],
-                  working_path: Path, errors: list[dict[str, Any]], overview: ToolResult) -> ToolResult:
+                  working_path: Path, findings: list[dict[str, Any]], overview: ToolResult) -> ToolResult:
     scorecard: list[dict[str, object]] = []
     for outcome in outcomes.values():
         row: dict[str, object] = asdict(outcome)
         del row["rim_failing"]
-        course_notes: list[str] = [note for note in outcome.notes if note.endswith(NEAREST_COURSE_NOTE)]
-        other_notes: list[str] = [note for note in outcome.notes if not note.endswith(NEAREST_COURSE_NOTE)]
-        available: int = max(0, MAX_LAYER_NOTES - len(course_notes))
+        notes: tuple[str, ...] = outcome.notes
+        # The agent needs every gameplay marker shortfall to decide whether to rerun or accept the map.
+        if outcome.layer != "gameplay":
+            course_notes: tuple[str, ...] = tuple(note for note in notes if note.endswith(NEAREST_COURSE_NOTE))
+            other_notes: tuple[str, ...] = tuple(note for note in notes if not note.endswith(NEAREST_COURSE_NOTE))
+            available: int = max(0, MAX_LAYER_NOTES - len(course_notes))
+            notes = (*course_notes, *other_notes[:available])
         row["notes"] = [note if len(note) <= MAX_NOTE_CHARACTERS else note[:MAX_NOTE_CHARACTERS - 1] + "…"
-                        for note in (*course_notes, *other_notes[:available])]
+                        for note in notes]
         scorecard.append(row)
     summary: str = f"Build {build.build_id} finished"
     reply: dict[str, object] = {
@@ -176,10 +184,13 @@ def _build_result(build: Build, resolved: ResolvedBrief, outcomes: dict[str, Lay
         "brief_as_built": {**_resolved_document(resolved),
                            "seeds_used": {layer: outcome.seeds for layer, outcome in outcomes.items()}},
         "scorecard": scorecard,
-        "check_map": {"errors": errors},
+        "check_map": {
+            "errors": [finding for finding in findings if finding["severity"] == "error"],
+            "campaign_findings": [finding for finding in findings if finding["rule"] in CAMPAIGN_RULES],
+        },
     }
     reply = cast(dict[str, object], json_value(reply))
     if len(f"{summary}\n{json.dumps(reply)}") >= REPLY_BUDGET_CHARACTERS:
-        # A single check rule can report thousands of objects; keep counts and representative errors.
-        reply["check_map"] = summarize_check_map({"findings": errors})
+        # A single check rule can report thousands of objects; keep counts and representative findings.
+        reply["check_map"] = summarize_check_map({"findings": findings})
     return ToolResult(summary, reply, overview.images)

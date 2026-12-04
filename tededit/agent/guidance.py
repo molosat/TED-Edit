@@ -250,6 +250,8 @@ SPACE_WORKFLOW = f"""
 GC_WORKFLOW = """
 Write a brief with map_type gc_land from the user's description. Include their planet or
 environment family and any requested features, size, gameplay counts, style map, seeds or name.
+The gameplay keys are reinforcement_points, building_slots (in-base special slots), garrisons,
+bunkers, build_pads and defender_positions.
 Ask only for fields that have no default, such as the planet or family when neither was given.
 Call preview_brief. Show the summary and every default it resolved, including the reference pool,
 planet tag, style map, dimensions, feature locations, gameplay counts, map name and seeds.
@@ -257,11 +259,12 @@ planet tag, style map, dimensions, feature locations, gameplay counts, map name 
 On approval, call build_map with the brief. Poll read_build by build_id until it finishes or fails.
 Use the returned session to review the working map.
 
-The GC quality bar is the build scorecard, check_map errors, and how the generated map looks beside
-its shipped style map. Report layers short of the bar with their failing measures and report any
-check_map errors. Compare game-camera views against the style map with compare_views, then record
-the visual findings with record_review. To fix a problem, edit the brief and build again, for
-example by changing the style map, a feature or one layer's seed. The skeleton follows the brief seed.
+The GC quality bar is the build scorecard, check_map errors and campaign findings, and how the
+generated map looks beside its shipped style map. Report layers short of the bar with their failing
+measures and report any check_map errors and campaign findings. Compare game-camera views against
+the style map with compare_views, then record the visual findings with record_review. To fix a
+problem, edit the brief and build again, for example by changing the style map, a feature or one
+layer's seed. The skeleton follows the brief seed.
 Review the new build before saving under the user's chosen name with save_map_as.
 """
 

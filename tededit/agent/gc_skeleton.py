@@ -52,47 +52,88 @@ class GcSkeleton:
     reinforcement_anchors: tuple[Point, ...]
 
 
+@dataclass(frozen=True)
+class GcLayoutGeometry:
+    entry_grid_ratio: np.ndarray
+    base_ratio: np.ndarray
+    spans_ratio: np.ndarray
+    grid_scale_ratios: np.ndarray
+    origin_ratio: np.ndarray
+    direction: np.ndarray
+    normal: np.ndarray
+    distance_ratio: float
+    base_radius_ratio: float
+
+    def to_playable_ratio(self, position_ratio: Sequence[float]) -> np.ndarray:
+        return np.asarray(position_ratio) * self.grid_scale_ratios - self.origin_ratio
+
+    def project_from_entry(self, position_ratio: Sequence[float]) -> Point:
+        delta: np.ndarray = (np.asarray(position_ratio) - self.entry_grid_ratio) * self.grid_scale_ratios
+        return float(delta @ self.direction) / self.distance_ratio, float(delta @ self.normal)
+
+
+def measure_gc_geometry(row: CensusRow) -> GcLayoutGeometry | None:
+    points: list[LayoutPoint] = row["layout_points"]
+    entry: list[float] | None = next(
+        (point["position_ratio"] for point in points if point["type"] == ENTRY_TYPE), None,
+    )
+    structures: list[list[float]] = [
+        point["position_ratio"] for point in points if point["type"] in BASE_STRUCTURE_TYPES
+    ]
+    # Without both ends a reference cannot describe an entry-to-base path.
+    if entry is None or not structures:
+        return None
+    grid_spans_world: np.ndarray = np.asarray(row["size_world_units"])
+    inset: PlayableInsetRow | None = row.get("playable_inset_world")
+    origin_world: np.ndarray = (
+        np.array((inset["min_x"], inset["min_y"])) if inset else np.zeros_like(grid_spans_world)
+    )
+    far_inset_world: np.ndarray = (
+        np.array((inset["max_x"], inset["max_y"])) if inset else np.zeros_like(grid_spans_world)
+    )
+    spans_world: np.ndarray = grid_spans_world - origin_world - far_inset_world
+    # Convert grid fractions to the same short-side scale the planner uses on the playable rectangle.
+    scale_world: float = float(spans_world.min())
+    grid_scale_ratios: np.ndarray = grid_spans_world / scale_world
+    origin_ratio: np.ndarray = origin_world / scale_world
+    structure_ratios: np.ndarray = np.asarray(structures) * grid_scale_ratios - origin_ratio
+    base_ratio: np.ndarray = np.mean(structure_ratios, axis=0)
+    entry_grid_ratio: np.ndarray = np.asarray(entry)
+    entry_ratio: np.ndarray = entry_grid_ratio * grid_scale_ratios - origin_ratio
+    path_ratio: np.ndarray = base_ratio - entry_ratio
+    distance_ratio: float = float(np.linalg.norm(path_ratio))
+    if distance_ratio == 0:
+        return None
+    direction: np.ndarray = path_ratio / distance_ratio
+    return GcLayoutGeometry(
+        entry_grid_ratio=entry_grid_ratio,
+        base_ratio=base_ratio,
+        spans_ratio=spans_world / scale_world,
+        grid_scale_ratios=grid_scale_ratios,
+        origin_ratio=origin_ratio,
+        direction=direction,
+        normal=np.array((-direction[1], direction[0])),
+        distance_ratio=distance_ratio,
+        base_radius_ratio=float(np.linalg.norm(structure_ratios - base_ratio, axis=1).max()),
+    )
+
+
 def measure_gc_layout(rows: Sequence[CensusRow]) -> GcLayoutProfile:
     layouts: list[GcMapLayout] = []
     for row in rows:
-        points: list[LayoutPoint] = row["layout_points"]
-        entry: list[float] | None = next((point["position_ratio"] for point in points
-                                         if point["type"] == ENTRY_TYPE), None)
-        structures: list[list[float]] = [point["position_ratio"] for point in points
-                                         if point["type"] in BASE_STRUCTURE_TYPES]
-        # Without both ends a reference cannot describe an entry-to-base path.
-        if entry is None or not structures:
+        geometry: GcLayoutGeometry | None = measure_gc_geometry(row)
+        if geometry is None:
             continue
-        grid_spans_world: np.ndarray = np.asarray(row["size_world_units"])
-        inset: PlayableInsetRow | None = row.get("playable_inset_world")
-        origin_world: np.ndarray = (np.array((inset["min_x"], inset["min_y"]))
-                                    if inset else np.zeros_like(grid_spans_world))
-        far_inset_world: np.ndarray = (np.array((inset["max_x"], inset["max_y"]))
-                                       if inset else np.zeros_like(grid_spans_world))
-        spans_world: np.ndarray = grid_spans_world - origin_world - far_inset_world
-        # Convert grid fractions to the same short-side scale the planner uses on the playable rectangle.
-        scale_world: float = float(spans_world.min())
-        grid_scale_ratios: np.ndarray = grid_spans_world / scale_world
-        origin_ratio: np.ndarray = origin_world / scale_world
-        structure_ratios: np.ndarray = np.asarray(structures) * grid_scale_ratios - origin_ratio
-        base_ratio: np.ndarray = np.mean(structure_ratios, axis=0)
-        entry_ratio: np.ndarray = np.asarray(entry) * grid_scale_ratios - origin_ratio
-        path_ratio: np.ndarray = base_ratio - entry_ratio
-        distance_ratio: float = float(np.linalg.norm(path_ratio))
-        if distance_ratio == 0:
-            continue
-        direction: np.ndarray = path_ratio / distance_ratio
-        normal: np.ndarray = np.array((-direction[1], direction[0]))
-        anchor_deltas: list[np.ndarray] = [
-            (np.asarray(point["position_ratio"]) - entry) * grid_scale_ratios
-            for point in points if point["type"].startswith(REINFORCEMENT_PREFIX)
+        anchor_projections: list[Point] = [
+            geometry.project_from_entry(point["position_ratio"])
+            for point in row["layout_points"] if point["type"].startswith(REINFORCEMENT_PREFIX)
         ]
         layouts.append(GcMapLayout(
-            entry_to_base_ratio=distance_ratio,
-            base_to_edge_ratio=float(np.minimum(base_ratio, spans_world / scale_world - base_ratio).min()),
-            base_radius_ratio=float(np.linalg.norm(structure_ratios - base_ratio, axis=1).max()),
-            reinforcement_progress_ratios=tuple(float(delta @ direction) / distance_ratio for delta in anchor_deltas),
-            reinforcement_offset_ratios=tuple(float(delta @ normal) for delta in anchor_deltas),
+            entry_to_base_ratio=geometry.distance_ratio,
+            base_to_edge_ratio=float(np.minimum(geometry.base_ratio, geometry.spans_ratio - geometry.base_ratio).min()),
+            base_radius_ratio=geometry.base_radius_ratio,
+            reinforcement_progress_ratios=tuple(progress for progress, _ in anchor_projections),
+            reinforcement_offset_ratios=tuple(offset for _, offset in anchor_projections),
         ))
     if not layouts:
         raise AgentToolError("The campaign pool has no layouts with an attacker entry and separate base structures")

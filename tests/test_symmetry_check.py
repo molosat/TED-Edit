@@ -207,7 +207,7 @@ def test_c11_silent_when_mirror_off(tmp_path):
     found = check(doc)
     assert found == check(doc, rules=tuple(rule for rule in lint.RULES if rule != "C11"))
     assert not any(f.rule == "C11" for f in found)
-    assert lint.RULES[-1] == "C12" and lint.TITLES["C11"] == "Symmetry"
+    assert lint.RULES[-1] == "C15" and lint.TITLES["C11"] == "Symmetry"
 
 
 def test_c11_findings_and_order(tmp_path):

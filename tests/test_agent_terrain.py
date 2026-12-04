@@ -397,7 +397,7 @@ def test_path_warning_thresholds(land_context: AgentContext, length_factor: floa
     deviation: float = length * tools_terrain.MAX_WARNING_PATH_DEVIATION_LENGTH_RATIO * bend_factor
     points: np.ndarray = np.array([[0.0, side * HALF_RATIO],
         [length * HALF_RATIO, side * HALF_RATIO + deviation], [length, side * HALF_RATIO]])
-    assert bool(tools_terrain._path_shape_warnings(land_context.document, points)) is expected
+    assert bool(tools_terrain.path_shape_warnings(land_context.document, points)) is expected
 
 
 @pytest.mark.parametrize("tool", ("plateau", "shape_landform"))

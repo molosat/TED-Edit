@@ -116,6 +116,7 @@ METRIC_PREFIX_LAYERS: tuple[tuple[str, str], ...] = (
 CHECK_RULE_LAYERS: dict[str, str] = {
     "C1": "dressing", "C2": "dressing", "C3": "dressing", "C4": "gameplay", "C5": "gameplay", "C6": "gameplay",
     "C7": "gameplay", "C8": "water", "C9": "look", "C10": "look", "C11": "gameplay", "C12": "look",
+    "C13": "gameplay", "C14": "gameplay", "C15": "gameplay",
     blockers.RULE_SPAWN_IN_STRUCTURE: "gameplay", blockers.RULE_DECK_GROUND: "routes",
     blockers.RULE_DRESSING_ON_DECK: "dressing", blockers.RULE_OBJECT_ON_DECK: "routes",
     blockers.RULE_TEAM_DROP_RING_CROWDED: "gameplay", blockers.RULE_TEAM_WITHOUT_POINT: "gameplay",

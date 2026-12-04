@@ -32,6 +32,21 @@ LARGE_SIDE_PATCHES = 10
 OVERRIDE_SIDE_PATCHES = 9
 OTHER_SEED = 9
 RIM_SEED = 31
+GAMEPLAY_SEED = 41
+ROUTES_SEED = 43
+
+
+def test_layer_order_puts_gameplay_after_paint_and_dressing_last_but_look() -> None:
+    assert map_brief.LAYER_NAMES == (
+        "frame", "relief", "rim", "water", "paint", "gameplay", "routes", "dressing", "look",
+    )
+
+
+def test_layer_seed_keys_accept_gameplay_and_routes(campaign_game: headless.Game) -> None:
+    seeds: dict[str, int] = {"gameplay": GAMEPLAY_SEED, "routes": ROUTES_SEED}
+    brief: map_brief.MapBrief = map_brief.parse_brief({**DESERT_BRIEF, "layer_seeds": seeds})
+    resolved: map_brief.ResolvedBrief = map_brief.resolve_brief(campaign_game, brief)
+    assert all(resolved.layer_seeds[layer] == seed for layer, seed in seeds.items())
 
 
 @pytest.fixture
@@ -175,6 +190,10 @@ def test_preview_brief_reports_resolved_values_without_a_session(campaign_game: 
     assert "arid family pool" in result.summary
     assert "lake anywhere" in result.summary
     assert "reinforcement points" in result.summary
+    counts: str = ", ".join(
+        f"{resolved.gameplay[key]} {key.replace('_', ' ')}" for key in map_brief.GAMEPLAY_LAYOUT_PREFIXES
+    )
+    assert f"The build places one attacker entry and {counts}." in result.summary
     assert str(LARGE_SIDE_PATCHES) in result.summary
     assert all(f"{layer} {seed}" in result.summary for layer, seed in resolved.layer_seeds.items())
     assert map_brief.resolve_brief(campaign_game, resolved).pool_maps == DESERT_MAPS

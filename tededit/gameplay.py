@@ -53,7 +53,7 @@ the opening cameras (tactical.openings) read ``start_markers``, which
 matches by type CRC in object order.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
@@ -82,6 +82,25 @@ TEAM_SPAWN_TYPE_NAME = "Team_NN_Spawn_Point_Marker"
 PLAYER_SPAWN_PATTERN = re.compile(r"^Player_\d_Spawn_Point_Marker$", re.IGNORECASE)
 ENTRY_NAME = "ATTACKER ENTRY POSITION"
 DEFENDER_NAME = "DEFENDING FORCES POSITION"
+GC_MARKER_TYPES: Mapping[str, str] = {
+    "base_shield": "Base Shield Structure Position",
+    "power_generator": "Power Generator Structure Position",
+    "in_base_special": "In Base Special Structure Position",
+    "out_base_special": "Out Base Special Structure Position",
+    "turbolaser": "Turbolaser Structure Position",
+    "garrison": "Garrison Position",
+    "defender_position": "Defending Forces Position",
+    "bunker": "Garrison_Bunker_Capturable",
+    "build_pad": "Skirmish_Build_Pad",
+    "retreat": "Land Defender Retreat Marker",
+    "bombing_run": "In_Game_Bombing_Run_Marker",
+}
+REINFORCEMENT_CAP_TYPES: tuple[str, ...] = (
+    "Reinforcement_Point_Plus2_Cap",
+    "Reinforcement_Point_Plus3_Cap",
+    "Reinforcement_Point_Plus4_Cap",
+    "Reinforcement_Point_Plus5_Cap",
+)
 SLOT_NAMES = frozenset(("SPACE STATION POSITION", "ORBITAL SPECIAL STRUCTURE POSITION", "DEATH_STAR_POSITION"))
 TEAM_STATION_PATTERN = re.compile(r"^Team_(\d\d)_Space_Station$", re.IGNORECASE)
 SPACE_REINFORCEMENT_NOTE = ("Space maps have no reinforcement point markers: no shipped space map places one "
