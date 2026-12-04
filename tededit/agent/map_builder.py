@@ -24,7 +24,7 @@ from .bridge_protocol import endpoint_directory
 from .gc_skeleton import GcSkeleton, plan_brief_skeleton, place_skeleton_markers
 from .layer_profiles import ROLE_CAMPAIGN, read_pool_rows
 from .map_brief import LAYER_NAMES, MapBrief, ResolvedBrief, brief_to_document, parse_brief, resolve_brief
-from .map_layers import NEAREST_COURSE_NOTE, LayerOutcome, complete_rim_outcome, run_layer
+from .map_layers import NEAREST_COURSE_NOTE, LayerOutcome, complete_rim_outcome, connect_skeleton_sites, run_layer
 from .registry import AgentContext, AgentToolError, run_tool
 from .results import REPLY_BUDGET_CHARACTERS, ToolResult, json_value, summarize_check_map
 from .sessions import SessionTable
@@ -133,6 +133,8 @@ def _build_working_map(build: Build, context: AgentContext, resolved: ResolvedBr
     for layer in LAYER_NAMES[1:]:
         with _BUILD_LOCK:
             build.layer = layer
+        if layer == "gameplay":
+            connect_skeleton_sites(context.document, skeleton)
         outcomes[layer] = run_layer(context, layer, resolved, skeleton, pool)
     outcomes["rim"] = complete_rim_outcome(outcomes["rim"], outcomes["water"].rim_failing)
 

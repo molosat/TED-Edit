@@ -14,7 +14,7 @@ from test_agent_terrain_w7 import configured_game_root
 
 from tededit import gameplay, headless, shaping, sites, slope_rule
 from tededit.agent import census, layer_profiles, map_brief, reference
-from tededit.agent.base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
+from tededit.agent.base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD, PadGround
 from tededit.agent import gc_gameplay
 from tededit.agent.gc_gameplay import GcPlacement, build_gameplay, plan_gc_gameplay
 from tededit.agent.gc_layout import GcArrangementProfile, GcKindPlacement
@@ -139,6 +139,26 @@ def test_cramped_base_places_what_fits_and_notes_shortfall(
         assert math.dist(first.position, second.position) >= BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
 
 
+def test_ground_at_water_table_is_standable(
+    document: MapDocument, skeleton: GcSkeleton, profile: GcArrangementProfile, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reference, "read_water_level_world", lambda _document: WATER_HEIGHT_WORLD)
+    requested_reinforcements: int = len(skeleton.reinforcement_anchors)
+    requested_bunkers: int = 1
+    placements, notes = plan_gc_gameplay(
+        document, skeleton, replace(profile, kinds={"bunker": profile.kinds["bunker"]}),
+        {"reinforcement_points": requested_reinforcements, "bunkers": requested_bunkers}, SEED,
+    )
+    kinds: list[str] = [placement.kind for placement in placements]
+    ground: PadGround = PadGround.for_points(document, ())
+    entry_ground: PadGround = gc_gameplay._restrict_to_entry_ground(document, ground, skeleton.entry)
+
+    assert kinds.count("reinforcement_point") == requested_reinforcements
+    assert kinds.count("bunker") == requested_bunkers
+    assert not notes
+    np.testing.assert_array_equal(entry_ground.passability, document.passability)
+
+
 def test_anchor_in_water_moves_to_reachable_ground(
     skeleton: GcSkeleton, profile: GcArrangementProfile, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -146,7 +166,7 @@ def test_anchor_in_water_moves_to_reachable_ground(
     codes: np.ndarray = np.full((MAP_SIDE_VERTICES, MAP_SIDE_VERTICES), slope_rule.CLEAR)
     codes[:, BLOCKED_COLUMN] = slope_rule.STEEP
     heights: np.ndarray = np.ones_like(codes)
-    heights[WATER_PATCH_ROWS, WATER_PATCH_COLUMNS] = 0
+    heights[WATER_PATCH_ROWS, WATER_PATCH_COLUMNS] = -1
     document: MapDocument = gameplay_map(size=MAP_SIDE_VERTICES, bounds=BOUNDS_WORLD, codes=codes, heights=heights)
     monkeypatch.setattr(reference, "read_water_level_world", lambda _document: WATER_HEIGHT_WORLD)
     anchor: Point = (540., 800.)

@@ -103,7 +103,7 @@ def test_spot_skips_water_and_steep_cells(
 ) -> None:
     target_column: int = round(TARGET_WORLD[0] / shaping.CELL)
     cliff_column: int = target_column + DRY_CLIFF_RUN_CELLS
-    heights: np.ndarray = np.zeros(GRID_SHAPE, dtype=np.int16)
+    heights: np.ndarray = np.full(GRID_SHAPE, -1, dtype=np.int16)
     # The first dry column and the cliff edge both have steep normals. Only the upper terrace is flat and dry.
     heights[:, target_column + 1 : cliff_column] = DRY_HEIGHT_SAMPLES
     heights[:, cliff_column:] = CLIFF_HEIGHT_SAMPLES

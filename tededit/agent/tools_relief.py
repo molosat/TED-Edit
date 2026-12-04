@@ -14,6 +14,8 @@ and ends with fit_base_approaches' split pass (base_approaches.split_short_bases
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
@@ -327,13 +329,22 @@ def _build_whole_map_window(document: MapDocument) -> shaping.Window:
 
 def _choose_window(document: MapDocument, arguments: dict[str, Any],
                    learned: LearnedRelief) -> tuple[str, shaping.Window]:
-    """The reshaped region's name and window: the polygon if given, else the whole map when the reference has no
-    frame (its relief rolls to the map edge), else the playable area (frame_map owns the band beyond it)."""
+    """Keep explicit polygons local and let the rim layer follow the campaign's broad ground to the map edge."""
     if "polygon" in arguments or "falloff" in arguments:
         return REGION_POLYGON, _relief_window(document, arguments, "shape_reference_relief")
     if learned.frame_type == NO_FRAME_TYPE:
         return REGION_WHOLE_MAP, _build_whole_map_window(document)
-    return REGION_PLAYABLE, _build_playable_window(document)
+    playable: shaping.Window = _build_playable_window(document)
+    has_broad_ground: bool = learned.profile.has_measured_rock and learned.profile.ground_scale_world > 0.0
+    is_campaign_replace: bool = (arguments.get("mode", RELIEF_MODE_REPLACE) == RELIEF_MODE_REPLACE
+                                 and layer_profiles.read_document_role(document) == layer_profiles.ROLE_CAMPAIGN)
+    if has_broad_ground and is_campaign_replace:
+        whole_map: shaping.Window = _build_whole_map_window(document)
+        current_world: np.ndarray = document.heights * document.height_scale
+        if is_untouched_ground(document, current_world, whole_map):
+            # The default falloff can turn a broad terrace into a wall beside the playable bounds.
+            return REGION_WHOLE_MAP, whole_map
+    return REGION_PLAYABLE, playable
 
 
 def _find_generated_region(document: MapDocument, window: shaping.Window) -> np.ndarray:
@@ -570,8 +581,23 @@ def shift_water_table(document: MapDocument, offset_world: float) -> None:
     document.set_field("terrain.water_table_height", None, level_world + offset_world)
 
 
+def count_relief_calls(document: MapDocument) -> int:
+    return _RELIEF_CALL_COUNTS.get(document, 0)
+
+
+@contextmanager
+def replay_with_relief_call_count(document: MapDocument, call_count: int) -> Iterator[None]:
+    """Give a replay the same retry allowance it had before the original build."""
+    previous_count: int = count_relief_calls(document)
+    _RELIEF_CALL_COUNTS[document] = call_count
+    try:
+        yield
+    finally:
+        _RELIEF_CALL_COUNTS[document] = previous_count
+
+
 def _require_rerun_allowed(document: MapDocument) -> None:
-    if _RELIEF_CALL_COUNTS.get(document, 0) > MAX_RELIEF_RERUNS:
+    if count_relief_calls(document) > MAX_RELIEF_RERUNS:
         raise AgentToolError(f"shape_reference_relief already ran {MAX_RELIEF_RERUNS + 1} times on this map, in mode "
                              "replace or add alike; keep the current massifs and valleys (its last report names their "
                              "count, largest massif and corridor width against the reference) and build on them")

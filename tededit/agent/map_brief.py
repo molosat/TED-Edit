@@ -171,6 +171,8 @@ def derive_seed(brief_seed: int, layer: str, attempt: int) -> int:
 
 
 def resolve_brief(game: headless.Game, brief: MapBrief) -> ResolvedBrief:
+    from .tools_water import read_pond_profiles  # tools_water loads map_brief through tools_reference.
+
     campaign_rows: list[Mapping[str, Any]] = read_pool_rows(game, ROLE_CAMPAIGN)
     if not campaign_rows:
         raise AgentToolError("No shipped campaign maps are available to resolve the brief")
@@ -225,6 +227,11 @@ def resolve_brief(game: headless.Game, brief: MapBrief) -> ResolvedBrief:
             ]
             gameplay[key] = round(median(counts))
     name_source: str = brief.family or planet_tag
+    notes: tuple[str, ...] = (pool_note,)
+    requests_lake: bool = any(feature.kind == "lake" for feature in brief.features)
+    needs_campaign_ponds: bool = requests_lake and not read_pond_profiles([style_row, *pool])
+    if needs_campaign_ponds and read_pond_profiles(campaign_rows):
+        notes += ("The lake uses campaign pond maps outside the brief pool.",)
     return ResolvedBrief(
         brief=brief,
         pool_label=pool_label,
@@ -236,7 +243,7 @@ def resolve_brief(game: headless.Game, brief: MapBrief) -> ResolvedBrief:
         map_name=brief.name or f"{name_source.title()} {brief.seed}",
         layer_seeds={layer: brief.layer_seeds.get(layer, derive_seed(brief.seed, layer, 0)) for layer in LAYER_NAMES},
         gameplay=gameplay,
-        notes=(pool_note,),
+        notes=notes,
     )
 
 

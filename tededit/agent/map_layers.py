@@ -6,30 +6,38 @@ Builders receive the style row through _STYLE_ROW because their signature is fix
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
-from math import dist
+from functools import partial
+import logging
+from math import ceil, dist
 from typing import Any, Literal, cast
 
 import numpy as np
 
-from tededit import forest_ground, headless, landmarks, paths, scatter, shaping
+from tededit import canyon_measurements, forest_ground, headless, landmarks, paths, scatter, shaping
+from tededit.canyon_generator import DrainageReach
 from tededit.document import MapDocument
 from tededit.forest_ground import ForestProfile
 from tededit.gameplay import ENTRY_NAME, GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
+from tededit.layout_planner import Crossing
 from tededit.sites import Point
 from tededit.water_profile import WaterProfile
 
-from . import census, layer_profiles, reference, registry, tools_objects, tools_reference, tools_review
+from . import (census, layer_profiles, reference, registry, river_crossings, tools_canyon, tools_objects,
+               tools_reference, tools_review, tools_terrain, tools_water)
 from .base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
 from .gc_skeleton import GcSkeleton
 from .map_brief import LAYER_NAMES, Feature, ResolvedBrief, derive_seed
 from .registry import AgentContext, AgentToolError
 from .results import ToolResult
-from .tools_relief import MAX_RELIEF_RERUNS
+from .tools_relief import MAX_RELIEF_RERUNS, count_relief_calls, replay_with_relief_call_count
 from .tools_water import REQUESTED_LAKE_COUNT_METRIC
 
 MIDDLE_RATIO = 0.5
+# Two samples per terrain cell so a diagonal site link cannot skip a one-cell wet strip.
+SITE_LINK_SAMPLES_PER_CELL = 2
 NEAR_SIDE_RATIO = 0.25
 FAR_SIDE_RATIO = 0.75
 COURSE_BEND_SIDE_RATIO = 0.12
@@ -44,6 +52,7 @@ _CAMPAIGN_MARKER_NAMES: frozenset[str] = frozenset(
 # shape_reference_relief enforces this rerun cap per document.
 MAX_LAYER_RERUNS = MAX_RELIEF_RERUNS
 NEAREST_COURSE_NOTE = "used the nearest valid course."
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -166,6 +175,104 @@ def read_playable_corners(document: MapDocument) -> tuple[Point, Point]:
     return (left, bottom), (right, top)
 
 
+def _find_ford_banks(
+    document: MapDocument, entry: Point, site: Point,
+) -> list[tuple[Point, Point]]:
+    table_world: float | None = reference.read_water_level_world(document)
+    if table_world is None or entry == site:
+        return []
+    sample_count: int = ceil(dist(entry, site) * SITE_LINK_SAMPLES_PER_CELL / shaping.CELL) + 1
+    points: np.ndarray = np.linspace(entry, site, sample_count)
+    columns, rows = np.rint(points.T / shaping.CELL).astype(int)
+    is_wet: np.ndarray = document.heights[rows, columns] * document.height_scale < table_world
+    edges: np.ndarray = np.flatnonzero(np.diff(is_wet))
+    # Each wet run with dry ground at both ends needs its own ford, even when the river bends back.
+    if is_wet[0]:
+        edges = edges[1:]
+    banks: list[tuple[Point, Point]] = []
+    for first, last in zip(edges[::2], edges[1::2]):
+        banks.append((tuple(points[first]), tuple(points[last + 1])))
+    return banks
+
+
+def _find_channel_intersections(entry: Point, site: Point, reach: DrainageReach) -> np.ndarray:
+    """Arc positions where the straight site link cuts the stored canyon centreline."""
+    link: np.ndarray = np.subtract(site, entry)
+    segments: np.ndarray = np.diff(reach.points_world, axis=0)
+    offsets: np.ndarray = reach.points_world[:-1] - entry
+    normal: np.ndarray = np.array((-link[1], link[0]))
+    divisors: np.ndarray = segments @ normal
+    is_nonparallel: np.ndarray = divisors != 0
+    along_reach: np.ndarray = -(offsets[is_nonparallel] @ normal) / divisors[is_nonparallel]
+    contacts: np.ndarray = offsets[is_nonparallel] + along_reach[:, None] * segments[is_nonparallel]
+    along_link: np.ndarray = contacts @ link
+    is_on_link: np.ndarray = (0 <= along_link) & (along_link <= link @ link)
+    is_on_reach: np.ndarray = (0 <= along_reach) & (along_reach <= 1)
+    arc: np.ndarray = reach.along_world[:-1][is_nonparallel] + along_reach * np.diff(reach.along_world)[is_nonparallel]
+    return arc[is_on_link & is_on_reach]
+
+
+def _try_skeleton_crossings(
+    context: AgentContext, candidates: Sequence[tuple[Point, Point]], *, is_ford: bool,
+    placed: dict[tuple[Point, Point], int],
+) -> None:
+    last_error: AgentToolError | None = None
+    for banks in candidates:
+        if banks in placed:
+            return
+        try:
+            placed[banks] = tools_terrain.place_skeleton_crossing(context, *banks, is_ford=is_ford)
+        except AgentToolError as error:
+            last_error = error
+            continue
+        return
+    if last_error is not None:
+        # Not raised: campaign lint C14 and the gameplay shortfall report the site that stays cut off.
+        LOGGER.warning("No campaign crossing could be placed near %s: %s", candidates[0], last_error)
+
+
+def _find_canyon_candidates(
+    ground_world: np.ndarray, reach: DrainageReach, along_world: float,
+) -> list[tuple[Point, Point]]:
+    # Narrows already have room for a crossing and gentler approaches than the rest of the banks.
+    narrows: list[float] = sorted(reach.narrows_along_world, key=lambda narrow: abs(narrow - along_world))
+    sections: list[tuple[Point, Point]] = []
+    for candidate_world in dict.fromkeys((*narrows, along_world)):
+        candidate: canyon_measurements.CrossingSuggestion | None = canyon_measurements.measure_crossing_at(
+            ground_world, reach, candidate_world)
+        if candidate is not None:
+            sections.append((candidate.start, candidate.end))
+    return sections
+
+
+def connect_skeleton_sites(document: MapDocument, skeleton: GcSkeleton) -> list[Crossing]:
+    """Cross the terrain barriers on each straight link from the entry to a campaign site."""
+    context: AgentContext = AgentContext(document, None, headless.provider_for(document, None))
+    records: dict[str, tools_canyon.CanyonRecord] = tools_canyon.read_canyon_records(document)
+    reaches: list[DrainageReach] = []
+    for path in document.sidecar.paths:
+        if path.name not in records:
+            continue
+        reaches.append(tools_canyon.read_canyon_reach(document, path))
+        for points in records[path.name]["tributaries"]:
+            tributary: paths.StoredPath = replace(path, points=tuple(tuple(point) for point in points))
+            reach: DrainageReach = tools_canyon.read_canyon_reach(document, tributary)
+            reaches.append(replace(reach, narrows_along_world=()))
+    ground_world: np.ndarray = document.heights.astype(float) * document.height_scale
+    placed: dict[tuple[Point, Point], int] = {}
+    for site in (skeleton.base_site, *skeleton.reinforcement_anchors):
+        for banks in _find_ford_banks(document, skeleton.entry, site):
+            _try_skeleton_crossings(context, (banks,), is_ford=True, placed=placed)
+        for reach in reaches:
+            for along_world in _find_channel_intersections(skeleton.entry, site, reach):
+                candidates: list[tuple[Point, Point]] = _find_canyon_candidates(ground_world, reach, float(along_world))
+                _try_skeleton_crossings(context, candidates, is_ford=False, placed=placed)
+    recorded: dict[int | None, Crossing] = {
+        crossing.deck_id: crossing for crossing in river_crossings.list_planner_crossings(document)
+    }
+    return [recorded[crossing_id] for crossing_id in placed.values()]
+
+
 def _feature_target(document: MapDocument, feature: Feature, skeleton: GcSkeleton, seed: int) -> tuple[Point, int]:
     """Return the target and the axis the course crosses (0 = x, 1 = y)."""
     low, high = read_playable_corners(document)
@@ -184,8 +291,8 @@ def _feature_target(document: MapDocument, feature: Feature, skeleton: GcSkeleto
         feature.where in ("north", "south"))
 
 
-def _find_clear_course(target: Point, spans: Point, cross_axis: int,
-                       protected: tuple[tuple[Point, float], ...]) -> list[list[float]] | None:
+def _find_clear_courses(target: Point, spans: Point, cross_axis: int,
+                        protected: tuple[tuple[Point, float], ...]) -> list[list[list[float]]]:
     transverse_world: float = spans[cross_axis]
     length_world: float = spans[1 - cross_axis]
     bend_world: float = transverse_world * COURSE_BEND_SIDE_RATIO
@@ -200,7 +307,8 @@ def _find_clear_course(target: Point, spans: Point, cross_axis: int,
     swing: tuple[float, ...] = (0.0, -1.0, 0.0, 1.0, 0.0)
     anchors: np.ndarray = np.asarray([point for point, _radius in protected])
     radii: np.ndarray = np.asarray([radius for _point, radius in protected])
-    for centre_world in sorted(positions, key=lambda position: abs(position - aim_world)):
+    courses: list[list[list[float]]] = []
+    for centre_world in dict.fromkeys(positions):
         course: np.ndarray = np.array([(centre_world + amount * bend_world, position_world)
                                       for amount, position_world in zip(swing, along, strict=True)])
         if cross_axis:
@@ -211,31 +319,59 @@ def _find_clear_course(target: Point, spans: Point, cross_axis: int,
         progress: np.ndarray = np.clip((offsets * segments).sum(axis=2) / (segments ** 2).sum(axis=1), 0, 1)
         distances: np.ndarray = np.linalg.norm(offsets - progress[:, :, None] * segments, axis=2)
         if np.all(distances.min(axis=1) >= radii):
-            return course.tolist()
-    return None
+            courses.append(course.tolist())
+    return courses
 
 
-def _plan_course(document: MapDocument, feature: Feature, skeleton: GcSkeleton, seed: int,
-                 gates: list[FailingMeasure], notes: list[str]) -> list[list[float]] | None:
+def _plan_courses(document: MapDocument, feature: Feature, skeleton: GcSkeleton, seed: int,
+                  gates: list[FailingMeasure], notes: list[str]) -> list[list[list[float]]]:
     target, cross_axis = _feature_target(document, feature, skeleton, seed)
     _, width_world, _, height_world = document.placement_bounds()
     spans: Point = (width_world, height_world)
     protected: tuple[tuple[Point, float], ...] = (
         (skeleton.base_site, max(skeleton.base_radius_world, COURSE_CLEARANCE_WORLD)),
-        *((point, COURSE_CLEARANCE_WORLD) for point in (skeleton.entry, *skeleton.reinforcement_anchors)),
+        (skeleton.entry, COURSE_CLEARANCE_WORLD),
     )
-    candidates: list[list[list[float]]] = [course for axis in (cross_axis, 1 - cross_axis)
-        if (course := _find_clear_course(target, spans, axis, protected)) is not None]
+    if feature.kind != "canyon":
+        protected += tuple((point, COURSE_CLEARANCE_WORLD) for point in skeleton.reinforcement_anchors)
+    candidates: list[list[list[float]]] = _find_clear_courses(target, spans, cross_axis, protected)
+    candidates.extend(_find_clear_courses(target, spans, 1 - cross_axis, protected))
     if not candidates:
         gates.append(FailingMeasure(f"{feature.kind}_course", 1.0, None, 0.0))
         notes.append(f"No {feature.kind} course near {feature.where} clears the skeleton.")
-        return None
+        return []
     middle: int = len(candidates[0]) // 2
-    course: list[list[float]] = min(candidates, key=lambda candidate: dist(target, candidate[middle]))
-    is_displaced: bool = dist(target, course[middle]) > shaping.CELL and feature.where != "anywhere"
+    candidates.sort(key=lambda candidate: dist(target, candidate[middle]))
+    is_displaced: bool = dist(target, candidates[0][middle]) > shaping.CELL and feature.where != "anywhere"
     if is_displaced:
         notes.append(f"{feature.kind} could not fit {feature.where}; {NEAREST_COURSE_NOTE}")
-    return course
+    return candidates
+
+
+def _plan_course(document: MapDocument, feature: Feature, skeleton: GcSkeleton, seed: int,
+                 gates: list[FailingMeasure], notes: list[str]) -> list[list[float]] | None:
+    return next(iter(_plan_courses(document, feature, skeleton, seed, gates, notes)), None)
+
+
+def _generate_canyon_on_clear_course(
+    context: AgentContext, courses: list[list[list[float]]], landform: str, seed: int,
+    gates: list[FailingMeasure], notes: list[str],
+) -> None:
+    for index, points in enumerate(courses):
+        if context.check_cancelled is not None:
+            context.check_cancelled()
+        try:
+            result: ToolResult = registry.run_tool(
+                context, "generate_canyon", {"points": points, "landform_class": landform, "seed": seed})
+        except AgentToolError as error:
+            if tools_canyon.HELD_GROUND_AGENT_TEXT in str(error) and index < len(courses) - 1:
+                continue
+            _record_tool_refusal("generate_canyon", error, gates, notes)
+            return
+        gates.extend(_read_tool_gates(result))
+        if index:
+            notes.append(f"The first canyon course met held ground; {NEAREST_COURSE_NOTE}")
+        return
 
 
 def build_relief(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkeleton, seed: int) -> LayerAttempt:
@@ -252,13 +388,10 @@ def build_relief(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSke
     canyons: tuple[Feature, ...] = tuple(feature for feature in resolved.brief.features if feature.kind == "canyon")
     style_family: str | None = landmarks.family_for_planet(layer_profiles.pool_planet(row))
     for feature in canyons:
-        points: list[list[float]] | None = _plan_course(context.document, feature, skeleton, seed, gates, notes)
-        if points is None:
-            continue
+        courses: list[list[list[float]]] = _plan_courses(context.document, feature, skeleton, seed, gates, notes)
         landform: str = ("stepped_canyon" if profiles.relief_class == layer_profiles.RELIEF_CLASS_TIER else
                          "broad_desert_valley" if style_family == landmarks.FAMILY_ARID else "narrow_bedrock_gorge")
-        run_layer_tool(context, "generate_canyon", {"points": points, "landform_class": landform, "seed": seed},
-                        gates, notes)
+        _generate_canyon_on_clear_course(context, courses, landform, seed, gates, notes)
     return LayerAttempt(tuple(gates), bool(gates), tuple(notes))
 
 
@@ -307,10 +440,16 @@ def build_water(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkel
         if feature.kind == "lake":
             lake_requested = True
             centre, _ = _feature_target(context.document, feature, skeleton, seed)
-            run_layer_tool(context, "sink_ponds", {"reference_map": resolved.style_map, "seed": seed,
-                                                  "lake_at": list(centre)}, gates, notes)
+            result: ToolResult | None = run_layer_tool(
+                context, "sink_ponds", {"reference_map": resolved.style_map, "seed": seed, "lake_at": list(centre)},
+                gates, notes)
+            if result is not None and result.data.get("pond_count"):
+                notes.append(f"Lake learned from {result.data['profile_source']}.")
     if not lake_requested:
         run_layer_tool(context, "sink_ponds", {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
+    document: MapDocument = context.document
+    if reference.read_water_level_world(document) is not None and not tools_water.has_recorded_water(document):
+        document.set_field("terrain.water_render_mode", None, tools_water.WATER_OFF_RENDER_MODE)
     can_resample: bool = bool(water_features) or bool(profiles.water and profiles.water.pond_count_per_km2)
     has_seed_failure: bool = can_resample and any(gate.metric != REQUESTED_LAKE_COUNT_METRIC for gate in gates)
     return LayerAttempt(tuple(gates), has_seed_failure, tuple(notes))
@@ -425,7 +564,6 @@ def _read_census_failures(comparison: census.CensusComparison, layer: str) -> tu
 def run_layer(context: AgentContext, layer: str, resolved: ResolvedBrief, skeleton: GcSkeleton | None,
               pool: Sequence[Mapping[str, Any]]) -> LayerOutcome:
     """Run one layer in build order. The rim outcome is provisional until water reads its census gates."""
-    build: LayerBuilder = LAYER_BUILDERS[layer]
     document: MapDocument = context.document
     layer_seed: int = resolved.layer_seeds[layer]
     seeds: list[int] = []
@@ -433,49 +571,98 @@ def run_layer(context: AgentContext, layer: str, resolved: ResolvedBrief, skelet
     before: int = registry.count_history_entries(document)
     style_row: Mapping[str, Any] | None = next((row for row in pool
         if row["map"].casefold() == resolved.style_map.casefold()), None)
+    should_compare: bool = layer not in ("frame", "rim", "gameplay", "routes")
+    compare_options: dict[str, object] = {}
+    # A brief may borrow style from outside its comparison pool.
+    if should_compare and style_row is not None:
+        compare_options["reference_map"] = resolved.style_map
+        if style_row.get("terrain") is not None:
+            compare_options["frame_type"] = census.infer_frame_type(style_row["terrain"])
     build_context: AgentContext = replace(context, campaign_pool=pool) if layer == "water" else context
-    for index in range(1 + MAX_LAYER_RERUNS):
+    build_attempt: Callable[[int], LayerAttempt]
+    if skeleton is None:
+        assert layer == "frame", f"{layer} requires a campaign skeleton"
+        build_attempt = partial(build_frame_canvas, build_context, resolved, None)
+    else:
+        build_attempt = partial(LAYER_BUILDERS[layer], build_context, resolved, skeleton)
+    is_relief: bool = layer == "relief"
+    best_score: tuple[float, int] | None = None
+    best_idx = 0
+    calls_before_best = 0
+    is_replay = False
+    while True:
         if context.check_cancelled is not None:
             context.check_cancelled()
+        index: int = best_idx if is_replay else len(seeds)
         seed: int = derive_seed(layer_seed, layer, index) if index else layer_seed
-        seeds.append(seed)
+        if not is_replay:
+            seeds.append(seed)
+        calls_before_attempt: int = count_relief_calls(document) if is_relief else 0
+        replay_scope: AbstractContextManager[None] = (
+            replay_with_relief_call_count(document, calls_before_best) if is_replay else nullcontext()
+        )
         style_token: Token[Mapping[str, Any] | None] = _STYLE_ROW.set(style_row)
         try:
             attempt: LayerAttempt
-            if skeleton is None:
-                assert layer == "frame", f"{layer} requires a campaign skeleton"
-                attempt = build_frame_canvas(build_context, resolved, None, seed)
-            else:
-                attempt = build(build_context, resolved, skeleton, seed)
+            with replay_scope:
+                attempt = build_attempt(seed)
         except AgentToolError as error:
             attempt = LayerAttempt((FailingMeasure(f"{layer}_refused", 1.0, None, 0.0),), False, (str(error),))
         finally:
             _STYLE_ROW.reset(style_token)
-        if layer == "gameplay":
+        is_best: bool = False
+        if is_relief:
+            comparison: census.CensusComparison = cast(
+                census.CensusComparison, tools_reference.compare_to_census(context, compare_options, pool=pool).data)
+            census_failures: tuple[FailingMeasure, ...] = _read_census_failures(comparison, layer)
+            census_metrics: set[str] = {failure.metric for failure in census_failures}
+            miss: float = sum(
+                departure["distance_outside_iqr_ratio"] for departure in comparison["far_outside_iqr"]
+                if departure["metric"] in census_metrics
+            )
+            # Relief keeps the seed with the smallest summed census miss, then the fewest tool gates; an attempt
+            # with no gates always wins.
+            score: tuple[float, int] = (miss, len({gate.metric for gate in attempt.gates} - census_metrics))
+            can_retry: bool = attempt.seed_dependent_failure or (not attempt.gates and bool(census_failures))
+            attempt = LayerAttempt(tuple(dict.fromkeys(attempt.gates + census_failures)), can_retry, attempt.notes)
+            if is_replay:
+                break
+            is_best = best_score is None or not attempt.gates or score < best_score
+            if is_best:
+                best_score = score
+                best_idx = index
+                calls_before_best = calls_before_attempt
+        elif layer == "gameplay":
             # A shortfall from a rolled-back attempt doesn't describe the placed markers.
             notes[:] = attempt.notes
         else:
             notes.extend(attempt.notes)
-        if not attempt.gates or not attempt.seed_dependent_failure or index == MAX_LAYER_RERUNS:
+        is_last: bool = not attempt.gates or not attempt.seed_dependent_failure or index == MAX_LAYER_RERUNS
+        # A relief run that ends on a worse seed than an earlier one rolls back and replays the best seed below.
+        if is_last and (not is_relief or is_best):
             break
         # Own-transaction tools can commit individually; roll back every entry made by this attempt.
         edits: int = registry.count_history_entries(document) - before
         if edits > len(document.history.labels):
             notes.append("The undo history cannot restore all edits from this attempt.")
             break
+        if is_relief and edits:
+            # The sidecar follows history, so readers must reload the masks after a relief rollback.
+            tools_terrain.GENERATED_HEAP_CELLS.pop(document, None)
+            tools_terrain.GENERATED_VALLEY_SKELETONS.pop(document, None)
         for _ in range(edits):
             document.undo()
+        if is_relief:
+            before = registry.count_history_entries(document)
+            # The replay rebuilds the best seed under the rerun count it first ran with, then stops.
+            is_replay = is_last
+    if is_relief:
+        notes[:0] = attempt.notes
     failing: tuple[FailingMeasure, ...] = attempt.gates
     rim_failing: tuple[FailingMeasure, ...] = ()
     # Gameplay and routes already compare their own placements and paths against their gates.
-    if layer not in ("frame", "rim", "gameplay", "routes"):
-        compare_options: dict[str, object] = {}
-        # A brief may borrow style from outside its comparison pool.
-        if style_row is not None:
-            compare_options["reference_map"] = resolved.style_map
-            if style_row.get("terrain") is not None:
-                compare_options["frame_type"] = census.infer_frame_type(style_row["terrain"])
-        comparison: census.CensusComparison = cast(
+    if should_compare and not is_relief:
+        comparison = cast(
             census.CensusComparison, tools_reference.compare_to_census(context, compare_options, pool=pool).data)
         failing = tuple(dict.fromkeys(failing + _read_census_failures(comparison, layer)))
         if layer == "water":

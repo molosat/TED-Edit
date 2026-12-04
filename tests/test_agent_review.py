@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from gameplay_helpers import gameplay_map, provider_for, record
 
-from tededit.agent import AgentToolError, ToolResult, run_tool, tools_review
+from tededit import gameplay
+from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool, tools_review
 from tededit.document import MapDocument
 from tededit.agent.background import BackgroundSession, GameFolders
 from tededit.agent.registry import TOOLS
@@ -31,6 +33,19 @@ def session() -> BackgroundSession:
     background: BackgroundSession = cast(BackgroundSession, table.new_background("land", {"width": 1, "height": 1}))
     background.context.document.set_field("map.name", None, "Review gate test")
     return background
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("is_campaign", [False, True], ids=["skirmish", "gc_land"])
+def test_check_map_omits_c5_on_gc_land(is_campaign: bool, full: bool) -> None:
+    entry_position_world: tuple[float, float, float] = (100., 100., 0.)
+    markers: list[bytes] = [record(1, gameplay.ENTRY_NAME, entry_position_world)] if is_campaign else []
+    document: MapDocument = gameplay_map(markers)
+    context: AgentContext = AgentContext(document, None, provider_for(document))
+    result: ToolResult = run_tool(context, "check_map", {"full": full})
+    findings: list[dict[str, object]] = cast(list[dict[str, object]], result.data["findings"])
+    has_c5: bool = any(finding["rule"] == "C5" for finding in findings)
+    assert has_c5 == (not is_campaign)
 
 
 @pytest.mark.parametrize("row_change", [

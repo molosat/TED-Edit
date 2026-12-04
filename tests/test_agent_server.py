@@ -6,6 +6,7 @@ import asyncio
 import base64
 import struct
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -17,7 +18,7 @@ from mcp.server import Server
 from mcp.shared.memory import create_client_server_memory_streams
 from test_agent_sessions import map_path, table, untouched_profile  # noqa: F401
 
-from tededit.agent import TOOLS, AgentContext, AgentToolError, ToolResult, ToolSpec, register
+from tededit.agent import TOOLS, AgentContext, AgentToolError, ToolResult, ToolSpec, map_builder, register, server
 from tededit.agent.background import BackgroundSession
 from tededit import features
 from test_agent_render import decode_png
@@ -27,6 +28,10 @@ from tededit.agent.sessions import SessionTable
 PREVIEW_SIZE_PX = 64
 PNG_HEADER_DIMENSIONS_OFFSET = 16
 PNG_DIMENSIONS_BYTES = 8
+BUILD_LAYER_DELAY_SECONDS = 0.3
+BUILD_WAIT_LIMIT_SECONDS = 1.0
+BUILD_REPLY_LIMIT_SECONDS = 2.0
+IMMEDIATE_REPLY_LIMIT_SECONDS = 0.2
 
 
 async def run_with_client(
@@ -64,6 +69,91 @@ async def open_session(client: ClientSession, path: Path) -> str:
         "open_map", {"path": str(path), "mode": "background"}
     )
     return str(data_of(result)["session"])
+
+
+@pytest.fixture
+def fake_build(table: SessionTable, monkeypatch: pytest.MonkeyPatch) -> map_builder.Build:
+    build: map_builder.Build = map_builder.Build("fake-build")
+    monkeypatch.setitem(map_builder._BUILDS, table, {build.build_id: build})
+    monkeypatch.setattr(server, "READ_BUILD_WAIT_SECONDS", BUILD_WAIT_LIMIT_SECONDS)
+    return build
+
+
+def test_read_build_returns_when_layer_changes(table: SessionTable, fake_build: map_builder.Build) -> None:
+    async def advance_layer() -> None:
+        await anyio.sleep(BUILD_LAYER_DELAY_SECONDS)
+        with map_builder._BUILD_LOCK:
+            fake_build.layer = "relief"
+
+    async def check(client: ClientSession) -> None:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(advance_layer)
+            with anyio.fail_after(BUILD_REPLY_LIMIT_SECONDS):
+                reply: types.CallToolResult = await client.call_tool("read_build", {"build_id": fake_build.build_id})
+            assert data_of(reply)["layer"] == "relief"
+
+    asyncio.run(run_with_client(table, check))
+
+
+def test_read_build_returns_at_once_when_finished(table: SessionTable, fake_build: map_builder.Build) -> None:
+    fake_build.result = ToolResult("Build finished", {"status": "finished"})
+
+    async def check(client: ClientSession) -> None:
+        started_seconds: float = anyio.current_time()
+        reply: types.CallToolResult = await client.call_tool("read_build", {"build_id": fake_build.build_id})
+        assert anyio.current_time() - started_seconds < IMMEDIATE_REPLY_LIMIT_SECONDS
+        assert data_of(reply)["status"] == "finished"
+
+    asyncio.run(run_with_client(table, check))
+
+
+def test_read_build_unknown_id_is_immediate_error(table: SessionTable) -> None:
+    async def check(client: ClientSession) -> None:
+        started_seconds: float = anyio.current_time()
+        reply: types.CallToolResult = await client.call_tool("read_build", {"build_id": "missing"})
+        assert anyio.current_time() - started_seconds < IMMEDIATE_REPLY_LIMIT_SECONDS
+        assert reply.is_error and "Unknown build id 'missing'" in text_of(reply)
+
+    asyncio.run(run_with_client(table, check))
+
+
+def test_read_build_wait_does_not_hold_tool_lock(
+    table: SessionTable, fake_build: map_builder.Build, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def preview_brief(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
+        return ToolResult("Preview ready", {"preview": "ready"})
+
+    monkeypatch.setitem(TOOLS, "preview_brief", replace(TOOLS["preview_brief"], run=preview_brief))
+
+    async def check(client: ClientSession) -> None:
+        # The build read signals when the test can send its competing preview request.
+        build_was_read: anyio.Event = anyio.Event()
+        completed_tools: list[str] = []
+
+        def record_build_read(sessions: SessionTable, arguments: dict[str, object]) -> ToolResult:
+            build_was_read.set()
+            return map_builder.read_build(sessions, arguments)
+
+        async def read_build() -> None:
+            started_seconds: float = anyio.current_time()
+            reply: types.CallToolResult = await client.call_tool("read_build", {"build_id": fake_build.build_id})
+            assert data_of(reply)["status"] == "running"
+            assert anyio.current_time() - started_seconds >= BUILD_WAIT_LIMIT_SECONDS
+            completed_tools.append("read_build")
+
+        monkeypatch.setitem(server.TABLE_HANDLERS, "read_build", record_build_read)
+        with anyio.fail_after(BUILD_REPLY_LIMIT_SECONDS):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(read_build)
+                await build_was_read.wait()
+                reply: types.CallToolResult = await client.call_tool(
+                    "preview_brief", {"brief": {"map_type": "gc_land", "family": "arid"}}
+                )
+                assert data_of(reply)["preview"] == "ready"
+                completed_tools.append("preview_brief")
+        assert completed_tools == ["preview_brief", "read_build"]
+
+    asyncio.run(run_with_client(table, check))
 
 
 def test_list_tools_exposes_every_registered_tool(

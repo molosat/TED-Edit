@@ -394,30 +394,43 @@ def _prepare_sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> Non
         _PREPARED_WATER[context.document] = _read_sink_ponds_water(context, arguments)
 
 
+def read_pond_profiles(rows: Sequence[Mapping[str, Any]]) -> dict[str, WaterProfile]:
+    """Index the measured pond profiles by source map for lake selection."""
+    ponds: dict[str, WaterProfile] = {}
+    for row in rows:
+        layers: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
+        water: WaterProfile | None = layers.water if layers else None
+        if water is not None and water.pond_count_per_km2 > 0:
+            ponds[row["map"]] = water
+    return ponds
+
+
 def _read_sink_ponds_water(context: AgentContext, arguments: dict[str, Any]) -> LearnedWater:
     learned: LearnedWater = read_learned_water(context, arguments)
     if "lake_at" not in arguments or learned.profile.pond_count_per_km2 > 0:
         return learned
     rows: Sequence[Mapping[str, Any]] = (context.campaign_pool if context.campaign_pool is not None else
         layer_profiles.read_pool_rows(context.game, layer_profiles.ROLE_CAMPAIGN))
-    wet: list[WaterProfile] = []
-    for row in rows:
-        layers: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
-        if layers and layers.water and layers.water.pond_count_per_km2 > 0:
-            wet.append(layers.water)
-    if not wet:
+    pond_profiles: dict[str, WaterProfile] = read_pond_profiles(rows)
+    source: str = "campaign pool maps with ponds"
+    if not pond_profiles and context.campaign_pool is not None:
+        pond_profiles = read_pond_profiles(layer_profiles.read_pool_rows(context.game, layer_profiles.ROLE_CAMPAIGN))
+        names: str = ", ".join(PurePath(path).name for path in sorted(pond_profiles))
+        source = f"campaign pond maps outside the brief pool ({names})"
+    if not pond_profiles:
         message: str = "No pool map has a lake to learn from."
         raise AgentToolError(message, result=ToolResult(message, {"gates": {
             REQUESTED_LAKE_COUNT_METRIC: {"value": 0, "minimum": 1, "passed": False}}}))
-    lake_area_hectares: float = median(_measure_typical_pond_hectares(profile) for profile in wet)
+    lake_area_hectares: float = median(_measure_typical_pond_hectares(profile) for profile in pond_profiles.values())
     profile: WaterProfile = replace(learned.profile, pond_area_hectares=(lake_area_hectares, lake_area_hectares),
-        pond_depth_world=median(profile.pond_depth_world for profile in wet),
-        shore_slope_degrees=median(profile.shore_slope_degrees for profile in wet))
-    return replace(learned, profile=profile, source="campaign pool maps with ponds")
+        pond_depth_world=median(profile.pond_depth_world for profile in pond_profiles.values()),
+        shore_slope_degrees=median(profile.shore_slope_degrees for profile in pond_profiles.values()))
+    return replace(learned, profile=profile, source=source)
 
 
 def _has_river_channels(document: MapDocument) -> bool:
-    return any(path.recipe.track == RIVER_TRACK for path in document.sidecar.paths)
+    return any(path.recipe.track == RIVER_TRACK and path.recipe.passability != census.DRAPED_STREAM_PASSABILITY
+               for path in document.sidecar.paths)
 
 
 def read_recorded_basin_table_world(document: MapDocument) -> float | None:
@@ -478,11 +491,8 @@ def find_unrecorded_water(document: MapDocument) -> UnrecordedWater:
 def has_recorded_water(document: MapDocument) -> bool:
     """Whether a water tool recorded water on the map: a stored wet River (not a draped stream), a pond or a tier
     basin. Shipped maps record none."""
-    has_wet_river: bool = any(path.recipe.track == RIVER_TRACK
-                              and path.recipe.passability != census.DRAPED_STREAM_PASSABILITY
-                              for path in document.sidecar.paths)
     has_basin: bool = read_recorded_basin_table_world(document) is not None
-    return has_wet_river or bool(read_recorded_ponds(document)) or has_basin
+    return _has_river_channels(document) or bool(read_recorded_ponds(document)) or has_basin
 
 
 def _is_table_relied_on(document: MapDocument) -> bool:

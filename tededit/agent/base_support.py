@@ -217,7 +217,7 @@ def _measure_disc(centre: sites.Point, radius_world: float, shape: tuple[int, ..
 
 def _is_flat_clear_ground(disc: np.ndarray, ground: SupportGround) -> bool:
     is_clear: bool = bool((ground.passability[disc] == slope_rule.CLEAR).all())
-    is_dry: bool = ground.water_level_world is None or bool((ground.heights_world[disc] > ground.water_level_world).all())
+    is_dry: bool = ground.water_level_world is None or bool((ground.heights_world[disc] >= ground.water_level_world).all())
     return is_clear and is_dry and float(np.ptp(ground.heights_world[disc])) <= MAX_SUPPORT_SITE_RELIEF_WORLD
 
 
@@ -226,7 +226,7 @@ def _is_gradeable_ground(disc: np.ndarray, ground: SupportGround) -> bool:
     backing and within MAX_GRADED_SUPPORT_SITE_RELIEF_WORLD."""
     codes: np.ndarray = ground.passability[disc]
     is_slope_ground: bool = bool(((codes == slope_rule.CLEAR) | (codes == slope_rule.STEEP)).all())
-    is_dry: bool = ground.water_level_world is None or bool((ground.heights_world[disc] > ground.water_level_world).all())
+    is_dry: bool = ground.water_level_world is None or bool((ground.heights_world[disc] >= ground.water_level_world).all())
     is_off_backing: bool = not ground.backing[disc].any()
     is_low_relief: bool = float(np.ptp(ground.heights_world[disc])) <= MAX_GRADED_SUPPORT_SITE_RELIEF_WORLD
     return is_slope_ground and is_dry and is_off_backing and is_low_relief

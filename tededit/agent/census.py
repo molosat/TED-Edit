@@ -1015,7 +1015,9 @@ def measure_rim_profile(document: MapDocument, provider: TemplateProvider | None
 
 
 def infer_frame_type(terrain: dict[str, Any]) -> FrameType:
-    """Exclude built bands, then use sampled width/gaps and broad near-uniform coverage."""
+    """Exclude built and undersized rims, then distinguish broad, uniform plateaus from mountains."""
+    from .tools_frame import SHIPPED_MOUNTAIN_EXTREMA  # tools_frame uses census ranges at import time
+
     is_built: bool = (terrain.get("rim_built_texture_share", 0.0) >= BUILT_FRAME_MIN_TEXTURE_SHARE_RATIO or
         terrain.get("rim_building_object_share", 0.0) >= BUILT_FRAME_MIN_BUILDING_SHARE_RATIO)
     if is_built:
@@ -1024,7 +1026,11 @@ def infer_frame_type(terrain: dict[str, Any]) -> FrameType:
     variation: float = terrain.get("rim_width_variation_ratio", 0.0)
     if width == 0 or variation >= NO_FRAME_MIN_WIDTH_VARIATION_RATIO:
         return "none"
-    is_broad: bool = terrain.get("rim_area_share", 0.0) >= PLATEAU_MIN_AREA_SHARE_RATIO
+    rim_area_share_ratio: float = terrain.get("rim_area_share", 0.0)
+    minimum_rim_share_ratio, _ = SHIPPED_MOUNTAIN_EXTREMA["rim_area_share"]
+    if rim_area_share_ratio < minimum_rim_share_ratio:
+        return "none"
+    is_broad: bool = rim_area_share_ratio >= PLATEAU_MIN_AREA_SHARE_RATIO
     if is_broad and variation <= PLATEAU_MAX_WIDTH_VARIATION_RATIO:
         return "plateau"
     return "mountain"

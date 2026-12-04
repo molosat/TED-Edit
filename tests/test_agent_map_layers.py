@@ -4,18 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
-from typing import Any
+import json
+from pathlib import PureWindowsPath
+from typing import Any, cast
 
+import numpy as np
 import pytest
 
-from tededit import headless, scatter, shaping
+from tededit import balance, gameplay, headless, kernel, lint, paths, relief_raster, scatter, shaping, slope_rule
 from tededit.agent import (AgentContext, ToolResult, census, layer_profiles, reference, registry, tools_objects,
                            tools_reference, tools_water)
-from tededit.agent import map_layers
+from tededit.agent import bridge_decks, map_brief, map_layers, tools_canyon, tools_relief, tools_terrain
 from tededit.agent.gc_skeleton import GcSkeleton, place_skeleton_markers
 from tededit.agent.map_brief import LAYER_NAMES, Feature, ResolvedBrief, derive_seed, parse_brief, resolve_brief
 from tededit.agent.tools_relief import MAX_RELIEF_RERUNS
 from tededit.document import MapDocument
+from tededit.model import ObjectInfo
 from tededit.water_profile import DRY_WATER_PROFILE, WaterProfile
 from test_agent_terrain_w7 import configured_game_root
 
@@ -27,10 +31,157 @@ TOOL_GATE_LIMIT = 1.0
 STYLE_MAP = "DATA/ART/MAPS/_LAND_PLANET_TATOOINE_02.TED"
 TIER_MAP = "DATA/ART/MAPS/_LAND_PLANET_DANTOOINE_02.TED"
 TREELESS_MAP = "DATA/ART/MAPS/_LAND_PLANET_GEONOSIS_02.TED"
+FROZEN_MAP = "DATA/ART/MAPS/_LAND_PLANET_HOTH_01.TED"
+CAMPAIGN_POND_MAP = "DATA/ART/MAPS/_LAND_PLANET_ENDOR_01.TED"
+PLACEHOLDER_TABLE_WORLD = 20.0
+CAMPAIGN_POND_DENSITY_PER_KM2 = 1.0
+CAMPAIGN_POND_AREA_HECTARES = (4.0, 9.0)
+CAMPAIGN_POND_DEPTH_WORLD = 12.0
+CAMPAIGN_POND_SHORE_DEGREES = 10.0
 SKELETON = GcSkeleton(base_site=(3200.0, 3200.0), base_radius_world=100.0, entry=(1000.0, 1000.0),
                       reinforcement_anchors=())
 REPLAY_BUILDERS = ("build_frame_canvas", "build_relief", "build_rim", "build_water", "build_paint",
                    "build_dressing", "build_look")
+RIVER_FIXTURE_PATCHES = "2x2"
+RIVER_ENTRY_WORLD = (200.0, 640.0)
+RIVER_BASE_WORLD = (1060.0, 640.0)
+RIVER_BED_CENTRES_WORLD = (460.0, 800.0)
+RIVER_HALF_WIDTH_WORLD = 40.0
+RIVER_TURN_ROW_WORLD = 260.0
+RIVER_BANK_WORLD = 36.0
+RIVER_TABLE_WORLD = 30.0
+CANYON_FIXTURE_PATCHES = "6x6"
+CANYON_CENTRE_X_WORLD = 2300.0
+CANYON_HALF_WIDTH_WORLD = 60.0
+CANYON_BANK_WORLD = 120.0
+CANYON_NARROWS_WORLD = (840.0, 2460.0)
+CANYON_SKELETON = GcSkeleton(
+    base_site=(1071.0, 930.0), base_radius_world=100.0, entry=(1574.0, 2792.0),
+    reinforcement_anchors=((2990.0, 2224.0), (2201.0, 865.0), (2569.0, 760.0)),
+)
+
+
+def _set_barrier_ground(document: MapDocument, bed: np.ndarray, bank_world: float, *, wet: bool) -> None:
+    heights: np.ndarray = np.where(bed, 0, round(bank_world / document.height_scale)).astype(document.heights.dtype)
+    clear: np.ndarray = np.full(heights.shape, slope_rule.CLEAR, dtype=document.passability.dtype)
+    passability: np.ndarray = slope_rule.reset_slope_codes(clear, heights)
+    if wet:
+        document.set_field("terrain.water_render_mode", None, tools_water.WATER_RENDER_MODE)
+        document.set_field("terrain.water_table_height", None, RIVER_TABLE_WORLD)
+        passability[bed] = paths.WATER
+    document._apply_plane("heights", slice(None), slice(None), heights, label="Test barrier heights")
+    document._apply_plane("passability", slice(None), slice(None), passability, label="Test barrier passability")
+
+
+def _river_crossing_fixture(*, bends_back: bool) -> tuple[MapDocument, GcSkeleton]:
+    document: MapDocument = MapDocument.new("land", patches=RIVER_FIXTURE_PATCHES)
+    rows, columns = np.indices(document.heights.shape) * shaping.CELL
+    first_world, second_world = RIVER_BED_CENTRES_WORLD
+    bed: np.ndarray = abs(columns - first_world) <= RIVER_HALF_WIDTH_WORLD
+    if bends_back:
+        second_leg: np.ndarray = abs(columns - second_world) <= RIVER_HALF_WIDTH_WORLD
+        turn: np.ndarray = (first_world <= columns) & (columns <= second_world)
+        bed = ((bed | second_leg) & (rows >= RIVER_TURN_ROW_WORLD)) | (
+            turn & (abs(rows - RIVER_TURN_ROW_WORLD) <= RIVER_HALF_WIDTH_WORLD)
+        )
+    _set_barrier_ground(document, bed, RIVER_BANK_WORLD, wet=True)
+    return document, replace(SKELETON, entry=RIVER_ENTRY_WORLD, base_site=RIVER_BASE_WORLD)
+
+
+def _sites_reached(document: MapDocument, skeleton: GcSkeleton) -> list[bool]:
+    walkable: np.ndarray = balance.crossable(document.passability, balance.DEFAULT_CLASS)
+    table_world: float | None = reference.read_water_level_world(document)
+    if table_world is not None:
+        walkable &= document.heights * document.height_scale >= table_world
+    labels, _ = relief_raster.label_components(walkable)
+    entry: tuple[int, int] | None = balance.attach(walkable, *skeleton.entry)
+    assert entry is not None
+    component: int = int(labels[entry[1], entry[0]])
+    sites = (skeleton.base_site, *skeleton.reinforcement_anchors)
+    attached = [balance.attach(walkable, *site) for site in sites]
+    return [point is not None and labels[point[1], point[0]] == component for point in attached]
+
+
+def test_river_across_trunk_gets_ford() -> None:
+    document, skeleton = _river_crossing_fixture(bends_back=False)
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    document.objects = (
+        ObjectInfo(0, crc(gameplay.ENTRY_NAME), (*skeleton.entry, 0.0), (0.0, 0.0, 0.0), False),
+        ObjectInfo(1, crc(gameplay.GC_MARKER_TYPES["defender_position"]), (*skeleton.base_site, 0.0),
+                   (0.0, 0.0, 0.0), False),
+    )
+    assert not all(_sites_reached(document, skeleton))
+    assert lint.check_map(document, headless.provider_for(document, None), rules=("C14",))
+
+    crossings = map_layers.connect_skeleton_sites(document, skeleton)
+
+    assert len(crossings) == 1
+    assert [record.kind for record in bridge_decks.find_recorded_crossings(document)] == [bridge_decks.FORD_CROSSING]
+    assert all(_sites_reached(document, skeleton))
+    assert not lint.check_map(document, headless.provider_for(document, None), rules=("C14",))
+
+
+def test_trunk_crossing_river_twice_gets_two_fords() -> None:
+    document, skeleton = _river_crossing_fixture(bends_back=True)
+
+    crossings = map_layers.connect_skeleton_sites(document, skeleton)
+
+    assert len(crossings) == len(RIVER_BED_CENTRES_WORLD)
+    assert all(record.kind == bridge_decks.FORD_CROSSING for record in bridge_decks.find_recorded_crossings(document))
+    for crossing, centre_world in zip(crossings, RIVER_BED_CENTRES_WORLD, strict=True):
+        left_world, right_world = sorted((crossing.start[0], crossing.end[0]))
+        assert left_world < centre_world < right_world
+    assert all(_sites_reached(document, skeleton))
+
+
+def test_canyon_between_entry_and_anchors_gets_ramp() -> None:
+    document: MapDocument = MapDocument.new("land", patches=CANYON_FIXTURE_PATCHES)
+    columns: np.ndarray = np.indices(document.heights.shape)[1] * shaping.CELL
+    bed: np.ndarray = abs(columns - CANYON_CENTRE_X_WORLD) <= CANYON_HALF_WIDTH_WORLD
+    _set_barrier_ground(document, bed, CANYON_BANK_WORLD, wet=False)
+    _, _, _, top_world = document.placement_bounds()
+    recipe: paths.Recipe = replace(paths.PRESETS["River"], carve=CANYON_BANK_WORLD, track="None")
+    course: tuple[tuple[float, float], ...] = tuple(
+        (CANYON_CENTRE_X_WORLD, float(along_world))
+        for along_world in np.arange(0.0, top_world + shaping.CELL, shaping.CELL)
+    )
+    channel = paths.StoredPath("Canyon", course, recipe)
+    record: tools_canyon.CanyonRecord = {
+        "landform_class": "broad_desert_valley", "tributaries": [], "narrows_along_world": list(CANYON_NARROWS_WORLD),
+    }
+    extra = ((tools_canyon.CANYON_RECORDS_KEY, json.dumps({channel.name: record})),)
+    document.set_sidecar(replace(document.sidecar, paths=(channel,), extra=extra), label="Test canyon record")
+    assert not all(_sites_reached(document, CANYON_SKELETON))
+
+    crossings = map_layers.connect_skeleton_sites(document, CANYON_SKELETON)
+
+    assert sorted(crossing.start[1] for crossing in crossings) == pytest.approx(CANYON_NARROWS_WORLD)
+    assert all(_sites_reached(document, CANYON_SKELETON))
+    assert tools_canyon.read_canyon_records(document) == {channel.name: record}
+    assert document.heights[0, round(CANYON_CENTRE_X_WORLD / shaping.CELL)] == 0
+
+
+def test_canyon_refused_on_held_ground_tries_next_course(
+    context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request: ResolvedBrief = replace(resolved, brief=replace(resolved.brief, features=(Feature("canyon", "east"),)))
+    courses: list[list[list[float]]] = []
+
+    def generate(_context: AgentContext, name: str, arguments: dict[str, Any]) -> ToolResult:
+        assert name == "generate_canyon"
+        courses.append(arguments["points"])
+        if len(courses) == 1:
+            raise registry.AgentToolError("The main channel meets held ground near [2800, 1000]: attacker entry")
+        return ToolResult("", {})
+
+    monkeypatch.setattr(map_layers, "read_style_row", lambda _context, _resolved: pool[0])
+    monkeypatch.setattr(registry, "run_tool", generate)
+
+    outcome: map_layers.LayerAttempt = map_layers.build_relief(context, request, SKELETON, SEED)
+
+    first, second = courses
+    assert first != second
+    assert not outcome.gates
 
 
 def test_replay_uses_the_product_builders() -> None:
@@ -138,21 +289,37 @@ def test_dressing_over_budget_uses_style_rock_density(context: AgentContext, res
     assert calls[-1]["density_per_hectare"] == rock_density_per_hectare
 
 
-def test_short_layer_keeps_last_attempt_and_lists_failing_measures(
+def test_run_layer_restores_best_attempt(
     context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     measurements: list[float] = []
     census_readings: list[float] = []
+    misses: tuple[float, ...] = (0.5, 0.01, 0.3)
+    best_idx: int = misses.index(min(misses))
+    seeds: tuple[int, ...] = (SEED, *(derive_seed(SEED, "relief", index) for index in range(1, len(misses))))
+    built_seeds: list[int] = []
     original: object = context.document.playable_bounds()
 
     def build(current: AgentContext, name: str, arguments: dict[str, Any]) -> ToolResult:
         assert name == "shape_reference_relief"
         assert arguments["reference_map"] == STYLE_MAP
         assert current.document.playable_bounds() == original
-        inset_world: float = shaping.CELL * (len(measurements) + 1)
+        assert tools_terrain.read_generated_heaps(current.document) is None
+        tools_relief._require_rerun_allowed(current.document)
+        seed: int = arguments["seed"]
+        built_seeds.append(seed)
+        inset_cells: int = seeds.index(seed) + 1
+        inset_world: float = shaping.CELL * inset_cells
         edge_world: float = (current.document.heights.shape[0] - 1) * shaping.CELL - inset_world
         measurements.append(inset_world)
         current.document.set_playable_bounds(((inset_world, inset_world), (edge_world, edge_world)))
+        mask: np.ndarray = np.zeros(current.document.heights.shape, dtype=bool)
+        mask[inset_cells, inset_cells] = True
+        tools_terrain.GENERATED_HEAP_CELLS[current.document] = mask
+        tools_terrain.GENERATED_VALLEY_SKELETONS[current.document] = mask
+        tools_terrain.write_generated_relief_record(current.document, mask, mask)
+        calls: int = tools_relief._RELIEF_CALL_COUNTS.get(current.document, 0)
+        monkeypatch.setitem(tools_relief._RELIEF_CALL_COUNTS, current.document, calls + 1)
         return ToolResult("", {"gates": {"massif_count": {"value": inset_world, "maximum": TOOL_GATE_LIMIT,
                                                            "passed": False}}})
 
@@ -160,7 +327,9 @@ def test_short_layer_keeps_last_attempt_and_lists_failing_measures(
                 pool: list[Mapping[str, Any]]) -> ToolResult:
         assert pool == rows
         census_readings.append(measurements[-1])
-        return ToolResult("", {"far_outside_iqr": [{"metric": "relief_blob_kurtosis"}], "metrics": {
+        miss: float = misses[seeds.index(built_seeds[-1])]
+        return ToolResult("", {"far_outside_iqr": [{"metric": "relief_blob_kurtosis",
+                                                     "distance_outside_iqr_ratio": miss}], "metrics": {
             "relief_blob_kurtosis": {"value": measurements[-1], "maximum_allowed": CENSUS_GATE_LIMIT}}})
 
     rows: list[Mapping[str, Any]] = [{**pool[0], "layers": {"relief_class": layer_profiles.RELIEF_CLASS_HEAP}}]
@@ -168,14 +337,67 @@ def test_short_layer_keeps_last_attempt_and_lists_failing_measures(
     monkeypatch.setattr(tools_reference, "compare_to_census", compare)
     outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "relief", resolved, SKELETON, rows)
     assert outcome.status == "short_of_bar"
-    assert outcome.attempts == len(measurements) == 1 + MAX_RELIEF_RERUNS
-    assert census_readings == [measurements[-1]]
-    assert outcome.seeds == (SEED, *(derive_seed(SEED, "relief", index) for index in range(1, outcome.attempts)))
-    assert context.document.playable_bounds()[0][0] == measurements[-1]
+    assert outcome.attempts == 1 + MAX_RELIEF_RERUNS
+    assert built_seeds == [*seeds, seeds[best_idx]]
+    assert census_readings == measurements
+    assert outcome.seeds == seeds
+    assert tools_relief._RELIEF_CALL_COUNTS[context.document] == outcome.attempts
+    assert context.document.playable_bounds()[0][0] == measurements[best_idx]
+    for mask in (tools_terrain.read_generated_heaps(context.document),
+                 tools_terrain.read_generated_valley_skeleton(context.document)):
+        assert mask is not None
+        assert np.argwhere(mask).tolist() == [[best_idx + 1, best_idx + 1]]
     assert set(outcome.failing) == {
-        map_layers.FailingMeasure("massif_count", measurements[-1], None, TOOL_GATE_LIMIT),
-        map_layers.FailingMeasure("relief_blob_kurtosis", measurements[-1], None, CENSUS_GATE_LIMIT),
+        map_layers.FailingMeasure("massif_count", measurements[best_idx], None, TOOL_GATE_LIMIT),
+        map_layers.FailingMeasure("relief_blob_kurtosis", measurements[best_idx], None, CENSUS_GATE_LIMIT),
     }
+    assert context.document.undo()
+    assert context.document.undo()
+    assert context.document.playable_bounds() == original
+    assert context.document.redo()
+    assert context.document.redo()
+    assert context.document.playable_bounds()[0][0] == measurements[best_idx]
+
+
+def test_run_layer_all_failed_keeps_smallest_miss(
+    context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The last seed has the smallest individual miss, but the first has the smallest total.
+    misses: tuple[tuple[float, float], ...] = ((0.1, 0.1), (0.2, 0.3), (0.01, 0.5))
+    metrics: tuple[str, ...] = ("relief_blob_kurtosis", "fine_relief_rms_world_units")
+    seeds: tuple[int, ...] = (SEED, *(derive_seed(SEED, "relief", index) for index in range(1, len(misses))))
+    built_seeds: list[int] = []
+    measurements: list[float] = []
+    original: object = context.document.playable_bounds()
+
+    def build(current: AgentContext, _resolved: ResolvedBrief, _skeleton: GcSkeleton,
+              seed: int) -> map_layers.LayerAttempt:
+        assert current.document.playable_bounds() == original
+        built_seeds.append(seed)
+        inset_world: float = shaping.CELL * (seeds.index(seed) + 1)
+        edge_world: float = (current.document.heights.shape[0] - 1) * shaping.CELL - inset_world
+        measurements.append(inset_world)
+        current.document.set_playable_bounds(((inset_world, inset_world), (edge_world, edge_world)))
+        return map_layers.LayerAttempt((), False)
+
+    def compare(current: AgentContext, _arguments: dict[str, object], *,
+                pool: list[Mapping[str, Any]]) -> ToolResult:
+        assert current.document.playable_bounds()[0][0] == measurements[-1]
+        return ToolResult("", {
+            "far_outside_iqr": [{"metric": metric, "distance_outside_iqr_ratio": miss}
+                                for metric, miss in zip(metrics, misses[seeds.index(built_seeds[-1])])],
+            "metrics": {metric: {"value": measurements[-1], "maximum_allowed": CENSUS_GATE_LIMIT}
+                        for metric in metrics},
+        })
+
+    monkeypatch.setitem(map_layers.LAYER_BUILDERS, "relief", build)
+    monkeypatch.setattr(tools_reference, "compare_to_census", compare)
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "relief", resolved, SKELETON, pool)
+    assert outcome.status == "short_of_bar"
+    assert outcome.attempts == len(misses)
+    assert built_seeds == [*seeds, SEED]
+    assert context.document.playable_bounds()[0][0] == measurements[0]
+    assert {failure.value for failure in outcome.failing} == {measurements[0]}
 
 
 def test_unmeetable_where_uses_nearest_course_and_notes_it(
@@ -217,7 +439,9 @@ def test_blocked_course_retries_without_dropping_other_work(
 
     monkeypatch.setattr(registry, "run_tool", record)
     outcome: map_layers.LayerOutcome = map_layers.run_layer(context, layer, request, blocked, rows)
-    assert calls == [other_tool] * (1 + MAX_RELIEF_RERUNS)
+    assert outcome.attempts == 1 + MAX_RELIEF_RERUNS
+    replay_count: int = 1 if layer == "relief" else 0
+    assert calls == [other_tool] * (outcome.attempts + replay_count)
     assert outcome.failing == (map_layers.FailingMeasure(f"{kind}_course", 1.0, None, 0.0),)
     assert any("clears the skeleton" in note for note in outcome.notes)
 
@@ -237,6 +461,78 @@ def test_dry_pool_reports_requested_lake_failure(
     assert outcome.attempts == 1
     assert outcome.failing == (map_layers.FailingMeasure("requested_lake_count", 0.0, 1.0, None),)
     assert any("No pool map has a lake to learn from" in note for note in outcome.notes)
+
+
+def test_build_water_turns_off_unused_placeholder_table(
+    context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document: MapDocument = context.document
+    document.set_field("terrain.water_table_height", None, PLACEHOLDER_TABLE_WORLD)
+    assert reference.measure_water_bed_share(document) > 0
+    dry: tools_water.LearnedWater = tools_water.LearnedWater(
+        DRY_WATER_PROFILE, STYLE_MAP, None, None, 0.0, tools_water.WATER_RENDER_MODE)
+    monkeypatch.setattr(tools_water, "read_learned_water", lambda _context, _arguments: dry)
+
+    map_layers.run_layer(context, "water", resolved, SKELETON, pool)
+
+    assert reference.read_water_level_world(document) is None
+    assert reference.measure_water_bed_share(document) == 0
+
+
+def test_lake_falls_back_to_campaign_pond_maps(
+    context: AgentContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pond: WaterProfile = replace(
+        DRY_WATER_PROFILE, pond_count_per_km2=CAMPAIGN_POND_DENSITY_PER_KM2,
+        pond_area_hectares=CAMPAIGN_POND_AREA_HECTARES, pond_depth_world=CAMPAIGN_POND_DEPTH_WORLD,
+        shore_slope_degrees=CAMPAIGN_POND_SHORE_DEGREES)
+    frozen_rows: list[Mapping[str, Any]] = [
+        {"map": FROZEN_MAP, "planet": "Hoth", "layout_points": [],
+         "layers": {"relief_class": layer_profiles.RELIEF_CLASS_NONE, "water": asdict(DRY_WATER_PROFILE)}}]
+    campaign_rows: list[Mapping[str, Any]] = [
+        *frozen_rows, {"map": CAMPAIGN_POND_MAP, "planet": "Endor", "layout_points": [],
+                       "layers": {"relief_class": layer_profiles.RELIEF_CLASS_NONE, "water": asdict(pond)}}]
+
+    def read_pool(_game: headless.Game | None, role: str) -> list[Mapping[str, Any]]:
+        assert role == layer_profiles.ROLE_CAMPAIGN
+        return campaign_rows
+
+    # Preview only needs the census rows. The build runs on a document without any game assets.
+    game: headless.Game = cast(headless.Game, object())
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", read_pool)
+    monkeypatch.setattr(map_brief, "read_pool_rows", read_pool)
+    monkeypatch.setattr(tools_reference, "compare_to_census",
+                        lambda _context, _arguments, *, pool: ToolResult("", {"far_outside_iqr": [], "metrics": {}}))
+    dry: tools_water.LearnedWater = tools_water.LearnedWater(DRY_WATER_PROFILE, FROZEN_MAP, None, None, None, None)
+    monkeypatch.setattr(tools_water, "read_learned_water", lambda _context, _arguments: dry)
+    brief: dict[str, object] = {"map_type": "gc_land", "family": "frozen", "size": SIDE_PATCHES,
+                                "features": [{"kind": "lake", "where": "centre"}]}
+    resolved: ResolvedBrief = resolve_brief(game, parse_brief(brief))
+    assert resolved.pool_maps == (FROZEN_MAP,)
+
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "water", resolved, SKELETON, frozen_rows)
+
+    assert tools_water.read_recorded_ponds(context.document), outcome
+    assert reference.read_water_level_world(context.document) is not None
+    assert any(PureWindowsPath(CAMPAIGN_POND_MAP).name in note for note in outcome.notes)
+    preview: ToolResult = map_brief.preview_brief(replace(context, game=game), {"brief": brief})
+    assert any("outside" in note and "campaign" in note and "lake" in note for note in preview.data["notes"])
+
+
+def test_census_failure_names_water_bed_share(
+    context: AgentContext, resolved: ResolvedBrief, pool: list[Mapping[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def compare(_context: AgentContext, _arguments: dict[str, object], *,
+                pool: list[Mapping[str, Any]]) -> ToolResult:
+        return ToolResult("", {"far_outside_iqr": [{"metric": "water_bed_share"}], "metrics": {
+            "water_bed_share": {"value": 1.0, "reference_maximum_allowed": 0.0}}})
+
+    monkeypatch.setattr(tools_reference, "compare_to_census", compare)
+    monkeypatch.setattr(registry, "run_tool", lambda _context, _name, _arguments: ToolResult("", {}))
+
+    outcome: map_layers.LayerOutcome = map_layers.run_layer(context, "water", resolved, SKELETON, pool)
+
+    assert outcome.failing == (map_layers.FailingMeasure("water_bed_share", 1.0, None, 0.0),)
 
 
 @pytest.fixture(scope="module")

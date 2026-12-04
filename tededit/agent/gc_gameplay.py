@@ -249,7 +249,7 @@ def _restrict_to_entry_ground(document: MapDocument, ground: PadGround, entry: P
     crossable: np.ndarray = balance.crossable(passability, balance.DEFAULT_CLASS)
     crossable &= playable_rows[:, None] & playable_columns
     if ground.water_level_world is not None:
-        crossable &= ground.heights_world > ground.water_level_world
+        crossable &= ground.heights_world >= ground.water_level_world
     # C6 attaches the source to the nearest crossable vertex and uses four-connected components.
     source: tuple[int, int] | None = balance.attach(crossable, *entry)
     reachable: np.ndarray = np.zeros_like(crossable)

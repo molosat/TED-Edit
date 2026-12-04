@@ -166,7 +166,7 @@ class PadGround:
         row: int = round(point[1] / shaping.CELL)
         column: int = round(point[0] / shaping.CELL)
         is_clear: bool = self.passability is None or int(self.passability[row, column]) == slope_rule.CLEAR
-        is_dry: bool = self.water_level_world is None or self.heights_world[row, column] > self.water_level_world
+        is_dry: bool = self.water_level_world is None or self.heights_world[row, column] >= self.water_level_world
         is_flat: bool = float(self.slopes_degrees[row, column]) <= MAX_BUILD_PAD_SLOPE_DEGREES
         return is_clear and is_dry and is_flat
 

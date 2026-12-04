@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 
 from tededit import relief_generator, relief_profile, relief_raster, shaping, slope_map, slope_rule
-from tededit.agent import base_separators, playability
+from tededit.agent import base_separators, layer_profiles, playability
+from tededit.agent import tools_relief
+from tededit.document import MapDocument
 
 SIDE_CELLS = 249
 PLAYABLE_FIRST_CELL = 25
@@ -139,6 +141,20 @@ def test_reserved_yards_remain_clear_without_another_seating_attempt(region: np.
     available: np.ndarray = relief_generator.exclude_base_yards(region, sites)
     assert not np.any(layout.mask & ~available)
     assert layout.seated_base_labels == ()
+
+
+def test_campaign_broad_ground_reshapes_whole_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile: relief_profile.ReliefProfile = replace(
+        relief_profile.FAMILY_RELIEF_PROFILES["temperate"], rock_fine_rms_world=1.0, massif_body_rise_world=1.0,
+        ground_scale_world=relief_generator.MIN_GROUND_LATTICE_SCALE_WORLD)
+    campaign: MapDocument = MapDocument.new("land", patches="8x8")
+    learned: tools_relief.LearnedRelief = tools_relief.LearnedRelief(
+        profile, "SYNTHETIC.TED", "mountain", None, None, None)
+    monkeypatch.setattr(layer_profiles, "read_document_role", lambda _document: layer_profiles.ROLE_CAMPAIGN)
+    scope, window = tools_relief._choose_window(campaign, {}, learned)
+    assert scope == tools_relief.REGION_WHOLE_MAP
+    assert window.weight.shape == campaign.heights.shape
+    assert np.all(window.weight == tools_relief.FULL_WEIGHT_RATIO)
 
 
 def _plan_front_heaps(site: relief_generator.BaseSite) -> relief_generator.BaseSeparators:

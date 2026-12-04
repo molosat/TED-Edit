@@ -15,7 +15,7 @@ import pytest
 
 from tededit import headless, kernel, paths, shaping
 from tededit.agent import AgentContext, TOOLS, ToolResult, run_tool
-from tededit.agent import census, reference
+from tededit.agent import census, reference, tools_frame
 from tededit.agent.census_symmetry import compute_symmetry
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
@@ -53,6 +53,23 @@ ENDOR_REFERENCE_PATH = "DATA/ART/MAPS/_MP_LAND_ENDOR.TED"
 ENDOR_WATER_BED_SHARE = 0.032
 ENDOR_POND_COUNT_PER_KM2 = 0.4523
 SHORT_WATER_BED_SHARE = 0.0235
+RIM_SHARE_BOUNDARY_OFFSET_RATIO = 0.0001
+FRAME_WIDTH_VARIATION_RATIO = 0.8
+
+
+@pytest.mark.parametrize(("rim_share_offset_ratio", "expected_frame_type"), (
+    (-RIM_SHARE_BOUNDARY_OFFSET_RATIO, "none"),
+    (RIM_SHARE_BOUNDARY_OFFSET_RATIO, "mountain"),
+))
+def test_frame_type_below_mountain_rim_share_is_none(rim_share_offset_ratio: float,
+                                                     expected_frame_type: census.FrameType) -> None:
+    minimum_rim_share_ratio, _ = tools_frame.SHIPPED_MOUNTAIN_EXTREMA["rim_area_share"]
+    terrain: dict[str, float] = {
+        "rim_area_share": minimum_rim_share_ratio + rim_share_offset_ratio,
+        "rim_mean_width_world_units": BOWL_INSET_WORLD,
+        "rim_width_variation_ratio": FRAME_WIDTH_VARIATION_RATIO,
+    }
+    assert census.infer_frame_type(terrain) == expected_frame_type
 
 
 @pytest.mark.parametrize("full_bounds", [False, True])

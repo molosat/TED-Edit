@@ -173,6 +173,11 @@ def test_space_prompt_keeps_its_steps() -> None:
     assert "when available" not in text
 
 
+def test_gc_workflow_names_skirmish_only_tools() -> None:
+    text: str = read_prompt("make_map")
+    assert "Skip the skirmish-only tools build_base_site, close_forest_ground and generate_woodland on GC maps." in text
+
+
 def test_prompts_are_available_over_mcp() -> None:
     async def check(client: ClientSession) -> None:
         listed: types.ListPromptsResult = await client.list_prompts()

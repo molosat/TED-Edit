@@ -90,6 +90,8 @@ BRIDGE_DECK_LIFT_WORLD = 1.0
 # pond's shallow margin (water_profile.POND_SHALLOW_DEPTH_WORLD), so the water still shows over a wading strip.
 FORD_SHALLOW_DEPTH_RATIO = 0.5
 FORD_WATER_DEPTH_WORLD = water_profile.POND_SHALLOW_DEPTH_WORLD * FORD_SHALLOW_DEPTH_RATIO
+# A site crossing needs room for a four-connected lane even when it runs diagonally across the terrain grid.
+SKELETON_CROSSING_WIDTH_WORLD = 4 * shaping.CELL
 # The land bridge's flank rocks draw from one seeded stream per crossing, so a replay places the same rocks.
 LAND_BRIDGE_ROCK_SEED = 6151
 # Name tokens before BRIDGE that describe style or size rather than a planet family.
@@ -3666,30 +3668,56 @@ def _choose_natural_template(bridges: list[BridgeMeasurement], off_planet_type: 
     return template
 
 
+def place_skeleton_crossing(
+    context: AgentContext, start: tuple[float, float], end: tuple[float, float], *, is_ford: bool,
+) -> int:
+    """Grade a natural crossing sized by measured banks before campaign gameplay and dressing."""
+    evidence: planet_crossings.PlanetCrossingEvidence = planet_crossings.read_planet_crossing_evidence(context)
+    # Short adjoining banks can host separate fords. The ramp fitter still lengthens each approach for its rise.
+    arguments: dict[str, Any] = {"start": start, "end": end, "approach_length": BRIDGE_RAMP_FOOT_DEPTH_WORLD}
+    with context.document.agent_step("Agent: Connect campaign sites"):
+        result: ToolResult = _place_natural_crossing(
+            context, arguments, evidence, None, [], site_is_ford=is_ford)
+    return cast(int, result.data["crossing_id"])
+
+
 def _place_natural_crossing(context: AgentContext, arguments: dict[str, Any],
                             evidence: planet_crossings.PlanetCrossingEvidence, off_planet_type: str | None,
-                            bridges: list[BridgeMeasurement]) -> ToolResult:
+                            bridges: list[BridgeMeasurement], *, site_is_ford: bool | None = None) -> ToolResult:
     """Grade a land bridge over a dry channel or a ford across a wet one, with the causeway, pads and ramps a bridge
-    of the template's deck would stand on, and record it as a natural crossing."""
+    of the template's deck would stand on, and record it as a natural crossing. site_is_ford None sizes the crossing
+    from a bridge template and reads wet or dry at the banks; True or False is a campaign site link of that kind."""
     document: MapDocument = context.document
-    template: BridgeMeasurement = _choose_natural_template(bridges, off_planet_type, evidence.planet)
-    deck_span_world: float = cast(float, template.deck_span_world_units)
-    deck_width_world: float = cast(float, template.deck_width_world_units)
     start: np.ndarray
     end: np.ndarray
     direction: np.ndarray
     midpoint: np.ndarray
     start, end, direction, midpoint = _read_crossing_banks(arguments)
     ground_world: np.ndarray = document.heights.astype(np.float64) * document.height_scale
+    if site_is_ford is None:
+        template: BridgeMeasurement = _choose_natural_template(bridges, off_planet_type, evidence.planet)
+        sized_like: str = template.type
+        deck_span_world: float = cast(float, template.deck_span_world_units)
+        deck_width_world: float = cast(float, template.deck_width_world_units)
+    else:
+        sized_like = "campaign site"
+        deck_width_world = SKELETON_CROSSING_WIDTH_WORLD
+        bank_span_world: float = math.dist(start, end)
+        lips_world: tuple[float, float] = measure_channel_lip_distances_world(
+            ground_world, midpoint, direction, deck_width_world, measure_lip_search_world(bank_span_world))
+        # A symmetric deck must reach the farther lip even where one bank is wider than the other.
+        deck_span_world = max(bank_span_world, max(lips_world) / HALF_RATIO) + shaping.CELL
     # Wet or dry is read at the caller's banks: the slide keeps to the same channel, and the ford's bed sets the
     # abutment height every slid plan is fitted to.
-    is_ford: bool = is_wet_crossing(document, midpoint)
+    is_ford: bool = is_wet_crossing(document, midpoint) if site_is_ford is None else site_is_ford
     kind: str = bridge_decks.FORD_CROSSING if is_ford else bridge_decks.LAND_BRIDGE_CROSSING
     ford_bed_world: float | None = None
     if is_ford:
         level_world: float | None = reference.read_water_level_world(document)
         assert level_world is not None, "a wet crossing lies under the water table"
-        ford_bed_world = level_world - FORD_WATER_DEPTH_WORLD
+        # Campaign placement excludes submerged ground from the entry component, so keep this lane at the table.
+        ford_bed_world = (level_world - FORD_WATER_DEPTH_WORLD if site_is_ford is None else
+                          math.ceil(level_world / document.height_scale) * document.height_scale)
     approach_length_world: float = arguments.get("approach_length", DEFAULT_BRIDGE_APPROACH_LENGTH_WORLD)
     slid: SlidCrossing = slide_crossing_to_walkable_feet(
         ground_world, start, end, deck_span_world, deck_width_world,
@@ -3699,7 +3727,7 @@ def _place_natural_crossing(context: AgentContext, arguments: dict[str, Any],
     ramps: BridgeRamps = slid.ramps
     lips_world: tuple[float, float] = measure_channel_lip_distances_world(
         ground_world, midpoint, direction, deck_width_world, measure_lip_search_world(deck_span_world))
-    _refuse_channel_wider_than_bridge(context, TemplateChoice(template.type, "xml"), deck_span_world, midpoint,
+    _refuse_channel_wider_than_bridge(context, TemplateChoice(sized_like, "xml"), deck_span_world, midpoint,
                                       lips_world, bridges)
     assert document.passability is not None, "an editable land map the causeway grades has a passability plane"
     assert document.layers is not None, "an editable land map the approaches paint has a layers plane"
@@ -3739,7 +3767,7 @@ def _place_natural_crossing(context: AgentContext, arguments: dict[str, Any],
                          else "no planet rock fitted its flank feet")
         description = f"Graded a land bridge over the dry channel at bank level, {dressing}"
     outcome: dict[str, object] = {
-        "crossing": kind, "crossing_id": deck.object_id, "bridge_id": None, "sized_like": template.type,
+        "crossing": kind, "crossing_id": deck.object_id, "bridge_id": None, "sized_like": sized_like,
         "deck_span": round(deck_span_world), "deck_width": round(deck_width_world),
         "approach_width": round(approach_width_world),
         "approach_lengths": [round(length_world) for length_world in ramps.lengths_world],

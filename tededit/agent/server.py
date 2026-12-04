@@ -32,6 +32,8 @@ from .tools_sessions import SESSION_HANDLERS, register_session_tools
 
 READ_RESULT_TOOL = "read_result"
 READ_BUILD_TOOL = "read_build"
+READ_BUILD_WAIT_SECONDS = 60
+READ_BUILD_CHECK_INTERVAL_SECONDS = 0.5
 TABLE_HANDLERS: dict[str, Callable[[SessionTable, dict[str, object]], ToolResult]] = {
     **SESSION_HANDLERS, "build_map": build_map, READ_BUILD_TOOL: read_build,
 }
@@ -128,6 +130,20 @@ def call_tool(
         raise AgentToolError(str(error)) from error
 
 
+async def wait_for_build_progress(table: SessionTable, arguments: dict[str, object]) -> ToolResult:
+    result: ToolResult = call_tool(table, READ_BUILD_TOOL, arguments)
+    initial_layer: object = result.data.get("layer")
+    deadline_seconds: float = anyio.current_time() + READ_BUILD_WAIT_SECONDS
+    # A layer change is enough progress to return even while the build is running.
+    while result.data.get("status") == "running" and result.data.get("layer") == initial_layer:
+        remaining_seconds: float = deadline_seconds - anyio.current_time()
+        if remaining_seconds <= 0:
+            break
+        await anyio.sleep(min(READ_BUILD_CHECK_INTERVAL_SECONDS, remaining_seconds))
+        result = call_tool(table, READ_BUILD_TOOL, arguments)
+    return result
+
+
 def build_reply_storing_overflow(stored_results: ResultStore, name: str,
                                  result: ToolResult) -> tuple[str, dict[str, object]]:
     """The reply text and structured data. A result over the budget is kept whole in stored_results, and the reply
@@ -199,8 +215,8 @@ def create_server(table: SessionTable | None = None) -> Server:
                 # Paging only reads the store, which the event loop alone touches, so it needs no worker or lock.
                 result = read_stored_result(stored_results, params.arguments or {})
             elif params.name == READ_BUILD_TOOL:
-                # Polling only reads the build registry, whose lock the worker releases between updates.
-                result = call_tool(sessions, READ_BUILD_TOOL, params.arguments or {})
+                # Other tools can run while this request waits for the build worker.
+                result = await wait_for_build_progress(sessions, params.arguments or {})
             else:
                 # Background renders and verification must leave the MCP event loop
                 # free to drain replies and handle other requests in the same batch.

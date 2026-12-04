@@ -73,6 +73,8 @@ CHANNEL_HOLD_REACH_WORLD: float = (
 )
 # Must match the ValueError text canyon_generator.generate_canyon raises when the main channel meets reserved ground.
 HELD_GROUND_REFUSAL_TEXT = "intersects held ground"
+# The agent-facing rewording of that refusal; map_layers retries the next canyon course when it sees this text.
+HELD_GROUND_AGENT_TEXT = "meets held ground"
 MIN_CHANNEL_POINTS = 2
 MAX_TRIBUTARIES = 12
 MAX_DEPTH_WORLD = 1000.0
@@ -330,7 +332,7 @@ def describe_held_ground_refusal(
 ) -> str:
     contact_world: np.ndarray = find_channel_hold_contact(points_world, held)
     return (
-        f"The main channel meets held ground near {[round(value) for value in contact_world]}: "
+        f"The main channel {HELD_GROUND_AGENT_TEXT} near {[round(value) for value in contact_world]}: "
         f"{name_nearest_hold(context, contact_world)}. Choose a channel around it"
     )
 

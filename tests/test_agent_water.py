@@ -490,6 +490,14 @@ def test_dry_target_keeps_a_river_table(shipped_rows: list[census.CensusRow],
     assert reference.read_water_level_world(document) == FLOODING_TABLE_WORLD
 
 
+def test_has_river_channels_ignores_draped_streams() -> None:
+    document: MapDocument = make_context("Tatooine").document
+    recipe: paths.Recipe = paths.Recipe(track=paths.RIVER_TRACK, passability=census.DRAPED_STREAM_PASSABILITY)
+    stream: paths.StoredPath = paths.StoredPath("Draped stream", (), recipe)
+    document.set_sidecar(replace(document.sidecar, paths=(stream,)), label="Record draped stream")
+    assert not tools_water._has_river_channels(document)
+
+
 def test_family_fallback_without_reference(shipped_rows: list[census.CensusRow]) -> None:
     swamp: AgentContext = make_context("Ord Mantell")
     swamp_result = run_tool(swamp, "sink_ponds", {"family": "swamp"})
