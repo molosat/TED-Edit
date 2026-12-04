@@ -362,6 +362,10 @@ def tool_commands(registry, controller_id):
 # The first slice waits out the turns after an open or switch, whose
 # first frames and deferred refreshes it would otherwise compete with.
 PREBUILT = ("environment", "cinematics", "events", "texture", "passability")
+# The two pages whose build is about 0.2 s each on a big map: MainWindow builds them
+# while the map-load overlay still holds map input, so they never land under the
+# user's first click after a load.
+BUILT_UNDER_MAP_LOAD_OVERLAY: tuple[str, ...] = ("environment", "texture")
 PREBUILD_DELAY_MS = 500
 # A page build is one 120-150 ms GUI turn: it waits until the user has left
 # the mouse and keyboard alone this long, so it does not land under a drag or
@@ -1243,6 +1247,11 @@ class RightPanel(QWidget):
         else:
             return
         call_later(0, self, self.prebuild)
+
+    def build_slow_pages(self) -> None:
+        for controller_id in BUILT_UNDER_MAP_LOAD_OVERLAY:
+            if controller_id not in self.pages:
+                self._build_page(controller_id)
 
     def _build_page(self, controller_id):
         """Build a page themed under the stack, hidden; show_controller shows

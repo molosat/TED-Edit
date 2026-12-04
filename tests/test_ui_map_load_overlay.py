@@ -13,6 +13,7 @@ from tededit.brushes import Brush
 from tededit.document import MapDocument
 from tededit.ui import main_window
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.right_panel import BUILT_UNDER_MAP_LOAD_OVERLAY, RightPanel
 from tededit.ui.view_host import MapLoadOverlay, WORKSPACE_2D, WORKSPACE_3D
 from test_ui_interface_switch import switch
 from test_ui_shells import FakeTerrainView, app, fake_3d, make_map, make_window, run_until  # noqa: F401
@@ -208,3 +209,28 @@ def test_the_open_settles_before_the_overlay_lifts(
         window._task_finished((family, window.game_generation, window._map_generation), None)
     assert overlay_visible_at_settle == [True]
     assert window.view_host.map_load_overlay.isHidden() and not window._settle_timer.isActive()
+
+
+def test_the_slow_pages_build_before_the_overlay_lifts(
+    app: QApplication, loading_window: MainWindow, make_map: Callable[..., tuple[MapDocument, bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Environment and Texture are built while map input is still held, not
+    by the idle prebuild just after the overlay lifts."""
+    window: MainWindow = loading_window
+    assert switch(window, app, "modern") == (True, "")
+    panel: RightPanel = window.shell.right_panel
+    overlay_visible_at_build: dict[str, bool] = {}
+    real_build: Callable[[str], QWidget] = panel._build_page
+
+    def recording_build(controller_id: str) -> QWidget:
+        overlay_visible_at_build.setdefault(controller_id, window.view_host.map_load_overlay.isVisible())
+        return real_build(controller_id)
+
+    monkeypatch.setattr(panel, "_build_page", recording_build)
+    document, _ = make_map(TEST_MAP_GRID_VERTICES, TEST_MAP_GRID_VERTICES)
+    assert window.open_map(document.path)
+    for family in LOAD_TASKS:
+        window._task_finished((family, window.game_generation, window._map_generation), None)
+    assert all(overlay_visible_at_build[page] for page in BUILT_UNDER_MAP_LOAD_OVERLAY)
+    assert window.view_host.map_load_overlay.isHidden()

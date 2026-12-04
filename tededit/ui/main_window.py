@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from ..d3d.particle_scene import ParticleAssets
     from ..d3d.sky import SkyAssets
     from ..gamedata import GameData
+    from .shells.right_panel import RightPanel
 
 import numpy as np
 import shiboken6
@@ -3417,6 +3418,7 @@ class MainWindow(QMainWindow):
             self._task_start_timer.start(100)   # the held tasks look again
         if not self._map_loading():
             self._settle_under_map_load_overlay()
+            self._build_slow_pages_under_map_load_overlay()
             self._hide_map_load_overlay()
             self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_LOAD_MS)
         self._resume_thumbnails()
@@ -3430,6 +3432,14 @@ class MainWindow(QMainWindow):
         if self._map_load_overlay_timer.isActive() and self._settle_timer.isActive():
             self._settle_timer.stop()
             self._settled()
+
+    def _build_slow_pages_under_map_load_overlay(self) -> None:
+        # The idle prebuild would otherwise build these right after the overlay
+        # lifts, both pages about 0.45 s on a big map, just as the user reaches
+        # for it. Legacy has no right panel.
+        panel: "RightPanel | None" = getattr(self.shell, "right_panel", None)
+        if self._map_load_overlay_timer.isActive() and panel is not None:
+            panel.build_slow_pages()
 
     def _objects_arriving(self):
         """The 3D view's objects are on their way: their assets are loading,
