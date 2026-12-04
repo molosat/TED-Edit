@@ -14,6 +14,7 @@ from tededit import fields, kernel
 from tededit.cinematic import CinematicDocument, codec
 from tededit.controllers.schema import CommitPolicy, Setting
 from tededit.document import MapDocument
+from tededit.model import MapModel
 from tededit.ui import map_view
 from tededit.ui.bindings import display_matches, model_text, values_equal
 from tededit.ui.settings_dock import FloatSpin
@@ -100,11 +101,11 @@ def test_serialized_exceptional_numbers_survive_switch_and_real_edit(
         doc = MapDocument.from_bytes(raw)
         marker = map_view.ObjectMarker
 
-        def finite_marker(row, model):
+        def finite_marker(row: int, model: MapModel, type_name: str | None = None) -> map_view.ObjectMarker:
             # Isolate field bindings from marker geometry: trigonometry cannot
             # draw infinite headings. The document retains the wire rotation.
             objects = tuple(replace(obj, rotation=(0., 0., 0.)) for obj in model.objects)
-            return marker(row, replace(model, objects=objects))
+            return marker(row, replace(model, objects=objects), type_name)
 
         monkeypatch.setattr(map_view, "ObjectMarker", finite_marker)
         window.show_document(doc)

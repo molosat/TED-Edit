@@ -3,12 +3,16 @@ marker build parses no colour strings and builds no pens per object."""
 
 from dataclasses import replace
 
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionGraphicsItem
 
 from tededit.ui import map_view
-from tededit.ui.map_view import MapView, MARKER_PEN, MARKER_SELECTED_PEN
+from tededit.ui.map_view import MapView, MARKER_SELECTED_PEN, MARKER_SELECTED_Z, MARKER_Z
 from test_ui_shells import app  # noqa: F401
 from test_ui_smoke import synthetic_model
+
+
+MARKER_RENDER_SIZE_PX = 32
 
 
 def counting(cls, counts):
@@ -40,11 +44,42 @@ def test_markers_share_their_pens_and_brushes(app, monkeypatch):
     counts.clear()
     team, plain = view.markers[0], view.markers[1]
     assert team.brush().color() == QColor("#f5a742") and plain.brush().color() == QColor("#e9eff7")
-    assert team.pen() == MARKER_PEN and team.pen().widthF() == 1.5
-    # Selection still recolours, with the shared pens.
     team.setSelected(True)
-    assert team.pen() == MARKER_SELECTED_PEN and team.pen().color() == QColor("#ffff00") and team.zValue() == 11
+    assert team.zValue() == MARKER_SELECTED_Z
     team.setSelected(False)
-    assert team.pen() == MARKER_PEN and team.zValue() == 10
-    assert plain.pen() == MARKER_PEN   # the other marker's pen is its own copy
+    assert team.zValue() == MARKER_Z
     assert counts == {}
+
+
+def test_selected_marker_paints_legacy_pen_above_other_markers(app: QApplication) -> None:
+    view = MapView()
+    model = synthetic_model()
+    view.set_type_names({model.objects[0].type_crc: "Named object"})
+    view.show_model(model)
+    selected, unselected = view.markers
+    assert selected.toolTip() == "Object 7 | Named object"
+    assert unselected.toolTip() == "Object 8 | 0x00001234"
+    view.select_objects([0])
+    assert selected.isSelected()
+    assert selected.zValue() > unselected.zValue()
+
+    for style in ("legacy", "modern"):
+        view.set_overlay_style(style)
+        image = QImage(MARKER_RENDER_SIZE_PX, MARKER_RENDER_SIZE_PX, QImage.Format.Format_ARGB32)
+        image.fill(0)
+        option = QStyleOptionGraphicsItem()
+        option.state |= QStyle.StateFlag.State_Selected
+        painter = QPainter(image)
+        painter.translate(MARKER_RENDER_SIZE_PX / 2, MARKER_RENDER_SIZE_PX / 2)
+        selected.paint(painter, option)
+        painter.end()
+        has_selected_colour = any(
+            image.pixelColor(x, y) == MARKER_SELECTED_PEN.color()
+            for y in range(image.height())
+            for x in range(image.width())
+        )
+        assert has_selected_colour == (style == "legacy")
+        assert selected.zValue() > unselected.zValue()
+
+    view.select_objects([])
+    assert selected.zValue() == unselected.zValue()

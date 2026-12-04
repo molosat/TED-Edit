@@ -9,6 +9,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QAccessible
 from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
+from ..activity import milliseconds_since_input
 from ..bindings import Binder, Links
 from ..controls import RowCaptions, build_control, configure_modern_form, explicitly_hidden, modern_setting_caption
 from ..palette_editor import PaletteEditor
@@ -362,6 +363,15 @@ def tool_commands(registry, controller_id):
 # first frames and deferred refreshes it would otherwise compete with.
 PREBUILT = ("environment", "cinematics", "events", "texture", "passability")
 PREBUILD_DELAY_MS = 500
+# A page build is one 120-150 ms GUI turn: it waits until the user has left
+# the mouse and keyboard alone this long, so it does not land under a drag or
+# a stroke that starts right after a map loads.
+PREBUILD_INPUT_QUIET_MS = 500
+
+
+def _input_is_recent() -> bool:
+    idle_ms: int | None = milliseconds_since_input()
+    return idle_ms is not None and idle_ms < PREBUILD_INPUT_QUIET_MS
 
 
 def layer_setting(key):
@@ -1216,6 +1226,9 @@ class RightPanel(QWidget):
             # The map is still loading (assets in workers, objects uploading): a
             # page build now shares the GIL with that work and stalls the GUI
             # thread two to four times as long.
+            self._prebuild_timer.start()
+            return
+        if window._user_gesture() or _input_is_recent():
             self._prebuild_timer.start()
             return
         for controller_id in PREBUILT:

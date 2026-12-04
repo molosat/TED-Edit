@@ -1,7 +1,7 @@
 """World +y-up raster view; emitted coordinates stay in the stored grid frame."""
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Set
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -130,6 +130,8 @@ MASKED_COLOUR = "#9a9a9a"      # brush vertices a mask or a region keeps (X1)
 PATH_COLOUR = "#40ffa0"        # a stored or pending path's curve (X4)
 PATH_EDGE_COLOUR = "#208060"   # its recipe's edges (X4)
 MARKER_SELECTED_PEN = QPen(QColor("#ffff00"), 2.5)
+MARKER_Z = 10
+MARKER_SELECTED_Z = 11
 MARKER_BRUSHES = {True: QBrush(QColor("#f5a742")), False: QBrush(QColor("#e9eff7"))}
 MARKER_FLAGS = (QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
                 | QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
@@ -144,7 +146,7 @@ def heading_tip(point, heading, length):
 
 
 class ObjectMarker(QGraphicsPathItem):
-    def __init__(self, row: int, model: MapModel) -> None:
+    def __init__(self, row: int, model: MapModel, type_name: str | None = None) -> None:
         obj = model.objects[row]
         path = QPainterPath()
         if obj.has_team_entry:
@@ -160,25 +162,18 @@ class ObjectMarker(QGraphicsPathItem):
         gx, gy = world_to_grid(*obj.position[:2])
         self.setPos(gx, -gy)
         self.setBrush(MARKER_BRUSHES[bool(obj.has_team_entry)])
-        self.setPen(MARKER_PEN)
+        # Reserve bounds for the widest stroke and let Qt paint its Legacy selection frame.
+        self.setPen(MARKER_SELECTED_PEN)
         self.setFlags(MARKER_FLAGS)
-        self.setZValue(10)
-        self.setToolTip(f"Object {obj.objectid} | 0x{obj.type_crc:08X}")
-
-    def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: object) -> object:
-        if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged:
-            self.setPen(
-                MARKER_SELECTED_PEN
-                if value and self._uses_legacy_selection
-                else MARKER_PEN
-            )
-            self.setZValue(11 if value else 10)
-        return super().itemChange(change, value)
+        self.setZValue(MARKER_Z)
+        if type_name is None:
+            type_name = f"0x{obj.type_crc:08X}"
+        self.setToolTip(f"Object {obj.objectid} | {type_name}")
 
     def set_legacy_selection(self, uses_legacy_selection: bool) -> None:
         self._uses_legacy_selection = uses_legacy_selection
         if self.isSelected():
-            self.setPen(MARKER_SELECTED_PEN if uses_legacy_selection else MARKER_PEN)
+            self.update()
 
     def paint(
         self,
@@ -186,10 +181,18 @@ class ObjectMarker(QGraphicsPathItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        if not self._uses_legacy_selection and self.isSelected():
+        is_selected = self.isSelected()
+        uses_selected_pen = is_selected and self._uses_legacy_selection
+        if not self._uses_legacy_selection and is_selected:
             option = QStyleOptionGraphicsItem(option)
             option.state &= ~QStyle.StateFlag.State_Selected
-        super().paint(painter, option, widget)
+        if uses_selected_pen and option.state & QStyle.StateFlag.State_Selected:
+            # Legacy: Qt draws its dashed selection frame only in the base paint.
+            super().paint(painter, option, widget)
+            return
+        painter.setPen(MARKER_SELECTED_PEN if uses_selected_pen else MARKER_PEN)
+        painter.setBrush(self.brush())
+        painter.drawPath(self.path())
 
 
 # Type checks keep the real class even where a factory replaces ObjectMarker.
@@ -315,6 +318,8 @@ class MapView(QGraphicsView):
         self._placement_preview = None
         self._placement_marks: tuple[tuple[PointXY, ...], float] | None = None
         self.markers: list[ObjectMarker] = []
+        self._raised_markers: set[ObjectMarker] = set()
+        self._type_names: dict[int, str] = {}
         # The object each marker shows, in self.markers order (a Python-side
         # copy of marker.data(1), read without crossing into Qt).
         self._marker_objects = []
@@ -1730,6 +1735,7 @@ class MapView(QGraphicsView):
         self.replay_state_items: list[QGraphicsSimpleTextItem] = []
         self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
+        self._raised_markers.clear()
         self.scene().clear()
         self._outside_dim_item = None
         self._outside_dim_ground = (
@@ -1766,8 +1772,8 @@ class MapView(QGraphicsView):
         self.scene().addItem(self._outline)
         self._outline_key = None          # a new item: its path is built afresh
         self.set_brush(self._brush)
-        for row in range(len(model.objects)):
-            marker = ObjectMarker(row, model)
+        for row, map_object in enumerate(model.objects):
+            marker = ObjectMarker(row, model, self._type_names.get(map_object.type_crc))
             marker.set_legacy_selection(self._overlay_style == "legacy")
             self.scene().addItem(marker)
             self.markers.append(marker)
@@ -2487,23 +2493,27 @@ class MapView(QGraphicsView):
                 label.setPos(point(actor.position))
                 label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
 
-    def set_type_names(self, names) -> None:
-        self._type_names = names
-        for marker in self.markers:
-            obj = marker.data(1)
-            marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
+    def set_type_names(self, names: dict[int, str]) -> None:
+        previous_names = self._type_names
+        if names == previous_names:
+            return
+        self._type_names = names.copy()
+        for marker, map_object in zip(self.markers, self._marker_objects):
+            type_crc = map_object.type_crc
+            type_name = names.get(type_crc)
+            if type_name == previous_names.get(type_crc):
+                continue
+            marker.setToolTip(f"Object {map_object.objectid} | {type_name or f'0x{type_crc:08X}'}")
 
-    def _new_marker(self, row, model, selected):
-        obj = model.objects[row]
-        names = getattr(self, "_type_names", {})
-        marker = ObjectMarker(row, model)
+    def _new_marker(self, row: int, model: MapModel, selected: Set[int]) -> ObjectMarker:
+        map_object = model.objects[row]
+        marker = ObjectMarker(row, model, self._type_names.get(map_object.type_crc))
         marker.set_legacy_selection(self._overlay_style == "legacy")
-        marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
         hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
-        marker.setVisible(obj.objectid not in hidden and getattr(self, "_objects_visible", True))
+        marker.setVisible(map_object.objectid not in hidden and getattr(self, "_objects_visible", True))
         marker.setOpacity(getattr(self, "_objects_opacity", 1.0))
         self.scene().addItem(marker)
-        if obj.objectid in selected:
+        if map_object.objectid in selected:
             marker.setSelected(True)
         return marker
 
@@ -2544,6 +2554,7 @@ class MapView(QGraphicsView):
             self._marker_objects = list(model.objects)
         finally:
             self.scene().blockSignals(signals_blocked)
+            self._raise_selected_markers()
 
     def _sync_changed_objects(self, model, selected, changed):
         objects = model.objects
@@ -2612,6 +2623,7 @@ class MapView(QGraphicsView):
             self._marker_objects = list(objects)
         finally:
             self.scene().blockSignals(signals_blocked)
+            self._raise_selected_markers()
 
     @property
     def hidden_objects(self):
@@ -2629,14 +2641,14 @@ class MapView(QGraphicsView):
         # Qt deselects items when they are hidden, but the Objects controller still owns the selection.
         with QSignalBlocker(self.scene()):
             self._refresh_marker_visibility()
-            if not restored or self.object_input is None:
-                return
-            selected: frozenset[int] = restored.intersection(self.object_input.controllers.session.selection)
-            if not selected:
-                return
-            for marker in self.markers:
+            selected: frozenset[int] = (
+                restored.intersection(self.object_input.controllers.session.selection)
+                if self.object_input is not None else frozenset()
+            )
+            for marker in self.markers if selected else ():
                 if marker.isVisible() and marker.data(1).objectid in selected:
                     marker.setSelected(True)
+        self._raise_selected_markers()
 
     def _refresh_marker_visibility(self) -> None:
         self._objects_visibility = None
@@ -2661,7 +2673,7 @@ class MapView(QGraphicsView):
                 selected.add(item.data(1).objectid)
         return selected
 
-    def select_objects(self, rows):
+    def select_objects(self, rows: Iterable[int]) -> None:
         rows = set(rows)
         signals_blocked = self.scene().blockSignals(True)
         try:
@@ -2673,6 +2685,7 @@ class MapView(QGraphicsView):
                     self.markers[row].setSelected(True)
         finally:
             self.scene().blockSignals(signals_blocked)
+        self._raise_selected_markers()
 
     # A marker is picked within this many pixels of its centre.
     PICK_RADIUS = 9
@@ -2755,9 +2768,24 @@ class MapView(QGraphicsView):
             marker = self.markers[row]
             marker.setSelected(True)
             self.scene().blockSignals(False)
+            self._raise_selected_markers()
             self.centerOn(marker.pos())
 
+    def _raise_selected_markers(self) -> None:
+        """Draw selected markers above the rest. Selections made with the
+        scene's signals blocked call this themselves."""
+        # Track only raised markers so a selection change does not walk every
+        # object in the scene.
+        selected_markers: set[ObjectMarker] = {
+            item for item in self.scene().selectedItems() if isinstance(item, _MARKER_CLASS)}
+        for marker in self._raised_markers - selected_markers:
+            marker.setZValue(MARKER_Z)
+        for marker in selected_markers - self._raised_markers:
+            marker.setZValue(MARKER_SELECTED_Z)
+        self._raised_markers = selected_markers
+
     def _selection_changed(self) -> None:
+        self._raise_selected_markers()
         self.selection_changed.emit(self.selected_ids())
         for item in self.scene().selectedItems():
             if isinstance(item, _MARKER_CLASS):

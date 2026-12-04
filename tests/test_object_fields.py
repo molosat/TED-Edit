@@ -1,9 +1,11 @@
 """Roster preflight, atomic multi-object commits and ordered save replay."""
 from dataclasses import replace
+from typing import cast
 import pytest
 from editing_helpers import app, object_map, pad_map, fake_provider, fx
 from tededit import kernel
 from tededit.controllers import Controllers
+from tededit.controllers.objects import ObjectsController
 from tededit.session import Session
 from tededit.document import MapDocument
 from tededit.object_fields import FIELDS, MIXED, PreparedTarget, field_gate, field_for
@@ -20,6 +22,8 @@ def objects(app):
 VALUES = {"angle_x": 40., "angle_y": 50., "angle_z": 90., "health": 10.,
           "enable_level": 2, "reflection": True, "refraction": True, "owner": 3,
           "spawns_garrisons": True, "ai_usable": False}
+HEALTH_MINI_ID = 0x03
+CORRUPTED_OBJECT_ID = 12
 
 
 @pytest.mark.parametrize("key,value", VALUES.items())
@@ -87,6 +91,26 @@ def corrupt_member(objects, mini_id, variant):
     replacement = MapDocument.from_bytes(tree.to_bytes(), doc.path)
     objects.session.set_document("map", replacement); objects.select([11,12])
     return replacement
+
+
+@pytest.mark.parametrize("variant", ["duplicate", "invalid"])
+def test_roster_skips_ambiguous_or_malformed_health(objects: ObjectsController, variant: str) -> None:
+    original: tuple[tuple[str, object], ...] = objects.session.map_document.object(CORRUPTED_OBJECT_ID).fields
+    assert "object.health" in dict(original)
+    document: MapDocument = corrupt_member(objects, HEALTH_MINI_ID, variant)
+
+    original_minis = cast(tuple[tuple[int, bytes], ...], dict(original)["object.transform_minis"])
+    if variant == "duplicate":
+        health_mini = next(mini for mini in original_minis if mini[0] == HEALTH_MINI_ID)
+        expected_minis = (*original_minis, health_mini)
+    else:
+        expected_minis = tuple((mini_id, b"bad" if mini_id == HEALTH_MINI_ID else payload)
+                               for mini_id, payload in original_minis)
+    expected_decoded = tuple((name, value) for name, value in original[1:]
+                             if name != "object.health")
+    assert document.object(CORRUPTED_OBJECT_ID).fields == (
+        ("object.transform_minis", expected_minis), *expected_decoded
+    )
 
 
 @pytest.mark.parametrize("variant", ["missing", "duplicate", "degraded"])

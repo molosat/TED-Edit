@@ -13,6 +13,8 @@ from test_ui_interface_switch import switch
 from tededit.ui.cinematics import CinematicsDock, CinematicsEditor
 from tededit.ui.events_dock import EventsEditor
 from tededit.ui.settings_dock import EnvironmentEditor
+from tededit.ui.shells import right_panel
+from tededit.ui.shells.right_panel import PREBUILD_INPUT_QUIET_MS, PREBUILT
 from tededit.ui.theme.widgets import ValueSlider
 
 PAGES = {"cinematics": CinematicsEditor, "events": EventsEditor, "environment": EnvironmentEditor}
@@ -243,13 +245,45 @@ def test_cinematics_and_environment_bars(modern_map, app):
     assert set(panel.controls) == {"environment.fields"}   # the page editor shows the rest
 
 
+def _first_unbuilt_page(panel) -> str:
+    return next(page for page in PREBUILT if page not in panel.pages)
+
+
+def test_prebuild_waits_for_an_open_stroke(modern_map) -> None:
+    """A page build under a held stroke would stall it for a whole GUI turn."""
+    panel = modern_map.shell.right_panel
+    built: set[str] = set(panel.pages)
+    pending: str = _first_unbuilt_page(panel)
+    assert modern_map.document.begin_stroke("Held")
+    panel._prebuild_timer.stop()
+    panel.prebuild()
+    assert set(panel.pages) == built and panel._prebuild_timer.isActive()
+    modern_map.document.end_stroke()
+    panel._prebuild_timer.stop()
+    panel.prebuild()
+    assert set(panel.pages) == built | {pending}
+
+
+def test_prebuild_waits_for_quiet_after_input(modern_map, monkeypatch) -> None:
+    panel = modern_map.shell.right_panel
+    built: set[str] = set(panel.pages)
+    pending: str = _first_unbuilt_page(panel)
+    monkeypatch.setattr(right_panel, "milliseconds_since_input", lambda: PREBUILD_INPUT_QUIET_MS - 1)
+    panel._prebuild_timer.stop()
+    panel.prebuild()
+    assert set(panel.pages) == built and panel._prebuild_timer.isActive()
+    monkeypatch.setattr(right_panel, "milliseconds_since_input", lambda: PREBUILD_INPUT_QUIET_MS)
+    panel._prebuild_timer.stop()
+    panel.prebuild()
+    assert set(panel.pages) == built | {pending}
+
+
 def test_environment_page_follows_a_new_map_and_prebuilds_at_idle(modern_map, app, tmp_path):
     """Modern has no Legacy dock configure: the Environment page follows the
     session's map, and Tool Details pages build at idle after a map opens."""
     import numpy as np
     from editing_helpers import make_editable_map
     from test_ui_shells import run_until
-    from tededit.ui.shells.right_panel import PREBUILT
     window = modern_map
     panel = window.shell.right_panel
     assert not set(PREBUILT) & set(panel.pages)   # not in the turns right after the switch

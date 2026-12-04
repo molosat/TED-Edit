@@ -4,12 +4,13 @@ import os
 import sys
 import threading
 from collections import OrderedDict
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -17,7 +18,11 @@ from . import collector
 from .collector import paused
 from .model import MapModel, ObjectInfo
 
+if TYPE_CHECKING:
+    from eaw_formats.ted_format import ChunkNode, MiniNode, TedFile
+
 ENVIRONMENT_NAME_MAX_PAYLOAD_BYTES = 255
+_ROTATION_DISPLAY_MIRROR_MINI_ID = 0x12
 
 
 LAND_PATCH_LIMIT = 20
@@ -1169,28 +1174,34 @@ def _owner_health(ted_objects, ted, *, records=None):
     return out
 
 
-def _decoded_object_fields(objects, tree, *, records=None):
+def _decoded_object_fields(
+    objects: ModuleType, tree: "TedFile", *, records: Iterable["ChunkNode"] | None = None
+) -> list[tuple[tuple[str, object], ...]]:
     registry = import_kernel_module("ted_fields").REGISTRY
     if records is None:
         records = objects._object_records(tree)
     # The registry's object rows, in registry order, chosen once per call.
     rows = [(name, row) for name, row in registry.items()
             if name.startswith("object.") and row.mini_id is not None]
-    decoded = []
+    decoded: list[tuple[tuple[str, object], ...]] = []
     for record in records:
-        minis = objects._transform_minis(record) or ()
+        minis: Sequence["MiniNode"] = objects._transform_minis(record) or ()
         # Keep occurrence counts and exact payloads from this one roster read.
         # Selection-time field gates must never reparse or plan kernel writes.
-        values = [("object.transform_minis", tuple((mini.mini_id, bytes(mini.payload))
-                                                   for mini in minis))]
+        minis_by_id: dict[int, list["MiniNode"]] = {}
+        raw_minis: list[tuple[int, bytes]] = []
+        for mini in minis:
+            minis_by_id.setdefault(mini.mini_id, []).append(mini)
+            raw_minis.append((mini.mini_id, bytes(mini.payload)))
+        values: list[tuple[str, object]] = [("object.transform_minis", tuple(raw_minis))]
         for name, row in rows:
-            hits = [mini for mini in minis if mini.mini_id == row.mini_id]
+            hits = minis_by_id.get(row.mini_id, ())
             if len(hits) == 1:
                 try: values.append((name, row.codec.decode(bytes(hits[0].payload))))
                 except Exception: pass
         # A same-value rotation can repair only its display mirror. Retain that
         # decoded metadata so dirty/history comparisons observe the real edit.
-        mirrors = [mini for mini in minis if mini.mini_id == 0x12]
+        mirrors = minis_by_id.get(_ROTATION_DISPLAY_MIRROR_MINI_ID, ())
         if len(mirrors) == 1:
             try:
                 values.append(("object.rotation_display_mirror",
