@@ -11,7 +11,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
-from functools import partial
 from math import isfinite, isnan
 from numbers import Real
 from types import MappingProxyType
@@ -26,7 +25,6 @@ from ..controllers.schema import Applicability, CommitPolicy, StateSource, Value
 
 if TYPE_CHECKING:
     from ..document import MapDocument
-    from ..raster import RGBA
     from ..controllers.base import ToolController
     from ..controllers.schema import Command
 
@@ -36,11 +34,11 @@ THUMBNAIL_ICON = QSize(2 * SWATCH, SWATCH)     # the colour swatch, then the slo
 _ChoiceSignature = tuple[tuple[object, str, bool, str], ...]
 
 
-def _swatch(slot: int, controller: ToolController | None = None, *, palette: RGBA | None = None) -> QIcon:
+def _swatch(slot: int, controller: ToolController | None = None) -> QIcon:
     """The slot's colour swatch (16 x 16), followed by its texture thumbnail
     (32 x 16 in all) when ``controller`` has one for the slot."""
     from ..raster import slot_palette
-    colour: QColor = QColor(*map(int, (slot_palette() if palette is None else palette)[slot]))
+    colour: QColor = QColor(*map(int, slot_palette()[slot]))
     thumbnail = getattr(controller, "thumbnail", None)
     image = thumbnail(slot) if thumbnail is not None and slot is not None else None
     if image is None:
@@ -1063,11 +1061,6 @@ class Binder(QObject):
         redecorate = decorate is not None and widget.property("decorationGeneration") != generation
         if signature == previous and not redecorate:
             return False
-        is_classic_swatch: bool = binding.scope is not None and binding.scope.is_gated() and decorate is _swatch
-        if is_classic_swatch:
-            from ..raster import slot_palette
-            # One Classic combo needs one palette, rather than regenerating it per item.
-            decorate = partial(_swatch, palette=slot_palette())
         self._writing += 1
         blocked = widget.blockSignals(True)
         try:

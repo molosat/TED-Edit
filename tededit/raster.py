@@ -1,6 +1,7 @@
 """Pure NumPy raster colours and compositing in the stored grid frame."""
 
 import colorsys
+from functools import cache
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -53,11 +54,19 @@ def slot_palette() -> RGBA:
 
     Nonzero lightness and saturation below one reserve pure magenta for unknowns.
     """
-    count = layer_slot_count()
+    return _slot_palette_of(layer_slot_count())
+
+
+@cache
+def _slot_palette_of(count: int) -> RGBA:
+    # Built once per slot count: the Texture page asks for the palette once per
+    # swatch. Every caller shares this array, so it is read-only.
     rgb = np.rint(np.array([colorsys.hls_to_rgb((i * 0.618033988749895) % 1,
                                                0.44 if i % 2 == 0 else 0.68, 0.72)
                             for i in range(count)]) * 255).astype(np.uint8)
-    return np.column_stack((rgb, np.full(count, 255, dtype=np.uint8)))
+    palette: RGBA = np.column_stack((rgb, np.full(count, 255, dtype=np.uint8)))
+    palette.flags.writeable = False
+    return palette
 
 
 def layer_rgba(layers: ArrayLike) -> RGBA:
