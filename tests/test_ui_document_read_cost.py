@@ -1,9 +1,12 @@
 """Deterministic whole-map work budgets, using synthetic fixture bytes only."""
 
+from collections.abc import Callable
+
 import pytest
 from threading import Event, get_ident, main_thread
 from time import perf_counter
 from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QApplication
 
 from tededit import brushes, kernel
 from tededit.gamedata import GameData
@@ -213,3 +216,15 @@ def test_whole_map_reads_are_bounded(make_window, app, large_map, monkeypatch, r
                                         "switch": (0, 9), "edit": (2, 3)}.items():
         assert measured[scenario]["encode"] <= encodes, measured
         assert measured[scenario]["parse"] <= parses, measured
+
+
+def test_idle_startup_imports_the_open_modules(
+    make_window: Callable[..., main_window.MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first open paid ~40-50 ms importing the map modules; a new window
+    imports them while idle, before any map opens."""
+    calls: list[bool] = []
+    monkeypatch.setattr(kernel, "prepare_open_modules", lambda: calls.append(True))
+    window = make_window()
+    run_until(app, lambda: bool(calls))
+    assert window.document is None and calls == [True]

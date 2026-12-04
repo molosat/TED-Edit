@@ -653,6 +653,7 @@ class MainWindow(QMainWindow):
         self.flush_chrome()          # the window opens with its chrome in step
         self._find_game()
         call_later(0, self, self._warm_chrome_glyphs)
+        call_later(0, self, self._warm_open_modules)
         call_later(0, self, self._prepare_first_switch)
         # The prefab library (X5) is read at idle, never inside a click.
         self.controllers.prefabs.armed_changed.connect(self._prefab_armed_changed)
@@ -825,6 +826,9 @@ class MainWindow(QMainWindow):
         natively. Paid here, it stays out of the first switch to Modern."""
         from PySide6.QtGui import QFontMetrics
         QFontMetrics(self.font()).horizontalAdvance("▾▸◇")
+
+    def _warm_open_modules(self) -> None:
+        kernel.prepare_open_modules()
 
     def _warm_slope_rule(self):
         """Build the slope rule's kernel table while idle after a land map is

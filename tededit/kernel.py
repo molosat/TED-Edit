@@ -69,6 +69,15 @@ def prepare_editor_modules():
             pass
 
 
+def prepare_open_modules() -> None:
+    """Import the modules opening a map uses, so the first open pays no
+    imports (~40-50 ms of the real map's first open, mostly dataclass builds)."""
+    try:
+        _modules()
+    except (KernelNotFound, ImportError):
+        pass   # the open itself reports the missing kernel
+
+
 @lru_cache(maxsize=256)
 def _import_module(name, configured, frozen, bundle, locator):
     """Retain module objects, not just discovery, within a configuration."""
