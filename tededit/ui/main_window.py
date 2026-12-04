@@ -4,7 +4,7 @@ import html
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from functools import partial
 from dataclasses import replace
@@ -16,6 +16,7 @@ import zlib
 from threading import Event
 from time import monotonic
 from importlib.metadata import PackageNotFoundError, version
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -101,6 +102,9 @@ READOUT_DRAG_INTERVAL_MS = 100
 # then even if the 3D view stopped presenting (its uploads end only while
 # it presents).
 LOAD_RESUME_FALLBACK_MS = 10_000
+# The Loading map overlay holds map input until the load ends, but never
+# longer than this, so a slow cold load cannot trap the user.
+MAP_LOAD_OVERLAY_MAX_MS = 5000
 # Thumbnail fingerprinting holds the GIL: it pauses for a stroke in the 3D
 # view and resumes this long after the last one ends, so a run of strokes
 # does not restart it between each.
@@ -392,6 +396,9 @@ class MainWindow(QMainWindow):
         self._thumbnail_hold_timer = QTimer(self)
         self._thumbnail_hold_timer.setSingleShot(True)
         self._thumbnail_hold_timer.timeout.connect(self._on_thumbnail_hold_timer_timeout)
+        self._map_load_overlay_timer = QTimer(self)
+        self._map_load_overlay_timer.setSingleShot(True)
+        self._map_load_overlay_timer.timeout.connect(self._on_map_load_overlay_timer_timeout)
         # Set once the window accepts its close: no worker starts or reports after it.
         self._closed = False
         self._textures_requested = None
@@ -1818,7 +1825,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Map load failed", error_message(exc))
             return False
-        self.show_document(document)
+        self.show_document(document, map_open=True)
         self._remember(path)
         if self.model.errors:
             details = "; ".join(f"{layer}: {message}" for layer, message in self.model.errors.items())
@@ -1854,11 +1861,12 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Map load failed", error_message(exc))
             return False
-        self.show_document(document)
+        self.show_document(document, map_open=True)
         self.statusBar().showMessage("Reverted to the saved map")
         return True
 
     def _detach_document(self):
+        self._hide_map_load_overlay()
         tactical = getattr(self.controllers, "tactical", None)
         if tactical is not None:
             tactical.end(False, "map switch")    # before leaving(): the old map's pose is never re-posed
@@ -1899,13 +1907,29 @@ class MainWindow(QMainWindow):
             return False, reason
         return True, ""
 
-    def show_document(self, document):
+    def show_document(self, document: MapDocument, *, map_open: bool = False) -> None:
         # Every controller the open reconfigures signals a change, and each
         # change re-synced every bound control (76 full binder passes,
         # 0.35 s of the real map's open): the passes collect and run once
         # at the end, which leaves the controls as the separate passes did.
         with self.binder.batched() if self.shell is not None else nullcontext():
             self._show_document(document)
+        # New maps and programmatic replacements don't start an input hold.
+        if map_open and self._map_loading():
+            variant: str | None = self.shell.variant if self.shell.name == "modern" else None
+            self.view_host.show_map_load_overlay(self.progress.text(), variant)
+            self._map_load_overlay_timer.start(MAP_LOAD_OVERLAY_MAX_MS)
+
+    def _hide_map_load_overlay(self) -> None:
+        self._map_load_overlay_timer.stop()
+        self.view_host.hide_map_load_overlay()
+
+    def _on_map_load_overlay_timer_timeout(self) -> None:
+        self._hide_map_load_overlay()
+
+    def _dismiss_loaded_map_overlay(self) -> None:
+        if self._map_load_overlay_timer.isActive() and not self._map_loading():
+            self._hide_map_load_overlay()
 
     def _show_document(self, document):
         self.controllers.end_stroke()
@@ -3354,8 +3378,11 @@ class MainWindow(QMainWindow):
     def _map_loading(self):
         """The open map's assets are still arriving, or the 3D view is still
         uploading its objects' materials."""
+        # A shell switch can park already finished tasks before they install
+        # their results and start the renderer's uploads.
+        load_keys: Iterator[tuple[Any, ...]] = chain(self._tasks, (key for key, _ in self._deferred_task_results))
         if any(key[0] in MAP_LOAD_TASKS and key[1] == self._game_generation
-               and key[2] == self._map_generation for key in self._tasks):
+               and key[2] == self._map_generation for key in load_keys):
             return True
         view = self.terrain_view
         pending = getattr(view, "uploads_pending", None)
@@ -3377,6 +3404,7 @@ class MainWindow(QMainWindow):
         if self._queued_tasks:
             self._task_start_timer.start(100)   # the held tasks look again
         if not self._map_loading():
+            self._hide_map_load_overlay()
             self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_LOAD_MS)
         self._resume_thumbnails()
 
@@ -4047,6 +4075,7 @@ class MainWindow(QMainWindow):
         if old is not None:
             self._activate_3d()
             self.view_host.show_workspace(selected)
+        self._dismiss_loaded_map_overlay()
 
     def _reset_map_camera(self):
         self.view_host.show_workspace(WORKSPACE_3D)
@@ -4474,6 +4503,8 @@ class MainWindow(QMainWindow):
 
         if self.shell.name == "legacy":
             self.shell.status.show_progress(self.progress.text())
+        if self._map_load_overlay_timer.isActive():
+            self.view_host.map_load_overlay.progress.setText(self.progress.text())
 
     @property
     def game_generation(self):
@@ -4482,6 +4513,7 @@ class MainWindow(QMainWindow):
         return self._game_generation
 
     def set_game_folder(self, root: str | Path | None) -> None:
+        self._hide_map_load_overlay()
         self.thumbnail_manager.reset_install()
         self._game_generation += 1
         self.controllers.overlays.game_changed()      # an earlier game's Openness or Symmetry is stale (M6)
@@ -4872,11 +4904,13 @@ class MainWindow(QMainWindow):
         name = path.name if path else "Untitled" if doc is not None else None
         self.setWindowTitle(f"{name}{' *' if dirty else ''}{self.title_separator}TED-Edit" if name else "TED-Edit")
 
-    def _tab_changed(self, index):
+    def _tab_changed(self, index: int) -> None:
         if workspace_at(index) == WORKSPACE_3D:
             self._activate_3d()
         self._request_actions()
         self._resume_thumbnails()
+        # The renderer can't finish uploading while the 2D workspace is active.
+        self._dismiss_loaded_map_overlay()
 
     def _activate_3d(self, *, retry: bool = False) -> None:
         self._end_stroke()
@@ -4952,6 +4986,7 @@ class MainWindow(QMainWindow):
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         label.linkActivated.connect(self._failure_link)
         old = self.view_host.set_3d_widget(label)
+        self._dismiss_loaded_map_overlay()
         if old is not None:
             old.deleteLater()
         self.statusBar().showMessage(f"3D view unavailable: {message}")
@@ -5918,6 +5953,10 @@ class MainWindow(QMainWindow):
         previous_style: OverlayStyleName = self.view.overlay_style
         self._set_view_overlay_style(self.view, self.shell.name)
         self._set_view_overlay_style(self.terrain_view, self.shell.name)
+        self._dismiss_loaded_map_overlay()
+        if self._map_load_overlay_timer.isActive():
+            variant: str | None = self.shell.variant if self.shell.name == "modern" else None
+            self.view_host.map_load_overlay.set_theme(variant)
         if self.model is not None and self.view.overlay_style != previous_style:
             self.view.set_features_visible("tracks", *self._layer_state("tracks"))
             self._rebuild_terrain_features()

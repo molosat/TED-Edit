@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING
 import shiboken6
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt, Signal
-from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QSplitter, QVBoxLayout, QWidget, QTabBar
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import (
+    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QSplitter, QTabBar, QVBoxLayout, QWidget,
+)
+
+from .theme.tokens import Tokens, tokens
 
 if TYPE_CHECKING:
     from .shells import Shell
@@ -22,6 +27,14 @@ WORKSPACE_3D = "3d"
 WORKSPACE_2D = "2d"
 WORKSPACE_ORDER = (WORKSPACE_3D, WORKSPACE_2D)
 WORKSPACE_TITLES = {WORKSPACE_3D: "3D View", WORKSPACE_2D: "2D Map"}
+MAP_LOAD_SCRIM = "rgba(0, 0, 0, 128)"
+MAP_LOAD_NATIVE_SCRIM = "#252525"
+MAP_LOAD_INPUT_EVENTS = frozenset({
+    QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+    QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove, QEvent.Type.Wheel,
+    QEvent.Type.ContextMenu, QEvent.Type.KeyPress, QEvent.Type.KeyRelease,
+    QEvent.Type.ShortcutOverride,
+})
 
 
 def index_of(workspace: str) -> int:
@@ -167,6 +180,60 @@ class ViewportPage(QWidget):
         return self.render_widget.text() if hasattr(self.render_widget, "text") else ""
 
 
+class MapLoadOverlay(QFrame):
+    """A full-viewport scrim that swallows map input while a newly opened map loads."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("mapLoadOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
+        _native_overlay(self)
+        self.hide()
+        self.message = QFrame(self)
+        self.message.setObjectName("mapLoadMessage")
+        labels: QVBoxLayout = QVBoxLayout(self.message)
+        self.title = QLabel("Loading map…", self.message)
+        self.progress = QLabel(self.message)
+        self.progress.setObjectName("mapLoadProgress")
+        for label in (self.title, self.progress):
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            labels.addWidget(label)
+        layout: QVBoxLayout = QVBoxLayout(self)
+        layout.addWidget(self.message, alignment=Qt.AlignmentFlag.AlignCenter)
+
+    def set_theme(self, variant: str | None) -> None:
+        theme: Tokens | None = tokens(variant) if variant is not None else None
+        palette: QPalette = self.palette()
+        surface: str = theme.palette.surface if theme else palette.window().color().name()
+        text: str = theme.palette.text if theme else palette.windowText().color().name()
+        muted: str = theme.palette.text_muted if theme else text
+        # A child HWND has an opaque background on Windows. Use a dim fill
+        # there so the scrim can cover D3D9 through the native overlay stack.
+        scrim: str = MAP_LOAD_NATIVE_SCRIM if native_overlays_available() else MAP_LOAD_SCRIM
+        style: str = (f"#mapLoadOverlay {{ background-color: {scrim}; }}"
+                      f"#mapLoadMessage {{ background-color: {surface}; }}"
+                      f"#mapLoadMessage QLabel {{ color: {text}; }}"
+                      f"#mapLoadProgress {{ color: {muted}; }}")
+        if self.styleSheet() != style:
+            self.setStyleSheet(style)
+
+    def set_input_blocked(self, blocked: bool) -> None:
+        # The application filter runs before the renderers' own input filters.
+        app: QCoreApplication = QApplication.instance()
+        if blocked:
+            app.installEventFilter(self)
+        else:
+            app.removeEventFilter(self)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() not in MAP_LOAD_INPUT_EVENTS or not isinstance(watched, QWidget):
+            return False
+        if self.parentWidget().isAncestorOf(watched):
+            event.accept()
+            return True
+        return False
+
+
 class ViewHost(QObject):
     strategy = "stable-host"
     camera_changed = Signal(object)
@@ -197,6 +264,31 @@ class ViewHost(QObject):
         tabs.setCurrentIndex(index_of(workspace))
         self._held_layout = None
         window.setCentralWidget(self.frame)
+        self.map_load_overlay = MapLoadOverlay(self._viewport_stack)
+        self._viewport_stack.installEventFilter(self)
+        self.viewport_changed.connect(self._on_view_host_viewport_changed)
+        if native_overlays_available():
+            self.map_load_overlay.winId()   # Create the hidden HWND before the first open.
+
+    def show_map_load_overlay(self, progress: str, variant: str | None) -> None:
+        self.map_load_overlay.set_theme(variant)
+        self.map_load_overlay.progress.setText(progress)
+        self.map_load_overlay.setGeometry(self._viewport_stack.contentsRect())
+        self.map_load_overlay.show()
+        self.raise_map_load_overlay()
+        self.map_load_overlay.set_input_blocked(True)
+
+    def hide_map_load_overlay(self) -> None:
+        if not self.map_load_overlay.isHidden():
+            self.map_load_overlay.set_input_blocked(False)
+            self.map_load_overlay.hide()
+
+    def raise_map_load_overlay(self) -> None:
+        if not self.map_load_overlay.isHidden():
+            self.map_load_overlay.raise_()
+
+    def _on_view_host_viewport_changed(self) -> None:
+        self.raise_map_load_overlay()
 
     def suspend_layout(self):
         # Hold the shared viewport's geometry while ancestors lay out chrome
@@ -282,7 +374,9 @@ class ViewHost(QObject):
         if widget is not None:
             widget.installEventFilter(self)
 
-    def eventFilter(self, watched, event):
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Resize and watched is self._viewport_stack:
+            self.map_load_overlay.setGeometry(self._viewport_stack.contentsRect())
         if event.type() == QEvent.Type.Resize and (watched is self._page or watched is self._page.render_widget):
             self.viewport_changed.emit()
         return False
@@ -361,8 +455,8 @@ class ViewHost(QObject):
 class ViewportOverlays(QObject):
     """Anchor small native siblings above the native viewport page subtree.
 
-    The shell owns these groups and their lifetime. This object owns only the
-    stable parent/geometry relationship; no full-viewport input surface exists.
+    The shell owns these groups and their lifetime. This object owns their
+    stable parent and geometry.
     """
 
     ANCHORS = ("top-left", "top-right", "top-center", "bottom-left", "bottom-right", "center")
@@ -503,6 +597,7 @@ class ViewportOverlays(QObject):
             for widget, _ in self.groups:
                 if shiboken6.isValid(widget) and widget.isVisible():
                     widget.raise_()
+            self.host.raise_map_load_overlay()
 
     def _shutdown(self, *_):
         # QWidget native destruction sends geometry/native-id events while its
