@@ -1,6 +1,6 @@
 """Writes and removes a throwaway FoC test mod that plays one .ted as a planet's galactic conquest land map.
-The mod rewires the Empire side of the Heart of the Maw campaign so an Imperial army waits one hyperspace hop
-from the planet, which the Rebels hold with a small base. It never touches the game folder or any real mod.
+The Heart of the Maw campaign starts an infantry-first Imperial army one hyperspace hop from the Rebel base.
+Its stormtroopers reveal the tactical map. The tool never touches the game folder or any real mod.
 
     py -3.12 tools/gc_test_mod.py install <game root> <map.ted> <planet>
     py -3.12 tools/gc_test_mod.py remove <mod folder>
@@ -34,8 +34,22 @@ DEFENDER_FORCES = ("R_Ground_Barracks", "R_Ground_Light_Vehicle_Factory", "R_Gro
                    "Rebel_Light_Tank_Brigade")
 # The Star Destroyers escort the army: the Rebel AI sends a cruiser to defend the planet's orbit, and a lost
 # space battle takes the carried army with it (first spike run, 2026-12-02).
-ATTACKER_FORCES = ("Star_Destroyer", "Star_Destroyer", "Imperial_Stormtrooper_Squad", "Imperial_Stormtrooper_Squad",
-                   "Imperial_Heavy_Assault_Company", "Imperial_Anti_Infantry_Brigade", "Imperial_Heavy_Scout_Squad")
+# Land infantry first because only infantry can capture reinforcement points and landing capacity starts full.
+ATTACKER_FORCES = (
+    "Star_Destroyer",
+    "Star_Destroyer",
+    "Imperial_Stormtrooper_Squad",
+    "Imperial_Stormtrooper_Squad",
+    "Imperial_Stormtrooper_Squad",
+    "Imperial_Stormtrooper_Squad",
+    "Imperial_Heavy_Assault_Company",
+    "Imperial_Anti_Infantry_Brigade",
+    "Imperial_Heavy_Scout_Squad",
+)
+ATTACKER_REVEAL_RANGE_WORLD_UNITS = 10000
+# The stormtrooper (the Imperial_Stormtrooper_Squad member) is defined here; the game matches file names
+# case-insensitively, so the mod's copy overrides the shipped one under this name.
+INFANTRY_FILE = "GroundInfantry.xml"
 # The intro logos are blanked so the main menu appears in seconds (format reference fast-boot kit).
 SKIPPED_MOVIES = ("Logo1", "Logo2")
 
@@ -96,8 +110,31 @@ def blank_intro_movies(movies_xml: str) -> str:
     return movies_xml
 
 
+def reveal_attacker_infantry(infantry_xml: str) -> str:
+    """Give Stormtroopers enough sight to inspect the base while preserving the rest of the XML text."""
+    block: re.Match[str] | None = re.search(
+        r"<GroundInfantry\s+Name\s*=\s*(['\"])Stormtrooper\1\s*>(?P<body>.*?)</GroundInfantry\s*>",
+        infantry_xml,
+        re.I | re.S,
+    )
+    if block is None:
+        raise ValueError("GroundInfantry.xml has no Stormtrooper block")
+
+    # Fog hid the in-base slots in the 2026-12-02 run.
+    reveal_tag: str = f"<Land_FOW_Reveal_Range>{ATTACKER_REVEAL_RANGE_WORLD_UNITS}</Land_FOW_Reveal_Range>"
+    body: str = block.group("body")
+    updated_body: str
+    replacements: int
+    updated_body, replacements = re.subn(
+        r"<Land_FOW_Reveal_Range\s*>[^<]*</Land_FOW_Reveal_Range\s*>", reveal_tag, body, flags=re.I,
+    )
+    if replacements == 0:
+        updated_body = body + reveal_tag
+    return infantry_xml[:block.start("body")] + updated_body + infantry_xml[block.end("body"):]
+
+
 def install_gc_test_mod(game_root: Path, ted_path: Path, planet: str) -> Path:
-    """Writes the test mod (map override, campaign, fast boot) and returns its folder, the launch Modpath."""
+    """Writes the map, campaign, fast boot and infantry sight overrides and returns the launch Modpath."""
     game: GameData = GameData(game_root)
 
     def read_text(name: str) -> str:
@@ -105,6 +142,7 @@ def install_gc_test_mod(game_root: Path, ted_path: Path, planet: str) -> Path:
 
     land_map: str = read_land_map_name(read_text("PLANETS.XML"), planet)
     route: str = find_route_name(read_text("TRADEROUTES.XML"), planet)
+    infantry_xml: str = reveal_attacker_infantry(read_text(INFANTRY_FILE))
     mod_folder: Path = Path(tempfile.gettempdir()) / MOD_FOLDER_NAME
     if mod_folder.exists():
         remove_gc_test_mod(mod_folder)
@@ -116,6 +154,7 @@ def install_gc_test_mod(game_root: Path, ted_path: Path, planet: str) -> Path:
     shutil.copyfile(ted_path, maps_folder / land_map)
     (xml_folder / CAMPAIGN_FILE).write_text(rewire_campaign(read_text(CAMPAIGN_FILE), planet, route), encoding="latin-1")
     (xml_folder / "MOVIES.XML").write_text(blank_intro_movies(read_text("MOVIES.XML")), encoding="latin-1")
+    (xml_folder / INFANTRY_FILE).write_text(infantry_xml, encoding="latin-1")
     print(f"Test mod at {mod_folder}: {land_map} overridden; campaign {CAMPAIGN_NAME} (Galactic Conquest, "
           f"Heart of the Maw, Empire) has the army at {ATTACKER_PLANET} one hop from Rebel {planet} via {route}")
     return mod_folder
