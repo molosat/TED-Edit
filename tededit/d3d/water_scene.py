@@ -580,7 +580,8 @@ class WaterScene:
                     draws = dome.cube_draws(face) if dome is not None else []
                     self.renderer.render_target(cube, draws, sky, face)
                 self._cube_key = key
-        if not (settings.needs_reflection or settings.needs_refraction):
+        # Only reflection and refraction target draws sample the baked terrain.
+        if "reflection" not in self._targets and "refraction" not in self._targets:
             return
         if self._baked is not None and self._terrain is not None:
             self._bake()

@@ -9,7 +9,8 @@ import pytest
 from tededit.d3d import water as water_module
 from tededit.d3d import water_scene as module
 from tededit.d3d.camera import EditorCamera
-from tededit.d3d.renderer import RendererError
+from tededit.d3d.quality import SHADER_LEVEL_MAX, WATER_LOD_LOW
+from tededit.d3d.renderer import QualityLevels, RendererError
 from tededit.d3d.scene import TerrainScene
 from test_d3d_scene import FakeRenderer
 from test_d3d_water import settings as make_settings
@@ -149,6 +150,20 @@ def test_ice_reflects_onto_the_sky_colour(monkeypatch):
     assert sizes == [(256, 256, False), (512, 512, False)]
     reflection = [p for p in renderer.passes if renderer.targets[p[0]][0] == 512]
     assert len(reflection) == 1 and reflection[0][2] == 0xFFFFFFFF
+
+
+@pytest.mark.parametrize("mode", [water_module.MODE_WATER, water_module.MODE_ICE])
+def test_low_water_draws_without_baking(monkeypatch: pytest.MonkeyPatch, mode: int) -> None:
+    def quality_levels(renderer: WaterRenderer) -> QualityLevels:
+        return QualityLevels(SHADER_LEVEL_MAX, WATER_LOD_LOW, SHADER_LEVEL_MAX, WATER_LOD_LOW)
+
+    monkeypatch.setattr(WaterRenderer, "quality_levels", quality_levels, raising=False)
+    scene, renderer, *_ = build(mode, monkeypatch=monkeypatch)
+
+    assert scene.draws
+    assert not renderer.targets
+    assert not renderer.passes
+    assert not renderer.baked
 
 
 def test_visibility_suspension_and_reload(monkeypatch):

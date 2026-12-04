@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -178,6 +180,8 @@ struct Effect {
 struct TextureBinding { int effect; D3DXHANDLE parameter; int texture; };
 Com<IDirect3D9Ex> d3d;
 Com<IDirect3DDevice9Ex> device;
+using AlphaStagingKey = std::tuple<UINT, UINT, D3DFORMAT>;
+std::map<AlphaStagingKey, Com<IDirect3DTexture9>> alpha_staging_textures;
 Com<ID3DXEffectPool> pool;
 Com<IDirect3DVertexDeclaration9> declaration;
 Com<IDirect3DSurface9> capture_target, capture_depth, capture_readback;
@@ -370,31 +374,30 @@ HRESULT upload(Texture& texture) {
     if (!texture.alpha.empty()) {
         HRESULT hr = E_FAIL;
         D3DFORMAT format = D3DFMT_A4R4G4B4;
-        // MANAGED is unavailable on 9Ex. Retain CPU bytes for DEFAULT reset.
+        // This renderer only creates 9Ex devices, which reject MANAGED.
+        texture.managed = false;
         for (D3DFORMAT candidate : {D3DFMT_A4R4G4B4, D3DFMT_A8R8G8B8}) {
             format = candidate;
-            texture.managed = true;
-            hr = device->CreateTexture(static_cast<UINT>(texture.width), static_cast<UINT>(texture.height),
-                1, 0, format, D3DPOOL_MANAGED, &texture.texture.p, nullptr);
-            if (FAILED(hr)) {
-                texture.managed = false;
-                hr = device->CreateTexture(static_cast<UINT>(texture.width), static_cast<UINT>(texture.height),
-                    1, 0, format, D3DPOOL_DEFAULT, &texture.texture.p, nullptr);
-            }
+            hr = device->CreateTexture(w, h, 1, 0, format, D3DPOOL_DEFAULT, &texture.texture.p, nullptr);
             if (SUCCEEDED(hr)) break;
         }
         if (FAILED(hr)) return hr;
-        Com<IDirect3DTexture9> staging;
-        IDirect3DTexture9* destination = texture.texture.p;
-        if (!texture.managed) {
-            hr = device->CreateTexture(static_cast<UINT>(texture.width), static_cast<UINT>(texture.height),
-                1, 0, format, D3DPOOL_SYSTEMMEM, &staging.p, nullptr);
-            if (FAILED(hr)) return hr;
-            destination = staging.p;
+        const auto entry = alpha_staging_textures.try_emplace(AlphaStagingKey{w, h, format}).first;
+        Com<IDirect3DTexture9>& staging = entry->second;
+        if (!staging.p) {
+            hr = device->CreateTexture(w, h, 1, 0, format, D3DPOOL_SYSTEMMEM, &staging.p, nullptr);
+            if (FAILED(hr)) {
+                alpha_staging_textures.erase(entry);
+                return hr;
+            }
         }
         D3DLOCKED_RECT lock = {};
-        hr = destination->LockRect(0, &lock, nullptr, 0);
-        if (FAILED(hr)) return hr;
+        // Lock the entire level to mark it dirty again after each UpdateTexture.
+        hr = staging->LockRect(0, &lock, nullptr, 0);
+        if (FAILED(hr)) {
+            alpha_staging_textures.erase(entry);
+            return hr;
+        }
         for (int y = 0; y < texture.height; ++y) {
             auto* row = static_cast<unsigned char*>(lock.pBits) + static_cast<size_t>(y) * lock.Pitch;
             for (int x = 0; x < texture.width; ++x) {
@@ -404,8 +407,9 @@ HRESULT upload(Texture& texture) {
                 else reinterpret_cast<DWORD*>(row)[x] = (static_cast<DWORD>(alpha) << 24) | 0x00FFFFFF;
             }
         }
-        hr = destination->UnlockRect(0);
-        if (SUCCEEDED(hr) && staging.p) hr = device->UpdateTexture(staging.p, texture.texture.p);
+        hr = staging->UnlockRect(0);
+        if (SUCCEEDED(hr)) hr = device->UpdateTexture(staging.p, texture.texture.p);
+        if (FAILED(hr)) alpha_staging_textures.erase(entry);
         return hr;
     }
     // June 2010 D3DX uses DEFAULT (rather than MANAGED) on a 9Ex device.
@@ -427,6 +431,7 @@ int rebind_textures() {
 }
 void destroy() {
     release_capture();
+    alpha_staging_textures.clear();
     texture_bindings.clear();
     for (auto& b : param_blocks)
         if (b.handle) effects[b.effect].effect->DeleteParameterBlock(b.handle);
@@ -453,6 +458,7 @@ int reset_device() {
     if (!IsWindow(window)) return fail("Renderer window was destroyed", WINDOW_LOST);
     if (recording_effect >= 0) return fail("End parameter recording before reset", INVALID_ARGUMENT);
     reset_pending = true;
+    alpha_staging_textures.clear();
     // Repeat this cleanup on retries too: a failed reconstruction may have
     // created some new blocks/textures after the previous successful ResetEx.
     for (auto& b : param_blocks) {
@@ -540,6 +546,7 @@ int frame_result(HRESULT hr, const char* operation) {
     if (hr == S_PRESENT_OCCLUDED) return FRAME_SKIPPED;
     if (hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICENOTRESET || hr == S_PRESENT_MODE_CHANGED) {
         reset_pending = true;
+        alpha_staging_textures.clear();
         return FRAME_SKIPPED;
     }
     return result(hr, operation);
