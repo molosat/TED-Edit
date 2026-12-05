@@ -9,7 +9,7 @@ things the spec asks for, and leave the machine as it was. Three tools do the pa
 - `tools/gc_ingame_evidence.py` draws the map's markers over a minimap capture, records the checks and writes the
   report.
 
-Play through the menus and the invasion.
+The menus and the invasion itself are played by hand.
 
 ## What the test mod does
 
