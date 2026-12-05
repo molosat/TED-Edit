@@ -13,6 +13,7 @@ from pathlib import Path
 import struct
 from collections.abc import Callable
 from dataclasses import replace
+from functools import cache
 from time import perf_counter
 
 import numpy as np
@@ -58,6 +59,9 @@ pytestmark = pytest.mark.native_windows
 RENDERERS = (os.environ["TEDEDIT_NATIVE_RENDERER"],) if os.environ.get("TEDEDIT_NATIVE_RENDERER") else (
     "Direct3D9", "OpenGL")
 RESULTS = {}
+CPU_CALIBRATION_WINDOWS = 5
+CPU_CALIBRATION_WINDOW_SECONDS = 0.02
+MILLISECONDS_PER_SECOND = 1000.0
 TYPE = "Prop_Gnarl_Tree01a"  # a real FoC prop with a model box, so both renderers pick it
 SIZE = 65                     # cells; the map is SIZE*20 world units square
 CENTRE = (SIZE*10, SIZE*10)
@@ -754,13 +758,26 @@ def _thread_cycles(_api=[]):
     return count.value
 
 
-def _cycles_per_ms():
-    # Calibrated on a busy wait. Windows' thread_time() counts in 15.6 ms
-    # scheduler ticks; QueryThreadCycleTime counts this thread's own cycles.
-    cycles, started = _thread_cycles(), perf_counter()
-    while perf_counter() < started+.1:
-        pass
-    return (_thread_cycles()-cycles)/((perf_counter()-started)*1000)
+@cache
+def _cycles_per_ms() -> float:
+    # Windows' thread_time() counts in 15.6 ms scheduler ticks. Take the fastest
+    # cycle rate across busy waits because preemption lowers the observed rate.
+    rates: list[float] = []
+    for _ in range(CPU_CALIBRATION_WINDOWS):
+        cycles: int = _thread_cycles()
+        started_seconds: float = perf_counter()
+        while perf_counter() < started_seconds + CPU_CALIBRATION_WINDOW_SECONDS:
+            pass
+        elapsed_ms: float = (perf_counter() - started_seconds) * MILLISECONDS_PER_SECOND
+        rates.append((_thread_cycles() - cycles) / elapsed_ms)
+    return max(rates)
+
+
+@cache
+def cpu_ms() -> Callable[[], float]:
+    """A thread-CPU clock in ms for the GUI thread."""
+    rate: float = _cycles_per_ms()
+    return lambda: _thread_cycles() / rate
 
 
 def outermost_spans(monkeypatch, targets):
@@ -1031,7 +1048,7 @@ def test_native_object_edit_cost_on_real_map(make_window, game_root, tmp_path, m
     untimed warm-up of both; every edit is undone untimed. The staging is
     reported as a span. Each current median is at most EDIT_RATIO of its
     pre-change median."""
-    from test_native_phase7 import cpu_ms, quiet, settle_ui
+    from test_native_phase7 import quiet, settle_ui
     from test_native_tools import tools_window
     window, view = tools_window(make_window, "Direct3D9", game_root, tmp_path)
     doc, objects = window.document, window.controllers.objects

@@ -41,8 +41,11 @@ def test_same_brief_same_bytes_across_processes(tmp_path: Path) -> None:
     game_root: Path = configured_game_root()
     local_profile: Path = tmp_path / "local"
     local_profile.mkdir()
-    environment: dict[str, str] = {**os.environ, "LOCALAPPDATA": str(local_profile)}
     script: Path = Path(__file__).resolve()
+    # A script run puts only tests/ on sys.path; the gate hosts install no editable tededit, so add the checkout root.
+    import_paths: list[str] = [str(script.parents[1]), *filter(None, [os.environ.get("PYTHONPATH")])]
+    environment: dict[str, str] = {**os.environ, "LOCALAPPDATA": str(local_profile),
+                                   "PYTHONPATH": os.pathsep.join(import_paths)}
     outputs: list[Path] = []
     for hash_seed in HASH_SEEDS:
         output: Path = tmp_path / f"hash-{hash_seed}.ted"

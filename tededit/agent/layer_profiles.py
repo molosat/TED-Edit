@@ -322,7 +322,8 @@ def _read_attacker_entry_crc() -> int:
 
 def read_document_role(document: MapDocument) -> str:
     attacker_entry_crc: int = _read_attacker_entry_crc()
-    # An Attacker Entry Position identifies a campaign map, which switches every reference pool to campaign maps.
+    # The attacker entry marker (gameplay.ENTRY_NAME) identifies a campaign map, which switches every reference pool
+    # to campaign maps.
     return ROLE_CAMPAIGN if any(placed.type_crc == attacker_entry_crc for placed in document.objects) else ROLE_SKIRMISH
 
 

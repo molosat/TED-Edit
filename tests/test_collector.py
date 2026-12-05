@@ -1,6 +1,7 @@
 """The cyclic collector's pause around kernel calls and the settled-heap freeze."""
 
 import gc
+import sys
 import threading
 import weakref
 
@@ -22,6 +23,8 @@ def cycle():
 @pytest.fixture
 def collector_state(monkeypatch):
     monkeypatch.setattr(collector, "freezing", True)
+    # A long xdist worker that never swept keeps a zero baseline, so its heap already counts as grown.
+    monkeypatch.setattr(collector, "_swept_blocks", sys.getallocatedblocks())
     was = gc.isenabled()
     gc.enable()
     collector.release()

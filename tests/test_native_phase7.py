@@ -24,6 +24,7 @@ from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtWidgets import QApplication
 
 from native_view_probes import percentile
+from test_native_objects import cpu_ms
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for  # noqa: F401
 from test_native_tools import ground_pixel, settled, tools_window
 from preview_guard import DENSITY_READS, DENSITY_SCOPES, gesture_reads, preview_reads
@@ -44,13 +45,6 @@ STAGING = {"tededit.kernel": ("stage_object_operations",)}
 def report_phase7():
     yield
     print("\nPHASE7_NATIVE_RESULTS " + json.dumps(RESULTS, indent=2))
-
-
-def cpu_ms():
-    """A thread-CPU clock in ms for the GUI thread."""
-    from test_native_objects import _cycles_per_ms, _thread_cycles
-    rate = _cycles_per_ms()
-    return lambda: _thread_cycles() / rate
 
 
 def ramp_window(make_window, game_root, tmp_path):

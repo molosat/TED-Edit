@@ -345,7 +345,7 @@ def test_rock_shelf_dressing_falls_back_to_reference_rock_types(monkeypatch: pyt
     # Atlantis has no shipped skirmish map, so reference_dressing learns nothing and its reference maps' rocks rank.
     monkeypatch.setattr(tools_shelves, "learn_reference_dressing", lambda *_: None)
     monkeypatch.setattr(tools_shelves.fields, "read_value", lambda *_: "Atlantis")
-    context: SimpleNamespace = SimpleNamespace(document=None, game=SimpleNamespace(mod=None),
+    context: SimpleNamespace = SimpleNamespace(document=SimpleNamespace(objects=()), game=SimpleNamespace(mod=None),
                                                provider=SimpleNamespace(choices=lambda: choices))
     dressing: tools_shelves.FootDressing = tools_shelves._read_foot_dressing(context)
     expected: list[str] = ["PROP_TEMPROCK_CLUSTER_03", "PROP_TEMPROCK_CLUSTER_00"]
@@ -370,7 +370,7 @@ def test_rock_shelf_dressing_keeps_to_the_planet_reference_types(monkeypatch: py
     monkeypatch.setattr(reference, "profile_planet", lambda *_: (SimpleNamespace(kind="land", prop_types=placed),))
     monkeypatch.setattr(tools_shelves, "learn_reference_dressing", lambda *_: learned)
     monkeypatch.setattr(tools_shelves.fields, "read_value", lambda *_: "Dantooine")
-    context: SimpleNamespace = SimpleNamespace(document=None, game=SimpleNamespace(mod=None),
+    context: SimpleNamespace = SimpleNamespace(document=SimpleNamespace(objects=()), game=SimpleNamespace(mod=None),
                                                provider=SimpleNamespace(choices=lambda: choices))
     dressing: tools_shelves.FootDressing = tools_shelves._read_foot_dressing(context)
     assert [choice.name for choice in dressing.anchors] == ["PROP_TEMPERATE_MAPLE00"]

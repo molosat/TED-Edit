@@ -2,6 +2,9 @@
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
+# mcp.cli is the SDK's optional developer CLI; importing it without typer exits the analysis.
+mcp_modules = collect_submodules("mcp", filter=lambda name: not name.startswith("mcp.cli"))
+
 root = Path(SPECPATH).parent
 qt_excludes = [
     "QtWebEngineCore", "QtWebEngineWidgets", "QtWebEngineQuick",
@@ -16,7 +19,7 @@ a = Analysis(
     binaries=[(str(root / "tededit" / "native" / "tedrender.dll"), "tededit/native")],
     datas=[(str(root / "packaging" / "staging" / "kernel"), "kernel"),
            (str(root / "tededit" / "ui" / "classic" / "icons"), "tededit/ui/classic/icons")],
-    hiddenimports=collect_submodules("OpenGL") + collect_submodules("mcp"),
+    hiddenimports=collect_submodules("OpenGL") + mcp_modules,
     excludes=["PySide6." + name for name in qt_excludes],
     noarchive=False,
 )
@@ -26,7 +29,7 @@ exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="TED-Edit",
 agent = Analysis(
     [str(root / "packaging" / "agent_entrypoint.py")],
     pathex=[str(root)],
-    hiddenimports=collect_submodules("mcp"),
+    hiddenimports=mcp_modules,
     excludes=["PySide6." + name for name in qt_excludes],
     noarchive=False,
 )
