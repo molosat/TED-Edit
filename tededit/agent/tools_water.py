@@ -35,7 +35,7 @@ from tededit.water_profile import (DRY_WATER_PROFILE, HECTARE_SQUARE_WORLD, MIN_
                                    SQUARE_KILOMETRE_SQUARE_WORLD, WET_BLOCKED_DEPTH_BANDS_WORLD, WaterProfile,
                                    build_inner_mask, measure_water_profile, split_wet_components)
 
-from . import census, layer_profiles, playability, reference, river_crossings
+from . import census, draped_streams, layer_profiles, playability, reference, river_crossings
 from .base_backing import read_start_marker_positions
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
@@ -550,7 +550,7 @@ def read_learned_pond_depth_world(context: AgentContext) -> float:
 
 
 def choose_river_table_world(heights_world: np.ndarray, outside_channels: np.ndarray, floor_world: float,
-                             pond_depth_world: float) -> float:
+                             pond_depth_world: float, *, is_course_floor: bool = False) -> float:
     """A first River's table: POND_TABLE_FREEBOARD_WORLD under the floor datum, as sink_ponds keeps dry ground over its
     own, and lowered to that freeboard under the low ground so no more than census.DRY_MAP_MAX_WATER_BED_SHARE of the
     ground outside stored channels floods, the border outside the playable area included; never lower than one pond
@@ -560,18 +560,22 @@ def choose_river_table_world(heights_world: np.ndarray, outside_channels: np.nda
     Generated relief keeps a quarter of its playable ground a few units to 30 under the floor datum (temperate
     seeds 0-1), so a table at the datum alone flooded those valleys; r49b forest's table, read on playable ground
     only, stood 2.0 over a border at 0 and flooded 75.6 ha of it."""
+    lowest_table_world: float = floor_world - pond_depth_world * MAX_RIVER_TABLE_DROP_POND_DEPTHS
+    if is_course_floor:
+        # Give a lower tier the full pond depth of freeboard to keep nearby ground dry.
+        return float(math.ceil(lowest_table_world))
     low_ground_world: float = float(np.percentile(heights_world[outside_channels],
                                                   census.DRY_MAP_MAX_WATER_BED_SHARE * PERCENT_PER_RATIO))
     clear_table_world: float = min(floor_world, low_ground_world) - POND_TABLE_FREEBOARD_WORLD
-    lowest_table_world: float = floor_world - pond_depth_world * MAX_RIVER_TABLE_DROP_POND_DEPTHS
     # Rounded up at the lowest bound, so the whole-unit table never passes it.
     return float(max(math.floor(clear_table_world), math.ceil(lowest_table_world)))
 
 
-def plan_river_water(document: MapDocument, pond_depth_world: float, carve_depth_world: float | None) -> RiverWater:
+def plan_river_water(document: MapDocument, pond_depth_world: float, carve_depth_world: float | None, *,
+                     course_points: tuple[tuple[float, float], ...] | None = None) -> RiverWater:
     """The first wet River's table (choose_river_table_world) and its bed one pond depth under it; a table already set
     by an earlier River, sink_ponds or a sunk basin is kept. carve_depth_world, when given, puts the bed that far under
-    the floor datum (the median flat open ground) instead.
+    the floor datum instead. A supplied course can use its own floor on a distinct lower tier.
 
     Refuses a bed whose water, one pond depth deep, needs a table more than MAX_RIVER_TABLE_DROP_POND_DEPTHS pond
     depths under the floor."""
@@ -582,11 +586,21 @@ def plan_river_water(document: MapDocument, pond_depth_world: float, carve_depth
     ground_world: np.ndarray = (read_frame_ground(document, playable).heights.astype(np.float64)
                                 * document.height_scale)
     floor_world: float = relief_profile.measure_floor_height_world(ground_world, playable)
+    is_course_floor: bool = False
+    if course_points is not None:
+        course_ground_world, _ = draped_streams.measure_course_ground_world(document, course_points)
+        if course_ground_world.size:
+            course_floor_world: float = float(np.median(course_ground_world))
+            # Use the relief profile's basin threshold so ordinary floor variation keeps the map datum.
+            is_course_floor = floor_world - course_floor_world > relief_profile.FLOOR_LEVEL_TOLERANCE_WORLD
+            if is_course_floor:
+                floor_world = course_floor_world
     level_world: float | None = reference.read_water_level_world(document)
     is_table_kept: bool = level_world is not None and (_is_table_relied_on(document) or bool(read_recorded_ponds(document)))
     outside_channels: np.ndarray = ~census.rasterize_carved_channels(document)
     table_world: float = (level_world if is_table_kept
-                          else choose_river_table_world(heights_world, outside_channels, floor_world, pond_depth_world))
+                          else choose_river_table_world(heights_world, outside_channels, floor_world, pond_depth_world,
+                                                        is_course_floor=is_course_floor))
     bed_world: float = (table_world - pond_depth_world if carve_depth_world is None
                         else floor_world - carve_depth_world)
     needed_drop_world: float = floor_world - (bed_world + pond_depth_world)

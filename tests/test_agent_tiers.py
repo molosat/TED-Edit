@@ -11,12 +11,14 @@ import numpy as np
 import pytest
 
 from tededit import headless, kernel, relief_profile, relief_raster, shaping, tier_cliffs, tier_generator, tier_profile
+from tededit import water_profile
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, layer_profiles, reference, run_tool,
                            tools_tiers, tools_water)
 from tededit.agent.layer_profiles import LayerProfiles
 from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
+from tededit.gamedata import GameData
 from gameplay_helpers import catalogue
 from tededit.tier_profile import TierProfile
 from test_agent_compare_census import make_row
@@ -32,6 +34,14 @@ SHIPPED_SIZE_PATCHES = "10x10"
 SMALL_PATCHES = "8x8"
 SHIPPED_SIDE_WORLD = 6200.0
 GATE_SEEDS: tuple[int, ...] = (0, 1, 2)
+TIER_OUTLINE_SEEDS: tuple[int, ...] = (981531177, *range(9))
+TIER_OUTLINE_GRID_CELLS = 280  # a 9-by-9 patch campaign canvas
+# Rounded up from Mandalore's 622.90, the maximum across the shipped natural tier references
+# Dantooine, Mandalore, Naboo and Yavin (_MP_LAND maps, contours at the midpoints between learned levels).
+SHIPPED_TIER_MAX_STRAIGHT_RUN_WORLD = 623.0
+CAMPAIGN_TIER_OUTLINE_MAPS: tuple[str, ...] = (
+    "DATA/ART/MAPS/_LAND_PLANET_HOTH_02.TED", "DATA/ART/MAPS/_LAND_PLANET_YAVIN_02.TED",
+)
 SPACING_TOLERANCE_RATIO = 0.2
 LEVEL_TOLERANCE_WORLD = 15.0
 # a review Mandalore measurement (u31 report): levels near 45 and 145, plateaus near 275-290, so mesas stand about 130
@@ -162,6 +172,29 @@ def shipped_game(game: headless.Game, described_shipped_rows: list[census.Census
     """The game, with layer_profiles seeing only DESCRIBED_SHIPPED_MAPS; a test reading another map adds it there."""
     monkeypatch.setattr(layer_profiles, "read_shipped_land_rows", lambda _game: described_shipped_rows)
     return game
+
+
+@pytest.fixture(scope="module", params=CAMPAIGN_TIER_OUTLINE_MAPS)
+def campaign_outline_profile(request: pytest.FixtureRequest) -> TierProfile:
+    stock: GameData = GameData(configured_game_root())
+    document: MapDocument = MapDocument.from_bytes(stock.read(request.param), persist_cache=False)
+    heights_world: np.ndarray = document.heights.astype(np.float64) * document.height_scale
+    profile: TierProfile | None = tier_profile.measure_tier_profile(heights_world, census.build_relief_region(document))
+    assert profile is not None, request.param
+    return profile
+
+
+@pytest.mark.parametrize("seed", TIER_OUTLINE_SEEDS)
+def test_tier_outline_has_no_long_straight_runs(campaign_outline_profile: TierProfile, seed: int) -> None:
+    region: np.ndarray = np.ones((TIER_OUTLINE_GRID_CELLS, TIER_OUTLINE_GRID_CELLS), dtype=bool)
+    generated: tier_generator.GeneratedTiers = tier_generator.generate_tiers(
+        region, campaign_outline_profile, seed, is_outline_warp_enabled=True)
+    longest_world: float = max(
+        water_profile.measure_longest_straight_reach_world(outline * shaping.CELL)
+        for mask in generated.level_masks[1:]
+        for outline in relief_raster.trace_boundaries(mask)
+    )
+    assert longest_world < SHIPPED_TIER_MAX_STRAIGHT_RUN_WORLD
 
 
 def measure_document_shares(document: MapDocument, profile: TierProfile) -> tuple[float, ...]:

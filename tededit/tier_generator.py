@@ -40,6 +40,8 @@ LOBE_SCALE_WORLD = 600.0
 LOBE_WORLD = 160.0
 LOBE_FINE_SCALE_WORLD = 160.0
 LOBE_FINE_WORLD = 45.0
+LEVEL_OUTLINE_WARP_SCALE_WORLD = 200.0
+LEVEL_OUTLINE_WARP_AMPLITUDE_WORLD = 200.0
 # The first upper level keeps clear of the generated region's own edge (held plates and corridors, a polygon's border)
 # by a ledge widened by broad lobes of this median size, so a level filling a polygon never traces its straight sides.
 HOST_LOBE_SCALE_WORLD = 1200.0
@@ -108,6 +110,7 @@ MIN_CONNECTED_COMPARTMENT_HECTARES = 20.0
 CONNECTING_RAMP_TRIES = 6
 MAX_CONNECTING_RAMPS = 12
 SEED_CONNECTING_RAMPS = 3401
+SEED_LEVEL_OUTLINE_WARP = 3501
 
 
 @dataclass(frozen=True)
@@ -178,7 +181,7 @@ def build_level_fields(shape: tuple[int, int], level_count: int, seed: int) -> L
 
 
 def cut_level_masks(fields: LevelFields, region: np.ndarray, share_region: np.ndarray, target_cells: list[float],
-                    ledge_world: float) -> list[np.ndarray]:
+                    ledge_world: float, *, outline_warp_seed: int | None = None) -> list[np.ndarray]:
     """Ground at or above each level: the whole grid, then each upper level's lobed outline inside the one below,
     holding target_cells of share_region.
 
@@ -200,6 +203,12 @@ def cut_level_masks(fields: LevelFields, region: np.ndarray, share_region: np.nd
         patch: np.ndarray = _cut_share(pulled, room, share_region, cells)
         lobed_world: np.ndarray = relief_raster.low_pass_relief(_measure_signed_distance_world(patch),
                                                                 OUTLINE_ROUNDING_WORLD) + lobes_world
+        if outline_warp_seed is not None:
+            # Mid-scale displacement bends straight stretches left between the broad and fine lobes.
+            generator: np.random.Generator = np.random.default_rng(
+                outline_warp_seed + SEED_LEVEL_OUTLINE_WARP + len(masks))
+            lobed_world = relief_raster.warp(lobed_world, generator, LEVEL_OUTLINE_WARP_SCALE_WORLD,
+                                             LEVEL_OUTLINE_WARP_AMPLITUDE_WORLD)
         masks.append(_drop_speckle(_cut_share(lobed_world, room, share_region, cells)))
     return masks
 
@@ -422,7 +431,7 @@ def sink_basin(stacked_world: np.ndarray, level_masks: list[np.ndarray], region:
 
 def generate_tiers(region: np.ndarray, profile: TierProfile, seed: int, share_region: np.ndarray | None = None,
                    surface: ReliefProfile | None = None, basin: SunkBasin | None = None,
-                   base_discs: np.ndarray | None = None) -> GeneratedTiers:
+                   base_discs: np.ndarray | None = None, *, is_outline_warp_enabled: bool = False) -> GeneratedTiers:
     """New seeded tier relief over the whole grid: upper levels inside region, their shares cut to the profile's over
     share_region (default region: the area the profile was learned on), where the mesas stand too; with a surface
     profile (learned on a reference's level surfaces), its heaps and swells on top; with a sunk basin, that basin
@@ -435,7 +444,7 @@ def generate_tiers(region: np.ndarray, profile: TierProfile, seed: int, share_re
     for _ in range(SHARE_SOLVE_PASSES):
         mesa_cells: int = int(np.count_nonzero(np.logical_or.reduce(mesas) & shared)) if mesas else 0
         level_masks = cut_level_masks(fields, region, shared, _measure_level_cells(profile, shared, mesa_cells),
-                                      ledge_world)
+                                      ledge_world, outline_warp_seed=seed if is_outline_warp_enabled else None)
         mesas = (place_mesas(level_masks[-1], region, shared, profile, ledge_world, seed) if profile.mesa_count
                  else [])
     stacked_world: np.ndarray = stack_cliffs(level_masks, mesas, shared, profile, seed)

@@ -27,6 +27,8 @@ from test_agent_routes_layer import SEEDS, make_session
 from test_agent_terrain_w7 import configured_game_root
 
 SHIPPED_SIDE_WORLD = 6200.0
+MARKERLESS_FIXTURE_PATCHES = "4x4"
+MARKERLESS_HOME_WORLD: tuple[float, float] = (1260.0, 1260.0)
 # Shipped forest ground (forest_ground.measure_forest_profile on the stock maps, 2026-11-14): forest share of
 # playable, the share of it infantry cross, and the road shoulder p50 (trail edge to forest), as ranges round
 # Endor 0.129 / 0.093 / 112. Shipped Yavin has no trail bands: its dirt web is ground-zone paint.
@@ -277,6 +279,34 @@ def test_a_reference_without_forest_closes_nothing(forest_rows: list[census.Cens
     result: ToolResult = run_tool(context, "close_forest_ground", {"seed": SEEDS[0]})
     assert result.data["mode"] == forest_ground.FOREST_MODE_NONE and result.data["changed"] is False
     assert np.array_equal(np.asarray(context.document.passability), before)
+
+
+@pytest.fixture
+def markerless_forest_context(monkeypatch: pytest.MonkeyPatch) -> AgentContext:
+    yavin: census.CensusRow = next(row for row in FOREST_ROWS if row["planet"] == "Yavin")
+    grove: ForestProfile = replace(ROUTER_FOREST_PROFILES["Yavin"], has_trail_bands=False)
+    row: census.CensusRow = {**yavin, "layers": {**yavin["layers"], "forest": asdict(grove)}}
+    monkeypatch.setattr(layer_profiles, "read_shipped_land_rows", lambda _game: [row])
+    document: MapDocument = MapDocument.new("land", patches=MARKERLESS_FIXTURE_PATCHES)
+    document.set_field("map.planet_name", None, "Yavin")
+    return AgentContext(document, None, headless.provider_for(document, None))
+
+
+def test_close_forest_ground_takes_home_argument_without_team_marker(markerless_forest_context: AgentContext) -> None:
+    result: ToolResult = run_tool(markerless_forest_context, "close_forest_ground", {
+        "seed": SEEDS[0], "home": list(MARKERLESS_HOME_WORLD)})
+
+    assert result.data.get("forest_hectares", 0) > 0, result.summary
+
+
+def test_close_forest_ground_still_refuses_without_home_or_marker(markerless_forest_context: AgentContext) -> None:
+    document: MapDocument = markerless_forest_context.document
+    passability_before: np.ndarray = document.passability.copy()
+    result: ToolResult = run_tool(markerless_forest_context, "close_forest_ground", {"seed": SEEDS[0]})
+
+    assert result.summary == "No forest ground closed: no Team_00 base marker: place the Team markers (layer 1) first"
+    assert result.data["changed"] is False
+    np.testing.assert_array_equal(document.passability, passability_before)
 
 
 def test_a_reinforcement_ring_stays_free(shipped_game: headless.Game, forest_rows: list[census.CensusRow]) -> None:

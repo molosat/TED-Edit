@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 _MARKER_MIN_SPACING_WORLD = BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
 # Keep the snap local to each sampled target, even when the wider yard has open ground.
 _MARKER_SEARCH_RADIUS_WORLD = 120.0
+# Try the smallest lateral shifts first so the chain keeps as much of its layout as possible.
+_LATERAL_FALLBACK_RATIOS: tuple[float, ...] = (0.75, 0.5, 0.25, 0.0)
 _RATIO_ROUNDING_TOLERANCE = 1e-9
 _HALF_TURN_DEGREES = 180.0
 _QUARTER_TURN_DEGREES = 90.0
@@ -216,11 +218,23 @@ def _plan_reinforcements(
 ) -> tuple[list[GcPlacement], str]:
     if not cap_order:
         return [], "no measured cap types"
+    entry_x, entry_y = geometry.skeleton.entry
+    base_x, base_y = geometry.skeleton.base_site
     anchors: list[Point] = sorted(geometry.skeleton.reinforcement_anchors, key=geometry.project_progress)[:count]
+    # Reserve the original placements before a fallback can crowd out a reachable anchor.
+    initial_positions: list[Point | None] = [_claim_marker_spot(reachable_ground, anchor, taken) for anchor in anchors]
     positions: list[Point] = []
     caps: list[str] = []
-    for rank, anchor in enumerate(anchors):
-        position: Point | None = _claim_marker_spot(reachable_ground, anchor, taken)
+    for rank, (anchor, position) in enumerate(zip(anchors, initial_positions, strict=True)):
+        progress_ratio: float = geometry.project_progress(anchor)
+        axis_x: float = entry_x + progress_ratio * (base_x - entry_x)
+        axis_y: float = entry_y + progress_ratio * (base_y - entry_y)
+        for lateral_ratio in _LATERAL_FALLBACK_RATIOS:
+            if position is not None:
+                break
+            target: Point = (axis_x + lateral_ratio * (anchor[0] - axis_x),
+                             axis_y + lateral_ratio * (anchor[1] - axis_y))
+            position = _claim_marker_spot(reachable_ground, target, taken)
         if position is not None:
             positions.append(position)
             # The innermost measured cap carries through when a brief asks for a longer chain.

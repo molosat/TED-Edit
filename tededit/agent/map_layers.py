@@ -11,22 +11,24 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from functools import partial
 import logging
-from math import ceil, dist
+from math import atan2, ceil, degrees, dist
 from typing import Any, Literal, cast
 
 import numpy as np
 
-from tededit import canyon_measurements, forest_ground, headless, landmarks, paths, scatter, shaping
-from tededit.canyon_generator import DrainageReach
+from tededit import (
+    canyon_measurements, fields, forest_ground, headless, layout_planner, paint_profile, paths, scatter, shaping,
+)
+from tededit.canyon_generator import CLASS_DEFAULTS, DrainageReach
 from tededit.document import MapDocument
 from tededit.forest_ground import ForestProfile
 from tededit.gameplay import ENTRY_NAME, GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
-from tededit.layout_planner import Crossing
+from tededit.layout_planner import Cell, Crossing
 from tededit.sites import Point
 from tededit.water_profile import WaterProfile
 
-from . import (census, layer_profiles, reference, registry, river_crossings, tools_canyon, tools_objects,
-               tools_reference, tools_review, tools_terrain, tools_water)
+from . import (census, layer_profiles, reference, registry, regularity, river_crossings, tools_canyon, tools_objects,
+               tools_paint_reference, tools_reference, tools_review, tools_terrain, tools_water)
 from .base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
 from .gc_skeleton import GcSkeleton
 from .map_brief import LAYER_NAMES, Feature, ResolvedBrief, derive_seed
@@ -345,7 +347,49 @@ def _plan_courses(document: MapDocument, feature: Feature, skeleton: GcSkeleton,
     is_displaced: bool = dist(target, candidates[0][middle]) > shaping.CELL and feature.where != "anywhere"
     if is_displaced:
         notes.append(f"{feature.kind} could not fit {feature.where}; {NEAREST_COURSE_NOTE}")
+    if feature.kind == "river":
+        candidates[0] = _route_river_on_low_ground(document, candidates[0], protected)
     return candidates
+
+
+def _route_river_on_low_ground(document: MapDocument, course: list[list[float]],
+                               protected: tuple[tuple[Point, float], ...]) -> list[list[float]]:
+    # Every early return keeps the planned course: it is still a valid river, only not bent onto low ground.
+    ground_world: np.ndarray = document.heights.astype(np.float64) * document.height_scale
+    cost_world: np.ndarray = ground_world - ground_world.min()
+    if not cost_world.any():
+        return course
+    # A positive step cost breaks ties on the lowest tier in favor of shorter paths.
+    cost_world += np.finfo(cost_world.dtype).eps
+    row_indices: np.ndarray
+    column_indices: np.ndarray
+    row_indices, column_indices = np.ogrid[:ground_world.shape[0], :ground_world.shape[1]]
+    blocked: np.ndarray = np.zeros(ground_world.shape, dtype=bool)
+    for (x_world, y_world), radius_world in protected:
+        blocked |= np.hypot(column_indices * shaping.CELL - x_world,
+                            row_indices * shaping.CELL - y_world) < radius_world
+    endpoints_world: np.ndarray = np.asarray(course)[[0, -1]]
+    # The course stores (x, y), while the route grid uses (row, column).
+    endpoint_cells: np.ndarray = np.rint(endpoints_world[:, ::-1] / shaping.CELL).astype(int)
+    start: Cell = (int(endpoint_cells[0, 0]), int(endpoint_cells[0, 1]))
+    end: Cell = (int(endpoint_cells[-1, 0]), int(endpoint_cells[-1, 1]))
+    if blocked[start] or blocked[end]:
+        return course
+    goal: np.ndarray = np.zeros_like(blocked)
+    goal[end] = True
+    route: tuple[Cell, ...] = layout_planner.find_least_cost_path(cost_world, blocked, start, goal)
+    if len(route) < len(course):
+        return course
+    indices: np.ndarray = np.rint(np.linspace(0, len(route) - 1, len(course))).astype(int)
+    points_world: np.ndarray = np.asarray(route, dtype=float)[indices, ::-1] * shaping.CELL
+    points_world[[0, -1]] = endpoints_world
+    routed_course: list[list[float]] = points_world.tolist()
+    # Thinning and the carve spline can cut inside a disc even when every routed cell clears it.
+    curve, _ = paths.curve_of(routed_course)
+    for (x_world, y_world), radius_world in protected:
+        if np.any(np.hypot(curve[:, 0] - x_world, curve[:, 1] - y_world) < radius_world):
+            return course
+    return routed_course
 
 
 def _plan_course(document: MapDocument, feature: Feature, skeleton: GcSkeleton, seed: int,
@@ -374,6 +418,47 @@ def _generate_canyon_on_clear_course(
         return
 
 
+def _find_darkest_rock_slot(context: AgentContext, paint: paint_profile.PaintProfile | None) -> int | None:
+    document: MapDocument = context.document
+    learned_rocks: set[str] = (census.list_rock_carrier_textures(paint) if paint is not None else set())
+    rock_slots: list[int] = [
+        slot for slot, name in enumerate(document.layer_names)
+        if (name in learned_rocks or any(term in name.casefold() for term in census.ROCK_TEXTURE_NAME_FAMILIES))
+        and not fields.read_value(document, tools_paint_reference.LOCK_FIELD, {"slot": slot})
+    ]
+    if not rock_slots:
+        return None
+    assert context.game is not None, "Loading shelf textures needs a configured game folder"
+    luminance: np.ndarray = paint_profile.read_slot_luminance(document, context.game.data)
+    # Unreadable colours sort last so they cannot outrank a measured rock texture.
+    return min(rock_slots, key=lambda slot: np.nan_to_num(luminance[slot], nan=np.inf))
+
+
+def _gate_straight_edge_ratio(context: AgentContext, resolved: ResolvedBrief, row: Mapping[str, Any],
+                              gates: list[FailingMeasure]) -> None:
+    # A partial census row without a style reading cannot set a reference limit.
+    style_ratio: float | None = row.get("straight_edge_ratio")
+    if style_ratio is None:
+        return
+    pool: list[Mapping[str, Any]] = layer_profiles.read_pool_rows(context.game, layer_profiles.ROLE_CAMPAIGN)
+    pool_ratios: list[float] = [
+        peer["straight_edge_ratio"] for peer in pool
+        if peer["map"] in resolved.pool_maps and peer.get("straight_edge_ratio") is not None
+    ]
+    lower_ratio: float
+    upper_ratio: float
+    lower_ratio, _, upper_ratio = map(float, np.quantile(pool_ratios or [style_ratio],
+                                                          census.COMPARISON_QUANTILES))
+    # Match the census's reference tolerance, including a pool whose interquartile range collapses.
+    limit_ratio: float = (style_ratio + census.FAR_OUTSIDE_IQR_RATIO * (upper_ratio - lower_ratio)
+                          if upper_ratio > lower_ratio else
+                          style_ratio * census.COLLAPSED_IQR_REFERENCE_FACTOR_RATIO)
+    value_ratio: float = regularity.find_regular_shapes(
+        context.document, context.check_cancelled)["metrics"]["straight_edge_ratio"]
+    if value_ratio > limit_ratio:
+        gates.append(FailingMeasure("straight_edge_ratio", value_ratio, None, limit_ratio))
+
+
 def build_relief(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkeleton, seed: int) -> LayerAttempt:
     row: Mapping[str, Any] = read_style_row(context, resolved)
     profiles: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
@@ -384,13 +469,36 @@ def build_relief(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSke
     if has_relief:
         tool: str = ("shape_reference_tiers" if profiles.relief_class == layer_profiles.RELIEF_CLASS_TIER
                      else "shape_reference_relief")
-        run_layer_tool(context, tool, {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
+        result: ToolResult | None = run_layer_tool(
+            context, tool, {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
+        shelf_room: Mapping[str, float] | None = (cast(Mapping[str, float] | None, result.data.get("shelf_room"))
+                                                    if tool == "shape_reference_relief" and result is not None else None)
+        if shelf_room and shelf_room["reference_shelf_steep_share"] > 0:
+            slot: int | None = _find_darkest_rock_slot(context, profiles.paint)
+            if slot is None:
+                error = AgentToolError("No unlocked rock texture slot in the style palette")
+                _record_tool_refusal("place_rock_shelves", error, gates, notes)
+            else:
+                (left, bottom), (right, top) = read_playable_corners(context.document)
+                polygon: list[list[float]] = [[left, bottom], [right, bottom], [right, top], [left, top]]
+                run_layer_tool(context, "place_rock_shelves", {
+                    "polygon": polygon, "texture_slot": slot, "seed": seed}, gates, notes)
+        if result is not None:
+            _gate_straight_edge_ratio(context, resolved, row, gates)
     canyons: tuple[Feature, ...] = tuple(feature for feature in resolved.brief.features if feature.kind == "canyon")
-    style_family: str | None = landmarks.family_for_planet(layer_profiles.pool_planet(row))
     for feature in canyons:
         courses: list[list[list[float]]] = _plan_courses(context.document, feature, skeleton, seed, gates, notes)
-        landform: str = ("stepped_canyon" if profiles.relief_class == layer_profiles.RELIEF_CLASS_TIER else
-                         "broad_desert_valley" if style_family == landmarks.FAMILY_ARID else "narrow_bedrock_gorge")
+        landform: str = "stepped_canyon"
+        if profiles.relief_class != layer_profiles.RELIEF_CLASS_TIER:
+            bands: list[dict[str, Any]] = (row.get("terrain") or {}).get("slope_bands", [])
+            # The steep band's upper edge is where the reference terrain starts to read as a cliff.
+            wall_degrees: float = next((band["upper"] for band in bands if band["name"] == "steep"),
+                                       reference.SLOPE_BAND_EDGES_DEGREES[-2])
+            wall_distances: dict[str, float] = {
+                name: abs(degrees(atan2(1, settings.soft_run_per_rise_ratio)) - wall_degrees)
+                for name, settings in CLASS_DEFAULTS.items() if name != "stepped_canyon"
+            }
+            landform = min(wall_distances, key=wall_distances.__getitem__)
         _generate_canyon_on_clear_course(context, courses, landform, seed, gates, notes)
     return LayerAttempt(tuple(gates), bool(gates), tuple(notes))
 
@@ -436,6 +544,8 @@ def build_water(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkel
             if points is None:
                 continue
             recipe: dict[str, object] = _river_recipe(context.document, profiles)
+            if np.ptp(context.document.heights):
+                recipe["use_planned_river_course"] = True
             run_layer_tool(context, "carve_path", {**recipe, "points": points, "seed": seed}, gates, notes)
         if feature.kind == "lake":
             lake_requested = True
@@ -484,7 +594,22 @@ def _scatter_reference_dressing(context: AgentContext, style_map: str, arguments
     gates.extend(_read_tool_gates(result))
 
 
-def build_dressing(context: AgentContext, resolved: ResolvedBrief, _skeleton: GcSkeleton, seed: int) -> LayerAttempt:
+def _clear_dressing_near_markers(context: AgentContext, marker_positions: list[list[float]], notes: list[str]) -> None:
+    # Relief's shelf foot rocks are placed before gameplay chooses its marker sites, so they can land on one.
+    near_ids: list[int] = [
+        placed.objectid for placed in context.document.objects
+        if tools_objects.classify_dressing_category(context.provider.type_name(placed)) != "props"
+        and any(dist(placed.position[:2], marker) < DRESSING_MARKER_CLEARANCE_WORLD for marker in marker_positions)
+    ]
+    if not near_ids:
+        return
+    with context.document.agent_step("Agent: Clear dressing near campaign markers"):
+        context.document.delete_objects(near_ids, label="Clear dressing near campaign markers")
+    notes.append(f"Removed {len(near_ids)} rocks or plants standing within "
+                 f"{DRESSING_MARKER_CLEARANCE_WORLD:g} world units of a campaign marker.")
+
+
+def build_dressing(context: AgentContext, resolved: ResolvedBrief, skeleton: GcSkeleton, seed: int) -> LayerAttempt:
     row: Mapping[str, Any] = read_style_row(context, resolved)
     profiles: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(row)
     assert profiles is not None, f"Missing dressing profile for {resolved.style_map}"
@@ -499,6 +624,7 @@ def build_dressing(context: AgentContext, resolved: ResolvedBrief, _skeleton: Gc
         }
     gates: list[FailingMeasure] = []
     notes: list[str] = []
+    _clear_dressing_near_markers(context, marker_positions, notes)
     forest: ForestProfile | None = profiles.forest
     has_forest: bool = (forest is not None and forest.forest_share >= forest_ground.FOREST_MIN_SHARE_RATIO
                         and forest.trees_per_forest_hectare > 0)
@@ -507,7 +633,7 @@ def build_dressing(context: AgentContext, resolved: ResolvedBrief, _skeleton: Gc
     else:
         assert forest is not None
         closed: ToolResult | None = run_layer_tool(context, "close_forest_ground",
-            {"reference_map": resolved.style_map, "seed": seed}, gates, notes)
+            {"reference_map": resolved.style_map, "seed": seed, "home": list(skeleton.base_site)}, gates, notes)
         if closed is not None and closed.data.get("forest_hectares", 0):
             run_layer_tool(context, "scatter_objects", {
                 **scatter_arguments, "preset": "forest_stand", "in_forest": True,

@@ -259,7 +259,7 @@ planet tag, style map, dimensions, feature locations, gameplay counts, map name 
 On approval, call build_map with the brief.
 read_build waits up to a minute for the next layer; call it again until the status is not running.
 Use the returned session to review the working map.
-Skip the skirmish-only tools build_base_site, close_forest_ground and generate_woodland on GC maps.
+Skip the skirmish-only tools build_base_site and generate_woodland on GC maps.
 
 The GC quality bar is the build scorecard, check_map errors and campaign findings, and how the
 generated map looks beside its shipped style map. Report layers short of the bar with their failing

@@ -336,7 +336,8 @@ def shape_reference_tiers(context: AgentContext, arguments: dict[str, Any]) -> T
                                if scope == REGION_WHOLE_MAP and mode == MODE_REPLACE else None)
     generated: tier_generator.GeneratedTiers = tier_generator.generate_tiers(
         region, profile, seed, share_region, learn_surface_profile(context, learned), basin,
-        build_base_discs(region.shape, bases))
+        build_base_discs(region.shape, bases),
+        is_outline_warp_enabled=layer_profiles.read_document_role(document) == layer_profiles.ROLE_CAMPAIGN)
     offset_world: float = measure_level_offset_world(document, window, mode, profile)
     current_world: np.ndarray = document.heights[window.rows, window.cols].astype(np.float64) * document.height_scale
     target_world: np.ndarray = (generated.heights_world[window.rows, window.cols] + offset_world

@@ -2598,10 +2598,12 @@ def carve_path(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
                                                        if river_texture is not None else None)
     defaults: OrganicPathDefaults = PATH_ORGANIC_DEFAULTS[name]
     recipe: paths.OrganicRecipe = _build_carve_recipe(document, arguments, preset, defaults)
-    meander_ratio: float = arguments.get("meander", defaults.meander_ratio)
     points: tuple[tuple[float, float], ...] = tuple(tuple(point) for point in arguments["points"])
-    # Urban rivers are canals, straight like Mandalore's; elsewhere a River takes the planet reference's bends.
     is_river: bool = name == "river"
+    is_planned_river: bool = is_river and arguments.get("use_planned_river_course", False)
+    # Synthetic meanders can push a terrain-routed course back onto the scarp.
+    meander_ratio: float = 0.0 if is_planned_river else arguments.get("meander", defaults.meander_ratio)
+    # Urban rivers are canals, straight like Mandalore's; elsewhere a River takes the planet reference's bends.
     is_natural_river: bool = is_river and _read_planet_family(document) != landmarks.FAMILY_URBAN
     is_bending_river: bool = is_natural_river and bool(meander_ratio)
     crossing_points: list[list[float]] = arguments.get("crossing_points", [])
@@ -2609,8 +2611,11 @@ def carve_path(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
     if crossing_points:
         crossing_bridge = _read_crossing_bridge(context, is_river)
     # A bending river's drawn polyline is not its course, so the generic straight-lane check would judge the wrong line.
-    straight_warnings: list[str] = ([] if is_bending_river
-                                    else _warn_or_refuse_straight_path(document, np.asarray(points), recipe.width))
+    straight_warnings: list[str] = []
+    if is_planned_river:
+        straight_warnings = path_shape_warnings(document, np.asarray(points), recipe.width)
+    elif not is_bending_river:
+        straight_warnings = _warn_or_refuse_straight_path(document, np.asarray(points), recipe.width)
     warnings: list[str] = list(straight_warnings)
     added_excursion_world: float = 0.0
     if is_bending_river:
@@ -2645,7 +2650,8 @@ def carve_path(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
                                   set_river_water_table)
 
         pond_depth_world: float = read_learned_pond_depth_world(context)
-        river_water = plan_river_water(document, pond_depth_world, arguments.get("carve_depth"))
+        river_water = plan_river_water(document, pond_depth_world, arguments.get("carve_depth"),
+                                      course_points=points if is_planned_river else None)
         warnings.extend(list_river_water_warnings(river_water))
         warnings.extend(_list_shallow_river_warnings(river_water, pond_depth_world))
         level_bed: LevelBed = _level_river_bed(document, points, recipe, river_water.bed_world)
@@ -2752,7 +2758,8 @@ def carve_path(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
                        touched=np.union1d(plan.touched, slope_indices).astype(np.intp))
     result: Any = document.apply_path(plan, label="Agent: Carve path",
                                       before_commit=style_track_record_slot_then_check_cancelled)
-    if straight_warnings:
+    # GC layer retries may replay a deterministic course after undoing the carve.
+    if straight_warnings and not is_planned_river:
         _record_straight_path_warning(document, np.asarray(arguments["points"]), recipe.width)
     warnings.extend(_cliff_texture_warnings(document, before_heights != document.heights))
     if is_river:
@@ -3990,6 +3997,7 @@ def register_terrain_tools() -> None:
                    "description": "Override in world units."} for key, field in (
                        ("width", "width"), ("texture_width", "texture_width"), ("carve_depth", "carve"))},
          "meander": {**NATURAL_RATIO_SCHEMA, "description": "Lateral wander relative to width, tapered to fixed endpoints. " + NATURAL_RATIO_SCHEMA["description"]},
+         "use_planned_river_course": {"type": "boolean", "description": "GC layer builder: keep the planned river course and use its floor datum on a distinct lower tier."},
          "width_variation": {**NATURAL_RATIO_SCHEMA, "description": "Variation ratio of terrain and texture widths along the path. " + NATURAL_RATIO_SCHEMA["description"]}, "seed": {"type": "integer"},
          "crossing_points": {"type": "array", "minItems": 1, "items": POINT, "description": f"River only: points on the course where lanes will cross. The banks there narrow so the widest accepted bridge (list_bridges) reaches lip to lip, held {CROSSING_NARROW_HOLD_WORLD:g} world units along the river either side; the result's crossings give each one's place_bridge start and end and its lip width. Every River reports lip_width_world_units (p10, p50, p90 along its course)."}},
          ["points", "recipe"], carve_path),

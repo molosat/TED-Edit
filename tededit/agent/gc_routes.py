@@ -12,12 +12,13 @@ import random
 
 import numpy as np
 
-from tededit import balance, paint_rules, paths, relief_raster
+from tededit import balance, fields, paint_profile, paint_rules, paths, relief_raster, shaping, sites
 from tededit.document import MapDocument
 from tededit.gameplay import GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
 from tededit.sites import FULL_TURN_DEGREES, Point, bearing_degrees, point_at
 
-from . import layer_profiles, map_layers, reference, regularity, tools_terrain
+from . import (census, layer_profiles, map_layers, reference, regularity, river_crossings, tools_paint_reference,
+               tools_terrain)
 from .base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
 from .gc_gameplay import REINFORCEMENT_KIND, GcPlacement
 from .gc_skeleton import GcSkeleton
@@ -41,6 +42,12 @@ _CLUSTER_SPACING_CLEARANCE_RATIO = 2.0
 class _Exclusion:
     centre: Point
     radius_world: float
+
+
+@dataclass(frozen=True)
+class _TrailQuota:
+    slot: int
+    playable_share_ratio: float
 
 
 def _project_progress(start: Point, end: Point, position: Point) -> float:
@@ -224,6 +231,87 @@ def _read_trail_slot(context: AgentContext, resolved: ResolvedBrief) -> int:
     raise AgentToolError(f"No trail, plate or secondary road texture for {resolved.style_map} is loaded")
 
 
+def _read_trail_quotas(
+    context: AgentContext, resolved: ResolvedBrief,
+) -> tuple[list[_TrailQuota], list[str]]:
+    profiles: layer_profiles.LayerProfiles | None = layer_profiles.read_row_layers(
+        map_layers.read_style_row(context, resolved),
+    )
+    if profiles is None or profiles.paint is None:
+        return [], []
+    paint: paint_profile.PaintProfile = profiles.paint
+    carriers: dict[str, str] = dict(paint.slot_carriers)
+    loaded: dict[str, int] = paint_rules.slot_names(context.document.layer_names or ())
+    quotas: list[_TrailQuota] = []
+    notes: list[str] = []
+    for texture, share_ratio in sorted(paint.slot_shares, key=lambda item: -item[1]):
+        if carriers.get(texture) != paint_profile.CARRIER_TRAIL:
+            continue
+        slot: int | None = loaded.get(texture.casefold())
+        if slot is None:
+            notes.append(f"Skipped trail carrier {texture} because its texture is not loaded")
+        elif fields.read_value(context.document, tools_paint_reference.LOCK_FIELD, {"slot": slot}):
+            notes.append(f"Skipped trail carrier {texture} because its texture slot is locked")
+        else:
+            quotas.append(_TrailQuota(slot, share_ratio))
+    return quotas, notes
+
+
+def _rank_trail_vertices(eligible: np.ndarray, routes: Sequence[tuple[Point, ...]]) -> np.ndarray:
+    """Rank flat vertex indices by distance to the same spline the carver uses."""
+    indices: np.ndarray = np.flatnonzero(eligible)
+    rows: np.ndarray
+    columns: np.ndarray
+    rows, columns = np.unravel_index(indices, eligible.shape)
+    x_world: np.ndarray = columns * shaping.CELL
+    y_world: np.ndarray = rows * shaping.CELL
+    nearest_squared_world: np.ndarray = np.full(indices.size, np.inf)
+    for route in routes:
+        curve: np.ndarray
+        curve, _ = paths.curve_of(route)
+        for (start_x, start_y), (end_x, end_y) in zip(curve, curve[1:]):
+            along_x, along_y = end_x - start_x, end_y - start_y
+            span_squared_world: float = along_x**2 + along_y**2
+            if span_squared_world == 0:
+                continue
+            offset_x: np.ndarray = x_world - start_x
+            offset_y: np.ndarray = y_world - start_y
+            progress: np.ndarray = np.clip(
+                (offset_x * along_x + offset_y * along_y) / span_squared_world, 0, 1,
+            )
+            squared_world: np.ndarray = (offset_x - progress * along_x)**2 + (offset_y - progress * along_y)**2
+            np.minimum(nearest_squared_world, squared_world, out=nearest_squared_world)
+    return indices[np.argsort(nearest_squared_world, kind="stable")]
+
+
+def _paint_trail_carriers(
+    document: MapDocument, routes: Sequence[tuple[Point, ...]], quotas: Sequence[_TrailQuota],
+) -> None:
+    if not routes or not quotas:
+        return
+    playable: np.ndarray = paint_profile.exclude_terrain_holes(document, reference.build_playable_mask(document))
+    protected: np.ndarray = (tools_paint_reference.build_paint_hold(document) | census.rasterize_recorded_decks(document)
+                             | river_crossings.rasterize_water(document))
+    names: tuple[str, ...] = tuple(document.layer_names or ())
+    canonical: np.ndarray = sites.canonical_texture_layers(document.layers, names)
+    # Existing carrier paint counts toward its quota and stays in place as the other carriers claim their bands.
+    existing: np.ndarray = np.isin(canonical, [quota.slot for quota in quotas])
+    ranked: np.ndarray = _rank_trail_vertices(playable & ~protected & ~existing, routes)
+    playable_count: int = int(np.count_nonzero(playable))
+    counts: np.ndarray = np.bincount(canonical[playable], minlength=len(names))
+    layers: np.ndarray = document.layers.copy()
+    remaining: np.ndarray = ranked
+    for quota in quotas:
+        wanted: int = max(0, int(quota.playable_share_ratio * playable_count) - int(counts[quota.slot]))
+        layers.flat[remaining[:wanted]] = quota.slot
+        remaining = remaining[wanted:]
+    if remaining.size == ranked.size:
+        return
+    with document.agent_step("Agent: Paint GC trail carriers"):
+        document._apply_plane("layers", slice(0, document.height), slice(0, document.width), layers,
+                              label="Paint GC trail carriers")
+
+
 def _pin_spur_junctions(trunk: tuple[Point, ...], spurs: Sequence[tuple[Point, ...]]) -> tuple[Point, ...]:
     pinned: list[Point] = [trunk[0]]
     for start, end in zip(trunk, trunk[1:]):
@@ -349,4 +437,9 @@ def build_routes(
         gates.append(map_layers.FailingMeasure("unreachable_route_ends", unreachable, None, 0.))
     if straight:
         gates.append(map_layers.FailingMeasure("ruler_straight_routes", straight, None, 0.))
+    quotas: list[_TrailQuota]
+    carrier_notes: list[str]
+    quotas, carrier_notes = _read_trail_quotas(context, resolved)
+    notes.extend(carrier_notes)
+    _paint_trail_carriers(context.document, routes, quotas)
     return map_layers.LayerAttempt(tuple(gates), bool(gates), tuple(notes))

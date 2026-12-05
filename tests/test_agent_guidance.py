@@ -175,7 +175,7 @@ def test_space_prompt_keeps_its_steps() -> None:
 
 def test_gc_workflow_names_skirmish_only_tools() -> None:
     text: str = read_prompt("make_map")
-    assert "Skip the skirmish-only tools build_base_site, close_forest_ground and generate_woodland on GC maps." in text
+    assert "Skip the skirmish-only tools build_base_site and generate_woodland on GC maps." in text
 
 
 def test_prompts_are_available_over_mcp() -> None:

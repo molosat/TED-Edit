@@ -5,22 +5,27 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 import json
+from math import atan, degrees
 from pathlib import PureWindowsPath
 from typing import Any, cast
 
 import numpy as np
 import pytest
 
-from tededit import balance, gameplay, headless, kernel, lint, paths, relief_raster, scatter, shaping, slope_rule
-from tededit.agent import (AgentContext, ToolResult, census, layer_profiles, reference, registry, tools_objects,
+from tededit import balance, canyon_generator, gameplay, headless, kernel, lint, paths, relief_raster, scatter, shaping, slope_rule
+from tededit.agent import (AgentContext, ToolResult, census, layer_profiles, reference, registry, regularity, tools_objects,
                            tools_reference, tools_water)
-from tededit.agent import bridge_decks, map_brief, map_layers, tools_canyon, tools_relief, tools_terrain
-from tededit.agent.gc_skeleton import GcSkeleton, place_skeleton_markers
+from tededit.agent import bridge_decks, draped_streams, map_brief, map_layers, tools_canyon, tools_relief, tools_terrain
+from tededit.agent.gc_skeleton import GcSkeleton, place_skeleton_markers, plan_brief_skeleton
 from tededit.agent.map_brief import LAYER_NAMES, Feature, ResolvedBrief, derive_seed, parse_brief, resolve_brief
 from tededit.agent.tools_relief import MAX_RELIEF_RERUNS
 from tededit.document import MapDocument
+from tededit.forest_ground import ForestProfile, NO_FOREST_PROFILE
 from tededit.model import ObjectInfo
 from tededit.water_profile import DRY_WATER_PROFILE, WaterProfile
+from editing_helpers import retype_provider
+from gameplay_helpers import gameplay_map, record
+from test_agent_map_builder import DESERT_BRIEF
 from test_agent_terrain_w7 import configured_game_root
 
 SIDE_PATCHES = 8
@@ -28,6 +33,10 @@ SEED = 7
 NEARBY_ANCHORS_WORLD = 10.0
 CENSUS_GATE_LIMIT = 10.0
 TOOL_GATE_LIMIT = 1.0
+STYLE_STRAIGHT_EDGE_RATIO = 0.125
+POOL_STRAIGHT_EDGE_RATIOS: tuple[float, ...] = (0.0, STYLE_STRAIGHT_EDGE_RATIO, 0.25)
+STRAIGHT_EDGE_LIMIT_RATIO = 0.25  # style plus the pool's interquartile range
+EXCESS_STRAIGHT_EDGE_RATIO = 0.375
 STYLE_MAP = "DATA/ART/MAPS/_LAND_PLANET_TATOOINE_02.TED"
 TIER_MAP = "DATA/ART/MAPS/_LAND_PLANET_DANTOOINE_02.TED"
 TREELESS_MAP = "DATA/ART/MAPS/_LAND_PLANET_GEONOSIS_02.TED"
@@ -40,6 +49,13 @@ CAMPAIGN_POND_DEPTH_WORLD = 12.0
 CAMPAIGN_POND_SHORE_DEGREES = 10.0
 SKELETON = GcSkeleton(base_site=(3200.0, 3200.0), base_radius_world=100.0, entry=(1000.0, 1000.0),
                       reinforcement_anchors=())
+GC_TEST_GROVE: ForestProfile = replace(NO_FOREST_PROFILE, forest_share=0.2, patch_area_p50_hectares=4.0,
+                                      trees_per_forest_hectare=0.5)
+GC_TEST_TREE_TYPE = "PROP_C"
+GC_DRESSING_GRID_CELLS = 249
+GC_DRESSING_BOUNDS_WORLD = ((640.0, 640.0), (4340.0, 4340.0))
+GC_TEST_ROCK_TYPE = "Test_Rock_Shelf_Foot"
+MARKER_ROCK_OFFSET_WORLD = 20.0
 REPLAY_BUILDERS = ("build_frame_canvas", "build_relief", "build_rim", "build_water", "build_paint",
                    "build_dressing", "build_look")
 RIVER_FIXTURE_PATCHES = "2x2"
@@ -50,11 +66,20 @@ RIVER_HALF_WIDTH_WORLD = 40.0
 RIVER_TURN_ROW_WORLD = 260.0
 RIVER_BANK_WORLD = 36.0
 RIVER_TABLE_WORLD = 30.0
+RIVER_LOW_TIER_WORLD = 40.0
+RIVER_HIGH_TIER_WORLD = 120.0
+RIVER_LOW_TIER_CENTRE_X_WORLD = 620.0
+RIVER_LOW_TIER_HALF_WIDTH_WORLD = 70.0
+FLAT_RIVER_COURSE_WORLD = [[630.0, 0.0], [481.20000000000005, 315.0], [630.0, 630.0],
+                           [778.8, 935.0], [630.0, 1240.0]]
+FLAT_RIVER_TABLE_WORLD = -3.0
 CANYON_FIXTURE_PATCHES = "6x6"
 CANYON_CENTRE_X_WORLD = 2300.0
 CANYON_HALF_WIDTH_WORLD = 60.0
 CANYON_BANK_WORLD = 120.0
 CANYON_NARROWS_WORLD = (840.0, 2460.0)
+CANYON_STEEP_BAND_UPPER_DEGREES = 45.0
+CANYON_SHALLOW_BAND_UPPER_DEGREES = 35.0
 CANYON_SKELETON = GcSkeleton(
     base_site=(1071.0, 930.0), base_radius_world=100.0, entry=(1574.0, 2792.0),
     reinforcement_anchors=((2990.0, 2224.0), (2201.0, 865.0), (2569.0, 760.0)),
@@ -184,6 +209,60 @@ def test_canyon_refused_on_held_ground_tries_next_course(
     assert not outcome.gates
 
 
+@pytest.mark.parametrize(("relief_class", "steep_band_upper_degrees"), (
+    (layer_profiles.RELIEF_CLASS_HEAP, CANYON_STEEP_BAND_UPPER_DEGREES),
+    (layer_profiles.RELIEF_CLASS_HEAP, CANYON_SHALLOW_BAND_UPPER_DEGREES),
+    (layer_profiles.RELIEF_CLASS_TIER, CANYON_STEEP_BAND_UPPER_DEGREES),
+))
+def test_canyon_class_matches_reference_wall_slope(
+    context: AgentContext, resolved: ResolvedBrief, monkeypatch: pytest.MonkeyPatch, relief_class: str,
+    steep_band_upper_degrees: float,
+) -> None:
+    request: ResolvedBrief = replace(resolved, brief=replace(resolved.brief, features=(Feature("canyon", "east"),)))
+    steep_band: reference.Band = reference.Band(
+        "steep", reference.STEEP_SLOPE_MIN_DEGREES, steep_band_upper_degrees, 1.0)
+    row: Mapping[str, Any] = {"map": STYLE_MAP, "planet": "Tatooine", "layers": {"relief_class": relief_class},
+                              "terrain": {"slope_bands": [asdict(steep_band)]}}
+    chosen_classes: list[str] = []
+
+    def record_class(_context: AgentContext, name: str, arguments: dict[str, Any]) -> ToolResult:
+        if name == "generate_canyon":
+            chosen_classes.append(arguments["landform_class"])
+        return ToolResult("", {})
+
+    monkeypatch.setattr(map_layers, "read_style_row", lambda _context, _resolved: row)
+    monkeypatch.setattr(registry, "run_tool", record_class)
+    outcome: map_layers.LayerAttempt = map_layers.build_relief(context, request, SKELETON, SEED)
+
+    assert not outcome.gates
+    if relief_class == layer_profiles.RELIEF_CLASS_TIER:
+        assert chosen_classes == ["stepped_canyon"]
+        return
+    wall_distances: dict[str, float] = {
+        name: abs(degrees(atan(1 / settings.soft_run_per_rise_ratio)) - steep_band_upper_degrees)
+        for name, settings in canyon_generator.CLASS_DEFAULTS.items() if name != "stepped_canyon"
+    }
+    assert chosen_classes == [min(wall_distances, key=wall_distances.__getitem__)]
+
+
+def test_gc_relief_skips_shelves_without_learned_shelves(
+    context: AgentContext, resolved: ResolvedBrief, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: Mapping[str, Any] = {"map": STYLE_MAP, "layers": {"relief_class": layer_profiles.RELIEF_CLASS_HEAP}}
+    calls: list[str] = []
+
+    def record_relief(_context: AgentContext, name: str, _arguments: dict[str, Any]) -> ToolResult:
+        calls.append(name)
+        return ToolResult("", {"shelf_room": {"reference_shelf_steep_share": 0.0}})
+
+    monkeypatch.setattr(map_layers, "read_style_row", lambda _context, _resolved: row)
+    monkeypatch.setattr(registry, "run_tool", record_relief)
+    outcome: map_layers.LayerAttempt = map_layers.build_relief(context, resolved, SKELETON, SEED)
+
+    assert calls == ["shape_reference_relief"]
+    assert not outcome.gates
+
+
 def test_replay_uses_the_product_builders() -> None:
     import test_agent_layer_replay as replay
 
@@ -211,6 +290,42 @@ def pool(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any]]:
     monkeypatch.setattr(tools_reference, "compare_to_census",
                         lambda _context, _arguments, *, pool: ToolResult("", {"far_outside_iqr": [], "metrics": {}}))
     return rows
+
+
+@pytest.mark.parametrize(("relief_class", "tool"), (
+    (layer_profiles.RELIEF_CLASS_HEAP, "shape_reference_relief"),
+    (layer_profiles.RELIEF_CLASS_TIER, "shape_reference_tiers"),
+))
+def test_gc_relief_gates_straight_edge_ratio(
+    context: AgentContext, resolved: ResolvedBrief, monkeypatch: pytest.MonkeyPatch, relief_class: str, tool: str,
+) -> None:
+    maps: tuple[str, ...] = ("lower.ted", STYLE_MAP, "upper.ted")
+    rows: list[Mapping[str, Any]] = [
+        {"map": path, "straight_edge_ratio": ratio, "layers": {"relief_class": relief_class}}
+        for path, ratio in zip(maps, POOL_STRAIGHT_EDGE_RATIOS, strict=True)
+    ]
+    calls: list[str] = []
+
+    def generate(_context: AgentContext, name: str, _arguments: dict[str, object]) -> ToolResult:
+        calls.append(name)
+        return ToolResult("", {})
+
+    def measure(document: MapDocument, _check_cancelled: Callable[[], None] | None = None,
+                ) -> regularity.RegularityResult:
+        assert document is context.document
+        assert calls == [tool]
+        return {"findings": [], "symmetry": None, "metrics": {"straight_edge_ratio": EXCESS_STRAIGHT_EDGE_RATIO,
+                "regular_arc_ratio": 0.0, "object_row_count": 0, "straight_band_slope_count": 0}}
+
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", lambda _game, _role: rows)
+    monkeypatch.setattr(registry, "run_tool", generate)
+    monkeypatch.setattr(regularity, "find_regular_shapes", measure)
+
+    outcome: map_layers.LayerAttempt = map_layers.build_relief(context, replace(resolved, pool_maps=maps), SKELETON, SEED)
+
+    assert outcome.gates == (map_layers.FailingMeasure(
+        "straight_edge_ratio", EXCESS_STRAIGHT_EDGE_RATIO, None, STRAIGHT_EDGE_LIMIT_RATIO),)
+    assert outcome.seed_dependent_failure
 
 
 def test_seed_independent_failure_is_not_rerun(context: AgentContext, resolved: ResolvedBrief,
@@ -479,6 +594,65 @@ def test_build_water_turns_off_unused_placeholder_table(
     assert reference.measure_water_bed_share(document) == 0
 
 
+def test_gc_river_course_follows_low_tier(resolved: ResolvedBrief, monkeypatch: pytest.MonkeyPatch) -> None:
+    document: MapDocument = MapDocument.new("land", patches=RIVER_FIXTURE_PATCHES)
+    context: AgentContext = AgentContext(document, None, headless.provider_for(document, None))
+    skeleton: GcSkeleton = replace(SKELETON, entry=RIVER_ENTRY_WORLD, base_site=RIVER_BASE_WORLD)
+    feature: Feature = Feature("river", "centre")
+    request: ResolvedBrief = replace(resolved, brief=replace(resolved.brief, features=(feature,)))
+    columns_world: np.ndarray = np.arange(document.heights.shape[1]) * shaping.CELL
+    low_band: np.ndarray = abs(columns_world - RIVER_LOW_TIER_CENTRE_X_WORLD) <= RIVER_LOW_TIER_HALF_WIDTH_WORLD
+    levels_world: np.ndarray = np.where(low_band, RIVER_LOW_TIER_WORLD, RIVER_HIGH_TIER_WORLD)
+    heights: np.ndarray = np.broadcast_to(np.rint(levels_world / document.height_scale), document.heights.shape)
+    document._apply_plane("heights", slice(None), slice(None), heights.astype(document.heights.dtype),
+                          label="Test river tiers")
+    profile: WaterProfile = replace(DRY_WATER_PROFILE, pond_depth_world=CAMPAIGN_POND_DEPTH_WORLD)
+    row: Mapping[str, Any] = {
+        "map": STYLE_MAP, "layers": {"relief_class": layer_profiles.RELIEF_CLASS_NONE, "water": asdict(profile)}}
+    learned: tools_water.LearnedWater = tools_water.LearnedWater(profile, STYLE_MAP, None, None, None, None)
+    monkeypatch.setattr(map_layers, "read_style_row", lambda _context, _resolved: row)
+    monkeypatch.setattr(tools_water, "read_learned_water", lambda _context, _arguments: learned)
+    monkeypatch.setattr(tools_water, "read_learned_pond_depth_world", lambda _context: profile.pond_depth_world)
+    run_tool: Callable[[AgentContext, str, dict[str, object]], ToolResult] = registry.run_tool
+    carves: list[ToolResult] = []
+
+    def record_carve(current: AgentContext, name: str, arguments: dict[str, object]) -> ToolResult:
+        result: ToolResult = run_tool(current, name, arguments)
+        if name == "carve_path":
+            carves.append(result)
+        return result
+
+    monkeypatch.setattr(registry, "run_tool", record_carve)
+    course: list[list[float]] | None = map_layers._plan_course(document, feature, skeleton, SEED, [], [])
+    assert course is not None
+    points: tuple[tuple[float, float], ...] = tuple((x_world, y_world) for x_world, y_world in course)
+    course_ground_world, _ = draped_streams.measure_course_ground_world(document, points)
+    assert not draped_streams.is_course_beyond_level_bed(course_ground_world, profile.pond_depth_world)
+
+    outcome: map_layers.LayerAttempt = map_layers.build_water(context, request, skeleton, SEED)
+
+    assert len(carves) == 1, outcome.notes
+    assert "draped" not in carves[0].data
+    assert tools_water.has_recorded_water(document)
+    table_world: float | None = reference.read_water_level_world(document)
+    assert table_world is not None
+    assert reference.measure_water_bed_share(document) > 0
+    wet: np.ndarray = document.heights * document.height_scale < table_world
+    assert np.mean(wet & ~census.rasterize_river_channels(document)) <= census.DRY_MAP_MAX_WATER_BED_SHARE
+
+
+def test_flat_map_river_course_and_table_unchanged() -> None:
+    document: MapDocument = MapDocument.new("land", patches=RIVER_FIXTURE_PATCHES)
+    skeleton: GcSkeleton = replace(SKELETON, entry=RIVER_ENTRY_WORLD, base_site=RIVER_BASE_WORLD)
+    course: list[list[float]] | None = map_layers._plan_course(document, Feature("river", "centre"), skeleton, SEED,
+                                                            [], [])
+    assert course == FLAT_RIVER_COURSE_WORLD
+    points: tuple[tuple[float, float], ...] = tuple((x_world, y_world) for x_world, y_world in course)
+    water: tools_water.RiverWater = tools_water.plan_river_water(
+        document, CAMPAIGN_POND_DEPTH_WORLD, None, course_points=points)
+    assert water.table_world == FLAT_RIVER_TABLE_WORLD
+
+
 def test_lake_falls_back_to_campaign_pond_maps(
     context: AgentContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -546,6 +720,42 @@ def style_rows(game: headless.Game) -> list[census.CensusRow]:
     return [census.describe_map(stock, path) for path in (STYLE_MAP, TIER_MAP, TREELESS_MAP)]
 
 
+def test_gc_relief_places_reference_shelves(
+    game: headless.Game, style_rows: list[census.CensusRow], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool: list[census.CensusRow] = [row for row in style_rows if row["map"] == STYLE_MAP]
+    monkeypatch.setattr(map_brief, "read_pool_rows", lambda _game, _role: pool)
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", map_brief.read_pool_rows)
+    request: ResolvedBrief = resolve_brief(game, parse_brief({**DESERT_BRIEF, "style_map": STYLE_MAP, "seed": 0}))
+    document: MapDocument = MapDocument.new("land", patches=f"{request.side_patches}x{request.side_patches}")
+    headless.attach_game(document, game)
+    context: AgentContext = AgentContext(document, game, headless.provider_for(document, game))
+    frame: map_layers.LayerAttempt = map_layers.build_frame_canvas(context, request, None, 0)
+    assert not frame.gates, frame.notes
+    skeleton: GcSkeleton = plan_brief_skeleton(document, request, pool)
+    place_skeleton_markers(context, skeleton)
+    run_tool: Callable[[AgentContext, str, dict[str, object]], ToolResult] = registry.run_tool
+    shelf_results: list[ToolResult] = []
+
+    def record_shelves(current: AgentContext, name: str, arguments: dict[str, object]) -> ToolResult:
+        result: ToolResult = run_tool(current, name, arguments)
+        if name == "place_rock_shelves":
+            shelf_results.append(result)
+        return result
+
+    monkeypatch.setattr(registry, "run_tool", record_shelves)
+    outcome: map_layers.LayerAttempt = map_layers.build_relief(context, request, skeleton, 0)
+
+    assert len(shelf_results) == 1, outcome.notes
+    shelves_placed: object = shelf_results[0].data["shelves_placed"]
+    assert isinstance(shelves_placed, int) and shelves_placed > 0
+    comparison: ToolResult = tools_reference.compare_to_census(context, {"reference_map": STYLE_MAP}, pool=pool)
+    metrics: Mapping[str, census.MetricComparison] = cast(dict[str, census.MetricComparison], comparison.data["metrics"])
+    for name in census.PLAYABLE_SLOPE_METRICS:
+        metric: census.MetricComparison = metrics[name]
+        assert metric["reference_minimum_allowed"] <= metric["value"] <= metric["reference_maximum_allowed"], name
+
+
 @pytest.fixture
 def stock_context(game: headless.Game, style_rows: list[census.CensusRow],
                   context: AgentContext, monkeypatch: pytest.MonkeyPatch) -> AgentContext:
@@ -591,6 +801,51 @@ def test_treeless_style_map_skips_woodland_with_note(stock_context: AgentContext
     assert any("no forest" in note for note in outcome.notes)
 
 
+def test_gc_dressing_closes_forest_from_skeleton_base(
+    resolved: ResolvedBrief, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker_sites: tuple[tuple[str, tuple[float, float]], ...] = (
+        (gameplay.ENTRY_NAME, SKELETON.entry), (gameplay.GC_MARKER_TYPES["defender_position"], SKELETON.base_site))
+    document: MapDocument = gameplay_map(
+        [record(index, name, (*position_world, 0.0)) for index, (name, position_world) in enumerate(marker_sites)],
+        size=GC_DRESSING_GRID_CELLS, bounds=GC_DRESSING_BOUNDS_WORLD)
+    context: AgentContext = AgentContext(document, None, retype_provider(document))
+    crc: Callable[[str], int] = kernel.import_kernel_module("crc").eaw_crc32
+    context.provider.names.update({crc(name): name for name, _ in marker_sites})
+    style_row: dict[str, object] = {"map": STYLE_MAP, "layers": {
+        "relief_class": layer_profiles.RELIEF_CLASS_NONE, "forest": asdict(GC_TEST_GROVE)}}
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", lambda _game, _role: [style_row])
+    run_tool: Callable[[AgentContext, str, dict[str, object]], ToolResult] = registry.run_tool
+    forest_results: list[ToolResult] = []
+
+    def run_with_fixture_assets(current: AgentContext, name: str, arguments: dict[str, object]) -> ToolResult:
+        if name == "scatter_objects":
+            # Use a fixture template in the real scatter tool so the test needs no game assets.
+            if arguments["preset"] == tools_objects.REFERENCE_DRESSING_PRESET:
+                return ToolResult("", {})
+            assert arguments["preset"] == "forest_stand"
+            arguments = {key: value for key, value in arguments.items() if key not in ("preset", "reference_map")}
+            arguments["types_with_weights"] = [{"type": GC_TEST_TREE_TYPE, "weight": 1}]
+        result: ToolResult = run_tool(current, name, arguments)
+        if name == "close_forest_ground":
+            forest_results.append(result)
+        return result
+
+    monkeypatch.setattr(registry, "run_tool", run_with_fixture_assets)
+    outcome: map_layers.LayerAttempt = map_layers.build_dressing(context, resolved, SKELETON, SEED)
+
+    assert forest_results and forest_results[0].data.get("forest_hectares", 0) > 0, outcome.notes
+    assert any(context.provider.type_name(placed) == GC_TEST_TREE_TYPE for placed in document.objects), outcome.notes
+    vehicle_ground: np.ndarray = balance.crossable(document.passability, balance.DEFAULT_CLASS)
+    for index, (name, position_world) in enumerate(marker_sites):
+        marker: ObjectInfo = document.object(index)
+        assert context.provider.type_name(marker) == name.upper()
+        assert marker.position[:2] == position_world
+        column: int = round(position_world[0] / shaping.CELL)
+        row: int = round(position_world[1] / shaping.CELL)
+        assert vehicle_ground[row, column], position_world
+
+
 def test_textures_loaded_before_relief(stock_context: AgentContext, style_rows: list[census.CensusRow]) -> None:
     resolved: ResolvedBrief = resolve_brief(stock_context.game, parse_brief({"map_type": "gc_land",
         "planet": "Tatooine", "style_map": STYLE_MAP}))
@@ -631,3 +886,27 @@ def test_explicit_lake_is_built_from_wet_members_of_the_brief_pool(
     assert profiles[-1]["pond_area_hectares"] == (12.0, 12.0)
     assert profiles[-1]["pond_depth_world"] == 17.0
     assert profiles[-1]["shore_slope_degrees"] == 15.0
+
+
+def test_gc_dressing_clears_rocks_standing_on_markers(resolved: ResolvedBrief, monkeypatch: pytest.MonkeyPatch) -> None:
+    entry_x, entry_y = SKELETON.entry
+    near_rock_world: tuple[float, float] = (entry_x + MARKER_ROCK_OFFSET_WORLD, entry_y)
+    far_rock_world: tuple[float, float] = SKELETON.base_site
+    placed_sites: tuple[tuple[str, tuple[float, float]], ...] = (
+        (gameplay.ENTRY_NAME, SKELETON.entry), (GC_TEST_ROCK_TYPE, near_rock_world), (GC_TEST_ROCK_TYPE, far_rock_world))
+    document: MapDocument = gameplay_map(
+        [record(index, name, (*position_world, 0.0)) for index, (name, position_world) in enumerate(placed_sites)],
+        size=GC_DRESSING_GRID_CELLS, bounds=GC_DRESSING_BOUNDS_WORLD)
+    context: AgentContext = AgentContext(document, None, retype_provider(document))
+    crc: Callable[[str], int] = kernel.import_kernel_module("crc").eaw_crc32
+    context.provider.names.update({crc(name): name for name, _ in placed_sites})
+    style_row: dict[str, object] = {"map": STYLE_MAP, "layers": {"relief_class": layer_profiles.RELIEF_CLASS_NONE}}
+    monkeypatch.setattr(layer_profiles, "read_pool_rows", lambda _game, _role: [style_row])
+    monkeypatch.setattr(registry, "run_tool", lambda *_args: ToolResult("", {}))
+
+    outcome: map_layers.LayerAttempt = map_layers.build_dressing(context, resolved, SKELETON, SEED)
+
+    rock_positions: list[tuple[float, float]] = [
+        placed.position[:2] for placed in document.objects if context.provider.type_name(placed) == GC_TEST_ROCK_TYPE.upper()]
+    assert rock_positions == [far_rock_world], outcome.notes
+    assert any("Removed 1 rocks" in note for note in outcome.notes)

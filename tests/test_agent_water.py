@@ -30,6 +30,11 @@ except kernel.KernelNotFound as error:
     pytest.skip(str(error), allow_module_level=True)
 
 MAP_PATCHES = "10x10"
+RIVER_TIER_PATCHES = "2x2"
+RIVER_LOW_TIER_WORLD = 50.0
+RIVER_HIGH_TIER_WORLD = 150.0
+RIVER_TIER_POND_DEPTH_WORLD = 20.0
+RIVER_LOW_TIER_COURSE_WORLD = ((0.0, 400.0), (1240.0, 400.0))
 SHIPPED_SIDE_WORLD = 6200.0
 SEEDS: tuple[int, ...] = (0, 1, 2)
 ENDOR_MAP = "DATA/ART/MAPS/_MP_LAND_ENDOR.TED"
@@ -809,6 +814,25 @@ def test_river_floor_datum_unchanged_by_frame(shipped_rows: list[census.CensusRo
     assert framed.data["hill_vertices_in_play_area"] + framed.data["spur_vertices_in_play_area"] > 0
     assert measure_floor_world(document) != raw_floor_before_world
     assert tools_water.plan_river_water(document, ENDOR_WATER.pond_depth_world, None).floor_world == floor_before_world
+
+
+def test_river_table_uses_course_ground_on_lower_tier() -> None:
+    document: MapDocument = MapDocument.new("land", patches=RIVER_TIER_PATCHES)
+    rows_world: np.ndarray = np.arange(document.heights.shape[0]) * shaping.CELL
+    low_tier: np.ndarray = rows_world <= RIVER_LOW_TIER_COURSE_WORLD[0][1]
+    levels_world: np.ndarray = np.where(low_tier, RIVER_LOW_TIER_WORLD, RIVER_HIGH_TIER_WORLD)
+    levels: np.ndarray = np.rint(levels_world[:, None] / document.height_scale)
+    heights: np.ndarray = np.broadcast_to(levels, document.heights.shape).astype(document.heights.dtype)
+    document._apply_plane("heights", slice(None), slice(None), heights, label="Test river tiers")
+
+    map_water: tools_water.RiverWater = tools_water.plan_river_water(document, RIVER_TIER_POND_DEPTH_WORLD, None)
+    course_water: tools_water.RiverWater = tools_water.plan_river_water(
+        document, RIVER_TIER_POND_DEPTH_WORLD, None, course_points=RIVER_LOW_TIER_COURSE_WORLD)
+
+    assert map_water.floor_world == pytest.approx(RIVER_HIGH_TIER_WORLD, abs=document.height_scale)
+    assert course_water.floor_world == pytest.approx(RIVER_LOW_TIER_WORLD, abs=document.height_scale)
+    assert course_water.table_world == pytest.approx(
+        course_water.floor_world - RIVER_TIER_POND_DEPTH_WORLD, abs=1.0)
 
 
 def measure_world(document: MapDocument) -> np.ndarray:

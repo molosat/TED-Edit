@@ -50,6 +50,12 @@ PLACEMENT_PAIR_SIZE = 2
 REACHABLE_SNAP_WORLD = (540., 740.)
 MARKER_POCKET_TARGET_WORLD = (1000., 800.)
 POCKET_HALF_WIDTH_CELLS = 2
+SEALED_POCKET_MAP_SIDE_VERTICES = 121
+SEALED_POCKET_LATERAL_OFFSET_WORLD = 1300.
+# The wall is farther from the anchor than the planner's entire local snap radius.
+SEALED_POCKET_HALF_WIDTH_CELLS = 8
+OPEN_ANCHOR_NEAR_FALLBACK_WORLD = (810., 1775.)
+OPEN_REINFORCEMENT_ANCHORS_WORLD = ((400.5, 860.5), (600.5, 720.5), (800.5, 900.5))
 IMPASSABLE_CODE = 0x100
 MAP_PATH = "DATA/MAPS/_LAND_PLANET_TATOOINE_01.TED"
 
@@ -113,6 +119,51 @@ def test_reinforcement_caps_follow_cap_order_inward(
     chain: list[GcPlacement] = [placement for placement in placements if placement.kind == "reinforcement_point"]
     assert [placement.type_name for placement in chain] == list(CAPS[:len(ANCHORS_WORLD)])
     assert [placement.position for placement in chain] == list(ANCHORS_WORLD)
+
+
+def test_reinforcement_anchor_in_sealed_pocket_slides_toward_axis(
+    skeleton: GcSkeleton, profile: GcArrangementProfile,
+) -> None:
+    axis_x, axis_y = ANCHORS_WORLD[-1]
+    anchor: Point = (axis_x, axis_y + SEALED_POCKET_LATERAL_OFFSET_WORLD)
+    target_column, target_row = (round(coordinate / shaping.CELL) for coordinate in anchor)
+    left, right = target_column - SEALED_POCKET_HALF_WIDTH_CELLS, target_column + SEALED_POCKET_HALF_WIDTH_CELLS
+    bottom, top = target_row - SEALED_POCKET_HALF_WIDTH_CELLS, target_row + SEALED_POCKET_HALF_WIDTH_CELLS
+    side_world: float = (SEALED_POCKET_MAP_SIDE_VERTICES - 1) * shaping.CELL
+    shape: tuple[int, int] = (SEALED_POCKET_MAP_SIDE_VERTICES, SEALED_POCKET_MAP_SIDE_VERTICES)
+    codes: np.ndarray = np.full(shape, slope_rule.CLEAR)
+    codes[[bottom, top], left:right + 1] = IMPASSABLE_CODE
+    codes[bottom:top + 1, [left, right]] = IMPASSABLE_CODE
+    document: MapDocument = gameplay_map(size=shape[0], bounds=((0., 0.), (side_world, side_world)), codes=codes)
+    # The later open anchor is close enough to the first fallback target to compete for space.
+    open_anchors: tuple[Point, ...] = (*ANCHORS_WORLD[:-1], OPEN_ANCHOR_NEAR_FALLBACK_WORLD)
+    skeleton = replace(skeleton, reinforcement_anchors=(*open_anchors[:-1], anchor, open_anchors[-1]))
+    requested_count: int = len(skeleton.reinforcement_anchors)
+
+    placements, notes = plan_gc_gameplay(
+        document, skeleton, replace(profile, kinds={}), {"reinforcement_points": requested_count}, SEED,
+    )
+
+    assert len(placements) == requested_count
+    assert not notes
+    placed_positions: set[Point] = {placement.position for placement in placements}
+    assert placed_positions.issuperset(open_anchors)
+    [moved_position] = placed_positions.difference(open_anchors)
+    assert axis_y < moved_position[1] < anchor[1]
+    ground: PadGround = PadGround.for_points(document, ())
+    entry_ground: PadGround = gc_gameplay._restrict_to_entry_ground(document, ground, skeleton.entry)
+    assert entry_ground.can_stand_clear_of_structures(moved_position)
+
+
+def test_reachable_reinforcement_anchors_do_not_move(
+    document: MapDocument, skeleton: GcSkeleton, profile: GcArrangementProfile,
+) -> None:
+    skeleton = replace(skeleton, reinforcement_anchors=OPEN_REINFORCEMENT_ANCHORS_WORLD)
+
+    placements, notes = plan_gc_gameplay(document, skeleton, replace(profile, kinds={}), {}, SEED)
+
+    assert tuple(placement.position for placement in placements) == OPEN_REINFORCEMENT_ANCHORS_WORLD
+    assert not notes
 
 
 def test_cramped_base_places_what_fits_and_notes_shortfall(

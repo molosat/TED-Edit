@@ -24,7 +24,7 @@ from tededit.templates import TemplateProvider
 from . import base_backing, bridge_decks, census, layer_profiles, playability, reference, regularity, tools_layout
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
-from .tools_objects import classify_dressing_category, find_forest_ground
+from .tools_objects import POSITION_DIMENSIONS, classify_dressing_category, find_forest_ground
 from .tools_paint import ROUTE_CORE_SLOT_KEY
 from .tools_sites import GAMEPLAY_KEEP_CLEAR_RADIUS_WORLD
 from .tools_sites_pockets import build_approach_crossable, read_base_exits, read_reference_approach_range
@@ -103,7 +103,7 @@ class ForestPlaces:
     """What forest never closes, read from the document."""
     keep_open: np.ndarray
     clearings: list[tuple[str, np.ndarray]]       # marker discs, by marker name, that need a vehicle way home
-    home_world: tuple[float, float] | None        # the Team_00 base marker
+    home_world: tuple[float, float] | None        # the Team_00 base marker or the supplied home
     trail_web: np.ndarray
     shoulder_world: np.ndarray                    # the road shoulder drawn at each cell (build_shoulder_field)
     wedge_barred: np.ndarray                      # roads with the learned p10 shoulder, and every disc
@@ -249,7 +249,8 @@ def build_dead_end_discs(trail_web: np.ndarray) -> list[KeepOpenDisc]:
 
 
 def read_forest_places(context: AgentContext, profile: ForestProfile, generator: np.random.Generator,
-                       yard_radius_world: float = relief_generator.BASE_YARD_RADIUS_WORLD) -> ForestPlaces:
+                       yard_radius_world: float = relief_generator.BASE_YARD_RADIUS_WORLD, *,
+                       fallback_home_world: tuple[float, float] | None = None) -> ForestPlaces:
     """The places forest keeps open; close_forest_ground passes its learned yard, while layout and woodland callers,
     which never read the reference map, keep relief's yard."""
     document: MapDocument = context.document
@@ -265,9 +266,10 @@ def read_forest_places(context: AgentContext, profile: ForestProfile, generator:
     clearings: list[tuple[str, np.ndarray]] = [
         (disc.name, forest_ground.measure_grid_distances_world(trail_web.shape, disc.position_world)
          <= disc.radius_world) for disc in marker_discs]
-    home: list[tuple[float, float]] = [marker.position_world for marker in base_backing.read_team_markers(
-        document, context.provider) if marker.team == HOME_TEAM]
-    return ForestPlaces(keep_open, clearings, home[0] if home else None, trail_web, shoulder_world, wedge_barred)
+    # GC uses the defender site as the vehicle anchor because it has no Team_00 base marker.
+    home_world: tuple[float, float] | None = next((marker.position_world for marker in base_backing.read_team_markers(
+        document, context.provider) if marker.team == HOME_TEAM), fallback_home_world)
+    return ForestPlaces(keep_open, clearings, home_world, trail_web, shoulder_world, wedge_barred)
 
 
 def find_bridge_ground(document: MapDocument, reach_world: float) -> np.ndarray:
@@ -839,7 +841,10 @@ def close_forest_ground(context: AgentContext, arguments: dict[str, Any]) -> Too
                           {"changed": False, **learned_data})
     # One seeded stream draws the shoulder, then the groves, so a seed always gives the same mask.
     generator: np.random.Generator = np.random.default_rng(seed)
-    places: ForestPlaces = read_forest_places(context, learned.profile, generator, learned.yard_radius_world)
+    home: list[float] | None = arguments.get("home")
+    fallback_home_world: tuple[float, float] | None = (home[0], home[1]) if home is not None else None
+    places: ForestPlaces = read_forest_places(context, learned.profile, generator, learned.yard_radius_world,
+                                             fallback_home_world=fallback_home_world)
     missing: str | None = describe_missing_layer(context, mode, places)
     if missing is not None:
         return ToolResult(f"No forest ground closed: {missing}", {"changed": False, **learned_data})
@@ -945,6 +950,9 @@ def register_forest_tools() -> None:
         "approach range and ring cap, which relief and base backing own).", {
             "type": "object", "additionalProperties": False, "required": ["seed"], "properties": {
                 "seed": {"type": "integer"},
+                "home": {"type": "array", "items": {"type": "number"},
+                         "minItems": POSITION_DIMENSIONS, "maxItems": POSITION_DIMENSIONS,
+                         "description": "Use [x, y] in world units as home when there is no Team_00 base marker."},
                 "reference_map": {"type": "string",
                                   "description": "Shipped land map path or file name to learn from, e.g. "
                                                  "_MP_LAND_ENDOR.TED."},
