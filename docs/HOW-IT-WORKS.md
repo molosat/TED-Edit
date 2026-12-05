@@ -281,6 +281,9 @@ look generated. At the end, `compare_views` renders game-camera views beside the
 `record_review` stores a score for each. `save_map_as` refuses to save until a review follows the
 last edit, and returns a scorecard per layer.
 
+AI-generated Galactic Conquest maps are a Preview: the first version of the feature, which will keep
+improving, so a generated map may still need hand edits.
+
 A Galactic Conquest land map is built in one call. The `make_map` prompt has the agent write a
 brief that names a planet or environment family and any features you asked for, and
 `preview_brief` shows the defaults: the shipped style map, map size, gameplay counts and a seed

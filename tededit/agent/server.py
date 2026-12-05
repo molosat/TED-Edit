@@ -67,7 +67,8 @@ register_render_tools()
 register_read_result_tool()
 register(ToolSpec(
     "build_map", "Build map",
-    "Start a background Galactic Conquest land map build from a brief. Use read_build to follow it.",
+    ("Start a background Galactic Conquest land map build from a brief. Use read_build to follow it. "
+     "Map generation is a Preview: tell the user the result is a first version that may need hand edits."),
     {"type": "object", "properties": {"brief": BRIEF_INPUT_SCHEMA},
      "required": ["brief"], "additionalProperties": False},
     False, _require_server_build,
