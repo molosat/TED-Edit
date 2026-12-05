@@ -104,7 +104,7 @@ def require_kernel() -> None:
     try:
         kernel.locate_kernel()
     except kernel.KernelNotFound:
-        pytest.skip("Format kernel unavailable at configured TEDEDIT_FORMAT_DIR")
+        pytest.skip("Format kernel unavailable")
 
 
 def synthetic_land() -> tuple[MapDocument, TemplateProvider, reference.ReferenceMap]:

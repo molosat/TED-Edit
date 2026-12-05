@@ -1,7 +1,7 @@
 """the mesh pass plans trail cells cell first. It rings an island of rough ground the reference's
 cell size with a trail round the island's far side from the web, ponds only up to the reference's share of open
 cells; an unserved destination names the wall that blocked it; plan_markers warns when its bases argument is a
-what-if. Synthetic maps; the what-if test needs the format kernel (TEDEDIT_FORMAT_DIR)."""
+what-if. Synthetic maps; the what-if test needs the format kernel."""
 from __future__ import annotations
 
 import math

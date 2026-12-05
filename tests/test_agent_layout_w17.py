@@ -4,7 +4,7 @@ choke_report counting cover from obstacle footprints, and no clearing destinatio
 gap 1: rim exits follow the reference's density on open road ground, the purpose gate judges the ones the plan chose,
 and a dead-end tip climbing a rim mass is cut back. trails close cells toward the learned mesh
 density within the learned trail share, and pads placed before routes get trails. Synthetic maps; the learned-share
-test needs the stock game and the regrade test the format kernel (TEDEDIT_FORMAT_DIR)."""
+test needs the stock game and the regrade test the format kernel."""
 from __future__ import annotations
 
 from dataclasses import replace

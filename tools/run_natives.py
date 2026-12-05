@@ -18,7 +18,7 @@ the selection and its reasons and the totals say PARTIAL (selected k of N
 native files) unless it chose every file. ``--write-evidence`` is a full run
 that traces every process (tools/native_trace, each started process inside
 a select_natives.Census job) and, when GREEN from a clean checkout whose snapshot
-(trees, external roots, environment) did not change during the run, writes
+(checkout, external roots, environment) did not change during the run, writes
 the selector's evidence (``--evidence`` chooses the file). The selector
 covers the TED-Edit checkout and the declared external roots only;
 machine drift is left to the nightly full run. See tools/select_natives.py.
@@ -163,8 +163,7 @@ TEDEDIT_NATIVE_RENDERER removed (native windows on both renderers),
 PYTHONPATH starting with "." and tools/, TEDEDIT_TEST_TIMEOUT,
 TEDEDIT_TEST_KILL_GRACE_SECONDS, TEDEDIT_TEST_HANG_DIR and
 TEDEDIT_NATIVE_JOURNAL_DIR the runner's own, and
-TEDEDIT_THUMBNAIL_BACKEND=fake unless set. TEDEDIT_REAL_MAP is the caller's to set, and so is TEDEDIT_FORMAT_DIR,
-which only overrides the in-repo kernel (kernel/).
+TEDEDIT_THUMBNAIL_BACKEND=fake unless set. TEDEDIT_REAL_MAP is the caller's to set.
 """
 
 import argparse
@@ -1480,10 +1479,7 @@ def main(argv: list[str] | None = None) -> int:
     junit: NativeJUnit | None = NativeJUnit(args.junitxml) if args.junitxml else None
     run = Run(log, args.timeout, extra, args.partial, evidence=args.write_evidence,
               stop_on_failure=args.stop_on_failure, junit=junit)
-    kernel_override: str | None = os.environ.get("TEDEDIT_FORMAT_DIR")
-    # Without the override the kernel is kernel/ in this checkout, so the head already names it.
-    kernel_label: str = git_head(kernel_override) if kernel_override else "in-repo"
-    run.write(f"head {git_head(ROOT)} kernel {kernel_label} "
+    run.write(f"head {git_head(ROOT)} kernel in-repo "
               f"files {len(files)} start {time.strftime('%H:%M:%S')}" + (" PARTIAL" if args.partial else "")
               + (" SELECTED" if selection is not None else "") + (" EVIDENCE" if args.write_evidence else ""))
     run.write(f"results {run.run_dir}")
@@ -1536,16 +1532,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def evidence_preconditions(log):
-    """SystemExit when the run could never write evidence: a tree (the
-    checkout or the kernel's) that is not clean, or a log folder inside the
-    checkout (the run directory would make it dirty)."""
+    """Require a clean checkout and a log folder outside it."""
     folder = log.resolve().parent
     if folder == ROOT.resolve() or ROOT.resolve() in folder.parents:
         raise SystemExit("--write-evidence: put the log outside the checkout (its results folder would dirty it)")
-    for base in select_natives.Trees.of(ROOT).bases.values():
-        problems = select_natives.clean_checkout(base)
-        if problems:
-            raise SystemExit(f"--write-evidence: {problems[0]}; evidence describes committed trees")
+    problems: list[str] = select_natives.clean_checkout(ROOT)
+    if problems:
+        raise SystemExit(f"--write-evidence: {problems[0]}; evidence describes a committed checkout")
 
 
 def evidence_target(path):
@@ -1567,8 +1560,7 @@ def finish_evidence(run, status, start, path):
     one after the last process ended; True when written."""
     excluded = evidence_exclusions(run, path)
     problems = [] if status == "GREEN" else [f"the run is {status.split(' (')[0]}, not GREEN"]
-    for base in select_natives.Trees.of(ROOT).bases.values():
-        problems += select_natives.clean_checkout(base)
+    problems += select_natives.clean_checkout(ROOT)
     end = select_natives.snapshot(ROOT, excluded=excluded)
     changed = select_natives.compare_snapshots(start, end)
     if changed:

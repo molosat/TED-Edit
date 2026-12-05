@@ -51,9 +51,9 @@ to `tededit/scripting.py`, which runs it against a document as a single undo ent
 
 The repository has one Python package, `tededit`, beside the format kernel and a small C++
 renderer. The kernel is separate from the editor so the file code has no Qt dependencies and
-can be tested on its own. The editor reaches it only through `tededit/kernel.py`, which finds the
-`kernel/` folder and imports its
-modules on first use.
+can be tested on its own. The editor reaches it only through `tededit/kernel.py`, which uses the
+frozen bundle's kernel when frozen and the repository's `kernel/` folder when run from source.
+It imports kernel modules on first use.
 
 Inside `tededit/` there are four large subpackages. `ui/` builds the window, `controllers/` holds
 the tool logic that both interfaces share, `d3d/` draws the Direct3D 9 scene and `agent/` provides

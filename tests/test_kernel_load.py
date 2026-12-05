@@ -70,9 +70,3 @@ def test_reader_failures_leave_other_layers_available(tmp_path):
     assert model.light is not None and model.layers is not None
     assert set(model.errors) == {"texture", "passability"}
     assert "structure-ambiguous" in model.errors["texture"]
-
-
-def test_missing_kernel_has_clear_error(monkeypatch, tmp_path):
-    monkeypatch.setenv("TEDEDIT_FORMAT_DIR", str(tmp_path))
-    with pytest.raises(KernelNotFound, match="TEDEDIT_FORMAT_DIR"):
-        locate_kernel()

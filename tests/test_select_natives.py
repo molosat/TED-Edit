@@ -1,8 +1,8 @@
 """tools/select_natives.py and tools/native_trace: the native-file selection
 errs only towards more files, and its evidence cannot silently go stale.
 
-Most cases build two small git repositories (the TED-Edit tree and a kernel
-tree) and three external roots (a Python installation, a game folder, a real
+Most cases build a small TED-Edit checkout with kernel/ and three
+external roots (a Python installation, a game folder, a real
 map), write the trace files the tracer would have written for two native
 files, assemble evidence from them as tools/run_natives.py --write-evidence
 does, change something and select. The tracer and census cases run real
@@ -45,7 +45,6 @@ FILES = {
     "tests/test_native_b.py": "def test_b():\n    pass\n",
 }
 KERNEL_FILES = {
-    ".gitignore": "__pycache__/\n",
     "README.md": "kernel\n",
     "formats/grammar.py": "G = 1\n",
     "formats/table.dat": "table",
@@ -72,12 +71,12 @@ def _repository(folder, files):
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch):
-    """The TED-Edit checkout and the external
-    roots (declared_roots replaced by three small ones)."""
-    repo, kernel, roots = tmp_path / "repo", tmp_path / "kernel", tmp_path / "roots"
-    _repository(repo, FILES)
-    _repository(kernel, KERNEL_FILES)
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Build a checkout with its kernel and three small external roots."""
+    repo: Path = tmp_path / "repo"
+    kernel: Path = repo / "kernel"
+    roots: Path = tmp_path / "roots"
+    _repository(repo, FILES | {f"kernel/{name}": content for name, content in KERNEL_FILES.items()})
     python, game, real_map = roots / "python", roots / "game", roots / "map.ted"
     (python / "Lib").mkdir(parents=True)
     (python / "Lib" / "os.py").write_text("OS = 1\n", encoding="utf-8")
@@ -88,7 +87,6 @@ def world(tmp_path, monkeypatch):
     real_map.write_bytes(b"ted")
     declared = {"python": python, "game": game, "real map": real_map}
     monkeypatch.setattr(select_natives, "declared_roots", lambda root, env=None: dict(declared))
-    monkeypatch.setitem(ENV, "TEDEDIT_FORMAT_DIR", str(kernel / "tools"))
     return SimpleNamespace(repo=repo, kernel=kernel, python=python, game=game, map=real_map, tmp=tmp_path,
                            declared=declared)
 
@@ -244,8 +242,8 @@ def test_a_python_change_in_the_kernel_tree_selects_its_users(built):
     _write(w.kernel, "formats/grammar.py", "G = 2\n")
     files, selection = _select(w, evidence)
     assert files == ["tests/test_native_a.py"]
-    assert "<kernel>/formats/grammar.py changed" in selection.reasons[files[0]]
-    _git(w.kernel, "commit", "-qam", "grammar")
+    assert "<root>/kernel/formats/grammar.py changed" in selection.reasons[files[0]]
+    _git(w.repo, "commit", "-qam", "grammar")
     assert _select(w, evidence)[0] == ["tests/test_native_a.py"]
 
 
@@ -303,7 +301,7 @@ def test_a_path_that_resolves_elsewhere_selects_its_users(built, monkeypatch):
     lambda w: _write(w.repo, "tests/new_helper.py", "X = 1\n"),                   # not an offscreen test file
     lambda w: _write(w.repo, "local.ted", "ignored by git, still a tree file"),
     lambda w: (w.repo / "tededit" / "plugins").mkdir(),                           # an empty folder (a namespace package)
-    lambda w: _write(w.kernel, "tools/late_plugin.py", "P = 1\n"),                 # the kernel tree too
+    lambda w: _write(w.kernel, "tools/late_plugin.py", "P = 1\n"),
     lambda w: (w.kernel / "formats/table.dat").unlink(),
 ])
 def test_an_added_deleted_or_renamed_tree_file_selects_everything(built, change):
@@ -546,7 +544,7 @@ def test_configuration_runner_and_non_python_changes_select_everything(built, na
 def test_a_non_python_change_in_the_kernel_tree_selects_everything(built):
     w, evidence = built
     _write(w.kernel, "formats/table.dat", "TABLE")
-    _everything(w, evidence, "<kernel>/formats/table.dat is not Python source")
+    _everything(w, evidence, "<root>/kernel/formats/table.dat is not Python source")
 
 
 def test_changed_from_widens_the_change(world):
@@ -903,18 +901,10 @@ def test_the_real_roots_cover_the_interpreter_and_bundled_native_libraries():
     assert select_natives._under(select_natives._canonical(numpy_libs[0]), {select_natives._canonical(holder)})
 
 
-def test_a_root_the_kernel_is_when_it_is_not_in_git(tmp_path):
-    loose = tmp_path / "loose" / "tools"
-    loose.mkdir(parents=True)
-    roots = REAL_DECLARED_ROOTS(TOOLS.parent, {"TEDEDIT_FORMAT_DIR": str(loose)})
-    assert roots["kernel"] == loose
-
-
 def test_the_in_repo_kernel_is_covered_by_the_ted_edit_tree() -> None:
-    no_override: dict[str, str] = {}
-    assert select_natives.kernel_folder(TOOLS.parent, no_override) == TOOLS.parent / "kernel"
-    assert select_natives.kernel_tree(TOOLS.parent, no_override) is None
-    assert "kernel" not in REAL_DECLARED_ROOTS(TOOLS.parent, no_override)
+    root: Path = TOOLS.parent
+    assert select_natives.Trees(root).key(root / "kernel") == "<root>/kernel"
+    assert "kernel" not in REAL_DECLARED_ROOTS(root, {})
 
 
 def test_the_real_map_and_game_variable_are_roots(tmp_path):
@@ -931,7 +921,7 @@ def test_the_real_map_and_game_variable_are_roots(tmp_path):
     lambda w: _write(w.repo, "tededit/late.py", "X = 1\n"),                 # an untracked tree file
     lambda w: _write(w.repo, "late.ted", "ignored"),                        # an ignored one
     lambda w: _write(w.repo, "tededit/core.py", "def core():\n    return 1\n"),   # same bytes, new mtime
-    lambda w: _git(w.kernel, "commit", "-q", "--allow-empty", "-m", "moved"),     # the kernel's HEAD
+    lambda w: _git(w.repo, "commit", "-q", "--allow-empty", "-m", "moved"),
 ])
 def test_any_change_between_the_snapshots_is_reported(world, change):
     w = world
@@ -1230,11 +1220,6 @@ def test_unreadable_evidence_selects_everything(built):
     _everything(w, evidence)
 
 
-def test_another_kernel_location_selects_everything(built):
-    w, evidence = built
-    _everything(w, evidence, env=dict(ENV, TEDEDIT_FORMAT_DIR=str(w.tmp / "elsewhere")))
-
-
 @pytest.mark.parametrize("name", ["PATH", "TEMP", "LOCALAPPDATA", "QSG_RHI_BACKEND", "QT_SCALE_FACTOR",
                                   "SOME_NEW_VARIABLE", "TEDEDIT_NATIVE_COLD_CACHE"])
 def test_any_inherited_variable_is_environment(built, name):
@@ -1309,8 +1294,8 @@ def test_the_seconds_estimate_comes_from_the_evidence_run(built):
     ("<root>", "x/conftest.py", "added", "all"), ("<root>", "lib/thing.pth", "added", "all"),
     ("<root>", "tededit/style.qss", "modified", "all"), ("<root>", ".gitignore", "modified", "all"),
     ("<root>", "native/tedrender/src.cpp", "modified", "all"), ("<root>", "tools/native_results.py", "modified", "all"),
-    ("<root>", "tededit/new/", "added", "all"), ("<kernel>", "tools/tests/test_k.py", "added", "listers"),
-    ("<kernel>", "tools/run_natives.py", "modified", "none"), ("<kernel>", "tools/x.dat", "modified", "all"),
+    ("<root>", "tededit/new/", "added", "all"), ("<root>", "kernel/formats/tests/test_k.py", "added", "listers"),
+    ("<root>", "kernel/formats/run_natives.py", "modified", "none"), ("<root>", "kernel/formats/x.dat", "modified", "all"),
 ])
 def test_classify(prefix, path, status, verdict):
     assert select_natives.classify(prefix, path, status)[0] == verdict

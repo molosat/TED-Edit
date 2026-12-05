@@ -1527,7 +1527,6 @@ def roots(project, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(run_natives.select_natives, "declared_roots", lambda root, env=None: dict(declared))
     monkeypatch.setattr(run_natives.select_natives, "hash_table", lambda base, table: (
         {name: list(entry[:2]) + (["-"] if entry[0] >= 0 else list(entry[2:])) for name, entry in table.items()}, []))
-    monkeypatch.setenv("TEDEDIT_FORMAT_DIR", str(data / "no-kernel"))
     return data
 
 

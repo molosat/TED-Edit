@@ -90,7 +90,8 @@ PyInstaller. The user guide's "Installing and running" section covers that build
 
 ## How it works
 
-The format kernel in `kernel/eaw_formats` reads and writes the game files, and a `MapDocument`
+The format kernel reads and writes the game files. The editor loads it from the frozen
+bundle or, when run from source, from `kernel/` in this repository. A `MapDocument`
 above it holds one open map with its undo history for the editor, command line and MCP server.
 [How TED-Edit works](docs/HOW-IT-WORKS.md) follows a map from opening through an edit to saving,
 with the files to read first. The [architecture map](docs/architecture.md) lists every system.

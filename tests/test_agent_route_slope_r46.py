@@ -1,6 +1,6 @@
 """crossing legs stay on the deck axis, apply_layout replaces its own stored paths,
 the route-slope gate skips decks and names the path, position and cause, and spur destinations keep off channel lips.
-Synthetic maps; the gate tests need the format kernel (TEDEDIT_FORMAT_DIR) for the slope rule."""
+Synthetic maps; the gate tests need the format kernel for the slope rule."""
 from __future__ import annotations
 
 from dataclasses import replace

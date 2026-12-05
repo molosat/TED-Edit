@@ -77,7 +77,7 @@ def self_check_game(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> headless
     try:
         kernel.locate_kernel()
     except kernel.KernelNotFound:
-        pytest.skip("Format kernel unavailable at configured TEDEDIT_FORMAT_DIR")
+        pytest.skip("Format kernel unavailable")
     root: Path = tmp_path / "game"
     # Brush planes reach the bytes only at save (MapDocument.preview_bytes), so the map is saved, then installed.
     saved: Path = tmp_path / "rippled.ted"

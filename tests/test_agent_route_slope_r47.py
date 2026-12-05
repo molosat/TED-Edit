@@ -2,7 +2,7 @@
 tails included, without touching recorded plates; the playability report lists every over-limit run; regrade_route
 clears an even incline that repeated smoothing cannot. a regrade keeps a neighbouring route under the
 limit, and a steep hump with level ends is an incline, not a bump. Synthetic maps; the slope rule needs the format
-kernel (TEDEDIT_FORMAT_DIR)."""
+kernel."""
 from __future__ import annotations
 
 from dataclasses import replace

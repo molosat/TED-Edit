@@ -249,27 +249,27 @@ run. It is conservative: when anything is in doubt it selects every file.
 The nightly full run stays the backstop. Both tools print the scope in
 `--help`, and every `--select` run and selector call starts with it.
 
-**Scope.** The selector answers whether a change to the TED-Edit tree, the
-kernel tree or a declared external root needs native tests. Drift on the
+**Scope.** The selector answers whether a change to the TED-Edit checkout
+or a declared external root needs native tests. Drift on the
 machine outside those (registry, drivers, system DLLs, the display) is out
 of scope and left to the nightly full run, which also rebuilds the
 evidence. What can be fingerprinted cheaply about the machine (the Windows
 build and the display driver versions) is part of the environment
 fingerprint, so a changed machine selects everything.
 
-The selection is fine-grained only inside the two git trees. Outside them,
+The selection is fine-grained only inside the checkout. Outside it,
 completeness does not depend on tracing: every declared external root is
 fingerprinted whole, and any difference in one selects everything.
 
-**The trees.** The TED-Edit checkout, which holds the kernel in `kernel/`. A tree's files are its tracked, untracked
-and ignored files, except scratch (`EPHEMERAL` in the selector, each with
+**The checkout.** The TED-Edit checkout includes `kernel/`. The selector
+considers tracked, untracked and ignored files, except scratch (`EPHEMERAL` in the selector, each with
 its reason: `__pycache__` and `.pyc`, `.pytest_cache`, the test base temps
 `.pytest_tmp*`, `.test-tmp`, `.test-temp*` and `tmp_pytest`, and the agent
 folders `.automation-state` and `.automation-drafts`) and a declared root inside it
 (`tededit/native`). The evidence makes a native file unbounded if it read
 anything under a scratch folder, so the list cannot hide an input.
 
-**The external roots.** Everything outside the trees that native code is
+**The external roots.** Everything outside the checkout that native code is
 declared to use:
 
 - the Python installation (`sys.base_prefix`, and `sys.prefix` in a venv);
@@ -310,7 +310,7 @@ notifications name each one, and the runner waits until the job has no
 active process left.
 
 Before the first process starts and again after the last one has ended, the
-runner takes a snapshot: the environment fingerprint; for each tree its
+runner takes a snapshot: the environment fingerprint; the checkout's
 HEAD, index, untracked files, and the size and mtime of every tracked,
 untracked and ignored file; and each root's manifest without hashes. The
 run's own artifacts (its results and trace folder, the log, the
@@ -357,7 +357,7 @@ A native file is **unbounded**, selected on every change, when:
 - it read a tree file that was gone by the end;
 - it read anything under a scratch folder;
 - it read under a root the walk could not read or follow whole;
-- it read, listed or probed anything outside the trees, the declared roots
+- it read, listed or probed anything outside the checkout, the declared roots
   and the Windows folder. The roots are declarations, and this checks them
   against what the run did.
 
@@ -365,7 +365,7 @@ What the run wrote is output, not evidence, only when the run created it
 (a new file, or one under a directory the run created) and git does not
 track it.
 
-The evidence also holds the checkout manifest and its untracked and
+The evidence also holds the checkout's manifest and its untracked and
 ignored files with hashes, every root's manifest, and the environment
 fingerprint: the interpreter and its flags, every installed distribution
 and version, the site-packages `.pth` files, the machine identity
@@ -385,7 +385,7 @@ outside the checkout. The evidence file is
 
 - the evidence is missing, unreadable, of another format, not from a GREEN
   full run, or invalid;
-- the environment, the trees' locations or the set of declared roots
+- the environment, the checkout's location or the set of declared roots
   differ from the evidence run's;
 - any root differs (above);
 - git cannot list the changes;
@@ -404,7 +404,7 @@ outside the checkout. The evidence file is
   `pyproject.toml` and C++ sources select everything, because Qt, the DLL
   or D3D can read a file the tracer cannot see.
 
-The change is each tree (committed, staged, unstaged, untracked and ignored
+The change is the checkout (committed, staged, unstaged, untracked and ignored
 files) against the evidence, plus, with `--changed-from REF`, everything
 changed in the TED-Edit tree since REF's merge base. Otherwise a native file
 is selected when it is new, it changed, it is unbounded, or any tree file
@@ -433,7 +433,7 @@ nothing and says PARTIAL (selected 0 of 9 native files).
   on the machine) that resolves into a root. A read through it counts as
   inside that root, but retargeting the alias itself is not seen.
 
-Evidence goes stale as the trees move away from it, and the selection grows
+Evidence goes stale as the checkout changes, and the selection grows
 towards everything. Rebuild it after merges, for example with the nightly
 run (`--write-evidence` on clean checkouts of master).
 

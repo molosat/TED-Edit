@@ -3,8 +3,12 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from tededit import kernel
 from tededit.model import MapModel
+
+DOCUMENTED_LAYER_LIMITS = (64, 63)
 
 
 def test_layer_constants_use_kernel_modules(monkeypatch):
@@ -25,8 +29,11 @@ def test_layer_constants_use_kernel_modules(monkeypatch):
     assert kernel.layer_slot_count() == 32 and kernel.layer_index_max() == 31
 
 
-def test_documented_layer_fallbacks_and_model_default(monkeypatch, tmp_path):
-    monkeypatch.setenv("TEDEDIT_FORMAT_DIR", str(tmp_path))
-    assert kernel.layer_slot_count() == 64 and kernel.layer_index_max() == 63
+def test_documented_layer_fallbacks_and_model_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing_kernel() -> Path:
+        raise kernel.KernelNotFound("Format kernel unavailable")
+
+    monkeypatch.setattr(kernel, "locate_kernel", missing_kernel)
+    assert (kernel.layer_slot_count(), kernel.layer_index_max()) == DOCUMENTED_LAYER_LIMITS
     model = MapModel(Path("empty.ted"), 0, 0, None, None, None, None)
     assert model.layer_names == ("",) * 64

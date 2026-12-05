@@ -150,7 +150,11 @@ def test_space_canvas_and_failed_layers(app):
 def test_load_failure_dialog(app, monkeypatch, tmp_path):
     messages = []
     monkeypatch.setattr(QMessageBox, "critical", lambda *args: messages.append(args[2]))
-    monkeypatch.setenv("TEDEDIT_FORMAT_DIR", str(tmp_path))
+
+    def missing_kernel() -> Path:
+        raise main_window.kernel.KernelNotFound("Format kernel unavailable")
+
+    monkeypatch.setattr(main_window.kernel, "locate_kernel", missing_kernel)
     window = MainWindow()
     assert not window.open_map(tmp_path / "missing.ted")
     assert "KernelNotFound" in messages[0]

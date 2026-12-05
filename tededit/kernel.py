@@ -1,10 +1,9 @@
 """Lazy adapter to the format kernel (kernel/ in this repo); the sole kernel import seam."""
 
-import os
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -33,30 +32,27 @@ SPACE_MAX_EXTENT_WORLD_UNITS = 100000
 
 
 class KernelNotFound(RuntimeError):
-    """The kernel folder (kernel/ or TEDEDIT_FORMAT_DIR) does not contain the format kernel."""
+    """The expected kernel folder does not contain the format kernel."""
 
 
 def locate_kernel() -> Path:
-    """The kernel folder: the frozen bundle's, else TEDEDIT_FORMAT_DIR (an override), else <repo>/kernel."""
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        bundled = Path(sys._MEIPASS) / "kernel"
-        if (bundled / "eaw_formats" / "ted_format.py").is_file():
-            return bundled.resolve()
-    configured: str | None = os.environ.get("TEDEDIT_FORMAT_DIR")
-    repo_root: Path = Path(__file__).resolve().parents[1]
-    kernel_folder: Path = Path(configured).expanduser() if configured else repo_root / "kernel"
+    """Find the frozen bundle's kernel or the checkout's kernel."""
+    if getattr(sys, "frozen", False):
+        bundle: str | None = getattr(sys, "_MEIPASS", None)
+        if bundle is None:
+            raise KernelNotFound("Frozen build is missing its bundle directory.")
+        kernel_folder: Path = Path(bundle) / "kernel"
+    else:
+        kernel_folder = Path(__file__).resolve().parents[1] / "kernel"
     if not (kernel_folder / "eaw_formats" / "ted_format.py").is_file():
-        hint: str = ("Unset TEDEDIT_FORMAT_DIR to use the kernel/ folder in this checkout, or point it at "
-                     "another folder that holds eaw_formats." if configured
-                     else "The checkout is missing its kernel/ folder.")
-        raise KernelNotFound(f"Format kernel not found at {kernel_folder}. {hint}")
+        raise KernelNotFound(f"Format kernel not found at {kernel_folder}.")
     return kernel_folder.resolve()
 
 
-def import_kernel_module(name):
-    """Lazily import an eaw_formats module using the configured tools directory."""
-    return _import_module(name, os.environ.get("TEDEDIT_FORMAT_DIR"), getattr(sys, "frozen", False),
-                          getattr(sys, "_MEIPASS", None), locate_kernel)
+def import_kernel_module(name: str) -> ModuleType:
+    """Lazily import a module from the format kernel."""
+    return _import_module(name, getattr(sys, "frozen", False), getattr(sys, "_MEIPASS", None),
+                          locate_kernel)
 
 
 def prepare_editor_modules():
@@ -79,25 +75,24 @@ def prepare_open_modules() -> None:
 
 
 @lru_cache(maxsize=256)
-def _import_module(name, configured, frozen, bundle, locator):
+def _import_module(name: str, frozen: bool, bundle: str | None, locator: Callable[[], Path]) -> ModuleType:
     """Retain module objects, not just discovery, within a configuration."""
     from importlib import import_module
 
-    tools = _import_tools(configured, frozen, bundle, locator)
+    tools: str = _import_tools(frozen, bundle, locator)
     if tools not in sys.path:
         sys.path.insert(0, tools)
     return import_module(f"eaw_formats.{name}")
 
 
 @lru_cache(maxsize=8)
-def _import_tools(configured, frozen, bundle, locator):
-    """Resolve the tools directory once per kernel configuration, not per gate."""
+def _import_tools(frozen: bool, bundle: str | None, locator: Callable[[], Path]) -> str:
+    """Cache the kernel path for each runtime and locator."""
     return str(locator())
 
 
-def _configured_tools():
-    return _import_tools(os.environ.get("TEDEDIT_FORMAT_DIR"), getattr(sys, "frozen", False),
-                         getattr(sys, "_MEIPASS", None), locate_kernel)
+def _kernel_tools_path() -> str:
+    return _import_tools(getattr(sys, "frozen", False), getattr(sys, "_MEIPASS", None), locate_kernel)
 
 
 def error_message(exc: Exception) -> str:
@@ -547,7 +542,7 @@ def layer_index_max(terrain=None) -> int:
 
 
 def _modules(*, editing=True):
-    tools = _configured_tools()
+    tools = _kernel_tools_path()
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from eaw_formats import ted_format, ted_objects, ted_paint, ted_passability, ted_terrain
@@ -1148,7 +1143,7 @@ def object_capabilities(kind="land"):
     The kernel registry's applicability is authoritative: a field still
     labelled land-only is refused on space maps until its verification round.
     """
-    tools = _configured_tools()
+    tools = _kernel_tools_path()
     edit = import_kernel_module("ted_edit")
     fields = import_kernel_module("ted_fields").REGISTRY
     # Evidence flags and registry entries can be replaced (notably by tests).

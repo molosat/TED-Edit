@@ -8,8 +8,6 @@ import sys
 from importlib.machinery import EXTENSION_SUFFIXES
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from tededit.kernel import locate_kernel
 
 # Audited package-local runtime assets. Keep this list explicit so tests,
 # evidence corpora, maps and repository tooling cannot enter a release.
@@ -55,7 +53,7 @@ def kernel_version(kernel_folder: Path) -> str:
         result = subprocess.run(["git", "-C", str(kernel_folder), "log", "-1", "--format=%H", "--", "."],
                                 capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS, check=True)
     except (OSError, subprocess.SubprocessError):
-        # Record unknown when format source version metadata is unavailable.
+        # Builds from source archives have no commit history.
         return KERNEL_VERSION_UNKNOWN
     return result.stdout.strip() or KERNEL_VERSION_UNKNOWN
 
@@ -70,7 +68,7 @@ def require_renderer(root: Path) -> Path:
 
 def main() -> int:
     require_renderer(ROOT)
-    kernel_folder: Path = locate_kernel()
+    kernel_folder: Path = ROOT / "kernel"
     accelerator: Path = kernel_folder / "eaw_formats" / TED_NATIVE_MODULE
     if not accelerator.is_file():
         raise FileNotFoundError(

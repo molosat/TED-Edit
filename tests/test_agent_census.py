@@ -221,7 +221,7 @@ def configured_context(request: pytest.FixtureRequest) -> AgentContext:
     try:
         kernel.locate_kernel()
     except kernel.KernelNotFound:
-        pytest.skip("Format kernel unavailable at configured TEDEDIT_FORMAT_DIR")
+        pytest.skip("Format kernel unavailable")
     return request.getfixturevalue("reference_context")
 
 

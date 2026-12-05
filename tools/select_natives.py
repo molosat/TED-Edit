@@ -10,14 +10,14 @@ anything is in doubt it selects every native file. A full run
 (tools/run_natives.py without --select, nightly) stays the backstop; a
 selected run is always labelled PARTIAL.
 
-Scope (SCOPE): whether a change to the TED-Edit checkout or a
-declared external root needs native tests. Machine drift outside those
+Scope (SCOPE): whether a change to the TED-Edit checkout or a declared
+external root needs native tests. Machine drift outside those
 (registry, drivers, system DLLs, the display) is left to the nightly full
 run, which also rebuilds the evidence; the cheaply read machine identity
 (Windows build, display driver versions) is in the environment
 fingerprint, so a changed machine selects everything.
 
-The TED-Edit checkout ("<root>") includes kernel/. Its files are
+The TED-Edit checkout ("<root>") includes kernel/. The selector considers
 its tracked, untracked and ignored files, less EPHEMERAL ones (bytecode,
 temporary test files) and a declared root inside it. Only here is the
 selection fine-grained:
@@ -31,13 +31,13 @@ selection fine-grained:
 - a change to the runner, the selector or the tracer, or to a conftest.py,
   sitecustomize.py, usercustomize.py or .pth file, selects everything.
 
-The external roots (declared_roots): everything outside the trees that
+The external roots (declared_roots): everything outside the checkout that
 native code is declared to use, fingerprinted whole, traced or not: the
 Python installation (sys.base_prefix, sys.prefix), every site-packages
 folder (the user site included; numpy.libs and Qt's DLLs with them), the
 real map (TEDEDIT_REAL_MAP), the game data (TEDEDIT_GAME, Steam's
 libraryfolders.vdf and each library's game folder, as tededit/gamedata.py
-finds them), the renderer DLL folder, and the kernel folder.
+finds them), and the renderer DLL folder.
 A root's manifest holds every file under it (relative path, size,
 mtime_ns, SHA-256; bytecode skipped) and every folder, by logical path:
 linked folders (junctions, mount points, directory symlinks) are followed
@@ -51,7 +51,7 @@ The evidence: ``tools/run_natives.py --write-evidence`` is a full run that
 traces every Python process it starts and counts every process (a Windows
 job object per started process, waited on until none is active). Before
 the first process and again after the last has ended it takes a snapshot
-(the environment, each tree's HEAD, index, untracked list and file stats,
+(the environment, the checkout's HEAD, index, untracked list and file stats,
 each root's manifest); any difference, a file that changes while it is
 hashed, or a traced input whose identity differs from its first access
 invalidates the evidence. Only a GREEN run from a clean checkout writes it (by
@@ -59,14 +59,14 @@ default <git common dir>/tededit-natives/evidence.json). A native file is
 "unbounded" (always selected) when a process the job counted left no trace
 or no end record, one still ran, the tracer failed, it read a file before
 the run wrote it, a traced input vanished, it read under a root that could
-not be walked whole, or it read anything outside the trees, the declared
+not be walked whole, or it read anything outside the checkout, the declared
 roots and the Windows folder.
 
 Blind spots: a root file whose content changed with its size and mtime_ns
 kept; a code path the evidence run did not take (a timing-dependent
 branch); what native code reads outside the roots without Python seeing
 it (system DLLs, the registry), which is machine scope; an alias outside
-both trees and every root (a junction or link elsewhere) that resolves
+the checkout and every root (a junction or link elsewhere) that resolves
 into a root: a read through it counts as in that root, but retargeting
 the alias itself is not seen.
 """
@@ -80,13 +80,12 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = 4
 KIND = "tededit-native-evidence"
-SCOPE = ("scope: changes to the TED-Edit checkout and to the declared external roots (Python, "
+SCOPE = ("scope: changes to the TED-Edit checkout and the declared external roots (Python, "
          "site-packages, the real map, the game data, the renderer DLL). Machine drift (registry, drivers, "
          "system DLLs, the display) is not covered: the nightly full run is the backstop and rebuilds the evidence.")
 RUNNER_FILES = ("tools/run_natives.py", "tools/native_results.py", "tools/select_natives.py",
@@ -209,22 +208,16 @@ def _stat(path):
 
 
 class Trees:
-    """Fine-grained selection covers paths in the TED-Edit checkout. Those paths become keys like "<root>/tededit/core.py"."""
+    """Map paths in the checkout to keys like "<root>/tededit/core.py"."""
 
-    def __init__(self, root, kernel=None):
+    def __init__(self, root: str | Path) -> None:
         self.bases = {"<root>": Path(root)}
-        if kernel is not None:
-            self.bases["<kernel>"] = Path(kernel)
         self._forms = []                 # (exact form, prefix): as given and as resolved, case kept
         for prefix, base in self.bases.items():
             for form in _forms(base):
                 self._forms.append((form.rstrip(os.sep), prefix))
         self._forms.sort(key=lambda item: -len(item[0]))
         self._located = {}
-
-    @classmethod
-    def of(cls, root, env=None):
-        return cls(root, kernel_tree(root, env))
 
     def locate(self, path):
         """(prefix, relative posix path; "" for the tree itself) or None. A
@@ -440,29 +433,7 @@ def table_changes(recorded, current, base, limit=None):
     return found
 
 
-# --- the trees and the roots ----------------------------------------------------------------
-
-def kernel_folder(root: str | Path, env: Mapping[str, str] | None = None) -> Path:
-    """The kernel folder as tededit/kernel.py finds it: TEDEDIT_FORMAT_DIR, else <root>/kernel."""
-    env = os.environ if env is None else env
-    configured = env.get("TEDEDIT_FORMAT_DIR")
-    return Path(configured).expanduser() if configured else Path(root) / "kernel"
-
-
-def kernel_tree(root, env=None):
-    """The the configured source folder holding the kernel, or None (missing, not in
-    git, or in the TED-Edit tree, whose own selection then covers it)."""
-    folder: Path = kernel_folder(root, env)
-    if not folder.is_dir():
-        return None
-    try:
-        top = Path(_git(folder, "rev-parse", "--show-toplevel").strip())
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        return None
-    if _real(top) == _real(root):
-        return None
-    return top
-
+# --- the checkout and the roots ------------------------------------------------------------
 
 def declared_roots(root, env=None):
     """{name: path} of the external roots (module docstring); one inside
@@ -491,10 +462,6 @@ def declared_roots(root, env=None):
         roots[f"game {library.as_posix()}"] = (library if library.is_absolute() else Path(root) / library) \
             / GAME_FOLDER
     roots["renderer DLL"] = Path(root) / "tededit" / "native"
-    kernel_location: Path = kernel_folder(root, env)
-    is_kernel_in_root: bool = _under(_real(kernel_location), {_real(root)})
-    if kernel_tree(root, env) is None and not is_kernel_in_root:
-        roots["kernel"] = kernel_location
     kept, forms = {}, {}
     for name, path in roots.items():
         form = _real(path)                              # exact: folding may not merge or prune roots
@@ -539,10 +506,10 @@ def tree_state(base, skip=frozenset(), inside=frozenset()):
 
 
 def snapshot(root, env=None, excluded=()):
-    """What the evidence describes, without hashes: the environment, both
-    trees and every root's manifest. ``excluded``: the run's own artifacts."""
+    """What the evidence describes, without hashes: the environment, the
+    checkout and every root's manifest. ``excluded``: the run's own artifacts."""
     root = Path(root).resolve()
-    trees = Trees.of(root, env)
+    trees: Trees = Trees(root)
     roots = declared_roots(root, env)
     skip = {form for path in excluded for form in _forms(path)}
     inside = {form for path in roots.values() if trees.locate(path) for form in _forms(path)}
@@ -815,8 +782,7 @@ def assemble(processes, root, state=None, excluded=(), run=None, seconds=None, s
     it must not be used (an input changed during the run); a native file's
     "unbounded" list why it is always selected."""
     state = state or EMPTY_SNAPSHOT
-    kernel = state["trees"].get("<kernel>")
-    trees = Trees(root, Path(kernel["path"]) if kernel else None)
+    trees: Trees = Trees(root)
     canonical = {}
 
     def canon(raw):
@@ -1070,7 +1036,7 @@ def _select(selection, evidence_path, changed_from, root, env):
     if detail:
         selection.all(f"the environment differs from the evidence run's: {'; '.join(detail)}")
         return
-    trees = Trees.of(root, env)
+    trees: Trees = Trees(root)
     recorded = {prefix: _real(tree["path"]) for prefix, tree in evidence["trees"].items()}
     if recorded != {prefix: _real(base) for prefix, base in trees.bases.items()}:
         selection.all(f"the trees differ from the evidence run's: {sorted(recorded)} -> {sorted(trees.bases)}")
