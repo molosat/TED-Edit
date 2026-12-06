@@ -1178,17 +1178,24 @@ class ObjectsController(ToolController):
         if choice is not None:
             self.set("add_list", (choice,) + tuple(c for c in self.get("add_list") if c.name != choice.name)[:9])
 
-    def _reconcile_add_list(self):
-        if self.provider is None or not self.get("add_list"):
+    def _reconcile_add_list(self) -> None:
+        current: TemplateChoice | None = self.get("placement_type")
+        recent: tuple[TemplateChoice, ...] = self.get("add_list")
+        has_choices_to_reconcile: bool = current is not None or bool(recent)
+        if self.provider is None or not has_choices_to_reconcile:
             return
         self.provider.document = self.session.map_document
-        choices = self.provider.choices()
-        def reconcile(old):
-            return next((c for source in ("map", "index", "game", "xml") for c in choices
-                         if c.name == old.name and c.source == source), old)
-        self.set("add_list", tuple(reconcile(c) for c in self.get("add_list")))
-        current = self.get("placement_type")
-        if current is not None: self.set("placement_type", reconcile(current))
+        choices: list[TemplateChoice] = self.provider.choices()
+
+        def reconcile(old: TemplateChoice) -> TemplateChoice:
+            return next((choice for source in ("map", "index", "game", "xml") for choice in choices
+                         if choice.name == old.name and choice.source == source), old)
+
+        self.set("add_list", tuple(reconcile(choice) for choice in recent))
+        # choices() keeps one row per name and prefers the map row, so placing a type drops its game or xml
+        # row; a current type no longer offered is swapped for that row, even before any recent types exist.
+        if current is not None and current not in choices:
+            self.set("placement_type", reconcile(current))
 
     def add_list_choices(self):
         reason = "The map no longer has this type and no other source offers it"

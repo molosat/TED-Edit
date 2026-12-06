@@ -8,7 +8,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QPushButton, QScrollArea, QScrollBar, QSplitter, QWidget
 from pytest import MonkeyPatch
 
-from editing_helpers import app, fake_3d, make_window, object_map, fake_provider
+from editing_helpers import app, fake_3d, make_window, object_map, fake_provider, retype_provider
 from test_ui_interface_switch import switch
 from test_ui_modern_scaling import layout_font, tab_targets  # noqa: F401
 from test_viewport_input import mouse
@@ -17,8 +17,10 @@ from tededit.controllers.objects import ObjectsController
 from tededit.controllers.search import SearchEntry
 from tededit.palette import Palette
 from tededit.placement_tools import Unresolved
+from tededit.templates import TemplateChoice, TemplateProvider
 from tededit.ui.controls import build_control
 from tededit.ui.main_window import MainWindow
+from tededit.ui.object_editors import TypePicker
 from tededit.ui.palette import CommandPalette
 from tededit.ui.shells.context_bar import ContextBar
 from tededit.ui.shells.modern import ModernShell
@@ -34,6 +36,8 @@ DEFAULT_DETAILS_WIDTH_PX = 296
 SPLINE_INTERVAL_WORLD = 50.0
 SPLINE_POINTS_WORLD = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
 BRUSH_RADIUS_WORLD = 125.0
+PLACEMENT_POINT_WORLD = (100.0, 200.0, 0.0)
+MIRRORED_PLACEMENT_COUNT = 2
 SELECTION_IDS = (11, 12, 13)
 
 
@@ -90,6 +94,39 @@ def test_objects_context_bar_never_scrolls_at_1024(modern_objects, app):
     assert bar.more_menu.actions()
     assert all(bar.rect().contains(holder.geometry().translated(holder.parentWidget().pos()))
                for _, holder in bar.pages["objects"][2] if holder.isVisible())
+
+
+@pytest.mark.parametrize(("mirror", "placed_count"), [("Off", 1), ("X", MIRRORED_PLACEMENT_COUNT)])
+def test_context_picker_keeps_game_type_after_first_placement(
+    modern_objects: MainWindow, app: QApplication, mirror: str, placed_count: int,
+) -> None:
+    window: MainWindow = modern_objects
+    objects: ObjectsController = window.controllers.objects
+    # PROP_C is offered only by the game catalogue, so the picker starts on PROP_C (game).
+    provider: TemplateProvider = retype_provider(window.document)
+    provider.game[window.document.kind] = replace(provider.index, templates={"PROP_C": provider.index.templates["PROP_C"]})
+    provider.index = window.template_provider.index
+    window.template_provider = provider
+    objects.catalogue_changed()
+
+    game_choice: TemplateChoice = TemplateChoice("PROP_C", "game")
+    assert objects.set("placement_type", game_choice)
+    assert objects.set("mode", "Place")
+    assert window.controllers.session_controller.set("mirror", mirror)
+    window.resize(*WIDE_CONTEXT_WINDOW_SIZE_PX)
+    app.processEvents()
+    picker: TypePicker = window.shell.context_bar.controls["objects.placement_type"]
+    assert picker.isVisible()
+    picker.refresh()
+    assert picker.combo.currentText() == "PROP_C (game)"
+    assert not objects.get("add_list")
+
+    assert objects.begin_place(PLACEMENT_POINT_WORLD, line=False)
+    assert objects.end_place()
+    app.processEvents()
+    assert len(objects.session.selection) == placed_count
+    assert picker.combo.currentText() == "PROP_C (map)"
+    assert picker.combo.currentData() == objects.get("placement_type")
 
 
 def test_pending_spline_bar_at_both_widths(
