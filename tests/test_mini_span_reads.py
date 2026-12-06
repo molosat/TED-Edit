@@ -50,7 +50,7 @@ ALLOWED = Counter({
      "materials = tuple((raw[node.src_span.offset:node.src_span.offset + node.src_span.length] "
      "for node in current.ted.find_all(path)))"): 3,
     # an object record (a child of the object list) copied by its bytes
-    ("document.py", "MapDocument.copy_objects", "attr:src_span",
+    ("document_objects.py", "MapDocumentObjects.copy_objects", "attr:src_span",
      "span = pre.object_list.body.children[row].src_span"): 1,
     ("templates.py", "TemplateProvider.from_map", "attr:src_span",
      "span = pre.object_list.body.children[row].src_span"): 1,

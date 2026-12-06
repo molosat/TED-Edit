@@ -4,36 +4,27 @@ import html
 import logging
 import math
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import nullcontext
-from functools import partial
 from dataclasses import replace
 from datetime import datetime
-from enum import StrEnum
 import struct
 import sys
 import weakref
 import zlib
 from threading import Event
-from time import monotonic
 from importlib.metadata import PackageNotFoundError, version
-from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .agent_bridge import AgentBridge
-    from ..d3d.objects import ObjectAssets, ObjectRequest
-    from ..d3d.particle_scene import ParticleAssets
-    from ..d3d.sky import SkyAssets
     from ..gamedata import GameData
-    from .shells.right_panel import RightPanel
 
 import numpy as np
-import shiboken6
 from PySide6.QtCore import QByteArray, QEvent, QSettings, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QDockWidget, QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMenu,
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QDockWidget, QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow,
                                QMessageBox, QPushButton, QTabWidget)
 
 from .. import brushes, collector, grid_lines, kernel, terrain_surface
@@ -45,7 +36,7 @@ from ..document import UNVERIFIED, MapDocument, SaveRefused
 from ..definitions import forget_parsed_xml
 from ..gamedata import LooseWalks, find_game_roots
 from ..kernel import error_message
-from ..feature_preview import composite_features, decal_image, feature_previews
+from ..feature_preview import composite_features, decal_image
 from ..model import MapModel
 from ..overlay_style import OverlayStyleName
 from ..preview import export_preview, preview_path, render_preview
@@ -54,12 +45,11 @@ from ..rendered_preview import RenderedPreviewUnavailable, render_rendered_previ
 from ..session import Session
 from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
-from ..controllers.schema import Applicability, Command
 from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
 from ..features import PendingTrack
 from ..controllers.tactical import RENDERER_SWITCH
-from ..controllers.view import OUTSIDE_DIM_LABEL, OUTSIDE_DIM_SETTING
+from ..controllers.view import OUTSIDE_DIM_SETTING
 from ..overlay_shapes import RangeRing, WorldBounds
 from .shells import shell_class
 from .view_host import WORKSPACE_2D, WORKSPACE_3D, WORKSPACE_ORDER, WORKSPACE_TITLES, ViewHost, workspace_at
@@ -73,13 +63,11 @@ from .timers import call_later
 from ..controllers.terrain import BRUSH_SETTINGS
 # The brush image (X7) changes the brush the views draw.
 TIP_VIEW_KEYS = ("tip", "tip_enabled", "tip_angle")
-# The QAction property holding the gating reason _show_gate_reason last wrote as a tooltip.
-GATE_TOOLTIP_PROPERTY = "gateTooltip"
 from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE, layer_z_adjust
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
-from .background import (Task, index_install, load_slot_images, load_slot_thumbnails, load_feature_textures,
+from .background import (Task, index_install, load_feature_textures,
                          build_object_templates, build_xml_catalogue, cancel_object_templates)
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
@@ -89,9 +77,12 @@ from .test_game import TestGameDialog, close_running_setting, export_preview_set
 from .. import testgame
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 from .new_map_dialog import NewMapDialog
-from .object_menu import GROUP_COMMANDS, LAYER_MENU, SELECT_BY_MENU
-# Edit > Scatter field (M9 Decision 8).
-SCATTER_FIELD_MENU = ("objects.field_apply", "objects.field_cancel", "objects.z_spread_50")
+from .main_window_menus import (ARRANGE_MENU, EXPORT_MENU, GATE_TOOLTIP_PROPERTY, IMPORT_MENU, SCATTER_FIELD_MENU,
+                                MainWindowMenus)
+# The mixins read the names tests patch here (map_load_pool, QSettings, index_install, ...) as
+# main_window.NAME, so a patch of this module reaches the moved code too.
+from .main_window_loading import HELD_TASKS, LANE_AT_ONCE, MAP_LOAD_TASKS, MainWindowLoading, TaskKind
+from .main_window_thumbnails import MainWindowThumbnails
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
@@ -124,14 +115,6 @@ TITLE_SEPARATOR = " \u2014 "
 # Commands outside objects.* whose state follows the object selection (X5).
 SELECTION_COMMANDS = frozenset({"prefabs.save", "object_layers.assign", "object_layers.unassign",
                                 "transfer.export_selected_objects"})
-# The Edit menu's Arrange submenu (Phase 8 X3), in order.
-ARRANGE_MENU = ("objects.align", "objects.distribute", "objects.arrange_circle", "objects.arrange_grid",
-                "objects.snap_headings", "objects.face_point")
-# The File menu's Import and Export submenus (Phase 8 X7), in order.
-IMPORT_MENU = ("transfer.import_heights", "transfer.import_mask", "height.load_tip", "transfer.import_objects",
-               "transfer.import_region")
-EXPORT_MENU = ("transfer.export_heights_png", "transfer.export_heights_r16", "transfer.export_selected_objects",
-               "transfer.export_all_objects")
 FLAT_NEEDS_HEIGHTFIELD_REASON = "Flat needs a terrain heightfield"
 MAP_CHECK_ERROR_PREFIX = "Map check failed:"
 SAVE_CHECK_WARNING = "Save refused: the map failed its whole-file check"
@@ -187,40 +170,6 @@ def _create_opengl_terrain_view(parent):
 # new action requests; one more pass then updates actions without notifying.
 _SHELL_REFRESH_PASSES = 8
 
-
-class TaskKind(StrEnum):
-    """The first element of every background task key: which loader it is and which
-    MainWindow._apply_<kind>_result installs its result. Members equal their strings,
-    so keys built elsewhere with plain strings still match."""
-    CALLBACK = "callback"
-    NAMES = "names"
-    ENVIRONMENT_CHOICES = "environment_choices"
-    TEMPLATES = "templates"
-    XML = "xml"
-    THUMBNAILS = "thumbnails"
-    THUMBNAIL_SOURCES = "thumbnail_sources"
-    RANGE_RADII = "range_radii"
-    FOOTPRINTS = "footprints"
-    FEATURE_COMPOSITE = "feature_composite"
-    SLOT_THUMBNAILS = "slot_thumbnails"
-    FEATURE_TEXTURES = "feature_textures"
-    TEXTURES = "textures"
-    OBJECT_ASSETS = "object_assets"
-    PARTICLE_ASSETS = "particle_assets"
-    TERRAIN_PREP = "terrain_prep"
-
-
-# The open map's asset tasks, in load order: the keys of the tasks whose
-# results the 3D view takes up once the map is shown.
-MAP_LOAD_TASKS = (TaskKind.TEXTURES, TaskKind.OBJECT_ASSETS, TaskKind.PARTICLE_ASSETS, TaskKind.FEATURE_TEXTURES)
-# Queued tasks that wait while the 3D view's objects are on their way: the
-# feature previews are a second of background Python on a big map, and
-# the view's placement and uploads are Python on the GUI thread; run
-# together they share the GIL and the objects appear later.
-HELD_TASKS = (TaskKind.FEATURE_TEXTURES, TaskKind.SLOT_THUMBNAILS)
-# Map-load tasks that go to the lane as they are requested, behind the
-# terrain prep, rather than after the quiet period: the objects wait on them.
-LANE_AT_ONCE = (TaskKind.TEXTURES, TaskKind.OBJECT_ASSETS)
 _load_pool = None
 
 
@@ -243,7 +192,7 @@ def _plane_has(plane, name):
     return plane is None or plane == name or (isinstance(plane, tuple) and name in plane)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMainWindow):
     # The Prefabs dock joins Place type's tab group the first time it is
     # shown (LegacyShell._prefabs_shown); from then on it is placed, and no
     # show moves it, hidden, split, floating or in another area. Qt saves
@@ -842,34 +791,6 @@ class MainWindow(QMainWindow):
             if missing:
                 self._resolve_footprints(missing)
 
-    def prefab_thumbnail(self, ids):
-        """PNG bytes of the 2D map over the objects ``ids`` (their box grown
-        by 40 world units, squared), THUMBNAIL pixels square; None without a
-        2D view."""
-        from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF
-        from PySide6.QtGui import QImage, QPainter
-        from ..prefabs import THUMBNAIL
-        view, document = getattr(self, "view", None), self.document
-        if view is None or document is None or not ids or view.scene() is None:
-            return None
-        objects = [document.object(oid) for oid in ids]
-        xs = [o.position[0] for o in objects]
-        ys = [o.position[1] for o in objects]
-        side = max(max(xs) - min(xs), max(ys) - min(ys)) + 80.0
-        cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
-        source = QRectF((cx - side / 2) / 20, -(cy + side / 2) / 20, side / 20, side / 20)
-        image = QImage(THUMBNAIL, THUMBNAIL, QImage.Format.Format_ARGB32)
-        image.fill(0xff1d232c)
-        painter = QPainter(image)
-        view.scene().render(painter, QRectF(0, 0, THUMBNAIL, THUMBNAIL), source)
-        painter.end()
-        data = QByteArray()
-        buffer = QBuffer(data)
-        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-        image.save(buffer, "PNG")
-        buffer.close()
-        return bytes(data)
-
     def _prepare_first_switch(self):
         """Idle work that keeps first-switch costs out of the transaction: the
         parked Modern shell, and the wrappers the current shell's park walks."""
@@ -952,11 +873,6 @@ class MainWindow(QMainWindow):
     @object_clipboard.setter
     def object_clipboard(self, entries):
         self.controllers.objects.clipboard = entries
-
-    def _thumbnail_progress_changed(self, done: int, total: int) -> None:
-        self.thumbnail_progress = done, total
-        if self.shell.name == "legacy" and done < total:
-            self.shell.status.show_progress(f"Thumbnails: {done} / {total}")
 
     def _colour_override(self, field, rgb):
         """Route a live colour preview to the 3D view that is live now (I11)."""
@@ -1058,34 +974,6 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
         self._last_ruler_text = ruler
         self.object_status.setText(" | ".join(filter(None, (c.hover_text(c.hovered_id), c.count_text(), ruler))))
-
-    def open_thumbnail_settings(self):
-        from PySide6.QtWidgets import QVBoxLayout
-        from .settings_thumbnails import ThumbnailSettingsPage
-        if not hasattr(self, "thumbnail_settings_dialog"):
-            self.thumbnail_settings_dialog = QDialog(self)
-            self.thumbnail_settings_dialog.setWindowTitle("Settings > Thumbnails")
-            self.thumbnail_settings_page = ThumbnailSettingsPage(self, self.thumbnail_settings_dialog)
-            layout = QVBoxLayout(self.thumbnail_settings_dialog)
-            layout.addWidget(self.thumbnail_settings_page)
-            self.thumbnail_settings_dialog.resize(640, 360)
-            from .theme import apply_theme
-            apply_theme(self.thumbnail_settings_dialog)
-        else:
-            from .theme import apply_theme, default_variant
-            if self.thumbnail_settings_dialog.property("tedThemeVariant") != default_variant():
-                apply_theme(self.thumbnail_settings_dialog, default_variant(), independent=True)   # re-shown after a theme change made from Legacy
-        self.thumbnail_settings_page.refresh()
-        self.thumbnail_settings_dialog.show()
-        self.thumbnail_settings_dialog.raise_()
-        return True
-
-    def rebuild_thumbnails(self):
-        if QMessageBox.question(self, "Rebuild Thumbnails",
-                "Regenerate every thumbnail, including successful and failed cards?") != QMessageBox.Yes:
-            return False
-        self.thumbnail_manager.rebuild()
-        return True
 
     def _controller_status(self, level, text):
         # "notice" failures stay in the owning panel, as Legacy shows them today.
@@ -1350,34 +1238,6 @@ class MainWindow(QMainWindow):
         with QSignalBlocker(self.command_actions["tactical.preview"]):
             self.command_actions["tactical.preview"].setChecked(self.controllers.tactical.active())
 
-    def _fill_opening_menu(self):
-        """View > Camera > Opening camera, rebuilt at every show: one
-        checkable action per opening (its key in data), the shown one
-        checked; the menu owns them, so clear() deletes the last show's."""
-        menu, tactical = self.opening_menu, self.controllers.tactical
-        menu.clear()
-        openings = tactical.openings()
-        if not openings:
-            # No map reads as the commands' own reason, not as a map without starts.
-            text = "Open a map" if tactical.map_document is None else "No starts on this map"
-            action = QAction(text, menu)
-            action.setEnabled(False)
-            menu.addAction(action)
-            return
-        shown = tactical.opening()
-        for opening in openings:
-            action = QAction(opening.label, menu)
-            action.setStatusTip(f"Show {opening.start_label}'s opening camera in the tactical preview")
-            action.setData(opening.key)
-            action.setCheckable(True)
-            action.setChecked(opening.key == shown)
-            menu.addAction(action)
-
-    def _choose_opening(self, action):
-        key = action.data()
-        if key is not None:
-            self.controllers.tactical.show_opening(key)
-
     def _push_tactical(self, *_):
         """The tactical preview's view footprint in 2D (M11): hidden while it
         is off or has no polygon."""
@@ -1389,62 +1249,6 @@ class MainWindow(QMainWindow):
 
     def _choose_autosave_minutes(self, _checked=False):
         self.set_autosave_minutes(self.sender().data())
-
-    @staticmethod
-    def _key_sequence(key):
-        """A "std:" key names a platform standard key (the old menus used them); others are literal."""
-        if key.startswith("std:"):
-            return QKeySequence(getattr(QKeySequence.StandardKey, key[4:]))
-        return QKeySequence(key)
-
-    def _command_action(self, menu, command_id):
-        _, command = self.controllers.registry.command(command_id)
-        action = QAction(command.label, self)
-        action.setStatusTip(command.description)     # A21: the status bar's fly-by prompt
-        if command.shortcut:
-            action.setShortcuts([self._key_sequence(key) for key in command.shortcut])
-        action.setData(command_id)
-        action.triggered.connect(self._dispatch_command_action)
-        if command.scope == "viewport":
-            action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            self.view_host.shortcut_owner().addAction(action)
-        else:
-            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-            self.addAction(action)
-        if menu is not None:
-            menu.addAction(action)
-        self.command_actions[command_id] = action
-        return action
-
-    def _dispatch_command_action(self, _checked=False):
-        self.command_dispatcher.dispatch(self.sender().data())
-
-    def _sync_command(self, command_id: str) -> None:
-        state: Applicability = self.controllers.registry.state(command_id)
-        action: QAction = self.command_actions[command_id]
-        command: Command = self.controllers.registry.command(command_id)[1]
-        viewport_ready: bool = self.view_host.three_d_active() and self.terrain_view is not None and not getattr(self.terrain_view, "rendering_suspended", False)
-        action.setEnabled(state.enabled and (command.scope != "viewport" or viewport_ready))
-        # Applicability leaves action-owned tooltips intact unless it supplies one.
-        if state.tooltip is not None and action.toolTip() != state.tooltip:
-            action.setToolTip(state.tooltip)
-        self._show_gate_reason(action, "" if state.enabled else state.reason)
-
-    @staticmethod
-    def _show_gate_reason(action: QAction, reason: str) -> None:
-        """A disabled entry's reason lives in its tooltip, which menus never show:
-        the status tips (Modern's status strip, the menu golden) stay as they were."""
-        last_gate: str = action.property(GATE_TOOLTIP_PROPERTY) or ""
-        current: str = action.toolTip()
-        # Qt's unset tooltip equals the stripped text (iconText); anything else
-        # that is not our last reason belongs to other code and is left alone.
-        if current not in (last_gate, action.iconText()):
-            return
-        wanted: str = reason or ""
-        # QAction emits changed() even for an equal tooltip; swaps refresh every action.
-        if current != (wanted or action.iconText()):
-            action.setToolTip(wanted)
-        action.setProperty(GATE_TOOLTIP_PROPERTY, reason)
 
     def _on_interface_switcher_finished(self, _destination: str, _ok: bool, _message: str) -> None:
         from .viewport_input import ViewportInput
@@ -1463,277 +1267,6 @@ class MainWindow(QMainWindow):
             _, command = self.controllers.registry.command(command_id)
             if command.scope == "viewport":
                 self._sync_command(command_id)
-
-    def _action(self, menu, text, slot, shortcuts=None, status_tip=None):
-        action = QAction(text, self)
-        action.setStatusTip(status_tip or text.replace("&", ""))
-        if shortcuts:
-            action.setShortcuts(shortcuts if isinstance(shortcuts, list) else [shortcuts])
-        action.triggered.connect(slot)
-        menu.addAction(action)
-        return action
-
-    def _add_window_menu(self, title: str) -> QMenu:
-        # The window owns the menu, not the bar: the Modern shell restyles the
-        # bar at every interface swap, and a style sheet on the bar repolishes
-        # every child of it (each menu and submenu) inside the swap.
-        menu = QMenu(title, self)
-        self.menuBar().addMenu(menu)
-        return menu
-
-    def _make_menus(self):
-        self.command_actions = {}
-        file_menu = self._add_window_menu("&File")
-        self.file_menu = file_menu
-        self.new_land_action = self._command_action(file_menu, "file.new_land")
-        self.new_space_action = self._command_action(file_menu, "file.new_space")
-        self._command_action(file_menu, "file.open")
-        self.recent_menu = file_menu.addMenu("Recent files")
-        self._refresh_recent()
-        self.save_action = self._command_action(file_menu, "file.save")
-        self.save_as_action = self._command_action(file_menu, "file.save_as")
-        self.revert_action = self._command_action(file_menu, "file.revert")
-        self.map_preview_action = self._command_action(file_menu, "file.export_map_preview")
-        self.export_preview_action = self._command_action(file_menu, "file.export_preview")
-        # Import and export (Phase 8 X7): File submenus only, no always-visible widget.
-        self.import_menu = file_menu.addMenu("Import")
-        for command in IMPORT_MENU:
-            self._command_action(self.import_menu, command)
-        self.export_menu = file_menu.addMenu("Export")
-        for command in EXPORT_MENU:
-            self._command_action(self.export_menu, command)
-        self.test_game_action = self._command_action(file_menu, "file.test_in_game")
-        self.test_again_action = self._command_action(file_menu, "file.test_again")
-        self.lighting_action = QAction("Recompute lighting on save", self)
-        self.lighting_action.setStatusTip("Bake the terrain lighting through the kernel at the next save")
-        self.lighting_action.setCheckable(True)
-        file_menu.addAction(self.lighting_action)
-        session = self.controllers.session_controller
-        self.lighting_action.setChecked(session.get("recompute_lighting"))
-        self.lighting_action.toggled.connect(self._set_recompute_lighting)
-        file_menu.addSeparator()
-        self._command_action(file_menu, "app.quit")
-        edit_menu = self._add_window_menu("&Edit")
-        self.edit_menu = edit_menu
-        self.undo_action = self._command_action(edit_menu, "edit.undo")
-        self.redo_action = self._command_action(edit_menu, "edit.redo")
-        # Phase 8 X8: named session checkpoints.
-        self._command_action(edit_menu, "checkpoints.create")
-        self._command_action(edit_menu, "checkpoints.list")
-        self.delete_action = self._command_action(edit_menu, "objects.delete")
-        self.delete_decal_action = self._action(edit_menu, "Delete decal",
-            self._delete_decal, "Delete")
-        self.cut_action = self._command_action(edit_menu, "objects.cut")
-        self.copy_action = self._command_action(edit_menu, "objects.copy")
-        self.paste_action = self._command_action(edit_menu, "objects.paste")
-        self.duplicate_action = self._command_action(edit_menu, "objects.duplicate")
-        self.rotate_action = self._command_action(edit_menu, "objects.rotate")
-        # Object editing (Phase 8 X3).
-        edit_menu.addSeparator()
-        self._command_action(edit_menu, "objects.replace_type")
-        # Phase 8 X8: type favourites.
-        self._command_action(edit_menu, "favourites.pin")
-        self._command_action(edit_menu, "favourites.unpin")
-        self.arrange_menu = edit_menu.addMenu("Arrange")
-        for command in ARRANGE_MENU:
-            self._command_action(self.arrange_menu, command)
-        for command in ("objects.drop_to_terrain", "objects.raise_by"):
-            self._command_action(edit_menu, command)
-        self.select_by_menu = edit_menu.addMenu("Select by")
-        for command in SELECT_BY_MENU:
-            self._command_action(self.select_by_menu, command)
-        # Groups, prefabs and layers (X5).
-        edit_menu.addSeparator()
-        for command in GROUP_COMMANDS:
-            self._command_action(edit_menu, command)
-        self._command_action(edit_menu, "prefabs.save")
-        self.object_layers_menu = edit_menu.addMenu("Layers")
-        for command in LAYER_MENU:
-            self._command_action(self.object_layers_menu, command)
-        # The Density fill's field commands (M9): hidden commands with menu reach.
-        self.scatter_field_menu = edit_menu.addMenu("Scatter field")
-        for command in SCATTER_FIELD_MENU:
-            self._command_action(self.scatter_field_menu, command)
-        tools_menu = self._add_window_menu("&Tools")
-        self.tools_menu = tools_menu
-        self.agent_bridge_action: QAction = self._command_action(tools_menu, "agent.bridge")
-        self.agent_bridge_action.setCheckable(True)
-        self._command_action(tools_menu, "agent.setup")
-        self.animation_action: QAction = QAction("Animation", self)
-        self.animation_action.setObjectName("animation.open")
-        self.animation_action.setStatusTip("Browse model animations and edit the shared frame-event file")
-        self.animation_action.setToolTip(self.animation_action.statusTip())
-        self.animation_action.triggered.connect(self.show_animation_tool)
-        tools_menu.addAction(self.animation_action)
-        self.shift_map_action = self._command_action(tools_menu, "map.shift")
-        self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
-        self.resize_map_action = self._command_action(tools_menu, "map.resize")
-        self.mirror_half_action = self._command_action(tools_menu, "map.mirror_half")
-        self.check_map_action = self._command_action(tools_menu, "map.check")
-        self.bounds_handles_action = self._command_action(tools_menu, "bounds.toggle")
-        # The backdrop and planet helper (M9 Decision 8), after Drag playable
-        # bounds (which stays right after Check map).
-        self._command_action(tools_menu, "space.backdrop")
-        # Erosion and auto-paint (M10 X10), right after it.
-        self._command_action(tools_menu, "generators.erosion")
-        self._command_action(tools_menu, "generators.autopaint")
-        self.map_properties_action = self._command_action(tools_menu, "map.properties")
-        self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
-        self._command_action(tools_menu, "tool.events")
-        # Named brush presets (X8): saved and deleted here, applied from each family's Presets group;
-        # before the passability and water resets, which stay last.
-        self.brush_presets_menu = tools_menu.addMenu("Brush presets")
-        self._command_action(self.brush_presets_menu, "presets.save")
-        self._command_action(self.brush_presets_menu, "presets.delete")
-        # The Python console and the Macros submenu (M12 X12), right after
-        # Brush presets: the snippets are listed on aboutToShow, above a
-        # separator and Batch run... (created once, always last).
-        self._command_action(tools_menu, "scripting.console")
-        self.macros_menu = tools_menu.addMenu("Macros")
-        self._command_action(self.macros_menu, "scripting.batch")
-        self.macros_menu.aboutToShow.connect(self._fill_macros_menu)
-        self.reset_slopes_action = self._command_action(tools_menu, "passability.reset_slopes")
-        self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
-        self.convert_water_action = self._command_action(tools_menu, "water.convert")
-        view_menu = self._add_window_menu("&View")
-        self.view_menu = view_menu
-        from .graphics_quality import GraphicsMenus
-        self.graphics_menus = GraphicsMenus(self.controllers.view, self)
-        graphics_menu: QMenu = view_menu.addMenu("Graphics quality")
-        for menu in self.graphics_menus.menus:
-            graphics_menu.addMenu(menu)
-        self.original_limits_action = QAction("Original numeric limits", self)
-        self.original_limits_action.setObjectName("originalNumericLimits")
-        self.original_limits_action.setStatusTip("Use the original editor's numeric bounds and angle wrapping")
-        self.original_limits_action.setCheckable(True)
-        self.original_limits_action.setChecked(self.controllers.view.get("original_limits"))
-        self.original_limits_action.toggled.connect(self._on_original_limits_toggled)
-        view_menu.addAction(self.original_limits_action)
-        self.key_hints_action = QAction("Key hints", self)
-        self.key_hints_action.setStatusTip("Show the key hint strip under the view")
-        self.key_hints_action.setCheckable(True)
-        self.key_hints_action.setChecked(self.controllers.view.get("key_hints"))
-        self.key_hints_action.toggled.connect(self._set_key_hints)
-        view_menu.addAction(self.key_hints_action)
-        self._command_action(view_menu, "view.fit")
-        self.map_camera_action = self._command_action(view_menu, "view.map_camera")
-        camera_menu = view_menu.addMenu("Camera")
-        self.camera_menu = camera_menu
-        self.camera_mode_actions = {}
-        self.camera_mode_group = QActionGroup(self)
-        self.camera_mode_group.setExclusive(True)
-        for mode, command in (("Perspective", "camera.perspective"), ("Overhead", "camera.overhead"),
-                              ("Game camera", "camera.game")):
-            action = self._command_action(camera_menu, command)
-            action.setCheckable(True)
-            self.camera_mode_group.addAction(action)
-            self.camera_mode_actions[mode] = action
-        self._command_action(camera_menu, "camera.home")
-        self._sync_camera_mode("mode")
-        # The tactical preview (M11, Decision 9): no shortcut (P8-Q5).
-        camera_menu.addSeparator()
-        preview = self._command_action(camera_menu, "tactical.preview")
-        preview.setCheckable(True)
-        preview.triggered.connect(self._sync_tactical)      # after the dispatch: a refusal unchecks it
-        self._command_action(camera_menu, "tactical.next_opening")
-        self.opening_menu = camera_menu.addMenu("Opening camera")
-        self.opening_menu.aboutToShow.connect(self._fill_opening_menu)
-        self.opening_menu.triggered.connect(self._choose_opening)
-        interface_menu = view_menu.addMenu("Interface")
-        self.interface_menu = interface_menu
-        self._command_action(interface_menu, "interface.legacy")
-        self._command_action(interface_menu, "interface.modern")
-        interface_menu.addSeparator()
-        self._command_action(interface_menu, "interface.toggle")
-        theme_menu = view_menu.addMenu("Theme")           # Decision 14 (D10): a window action, never a swap
-        self.theme_menu = theme_menu
-        self._command_action(theme_menu, "theme.dark")
-        self._command_action(theme_menu, "theme.light")
-        # Phase 8 X8: View > Grid (four exclusive modes, Custom grid...) and Compass.
-        from ..controllers.view import GRID_MODES
-        self.grid_menu = view_menu.addMenu("Grid")
-        self.grid_actions = {}
-        self.grid_group = QActionGroup(self)
-        self.grid_group.setExclusive(True)
-        for mode in GRID_MODES:
-            action = self._action(self.grid_menu, mode, self._choose_grid)
-            action.setData(mode)
-            action.setCheckable(True)
-            self.grid_group.addAction(action)
-            self.grid_actions[mode] = action
-        self.grid_menu.addSeparator()
-        self._command_action(self.grid_menu, "view.grid_custom")
-        self.compass_action = QAction("Compass", self)
-        self.compass_action.setCheckable(True)
-        self.compass_action.setToolTip(self.controllers.view.setting("compass").tooltip)
-        self.compass_action.setStatusTip(self.controllers.view.setting("compass").tooltip)
-        self.compass_action.toggled.connect(self._set_compass)
-        view_menu.addAction(self.compass_action)
-        self.outside_dim_action = QAction(OUTSIDE_DIM_LABEL, self)
-        self.outside_dim_action.setObjectName("viewOutsideDim")
-        self.outside_dim_action.setCheckable(True)
-        self.outside_dim_action.triggered.connect(self._on_outside_dim_action_triggered)
-        view_menu.addAction(self.outside_dim_action)
-        # Phase 8 X8: View > Reference image.
-        self.reference_menu = view_menu.addMenu("Reference image")
-        for command in ("reference.load", "reference.place", "reference.fit", "reference.lock", "reference.remove"):
-            self._command_action(self.reference_menu, command)
-        self.command_actions["reference.lock"].setCheckable(True)
-        self._sync_grid_actions()
-        view_menu.addSeparator()
-        settings_menu = self._add_window_menu("&Settings")
-        self.settings_menu = settings_menu
-        self._command_action(settings_menu, "hints.reset")
-        self._command_action(settings_menu, "settings.thumbnails")
-        self._command_action(settings_menu, "thumbnails.retry_failed")
-        self._command_action(settings_menu, "thumbnails.rebuild")
-        self._command_action(settings_menu, "settings.game_folder")
-        self.mod_folder_action = self._command_action(settings_menu, "settings.mod_folder")
-        self.clear_mod_folder_action = self._command_action(settings_menu, "settings.clear_mod_folder")
-        self._make_profiles_menu(settings_menu)
-        renderer_menu = settings_menu.addMenu("3D renderer")
-        self.renderer_menu = renderer_menu
-        self.renderer_actions = {}
-        self.renderer_group = QActionGroup(self)
-        self.renderer_group.setExclusive(True)
-        selected = self.settings.value("terrainRenderer", "OpenGL")
-        for key, text in (("OpenGL", "OpenGL (approximate)"),
-                          ("Direct3D9", "Direct3D 9 (game shaders, experimental)")):
-            action = self._action(renderer_menu, text,
-                                  self._choose_terrain_renderer)
-            action.setData(key)
-            action.setCheckable(True)
-            self.renderer_group.addAction(action)
-            action.setChecked(key == selected or key == "OpenGL" and selected not in ("OpenGL", "Direct3D9"))
-            self.renderer_actions[key] = action
-        self._command_action(settings_menu, "renderer.retry_3d")
-        settings_interface = settings_menu.addMenu("Interface")
-        settings_interface.addAction(self.command_actions["interface.legacy"])
-        settings_interface.addAction(self.command_actions["interface.modern"])
-        self.controllers.session_controller.set("renderer", selected if selected in ("OpenGL", "Direct3D9") else "OpenGL")
-        variant = self.settings.value("themeVariant", "dark")
-        self.controllers.session_controller.set("theme", variant if variant in ("dark", "light") else "dark")
-        self._command_action(settings_menu, "settings.template_index")
-        autosave_menu = settings_menu.addMenu("Autosave")
-        self.autosave_actions = {}
-        self.autosave_group = QActionGroup(self)
-        self.autosave_group.setExclusive(True)
-        for minutes in AUTOSAVE_MINUTES:
-            action = self._action(autosave_menu, f"Every {minutes} minutes" if minutes else "Off",
-                                  self._choose_autosave_minutes)
-            action.setData(minutes)
-            action.setCheckable(True)
-            self.autosave_group.addAction(action)
-            self.autosave_actions[minutes] = action
-        self._apply_autosave_minutes(self.autosave_minutes())
-        help_menu = self._add_window_menu("&Help")
-        self.help_menu = help_menu
-        self.about_action = self._command_action(help_menu, "help.about")
-        self._command_action(None, "brush.smaller")
-        self._command_action(None, "brush.larger")
-        for command_id, (_, command) in self.controllers.registry.commands():
-            if command_id not in self.command_actions and (command.shortcut or command_id.startswith("camera.")):
-                self._command_action(None, command_id)
 
 
     def _alt_family_controller(self):
@@ -1766,49 +1299,6 @@ class MainWindow(QMainWindow):
         if not self._closed:
             for command_id in ("presets.save", "presets.delete"):
                 self._sync_command(command_id)
-
-    def _make_profiles_menu(self, settings_menu):
-        """Settings > Profiles (X6): one checkable action per profile (an
-        exclusive group that sets profiles.active), then the four commands.
-        Rebuilt when the library changes."""
-        self.profiles_menu = settings_menu.addMenu("Profiles")
-        self.profile_group = QActionGroup(self)
-        self.profile_group.setExclusive(True)
-        self._profile_actions = []
-        self._profile_separator = self.profiles_menu.addSeparator()
-        for command_id in ("profiles.save_as", "profiles.update", "profiles.rename", "profiles.delete"):
-            self._command_action(self.profiles_menu, command_id)
-        self._sync_profiles_menu()
-
-    def _sync_profiles_menu(self):
-        names = self.controllers.profiles.library.names()
-        if tuple(a.data() for a in self._profile_actions) != names:
-            for action in self._profile_actions:
-                self.profile_group.removeAction(action)
-                self.profiles_menu.removeAction(action)
-                action.deleteLater()
-            self._profile_actions = []
-            for name in names:
-                action = QAction(name, self)
-                action.setData(name)
-                action.setCheckable(True)
-                action.setStatusTip(f"Switch to the profile {name}")
-                action.triggered.connect(self._choose_profile)
-                self.profile_group.addAction(action)
-                self.profiles_menu.insertAction(self._profile_separator, action)
-                self._profile_actions.append(action)
-        self._sync_profile_checks("active")
-
-    def _sync_profile_checks(self, name):
-        if name != "active":
-            return
-        active = self.controllers.profiles.get("active")
-        for action in self._profile_actions:
-            action.setChecked(action.data() == active)
-
-    def _choose_profile(self, _checked=False):
-        self.controllers.profiles.set("active", self.sender().data())
-        self._sync_profile_checks("active")          # a refused switch unchecks the choice
 
     def current_profile_values(self):
         """The live mod folder, game folder and test slot, as a profile named Default."""
@@ -2982,41 +2472,6 @@ class MainWindow(QMainWindow):
             self._batch_dialog = None
             dialog.deleteLater()
 
-    def _fill_macros_menu(self):
-        """Tools > Macros on aboutToShow: one entry per snippet in the
-        library's order (data = the name), "No saved snippets" when there
-        are none, the library's read-only reason as a disabled entry, then a
-        separator and Batch run... (created once, kept last)."""
-        menu = self.macros_menu
-        for action in self._macro_actions:
-            menu.removeAction(action)
-            action.deleteLater()
-        self._macro_actions = []
-        library = self.controllers.scripting.snippets()
-        batch_action = self.command_actions["scripting.batch"]
-
-        def add(text, data=None):
-            action = QAction(text.replace("&", "&&"), menu)
-            if data is None:
-                action.setEnabled(False)
-            else:
-                action.setData(data)
-                action.triggered.connect(self._macro_triggered)
-            menu.insertAction(batch_action, action)
-            self._macro_actions.append(action)
-
-        names = library.names()
-        for name in names:
-            add(name, name)
-        if library.reason:
-            add(library.reason)
-        elif not names:
-            add("No saved snippets")
-        self._macro_actions.append(menu.insertSeparator(batch_action))
-
-    def _macro_triggered(self, _checked=False):
-        self.controllers.scripting.run_snippet(self.sender().data())
-
     def _close_generator_windows(self):
         """The window is closing: each open Erosion or Auto-paint window is
         released (its Preview off, its job cancelled) and closed."""
@@ -3446,78 +2901,6 @@ class MainWindow(QMainWindow):
 
     def _on_terrain_view_stroke_finished(self) -> None:
         self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
-
-    def _on_thumbnail_hold_timer_timeout(self) -> None:
-        # An orbit or pan held past the hold keeps the thumbnails paused too.
-        if self._user_gesture():
-            self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_GESTURE_MS)
-            return
-        self.thumbnail_manager.set_paused(False)
-
-    def _map_loading(self):
-        """The open map's assets are still arriving, or the 3D view is still
-        uploading its objects' materials."""
-        # A shell switch can park already finished tasks before they install
-        # their results and start the renderer's uploads.
-        load_keys: Iterator[tuple[Any, ...]] = chain(self._tasks, (key for key, _ in self._deferred_task_results))
-        if any(key[0] in MAP_LOAD_TASKS and key[1] == self._game_generation
-               and key[2] == self._map_generation for key in load_keys):
-            return True
-        view = self.terrain_view
-        pending = getattr(view, "uploads_pending", None)
-        return view is not None and self.view_host.three_d_active() and pending is not None and bool(pending())
-
-    def _after_task(self, key):
-        """A map-load delivery: the settle sweep waits for the load to end
-        (a full collection is ~0.2 s on the GUI thread), and the thumbnails
-        parked behind the load start once it is over."""
-        if key[0] in MAP_LOAD_TASKS and key[1] == self._game_generation and key[2] == self._map_generation:
-            self._load_progressed()
-
-    def _objects_uploaded(self):
-        self._load_progressed()
-
-    def _load_progressed(self):
-        if self._settle_timer.isActive():
-            self._settle_timer.start(collector.delay_ms())
-        if self._queued_tasks:
-            self._task_start_timer.start(100)   # the held tasks look again
-        if not self._map_loading():
-            self._settle_under_map_load_overlay()
-            self._build_slow_pages_under_map_load_overlay()
-            self._hide_map_load_overlay()
-            self._thumbnail_hold_timer.start(THUMBNAIL_RESUME_AFTER_LOAD_MS)
-        self._resume_thumbnails()
-
-    def _settle_under_map_load_overlay(self) -> None:
-        # The open's full sweep (~0.2 s on the real map) otherwise lands a
-        # couple of seconds after the overlay lifts, often under the first
-        # gesture; while the overlay still ignores map input it costs nothing
-        # the user can feel. A gesture or dialog makes settle decline, and the
-        # timer retries as before.
-        if self._map_load_overlay_timer.isActive() and self._settle_timer.isActive():
-            self._settle_timer.stop()
-            self._settled()
-
-    def _build_slow_pages_under_map_load_overlay(self) -> None:
-        # The idle prebuild would otherwise build these right after the overlay
-        # lifts, both pages about 0.45 s on a big map, just as the user reaches
-        # for it. Legacy has no right panel.
-        panel: "RightPanel | None" = getattr(self.shell, "right_panel", None)
-        if self._map_load_overlay_timer.isActive() and panel is not None:
-            panel.build_slow_pages()
-
-    def _objects_arriving(self):
-        """The 3D view's objects are on their way: their assets are loading,
-        or the view is still placing and uploading them."""
-        view = self.terrain_view
-        if view is None or not self.view_host.three_d_active():
-            return False
-        if any(key[0] == TaskKind.OBJECT_ASSETS and key[1] == self._game_generation
-               and key[2] == self._map_generation for key in self._tasks):
-            return True
-        pending = getattr(view, "uploads_pending", None)
-        return pending is not None and bool(pending())
 
 
     def format_track_placement_progress(self) -> str:
@@ -4099,38 +3482,6 @@ class MainWindow(QMainWindow):
         else:
             event.ignore()
 
-    def _find_game(self):
-        try:
-            roots = find_game_roots()
-            selected = self.settings.value("gameFolder", "")
-            root = Path(selected) if selected and Path(selected).is_dir() else next(iter(roots), None)
-            if root is not None:
-                self.set_game_folder(root)
-        except Exception as exc:
-            self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {exc}")
-
-    def choose_game_folder(self):
-        path = QFileDialog.getExistingDirectory(self, "Choose game folder (contains Data)", str(self._game_root or ""))
-        if path:
-            self.set_game_folder(path)
-
-    def choose_mod_folder(self):
-        path = QFileDialog.getExistingDirectory(self, "Choose mod folder (contains Data)",
-                                                str(self.settings.value("modFolder", "")))
-        if path:
-            self.settings.setValue("modFolder", path)
-            self.controllers.gameplay.mod_folder_changed()     # Check map's C10 input
-            if self._game_root is not None:
-                self.set_game_folder(self._game_root)
-            else:
-                self._loose_walks = LooseWalks()
-        return path
-
-    def mod_folder(self):
-        """The mod folder Settings > Choose mod folder set, None without one."""
-        folder = self.settings.value("modFolder", "")
-        return Path(folder) if folder else None
-
     def show_check_panel(self):
         """Show Check map's findings: the Legacy dock or the Modern tab."""
         if self.shell is None:
@@ -4144,15 +3495,6 @@ class MainWindow(QMainWindow):
         panel = getattr(self.shell, "right_panel", None)
         if panel is not None and hasattr(panel, "check"):
             panel.tabs.setCurrentWidget(panel.check)
-
-    def clear_mod_folder(self):
-        self.settings.remove("modFolder")
-        self.controllers.gameplay.mod_folder_changed()
-        if self._game_root is not None:
-            self.set_game_folder(self._game_root)
-        else:
-            self._loose_walks = LooseWalks()
-            self.statusBar().showMessage("Mod folder cleared")
 
     def set_terrain_renderer(self, choice):
         # The tactical preview ends with its restore and says why (M11).
@@ -4432,62 +3774,6 @@ class MainWindow(QMainWindow):
             _LOG.exception("Rendered map preview failed")
             return None, f"Rendered failed: {error}"
 
-    def _detach_tasks(self):
-        """Cancel queued workers and cut running ones off from the closing window.
-
-        A running QRunnable cannot be stopped; it finishes on its own and its
-        result is dropped, so it can neither reach the released docks nor
-        chain a further load (templates -> xml) after the window closed.
-        """
-        self._closed = True
-        animation_dialog: Any = getattr(self, "animation_dialog", None)
-        if animation_dialog is not None:
-            animation_dialog.close()
-        self._background_ready.set()  # let in-flight jobs finish and drop their results
-        self.controllers.gameplay.stop_runs()   # a running balance report stops at its next check
-        self.controllers.generators.stop_runs()     # an erosion or auto-paint job stops at its next iteration
-        self.controllers.scripting.stop_runs()      # a batch is cancelled and joined (CLOSE_WAIT_S)
-        getattr(self, "_task_callbacks", {}).clear()
-        cancel_object_templates()  # a templates job blocked on its workers returns at once
-        pool = QThreadPool.globalInstance()
-        for task in (*self._tasks.values(), *self._autosave_running):
-            if not isinstance(task, Task):
-                continue   # tests substitute _start_task and record bare operations
-            # A finished task whose result is still queued was already
-            # auto-deleted by the pool, possibly between the check and the
-            # take; only its signals object remains. A taken task stays
-            # parented to the pool until exit, which closing this window is.
-            if shiboken6.isValid(task):
-                try:
-                    pool.tryTake(task) or map_load_pool().tryTake(task)
-                except RuntimeError:
-                    pass
-            task.signals.finished.disconnect()
-        self._tasks.clear()
-        self._task_start_timer.stop()
-        self._task_hold_timer.stop()
-        self._queued_tasks.clear()
-        self._tasks_held_since = None
-        self._task_delivery_timer.stop()
-        self._deferred_task_results.clear()
-        self._autosave_running.clear()
-        self._autosave_task = None
-
-    def run_background(self, name, operation, deliver):
-        """Run ``operation`` on the task pool and hand its result (or the
-        exception it raised) to ``deliver`` on the GUI thread. The window
-        keeps only a weak reference to ``deliver``; a result arriving after
-        its owner or the window is gone is dropped."""
-        import weakref
-        self._background_serial = getattr(self, "_background_serial", 0) + 1
-        key = (TaskKind.CALLBACK, self._game_generation, self._map_generation, name, self._background_serial)
-        callbacks = getattr(self, "_task_callbacks", None)
-        if callbacks is None:
-            callbacks = self._task_callbacks = {}
-        callbacks[key] = weakref.WeakMethod(deliver)
-        self._start_task(key, operation)
-        return key
-
     def ensure_occupancy(self):
         """True when every type on the land map has its obstacle footprint
         and runtime occupancy; otherwise starts reading the missing ones on
@@ -4501,505 +3787,22 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    def _start_task(self, key, operation, *, at_once=False):
-        if self._closed:
-            return
-        task = Task(key, operation, self._background_ready)
-        self._tasks[key] = task
-        task.signals.finished.connect(self._task_finished)
-        self._update_progress()
-        if at_once or key[0] in LANE_AT_ONCE:
-            # Work the GUI thread's own open overlaps with (its numpy and Qt
-            # parts release the GIL): on the map-load lane, ahead of the
-            # asset tasks the quiet period queues.
-            map_load_pool().start(task)
-            return
-        self._queued_tasks.append(task)
-        # Begin the quiet period on an event-loop turn, after startup/show work.
-        call_later(0, self, self._schedule_task_starts)
-
-    def _schedule_task_starts(self, *_):
-        if not self._closed and self._queued_tasks and not self._task_start_timer.isActive():
-            self._task_start_timer.start(100)
-
-    @Slot()
-    def _start_queued_tasks(self):
-        if self._closed:
-            return
-        if not self._background_ready.is_set() or self._shell_refresh_depth:
-            # Switch completion schedules another quiet turn. A standalone
-            # refresh scope has no finished signal, so retry it at idle.
-            if self.interface_switcher.pending is None:
-                self._task_start_timer.start(25)
-            return
-        tasks, self._queued_tasks = self._queued_tasks, []
-        held = [task for task in tasks if task.key[0] in HELD_TASKS]
-        if held and self._objects_arriving() and not self._held_too_long():
-            # Kept queued until the objects are up (_load_progressed looks
-            # again), or until the fallback delay from the first hold.
-            if self._tasks_held_since is None:
-                self._tasks_held_since = monotonic()
-                self._task_hold_timer.start(LOAD_RESUME_FALLBACK_MS)
-            self._queued_tasks = held
-            tasks = [task for task in tasks if task.key[0] not in HELD_TASKS]
-        else:
-            self._tasks_held_since = None
-            self._task_hold_timer.stop()
-        pool = QThreadPool.globalInstance()
-        lane = {name: rank for rank, name in enumerate(MAP_LOAD_TASKS)}
-        for task in tasks:
-            if task.key[0] not in lane:
-                pool.start(task)
-        for task in sorted((task for task in tasks if task.key[0] in lane), key=lambda task: lane[task.key[0]]):
-            map_load_pool().start(task)
-
-    def _drop_stale_map_tasks(self):
-        """A new map or game: the previous one's lane tasks that have not
-        started never run (their results would only be dropped), so the new
-        map's textures do not wait behind them on the one-worker lane."""
-        current = (self._game_generation, self._map_generation)
-        lane = map_load_pool()
-        for key, task in list(self._tasks.items()):
-            if key[0] not in MAP_LOAD_TASKS or tuple(key[1:3]) == current:
-                continue
-            if task in self._queued_tasks:
-                self._queued_tasks.remove(task)
-            else:
-                try:
-                    taken = shiboken6.isValid(task) and lane.tryTake(task)
-                except RuntimeError:
-                    taken = False
-                if not taken:
-                    continue   # running or done: its delivery is dropped as stale
-            del self._tasks[key]
-            task.signals.finished.disconnect()
-        self._update_progress()
-
-    @Slot()
-    def _hold_expired(self):
-        # The timer's own timeout ends the hold: a coarse timer may fire a
-        # little before the clock says the fallback delay has passed.
-        if self._tasks_held_since is not None:
-            self._tasks_held_since = monotonic() - LOAD_RESUME_FALLBACK_MS / 1000
-        self._start_queued_tasks()
-
-    def _held_too_long(self):
-        since = self._tasks_held_since
-        return since is not None and monotonic() - since >= LOAD_RESUME_FALLBACK_MS / 1000
-
-    def _update_progress(self) -> None:
-        # Only map-load keys carry a map generation; catalogue jobs belong to the game.
-        active: list[str] = []
-        for key in self._tasks:
-            if key[0] in (TaskKind.THUMBNAILS, TaskKind.THUMBNAIL_SOURCES) or key[1] != self._game_generation:
-                continue
-            if key[0] in MAP_LOAD_TASKS and key[2] != self._map_generation:
-                continue
-            active.append(key[0])
-        self.progress.setText("Indexing object names…" if TaskKind.NAMES in active else
-                              "Loading terrain textures…" if TaskKind.TEXTURES in active else
-                              "Loading map objects…" if TaskKind.OBJECT_ASSETS in active else
-                              "Loading particles…" if TaskKind.PARTICLE_ASSETS in active else
-                              "Loading feature textures…" if TaskKind.FEATURE_TEXTURES in active else
-                              "Building object templates…" if TaskKind.TEMPLATES in active else
-                              "Loading XML object catalogue…" if TaskKind.XML in active else "")
-
-        if self.shell.name == "legacy":
-            self.shell.status.show_progress(self.progress.text())
-        if self._map_load_overlay_timer.isActive():
-            self.view_host.map_load_overlay.progress.setText(self.progress.text())
-
-    @property
-    def game_generation(self):
-        """Bumped by every game switch: background results read under an
-        earlier one are stale (the analysis layers compare it at delivery)."""
-        return self._game_generation
-
-    def set_game_folder(self, root: str | Path | None) -> None:
-        self._loose_walks = LooseWalks()
-        self._hide_map_load_overlay()
-        self.thumbnail_manager.reset_install()
-        self._game_generation += 1
-        self.controllers.overlays.game_changed()      # an earlier game's Openness or Symmetry is stale (M6)
-        self.controllers.transfer.game_changed()      # an import planned under the old game is stale (M7)
-        self.controllers.backdrop.game_changed()      # the backdrop type list read under it too (M9)
-        self._drop_stale_map_tasks()
-        cancel_object_templates()
-        previous = self._game_root, self._mods
-        self._game_root = Path(root) if root else None
-        self.game_data = None
-        self.controllers.environment.set_resource_choices({})
-        self.controllers.tactical.game_changed()       # the camera table is the built-in one until the next is read (M11)
-        # Parsed object types, ALOs and textures are shared by one installation's loads.
-        self._object_asset_cache = None
-        self._set_selection_assets(None)
-        self._particle_asset_cache = None
-        mod = self.settings.value("modFolder", "")
-        self._mods = (Path(mod),) if mod else ()
-        if (self._game_root, self._mods) != previous:
-            # The previous install's XML (~100 MB on FoC) is never read again;
-            # re-applying the same one keeps a parse that may be in flight.
-            forget_parsed_xml()
-        self.template_provider.game = {}
-        self.template_provider.xml = None
-        self._thumbnails_parked = None
-        self._thumbnail_resume_timer.stop()
-        self._request_catalog_actions()
-        self._set_texture_catalog(None)
-        self._refresh_track_textures()
-        self.set_type_names({})
-        self.schedule_budget()          # the lights were the previous install's models (now "?")
-        self._textures_requested = None
-        self._object_assets_requested = None
-        self._particle_assets_requested = None
-        self._feature_textures_requested = None
-        self._slot_thumbnails_requested = None
-        self.controllers.texture.clear_thumbnails()   # read from the previous install (QOL 2.5)
-        self.view.set_feature_textures(None, {})
-        self.controllers.decals.set_atlas(None)
-        self.controllers.tracks.set_texture_images({})
-        self._clear_terrain_features()
-        if self.terrain_view is not None:
-            self.terrain_view.set_textures({})
-            if hasattr(self.terrain_view, "set_game_data"):
-                self.terrain_view.set_game_data(None)
-        if self._game_root is None:
-            self.settings.remove("gameFolder")
-            self.statusBar().showMessage("Game folder cleared")
-            return
-        self.statusBar().showMessage("Indexing game object type names…")
-        selected = self._game_root
-        options = {"mods": self._mods} if self._mods else {}
-        self._start_task((TaskKind.NAMES, self._game_generation), lambda: index_install(selected, **options))
-
-    @Slot(object, object)
-    def _task_finished(self, key: tuple[Any, ...], result: Any) -> None:
-        # A result posted just before close can still arrive after the disconnect.
-        if self._closed:
-            return
-        self._tasks.pop(key, None)
-        # Qt can deliver finished jobs while waiting for the first native frame.
-        # Install/asset completion may rebuild panels or chain more jobs; keep
-        # that work outside the entire switch, including rollback and recovery.
-        if self.interface_switcher.pending is not None or self._shell_refresh_depth:
-            self._deferred_task_results.append((key, result))
-            self._schedule_task_delivery()
-            return
-        try:
-            self._apply_task_result(key, result)
-        finally:
-            self._after_task(key)
-
-    def _schedule_task_delivery(self, *_):
-        if not self._closed and self._deferred_task_results and not self._task_delivery_timer.isActive():
-            # Leave a quiet turn after native presentation. A rapid next switch
-            # keeps the batch parked, instead of rebuilding the just-parked UI.
-            self._task_delivery_timer.start(100)
-
-    @Slot()
-    def _deliver_task_results(self):
-        if self._closed:
-            return
-        if self.interface_switcher.pending is not None or self._shell_refresh_depth:
-            # No repeated polling during a switch: finished schedules delivery.
-            if self.interface_switcher.pending is None:
-                self._task_delivery_timer.start(25)
-            return
-        token = self._begin_shell_refresh()
-        try:
-            while self._deferred_task_results and not self._closed:
-                if self.interface_switcher.pending is not None:
-                    self._schedule_task_delivery()
-                    break
-                key, result = self._deferred_task_results.pop(0)
-                try:
-                    self._apply_task_result(key, result)
-                except Exception as exc:
-                    self.statusBar().showMessage(f"Background {key[0]} installation failed. {error_message(exc)}")
-                finally:
-                    self._after_task(key)
-        finally:
-            self._end_shell_refresh(token)
-
-    def _apply_task_result(self, key: tuple[Any, ...], result: Any) -> None:
-        """Installs one background task's result through the handler for its TaskKind (key[0])."""
-        self._update_progress()
-        if key[0] == TaskKind.CALLBACK:
-            # run_background: the owner checks its own inputs, whatever the
-            # game or map generation now is.
-            deliver = getattr(self, "_task_callbacks", {}).pop(key, None)
-            method = None if deliver is None else deliver()
-            if method is not None:
-                method(result)
-            return
-        if key[1] != self._game_generation:
-            return
-        # MainWindow, not self: tests deliver results to stand-in windows.
-        handler: Callable[[MainWindow, tuple[Any, ...], Any], None] | None = (
-            MainWindow._TASK_RESULT_HANDLERS.get(key[0]))
-        # A kind without a handler (terrain_prep) only warms caches in the worker: no result to install.
-        if handler is not None:
-            handler(self, key, result)
-
-    def _apply_thumbnails_result(self, key: tuple[Any, ...], result: Any) -> None:
-        self.thumbnail_manager.accept_fingerprints(key[2], result)
-
-    def _apply_thumbnail_sources_result(self, key: tuple[Any, ...], result: Any) -> None:
-        if key[2] != self.thumbnail_manager.generation:
-            return
-        if isinstance(result, Exception):
-            self.thumbnail_manager.drop_last_session_cards()
-            self.statusBar().showMessage(f'Thumbnails unavailable. {result}')
-        elif self._map_loading():
-            # Fingerprinting is seconds of background Python: started now
-            # it would share the GIL with the map's own asset uploads. It
-            # starts when the load ends (_load_progressed), or after the
-            # fallback delay should the 3D view stop presenting first.
-            self._thumbnails_parked = (key[2], result)
-            self._thumbnail_resume_timer.start(LOAD_RESUME_FALLBACK_MS)
-        else:
-            self._launch_thumbnails(key[2], result)
-
-    def _apply_names_result(self, key: tuple[Any, ...], result: Any) -> None:
-        self._request_catalog_actions()
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
-            return
-        self.game_data, names = result
-        # Cached cards show now; the thumbnail pass confirms them once the XML catalogue arrives.
-        self.thumbnail_manager.load_last_session_cards(self.game_data)
-        from ..gamedata import GameData, load_environment_choices
-        environment_data: GameData = self.game_data
-        self._start_task((TaskKind.ENVIRONMENT_CHOICES, self._game_generation),
-                         lambda: load_environment_choices(environment_data))
-        self.controllers.tactical.game_changed()   # its TACTICALCAMERAS table (M11)
-        root = self.game_data.root
-        options = {"mods": self._mods} if self._mods else {}
-        self._start_task((TaskKind.TEMPLATES, self._game_generation),
-                         lambda: build_object_templates(root, names, **options))
-        self._set_texture_catalog(getattr(self.game_data, "texture_catalog", None))
-        self._refresh_track_textures()
-        self.settings.setValue("gameFolder", str(self.game_data.root))
-        self.set_type_names(names)
-        if self.terrain_view is not None and hasattr(self.terrain_view, "set_game_data"):
-            self.terrain_view.set_game_data(self.game_data)
-        self.statusBar().showMessage(f"Game data ready: {len(names)} object type names{self._mod_status()}")
-        self._request_textures()
-        self._request_object_assets()
-        self._request_feature_textures()
-        self._request_slot_thumbnails()
-
-    def _apply_environment_choices_result(self, key: tuple[Any, ...], result: Any) -> None:
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Environment choices unavailable: {result}")
-        else:
-            self.controllers.environment.set_resource_choices(result)
-
-    def _apply_templates_result(self, key: tuple[Any, ...], result: Any) -> None:
-        self._request_catalog_actions()
-        root = self._game_root
-        options = {"mods": self._mods} if self._mods else {}
-        self._start_task((TaskKind.XML, self._game_generation), lambda: build_xml_catalogue(root, **options))
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Object templates unavailable. {result}")
-            return
-        self.template_provider.game = result
-        self._refresh_templates()
-        land = len(result["land"].templates) if "land" in result else 0
-        space = len(result["space"].templates) if "space" in result else 0
-        self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space{self._mod_status()}")
-
-    def _apply_xml_result(self, key: tuple[Any, ...], result: Any) -> None:
-        self._request_catalog_actions()
-        self.template_provider.xml = None if isinstance(result, Exception) else result
-        cache = getattr(self, "_object_asset_cache", None)
-        if cache is not None and not isinstance(result, Exception):
-            # The Add Object catalogue reads the same unpatched XML (pass38 section 7).
-            # Never wait on a running object load (it holds the lock for
-            # seconds); that load reads the definitions itself.
-            if cache._lock.acquire(blocking=False):
-                try:
-                    if cache.definitions is None:
-                        cache.definitions = result.definitions
-                finally:
-                    cache._lock.release()
-        self._refresh_templates()
-        # The Footprints layer's types can resolve now (X3).
-        self.controllers.overlays.footprints_arrived()
-        if isinstance(result, Exception):
-            self.thumbnail_manager.drop_last_session_cards()
-            self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
-        else:
-            # Every DATA/XML tree (definitions.parsed_xml, about 500k
-            # objects) lives for the session. It usually arrives after the
-            # opening settle froze the heap, and left young every later
-            # full collection rescans it: about 150 ms on the GUI thread,
-            # wherever the allocation count happens to trigger one (an
-            # interface switch, a brush stamp). Freeze it with the heap,
-            # as a published read-only parse is (collector.retain).
-            collector.retain()
-            objects: QDockWidget | None = self._built_dock("objects")
-            if objects is not None:
-                objects.sync_categories()
-            self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types{self._mod_status()}")
-            self._start_thumbnails(result)
-
-    def _apply_range_radii_result(self, key: tuple[Any, ...], result: Any) -> None:
-        # Installed only for the inputs it was resolved from: the whole
-        # identity (game, catalogue, map kind) must still be current.
-        identity, types = key[1:-1], key[-1]
-        if identity == self._range_context()[0]:
-            if isinstance(result, Exception):
-                result = dict.fromkeys(types)           # unknown, not empty
-            self._range_radii.update({self._range_key(t, identity): r for t, r in result.items()})
-            self._push_ranges()
-
-    def _apply_footprints_result(self, key: tuple[Any, ...], result: Any) -> None:
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Obstacle footprints unavailable. {result}")
-            # Unresolved, not empty: the layers count them as unknown. Cached
-            # for this game and catalogue, so a persistent failure is not
-            # re-queued on every edit; a game or catalogue change retries.
-            from ..placement_tools import Unresolved
-            catalogue, failure = self.template_provider.xml, result
-            names = self._catalogue_names(catalogue) if catalogue is not None else {}
-            result = {t: (Unresolved(names.get(t), f"the footprint worker failed: {failure}"), None)
-                      for t in key[4]}
-        if key[2:4] == (id(self.game_data), id(self.template_provider.xml)):
-            cache = getattr(self, "_obstacle_footprints", {})
-            cache.update({self._footprint_key(t): footprint for t, (footprint, _) in result.items()})
-            self._obstacle_footprints = cache
-            runtime = getattr(self, "_occupancies", {})
-            runtime.update({self._footprint_key(t): value for t, (_, value) in result.items()})
-            self._occupancies = runtime
-            # Every delivery, success or failure, moves the revision:
-            # the tools drop their previews' footprints.
-            self._footprint_deliveries = getattr(self, "_footprint_deliveries", 0) + 1
-            self._push_obstacles()
-            self.controllers.objects.footprints_changed()
-            self.controllers.gameplay.occupancy_arrived()
-            self.controllers.overlays.footprints_arrived()
-
-    def _apply_feature_composite_result(self, key: tuple[Any, ...], result: Any) -> None:
-        if key[2] != self._map_generation or key[3] != self._feature_composite_serial:
-            return
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"3D feature preview unavailable. {result}")
-            return
-        self._feature_composite = result
-        self._apply_terrain_features()
-
-    def _apply_slot_thumbnails_result(self, key: tuple[Any, ...], result: Any) -> None:
-        # Only the latest request: an older one (other slot names)
-        # delivered late must not replace the newer thumbnails.
-        if key != self._slot_thumbnails_requested or key[2] != self._map_generation:
-            return
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Slot thumbnails unavailable. {result}")
-            return
-        images, _failures = result
-        self.controllers.texture.set_thumbnails(key[3], images)
-
-    def _apply_feature_textures_result(self, key: tuple[Any, ...], result: Any) -> None:
-        # Only the latest request: an older one delivered late must not replace it.
-        if key != self._feature_textures_requested or key[2] != self._map_generation:
-            return
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Feature textures unavailable. {result}")
-            return
-        atlas, images, failures, *previews = result
-        self.view.set_feature_textures(atlas, images, previews[0] if previews else None)
-        self.controllers.decals.set_atlas(atlas)
-        self.controllers.tracks.set_texture_images(images)
-        self._rebuild_terrain_features()
-        if failures:
-            self.statusBar().showMessage("Feature texture fallbacks: " + "; ".join(failures))
-
-    def _apply_object_assets_result(self, key: tuple[Any, ...], result: Any) -> None:
-        if key != self._object_assets_requested:
-            return
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Map objects unavailable in the 3D view. {result}")
-            return
-        _family, _game_generation, _map_generation, _request, is_selection_only = (
-            key
-        )
-        if not is_selection_only and hasattr(
-            self.terrain_view, "set_object_assets"
-        ):
-            self.terrain_view.set_object_assets(result)
-        self._set_selection_assets(result)
-        self.schedule_budget()          # the lights of the models now loaded
-        self._request_particle_assets()
-
-    def _apply_particle_assets_result(self, key: tuple[Any, ...], result: Any) -> None:
-        if key != self._particle_assets_requested or self.terrain_view is None:
-            return
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Particles unavailable in the 3D view. {result}")
-            return
-        if hasattr(self.terrain_view, "set_particle_assets"):
-            self.terrain_view.set_particle_assets(result)
-
-    def _apply_textures_result(self, key: tuple[Any, ...], result: Any) -> None:
-        # Only the latest request, and only while a 3D view can take it.
-        if key != self._textures_requested or self.terrain_view is None:
-            return
-        if isinstance(result, Exception):
-            self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")
-            if hasattr(self.terrain_view, "expect_textures"):
-                self.terrain_view.expect_textures(0)
-            return
-        images, failures = result
-        if getattr(self.terrain_view, "raw_texture_slots", None) is not None:
-            self.terrain_view.set_texture_bytes(images)
-            self._request_particle_assets()
-        else:
-            self.terrain_view.set_textures(images)
-        self.statusBar().showMessage(f"Loaded {len(images)} terrain textures; {len(failures)} fallbacks{self._mod_status()}")
-
     _TASK_RESULT_HANDLERS: dict[TaskKind, Callable[..., None]] = {
-        TaskKind.THUMBNAILS: _apply_thumbnails_result,
-        TaskKind.THUMBNAIL_SOURCES: _apply_thumbnail_sources_result,
-        TaskKind.NAMES: _apply_names_result,
-        TaskKind.ENVIRONMENT_CHOICES: _apply_environment_choices_result,
-        TaskKind.TEMPLATES: _apply_templates_result,
-        TaskKind.XML: _apply_xml_result,
-        TaskKind.RANGE_RADII: _apply_range_radii_result,
-        TaskKind.FOOTPRINTS: _apply_footprints_result,
-        TaskKind.FEATURE_COMPOSITE: _apply_feature_composite_result,
-        TaskKind.SLOT_THUMBNAILS: _apply_slot_thumbnails_result,
-        TaskKind.FEATURE_TEXTURES: _apply_feature_textures_result,
-        TaskKind.OBJECT_ASSETS: _apply_object_assets_result,
-        TaskKind.PARTICLE_ASSETS: _apply_particle_assets_result,
-        TaskKind.TEXTURES: _apply_textures_result,
+        TaskKind.THUMBNAILS: MainWindowThumbnails._apply_thumbnails_result,
+        TaskKind.THUMBNAIL_SOURCES: MainWindowThumbnails._apply_thumbnail_sources_result,
+        TaskKind.NAMES: MainWindowLoading._apply_names_result,
+        TaskKind.ENVIRONMENT_CHOICES: MainWindowLoading._apply_environment_choices_result,
+        TaskKind.TEMPLATES: MainWindowLoading._apply_templates_result,
+        TaskKind.XML: MainWindowLoading._apply_xml_result,
+        TaskKind.RANGE_RADII: MainWindowLoading._apply_range_radii_result,
+        TaskKind.FOOTPRINTS: MainWindowLoading._apply_footprints_result,
+        TaskKind.FEATURE_COMPOSITE: MainWindowLoading._apply_feature_composite_result,
+        TaskKind.SLOT_THUMBNAILS: MainWindowThumbnails._apply_slot_thumbnails_result,
+        TaskKind.FEATURE_TEXTURES: MainWindowLoading._apply_feature_textures_result,
+        TaskKind.OBJECT_ASSETS: MainWindowLoading._apply_object_assets_result,
+        TaskKind.PARTICLE_ASSETS: MainWindowLoading._apply_particle_assets_result,
+        TaskKind.TEXTURES: MainWindowLoading._apply_textures_result,
     }
-
-    def _mod_status(self):
-        return f"; active mod: {self._mods[-1]}" if self._mods else ""
-
-    def _start_thumbnail_task(self, generation, operation):
-        self._start_task((TaskKind.THUMBNAILS, self._game_generation, generation), operation)
-
-    def _start_thumbnails(self, catalogue):
-        from .background import thumbnail_sources
-        if self.game_data is None:
-            return
-        self._thumbnails_parked = None
-        self._thumbnail_resume_timer.stop()
-        # Resolver construction and fingerprinting both stay on the task pool.
-        # The asset browser shows the open map's kind: index those types first.
-        shown = getattr(self.session.map_document, 'kind', 'land')
-        kinds = sorted(('land', 'space'), key=lambda kind: kind != shown)
-        choices = [(name, kind) for kind in kinds for name in catalogue.offered[kind]]
-        manager = self.thumbnail_manager
-        manager.stop()
-        data = self.game_data
-        root, mods, cache_root = data.root, tuple(getattr(data, 'mods', ()) or ()), getattr(data, 'cache_root', None)
-        def prepare():
-            assets, xml = thumbnail_sources(root, mods, cache_root)
-            return assets, xml, choices
-        self._start_task((TaskKind.THUMBNAIL_SOURCES, self._game_generation, manager.generation), prepare)
 
     def set_type_names(self, names):
         resolved = {}
@@ -5017,28 +3820,6 @@ class MainWindow(QMainWindow):
         self._update_cinematic()
         # Hover and selection readouts name types; refresh them for the new names.
         self.controllers.objects.readout_changed.emit()
-
-    def _launch_thumbnails(self, generation, sources):
-        self._thumbnails_parked = None
-        self._thumbnail_resume_timer.stop()
-        if generation != self.thumbnail_manager.generation or self.game_data is None:
-            return   # stopped (a game change) since the sources were prepared
-        assets, xml, choices = sources
-        try:
-            self.thumbnail_manager.start(assets, xml, choices)
-        except Exception as exc:  # thumbnails never break a game load (§6)
-            self.thumbnail_manager.stop()
-            self.thumbnail_manager.drop_last_session_cards()
-            self.statusBar().showMessage(f'Thumbnails unavailable. {exc}')
-
-    def _launch_parked_thumbnails(self):
-        if self._thumbnails_parked is not None:
-            self._launch_thumbnails(*self._thumbnails_parked)
-
-    def _resume_thumbnails(self):
-        """Start the thumbnails parked behind a map load once it is over."""
-        if self._thumbnails_parked is not None and not self._map_loading():
-            self._launch_thumbnails(*self._thumbnails_parked)
 
     def update_title(self) -> None:
         """``<map> * <separator> TED-Edit``, or ``TED-Edit`` with no map; the
@@ -5309,196 +4090,6 @@ class MainWindow(QMainWindow):
         key = (TaskKind.FEATURE_COMPOSITE, self._game_generation, self._map_generation,
                self._feature_composite_serial)
         self._start_task(key, build)
-
-    def _request_slot_thumbnails(self):
-        """The slot pickers' thumbnails (X2): every named slot's texture,
-        downscaled off the GUI thread. Queued after the map-load tasks (it is
-        not one of them); needs game data and an editable land map."""
-        doc = self.document
-        if (self.game_data is None or doc is None or not getattr(doc, "editable", False)
-                or getattr(doc, "kind", None) != "land" or getattr(doc, "layers", None) is None):
-            return      # unknown: never request
-        root = getattr(self.game_data, "root", None)
-        if root is None:
-            return
-        names = tuple(doc.layer_names)
-        key = (TaskKind.SLOT_THUMBNAILS, self._game_generation, self._map_generation, names)
-        if self._slot_thumbnails_requested == key:
-            return
-        self._slot_thumbnails_requested = key
-        options = {"mods": self._mods} if self._mods else {}
-        self._start_task(key, partial(load_slot_thumbnails, root, names, **options))
-
-    def _request_feature_textures(self):
-        if self.game_data is None or self.model is None:
-            return
-        root = getattr(self.game_data, "root", None)
-        if root is None:
-            return
-        if not (self.model.decals or self.model.tracks):
-            self._feature_textures_requested = None
-            return
-        names = tuple(sorted({track.texture.lower() for track in self.model.tracks or () if track.texture}))
-        key = (TaskKind.FEATURE_TEXTURES, self._game_generation, self._map_generation, names)
-        if self._feature_textures_requested == key:
-            return
-        self._feature_textures_requested = key
-        options = {"mods": self._mods} if self._mods else {}
-        decals, tracks = self.model.decals, self.model.tracks
-
-        def load():
-            atlas, images, failures = load_feature_textures(root, names, **options)
-            # The 2D previews of the frozen features are rendered here, not
-            # by sync_features on the GUI thread when the textures arrive.
-            return atlas, images, failures, feature_previews(atlas, images, decals, tracks)
-        self._start_task(key, load)
-
-    def _request_textures(self) -> None:
-        if self.game_data is None or self.model is None or self.terrain_view is None or not self.view_host.three_d_active():
-            return
-        raw_slots = getattr(self.terrain_view, "raw_texture_slots", None)
-        used = (tuple(raw_slots) if raw_slots is not None else
-                tuple(sorted(map(int, np.unique(self.model.layers)))) if self.model.layers is not None else ())
-        names = tuple(name if slot in used else "" for slot, name in enumerate(self.model.layer_names))
-        if raw_slots is not None and hasattr(self.terrain_view, "raw_texture_names"):
-            names = self.terrain_view.raw_texture_names(self.model, self.document)
-        name_key = tuple(names.items()) if isinstance(names, dict) else names
-        sky = None
-        if raw_slots is not None and hasattr(self.terrain_view, "sky_request"):
-            sky = self.terrain_view.sky_request(self.document)
-        key = (TaskKind.TEXTURES, self._game_generation, self._map_generation, used, raw_slots is not None, name_key, sky)
-        if self._textures_requested == key:
-            return
-        self._textures_requested = key
-        root = self.game_data.root
-        mods, loose_walks = self._mods, self._loose_walks
-        self.statusBar().showMessage("Loading terrain slot textures…")
-        if raw_slots is not None:
-            from ..d3d.scene import load_texture_bytes
-            from ..d3d.sky import SKY_ASSETS_KEY, load_sky_assets
-            from ..gamedata import GameData
-
-            def load() -> "tuple[dict[int | str | tuple[int, str], bytes | SkyAssets], list[str]]":
-                # ALOs are parsed here, off the GUI thread (pass43).
-                gamedata = GameData(root, mods=mods, loose_walks=loose_walks)
-                textures, failures = load_texture_bytes(gamedata, names)
-                if sky is None:  # a view without a sky scene
-                    return textures, failures
-                assets = load_sky_assets(gamedata, sky)
-                textures[SKY_ASSETS_KEY] = assets
-                return textures, failures + list(assets.failures)
-            self._start_task(key, load)
-            if hasattr(self.terrain_view, "expect_textures"):
-                self.terrain_view.expect_textures()
-        else:
-            self._start_task(key, partial(load_slot_images, root, names, mods, loose_walks=loose_walks))
-
-    def _request_object_assets(self) -> None:
-        """Resolve the map's object types, ALOs and textures off the GUI thread
-        (pass44); only a new set of types starts a load, and the shared cache
-        parses each model and texture once per installation."""
-        view = self.terrain_view
-        if self.game_data is None or self.model is None:
-            return
-        if not self.view_host.three_d_active() or not hasattr(view, "object_request"):
-            if (
-                self.shell is None
-                or self.shell.name != "modern"
-                or not self.session.selection
-            ):
-                return
-            from ..d3d.objects import ObjectRequest
-
-            selected: set[int] = set(self.session.selection)
-            selected_types: tuple[int, ...] = tuple(
-                sorted(
-                    {
-                        entry.type_crc
-                        for entry in self.model.objects
-                        if entry.objectid in selected
-                    }
-                )
-            )
-            if not selected_types:
-                return
-            request = ObjectRequest(self.model.kind, selected_types)
-            self._load_requested_object_assets(request, is_selection_only=True)
-            return
-        choice = self.controllers.objects.get("placement_type")
-        extra = ()
-        if choice is not None:
-            from zlib import crc32
-            extra = (choice.type_crc if choice.type_crc is not None else crc32(choice.name.upper().encode("ascii")) & 0xffffffff,)
-        # The armed prefab's types (X5) load with the map's.
-        extra = tuple(dict.fromkeys((*extra, *self.controllers.prefabs.armed_crcs(),
-                                     *(ghost[0] for ghost in self.controllers.backdrop.ghost))))
-        request = view.object_request(self.model, self.document, extra_types=extra)
-        self._load_requested_object_assets(request)
-
-    def _set_selection_assets(self, assets: "ObjectAssets | None") -> None:
-        self.view.set_selection_assets(assets)
-        setter: Callable[[ObjectAssets | None], None] | None = getattr(
-            self.terrain_view, "set_selection_assets", None
-        )
-        if callable(setter):
-            setter(assets)
-
-    def _load_requested_object_assets(
-        self, request: "ObjectRequest | None", *, is_selection_only: bool = False
-    ) -> None:
-        key = (
-            TaskKind.OBJECT_ASSETS,
-            self._game_generation,
-            self._map_generation,
-            request,
-            is_selection_only,
-        )
-        if self._object_assets_requested == key:
-            return
-        self._object_assets_requested = key
-        from ..d3d.objects import ObjectAssetCache, load_object_assets
-        from ..gamedata import GameData
-        if getattr(self, "_object_asset_cache", None) is None:
-            catalogue = self.template_provider.xml
-            self._object_asset_cache = ObjectAssetCache(catalogue.definitions if catalogue is not None else None)
-        cache, root = self._object_asset_cache, self.game_data.root
-        mods, loose_walks = self._mods, self._loose_walks
-
-        def load() -> "ObjectAssets":
-            # Types come from the unpatched XML, as the Add Object list (pass38 section 7).
-            gamedata = GameData(root, mods=mods, loose_walks=loose_walks)
-            xml_gamedata = GameData(root, patches=False, mods=mods, loose_walks=loose_walks)
-            return load_object_assets(gamedata, request, cache, xml_gamedata=xml_gamedata)
-        self._start_task(key, load)
-
-    def _request_particle_assets(self) -> None:
-        """Resolve the particle systems the objects' and domes' proxies and
-        the weather name, off the GUI thread (pass53), once the object and
-        sky assets they come from have arrived; the shared cache parses each
-        system and texture once per installation."""
-        view = self.terrain_view
-        if (self.game_data is None or self.model is None or view is None or not self.view_host.three_d_active()
-                or not hasattr(view, "particle_request")):
-            return
-        request = view.particle_request()
-        if request is None:
-            return
-        key = (TaskKind.PARTICLE_ASSETS, self._game_generation, self._map_generation, request)
-        if self._particle_assets_requested == key:
-            return
-        self._particle_assets_requested = key
-        from ..d3d.particle_scene import ParticleAssetCache, load_particle_assets
-        from ..gamedata import GameData
-        if self._particle_asset_cache is None:
-            self._particle_asset_cache = ParticleAssetCache()
-        cache, root = self._particle_asset_cache, self.game_data.root
-        mods, loose_walks = self._mods, self._loose_walks
-
-        def load() -> "ParticleAssets":
-            gamedata = GameData(root, mods=mods, loose_walks=loose_walks)
-            xml_gamedata = GameData(root, patches=False, mods=mods, loose_walks=loose_walks)
-            return load_particle_assets(gamedata, request, cache, xml_gamedata=xml_gamedata)
-        self._start_task(key, load)
 
     def update_readout(self, gx: float, gy: float) -> None:
         if self.model is None:

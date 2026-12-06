@@ -10,7 +10,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 
 ## Document and game data ([detail](architecture/document.md))
 
-- **MapDocument** (`tededit/document.py`) — one open map: every edit, change notification, undo entry and the guarded save. UI-free.
+- **MapDocument** (`tededit/document.py`) — one open map: every edit, change notification, undo entry and the guarded save. UI-free. Mixins split it by area: `document_script_runs.py` (script runs and agent steps), `document_save.py` (replay base, autosave and recovery, verification, save), `document_terrain.py` (terrain edits), `document_objects.py` (object edits).
 - **Loose-file walks** (`tededit/gamedata.py`) — one cached walk of each Data folder's loose files, shared by the terrain, sky, object, particle and footprint loading jobs.
 - **Structure facing** (`tededit/structure_facing.py`, `structure_fronts.json`) — model fronts, symmetry and wall axes that every planner uses to choose a structure's yaw.
 - **Cyclic collection policy** (`tededit/collector.py`) — when Python's cyclic collector runs: paused around heavy kernel calls, and only on the GUI thread while a window is open.
@@ -31,7 +31,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 
 ## Window and Modern shell ([detail](architecture/ui.md))
 
-- **MainWindow** (`tededit/ui/main_window.py`) — the window: views, docks, menus, background game-data loading and the open document.
+- **MainWindow** (`tededit/ui/main_window.py`) — the window: views, docks, menus, background game-data loading and the open document. Mixins split it by area: `main_window_menus.py` (menu bar), `main_window_loading.py` (game data, the background task lane and map-load progress), `main_window_thumbnails.py` (thumbnail work).
   Signal wiring is in the `_connect_*` methods; each background `TaskKind` result goes to its `_TASK_RESULT_HANDLERS` entry.
 - **Map load overlay** (`tededit/ui/main_window.py`, `ui/view_host.py`) — covers the viewports while a map opens or reverts and holds input until loading finishes or `MAP_LOAD_OVERLAY_MAX_MS` passes.
 - **Overlay style and shapes** (`tededit/overlay_style.py`, `overlay_shapes.py`) — the Modern viewport's guide shapes and their pixel sizes, cached per renderer.
