@@ -2,6 +2,8 @@
 visibility and opacity and elevation colours. Persisted in settings; it
 edits no document."""
 
+from __future__ import annotations
+
 from PySide6.QtCore import Signal
 from .. import balance, drop_zones, footprints, openness, symmetry_check
 from .base import ToolController
@@ -15,6 +17,7 @@ from .schema import Applicability, Command, NumericPresentation, Setting, StateS
 
 if TYPE_CHECKING:
     from ..ui.viewport_input import ViewportSurface
+    from . import Controllers
 
 LAYER_LABELS = {
     "height": "Height", "light": "Baked light", "texture": "Texture layer",
@@ -195,7 +198,7 @@ class ViewController(ToolController):
                 tooltip="Choose the custom grid's step in world units"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         # An unset track preference follows the viewport style until the user chooses.
         self._values.pop(TRACKS_VISIBLE_SETTING)
@@ -205,7 +208,7 @@ class ViewController(ToolController):
         self.current_shader_lod = SHADER_LEVEL_MAX
         self.current_water_lod = WATER_LEVEL_MAX
 
-    def attached(self):
+    def attached(self) -> None:
         settings = getattr(self.host, "settings", None)
         if settings is not None:
             for setting in self.SETTINGS:
@@ -237,7 +240,7 @@ class ViewController(ToolController):
             if kind == "cinematic":
                 document.numeric_frame_limit = self.hub.cinematics.get("total_frames")
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name == "mirror":       # the Symmetry differences layer needs a live mirror mode
             self.request_refresh()
 
@@ -247,7 +250,7 @@ class ViewController(ToolController):
             return surface is not None and surface.overlay_style == "modern"
         return super().get(name)
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value, *, force: bool = False) -> bool:
         if name == "faction_filter":
             value = frozenset(value)
         if name == "detail":
@@ -273,29 +276,29 @@ class ViewController(ToolController):
             self.visibility_changed.emit()
         return accepted
 
-    def owner_choices(self):
+    def owner_choices(self) -> list[tuple[int | None, str]]:
         doc = self.session.map_document
         owners = sorted({o.owner for o in doc.objects if o.owner is not None}) if doc else []
         catalogue = getattr(self.hub.objects.provider, "xml", None)
         factions = catalogue.factions if catalogue else []
         return [(None, "All")] + [(o, factions[o] if o < len(factions) else f"Owner {o}") for o in owners]
 
-    def toggle_objects(self):
+    def toggle_objects(self) -> bool:
         return self.set("objects_visible", not self.get("objects_visible"))
 
-    def _persist(self, name):
+    def _persist(self, name: str) -> None:
         settings = getattr(self.host, "settings", None)
         if settings is not None and name not in ("faction_filter", "shader_lod", "water_lod", "detail"):
             settings.setValue(SETTINGS_GROUP + name, self._values[name])
 
-    def configure_model(self, model):
+    def configure_model(self, model: MapModel) -> None:
         self.model = model
         self.notice = ("Space map; object editing available, terrain tools unavailable." if model.kind == "space"
                        else "No readable heightfield; showing objects on a neutral canvas." if model.heights is None
                        else "")
         self.request_refresh()
 
-    def layer_available(self, key):
+    def layer_available(self, key: str) -> bool:
         model = self.model
         return (model is not None and layer_data(model)[key] is not None
                 and not model.errors.get(key, ""))
@@ -322,7 +325,7 @@ class ViewController(ToolController):
                                 else D3D_LAYER_NOTES.get(key, "") or LAYER_TOOLTIPS.get(key, ""))
         return Applicability.when(enabled, error or unavailable, tooltip)
 
-    def grid_applicability(self):
+    def grid_applicability(self) -> Applicability:
         model = self.model
         if model is None:
             return Applicability.when(False, "Open a map")
@@ -334,7 +337,7 @@ class ViewController(ToolController):
             tooltip += f"; drawn every {used:g} units in 3D"
         return Applicability.when(land, "Grids are for land maps", tooltip if land else None)
 
-    def grid_custom(self):
+    def grid_custom(self) -> bool:
         """View > Grid > Custom grid...: the units, then the Custom grid."""
         ask = getattr(self.host, "ask_grid_units", None)
         units = ask(self.get("grid_units")) if ask is not None else None
@@ -342,7 +345,7 @@ class ViewController(ToolController):
             return False
         return self.set("grid_units", units) and self.set("grid", "Custom")
 
-    def elevation_applicability(self):
+    def elevation_applicability(self) -> Applicability:
         if self.model is None:
             return Applicability.when(True)  # the old checkbox stayed enabled before a map opened
         return Applicability.when(self.layer_available("height"), "No heightfield",
@@ -354,23 +357,23 @@ class ViewController(ToolController):
             return is_visible, MODERN_STYLE.outside_dim_ratio
         return is_visible, self.get(f"{key}_opacity") / FULL_OPACITY_PERCENT
 
-    def show_layer(self, key):
+    def show_layer(self, key: str) -> None:
         self.set(f"{key}_visible", True)
 
-    def fit(self):
+    def fit(self) -> None:
         self.host.view.fit()
 
-    def map_camera(self):
+    def map_camera(self) -> None:
         self.host._reset_map_camera()
 
-    def toggle_passability(self):
+    def toggle_passability(self) -> bool:
         return self.set("passability_visible", not self.get("passability_visible"))
 
-    def toggle_wireframe(self):
+    def toggle_wireframe(self) -> bool:
         return self.set("wireframe_visible", not self.get("wireframe_visible"))
 
-    def toggle_water(self):
+    def toggle_water(self) -> bool:
         return self.set("water_visible", not self.get("water_visible"))
 
-    def toggle_fog(self):
+    def toggle_fog(self) -> bool:
         return self.set("fog_visible", not self.get("fog_visible"))

@@ -5,55 +5,68 @@ through the session's documents and their undo histories, and reports through
 status(level, text). It owns no widget; shells bind widgets to it.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Sequence
+
 from PySide6.QtCore import QObject, Signal
 
 from .. import kernel
 from .schema import StateSource
 
+if TYPE_CHECKING:
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
+    from ..ui.prompts import QtPrompts
+    from .schema import Applicability, Setting
+
 
 class Prompts:
     """Headless prompts: queued answers for tests, defaults otherwise."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.asked = []
         self.answers = []
         self.paths = []
 
-    def _answer(self, kind, title, text, default):
+    def _answer(self, kind: str, title: str, text: str, default: str) -> str | None:
         self.asked.append((kind, title, text))
         return self.answers.pop(0) if self.answers else default
 
-    def confirm(self, title, text, *, buttons=("Yes", "No"), default="No"):
+    def confirm(self, title: str, text: str, *, buttons: tuple[str, str] = ("Yes", "No"), default: str = "No") -> bool:
         return self.ask(title, text, buttons=buttons, default=default) == buttons[0]
 
-    def ask(self, title, text, *, buttons=("Save", "Discard", "Cancel"), default="Cancel"):
+    def ask(self, title: str, text: str, *, buttons: tuple[str, ...] = ("Save", "Discard", "Cancel"),
+            default: str = "Cancel") -> str:
         return self._answer("ask", title, text, default)
 
-    def warn(self, title, text):
+    def warn(self, title: str, text: str) -> None:
         self.asked.append(("warn", title, text))
 
-    def error(self, title, text):
+    def error(self, title: str, text: str) -> None:
         self.asked.append(("error", title, text))
 
-    def text(self, title, label, default=""):
+    def text(self, title: str, label: str, default: str = "") -> str | None:
         """A line of text, or None when cancelled (headless: the queued
         answer, else ``default``)."""
         return self._answer("text", title, label, default)
 
-    def choose(self, title, label, items, default=""):
+    def choose(self, title: str, label: str, items: Sequence[str], default: str = "") -> str | None:
         """One of ``items``, or None when cancelled (headless: the queued
         answer, else ``default``)."""
         return self._answer("choose", title, label, default)
 
-    def choose_open(self, title, directory, pattern):
+    def choose_open(self, title: str, directory: str, pattern: str) -> str | None:
         self.asked.append(("open", title, pattern))
         return self.paths.pop(0) if self.paths else ""
 
-    def choose_save(self, title, directory, pattern):
+    def choose_save(self, title: str, directory: str, pattern: str) -> str | None:
         self.asked.append(("save", title, pattern))
         return self.paths.pop(0) if self.paths else ""
 
-    def choose_open_many(self, title, directory, pattern):
+    def choose_open_many(self, title: str, directory: str, pattern: str) -> tuple[str, ...]:
         """Several files, () when cancelled (headless: the queued answer, a
         sequence of paths or one path, else none)."""
         self.asked.append(("open_many", title, pattern))
@@ -62,7 +75,7 @@ class Prompts:
             return (answer,) if answer else ()
         return tuple(str(path) for path in answer)
 
-    def choose_folder(self, title, directory):
+    def choose_folder(self, title: str, directory: str) -> str | None:
         self.asked.append(("folder", title, directory))
         return self.paths.pop(0) if self.paths else ""
 
@@ -89,7 +102,7 @@ class ToolController(QObject):
     SETTINGS = ()
     COMMANDS = ()
 
-    def __init__(self, hub):
+    def __init__(self, hub) -> None:
         super().__init__(hub.session)
         self.hub = hub
         self.session = hub.session
@@ -104,7 +117,7 @@ class ToolController(QObject):
         return self.hub.host
 
     @property
-    def prompts(self):
+    def prompts(self) -> Prompts | QtPrompts:
         return self.hub.prompts
 
     @property
@@ -113,10 +126,10 @@ class ToolController(QObject):
         configure(None) explicitly disables it even while a session map exists."""
         return self.configured if self._has_configuration else self.session.map_document
 
-    def attached(self):
+    def attached(self) -> None:
         """Called once every controller of the hub exists."""
 
-    def configure(self, document):
+    def configure(self, document) -> None:
         self.cancel_colour_preview()
         self.configured = document
         self._has_configuration = True
@@ -124,12 +137,12 @@ class ToolController(QObject):
 
     # Live colour preview (I11). The override lives on the map document as a
     # transient (outside its bytes and history); the 3D view re-reads it.
-    def preview_field(self, name):
+    def preview_field(self, name: str) -> None:
         """The kernel field a colour setting previews through, or None when
         the swatch alone previews (the water controller names its records)."""
         return None
 
-    def preview_colour(self, field, rgb):
+    def preview_colour(self, field: str, rgb: tuple[float, float, float]) -> bool:
         doc = self.map_document
         if doc is None or not hasattr(doc, "colour_overrides"):
             return False
@@ -138,7 +151,7 @@ class ToolController(QObject):
         self.colour_override.emit(field, doc.colour_overrides[field])
         return True
 
-    def end_colour_preview(self):
+    def end_colour_preview(self) -> None:
         """Clear the override without reporting a cancel (after OK committed)."""
         field = getattr(self, "_colour_preview", None)
         self._colour_preview = None
@@ -149,15 +162,15 @@ class ToolController(QObject):
             doc.colour_overrides.pop(field, None)
         self.colour_override.emit(field, None)
 
-    def colour_dialog_opened(self):
+    def colour_dialog_opened(self) -> None:
         """A previewer's dialog is open on this controller (routed or not), so
         cancel_colour_preview reaches it through colour_preview_cancelled."""
         self._colour_dialogs = getattr(self, "_colour_dialogs", 0) + 1
 
-    def colour_dialog_closed(self):
+    def colour_dialog_closed(self) -> None:
         self._colour_dialogs = max(0, getattr(self, "_colour_dialogs", 0) - 1)
 
-    def cancel_colour_preview(self):
+    def cancel_colour_preview(self) -> None:
         routed = getattr(self, "_colour_preview", None) is not None
         if routed:
             self.end_colour_preview()
@@ -168,19 +181,19 @@ class ToolController(QObject):
     # (label_for); empty for the static schema labels.
     RELABEL_ON = ()
 
-    def setting(self, name):
+    def setting(self, name: str) -> Setting:
         return self._settings[name]
 
     def get_numeric_record_indices(self, name: str) -> tuple[int, ...]:
         """Empty indices mean the document alone identifies this setting's record."""
         return ()
 
-    def label_for(self, name):
+    def label_for(self, name: str) -> str:
         """The label a shell shows for a setting now; the schema label unless
         a subclass relabels (water fields per Render Mode, Decision 11)."""
         return self._settings[name].label
 
-    def get(self, name):
+    def get(self, name: str):
         setting = self._settings[name]
         if setting.state_source is StateSource.RECORDS and hasattr(self, "record_value"):
             return self.record_value(name)
@@ -210,40 +223,40 @@ class ToolController(QObject):
         """Dependent constraints run after optional compatibility bounds, only on edits."""
         return value
 
-    def load(self, values):
+    def load(self, values) -> None:
         """Replace several values at once (a record load), then announce each change."""
         changed = [name for name, value in values.items() if self._values.get(name) != value]
         self._values.update(values)
         for name in changed:
             self.changed.emit(name)
 
-    def preview(self, name, value):
+    def preview(self, name: str, value: float) -> None:
         self._previews.setdefault(name, self._values[name])
         self._values[name] = self._settings[name].coerce(value)
         self.changed.emit(name)
 
-    def commit_preview(self, name):
+    def commit_preview(self, name: str) -> bool:
         self._previews.pop(name, None)
         return True
 
-    def cancel_preview(self, name):
+    def cancel_preview(self, name: str) -> None:
         if name in self._previews:
             self._values[name] = self._previews.pop(name)
             self.changed.emit(name)
 
-    def applicability(self, name):
+    def applicability(self, name: str) -> Applicability:
         return self._settings[name].applies(self)
 
-    def choices(self, name):
+    def choices(self, name: str) -> tuple:
         return self._settings[name].choice_list(self)
 
-    def command_state(self, command_id):
+    def command_state(self, command_id: str) -> Applicability:
         return next(command for command in self.COMMANDS if command.id == command_id).state(self)
 
-    def report(self, level, text):
+    def report(self, level: str, text: str) -> None:
         self.status.emit(level, text)
 
-    def guarded(self, prefix, operation):
+    def guarded(self, prefix: str, operation: Callable[..., Any]):
         """Run operation; report a refusal or failure instead of raising (§6)."""
         try:
             return operation()
@@ -252,26 +265,27 @@ class ToolController(QObject):
             self.report("error", f"{prefix}: {message}" if prefix else message)
             return None
 
-    def refresh(self):
+    def refresh(self) -> None:
         self.availability_changed.emit()
 
-    def request_refresh(self):
+    def request_refresh(self) -> None:
         request = getattr(self.hub, "request_refresh", None)
         if request is None:
             self.refresh()
         else:
             request(self)
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         """Cancel uncommitted previews; subclasses also drop transient gestures."""
         for name in tuple(self._previews):
             self.cancel_preview(name)
         self.cancel_colour_preview()
 
-    def values(self):
+    def values(self) -> dict[str, float | str | None]:
         return dict(self._values)
 
-    def apply_pending(self, document, kind, operation):
+    def apply_pending(self, document: CinematicDocument | MapDocument | ReplayDocument, kind: str,
+                      operation: Callable[..., Any]) -> int | None:
         expected = self.map_document if kind == "map" else self.session.document(kind)
         if expected is not document:
             raise ValueError("The pending edit's document was replaced")

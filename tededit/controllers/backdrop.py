@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from functools import partial
 import weakref
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Signal
 
@@ -21,6 +22,11 @@ from .base import ToolController
 from .prefabs import choice_for
 from .requests import Request
 from .schema import Applicability, Command
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..space_backdrop import BackdropType
+    from ..templates import TemplateProvider, XmlCatalogue
 
 LABEL = "Place backdrop"
 LIST_JOB = "backdrop.types"
@@ -41,13 +47,13 @@ class _Same:
 
     __slots__ = ("ref",)
 
-    def __init__(self, obj):
+    def __init__(self, obj: XmlCatalogue) -> None:
         try:
             self.ref = weakref.ref(obj)
         except TypeError:              # None, or an object without weak references
             self.ref = lambda: obj
 
-    def __eq__(self, other):
+    def __eq__(self, other: _Same) -> bool:
         if not isinstance(other, _Same):
             return NotImplemented
         mine = self.ref()
@@ -56,12 +62,12 @@ class _Same:
     __hash__ = None
 
 
-def list_types(catalogue):
+def list_types(catalogue: XmlCatalogue) -> tuple[tuple[BackdropType, ...], int]:
     """The worker: the backdrop types of ``catalogue`` and the unknown count."""
     return space_backdrop.backdrop_types(catalogue)
 
 
-def _available(c):
+def _available(c: BackdropController) -> Applicability:
     return Applicability.when(*c.reason())
 
 
@@ -80,7 +86,7 @@ class BackdropController(ToolController):
                         "centre, at its layer depth plus an offset; preview it from the game camera first"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.ghost: tuple = ()
         self.failure = ""
@@ -94,7 +100,7 @@ class BackdropController(ToolController):
 
     # -- availability ------------------------------------------------------------------
 
-    def _provider(self):
+    def _provider(self) -> TemplateProvider:
         return getattr(self.hub.objects, "provider", None)
 
     def reason(self) -> tuple[bool, str]:
@@ -113,13 +119,13 @@ class BackdropController(ToolController):
 
     # -- the type list -----------------------------------------------------------------
 
-    def _backdrop_context(self):
+    def _backdrop_context(self) -> tuple[tuple[int, _Same], XmlCatalogue]:
         """(identity, catalogue): the one key of the cache, the job and the
         delivery check, from exactly the list's inputs."""
         catalogue = getattr(self._provider(), "xml", None)
         return (getattr(self.host, "game_generation", 0), _Same(catalogue)), catalogue
 
-    def types(self):
+    def types(self) -> tuple[BackdropType, ...] | None:
         """The listed types for the current game and catalogue, else None."""
         identity, _catalogue = self._backdrop_context()
         if self._cache is not None and self._cache[0] == identity:
@@ -130,7 +136,7 @@ class BackdropController(ToolController):
         identity, _catalogue = self._backdrop_context()
         return self._cache[1][1] if self._cache is not None and self._cache[0] == identity else 0
 
-    def load_types(self):
+    def load_types(self) -> None:
         """Start the list job for the current key unless it is cached or running."""
         identity, catalogue = self._backdrop_context()
         if catalogue is None or self.types() is not None:
@@ -152,7 +158,7 @@ class BackdropController(ToolController):
                 result = exc
             request.deliver(result)
 
-    def _delivered(self, result, request):
+    def _delivered(self, result: RuntimeError | tuple[tuple[BackdropType, ...], int], request: Request) -> None:
         identity = self._backdrop_context()[0]
         if request is not self._request:
             return                    # an older request: its result and failure are silent
@@ -169,7 +175,7 @@ class BackdropController(ToolController):
             self.failure = ""
         self.types_changed.emit()
 
-    def game_changed(self):
+    def game_changed(self) -> None:
         """A game or profile switch: the list read under the old game is stale."""
         self._cache, self._request, self.failure = None, None, ""
         if self._dialog_open:
@@ -183,7 +189,7 @@ class BackdropController(ToolController):
         (else the extent) and the kernel's space extent."""
         return space_backdrop.map_frame(doc)
 
-    def backdrop(self, name):
+    def backdrop(self, name: str) -> BackdropType | None:
         return next((t for t in self.types() or () if t.name == name), None)
 
     def placement_for(self, values: tuple[str, float, float, float, float]) -> tuple[
@@ -207,14 +213,14 @@ class BackdropController(ToolController):
             raise space_backdrop.BackdropRefusal(kernel.error_message(exc)) from exc
         return backdrop, point, float(heading)
 
-    def _set_ghost(self, ghost):
+    def _set_ghost(self, ghost: tuple) -> None:
         if ghost != self.ghost:
             self.ghost = ghost
             self.ghost_changed.emit()
 
     # -- the dialog's actions ----------------------------------------------------------
 
-    def open_dialog(self):
+    def open_dialog(self) -> bool:
         ok, reason = self.reason()
         if not ok:
             self.report("warning", reason)
@@ -233,7 +239,7 @@ class BackdropController(ToolController):
             self.cancel()
         return True
 
-    def preview(self, values, *, pose=True) -> bool:
+    def preview(self, values: tuple[float | str, ...], *, pose: bool = True) -> bool:
         """Show the backdrop's ghost and move the camera to the game's space
         pose at the playable centre (the pose before the first Preview is
         kept for Cancel, after a tactical preview or Game camera ends with
@@ -273,13 +279,13 @@ class BackdropController(ToolController):
             return LOOK_THROUGH
         return ""
 
-    def clear_ghost(self):
+    def clear_ghost(self) -> None:
         self._set_ghost(())
 
-    def _crc(self, name):
+    def _crc(self, name: str) -> int:
         return kernel.import_kernel_module("crc").eaw_crc32(name)
 
-    def place(self, values) -> int | None:
+    def place(self, values: tuple[float | str, ...]) -> int | None:
         """Place the backdrop as one "Place backdrop" entry and select it;
         every value is read before the write, and a refusal changes nothing."""
         ok, reason = self.reason()
@@ -309,7 +315,7 @@ class BackdropController(ToolController):
         self.report("info", f"Placed {backdrop.name} at ({x:.0f}, {y:.0f}, {z:.0f})")
         return oid
 
-    def cancel(self):
+    def cancel(self) -> None:
         """Clear the ghost and restore the pose held before the first Preview."""
         self._set_ghost(())
         saved, self._saved_pose = self._saved_pose, None

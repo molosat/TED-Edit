@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 from PySide6.QtCore import QTimer, Qt, Signal
 
@@ -26,6 +28,14 @@ from .. import batch, kernel, scripting, snippets
 from ..user_library import LibraryReadOnly
 from .base import ToolController
 from .schema import Command
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..batch import BatchInputs, MapResult
+    from ..scripting import RunResult, ScriptView
+    from ..ui.batch_dialog import BatchDialog
+    from ..ui.console_panel import ConsolePanel
+    from PySide6.QtCore import QSettings
 
 POLL_MS = 100
 LOG_CAP = 1_000_000
@@ -52,7 +62,7 @@ _UNREAD = object()      # the signature before the first read (or after a failed
 _WHOLE = re.compile(r"[0-9]+")
 
 
-def limit_from(value) -> int | None:
+def limit_from(value: int | str) -> int | None:
     """A stored time limit read strictly: a whole number of seconds in
     range (an int, or the digits an ini file gives back), else None."""
     if isinstance(value, bool):
@@ -66,7 +76,7 @@ def limit_from(value) -> int | None:
     return number if scripting.MIN_LIMIT_S <= number <= scripting.MAX_LIMIT_S else None
 
 
-def batch_summary(rows) -> str:
+def batch_summary(rows: tuple[MapResult, ...]) -> str:
     """The end summary: cancelled and not-run maps are counted apart from
     the failures (refused, failed, stopped)."""
     written = sum(row.status in ("written", "overwritten") for row in rows)
@@ -107,7 +117,7 @@ class ScriptController(ToolController):
                         "or over the originals"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._log = ""
         self._log_clears = 0            # Clear output count (a panel shows the log whole after one)
@@ -130,29 +140,29 @@ class ScriptController(ToolController):
         self._poll_timer.timeout.connect(self._poll_batch)
 
     @property
-    def console_text(self):
+    def console_text(self) -> str | None:
         """The console editor's text, the one holder (Ruling R10 e): the
         panel writes it on every edit. A change emits console_text_changed,
         so the Batch dialog's "Console text" source re-derives Run."""
         return self._console_text
 
     @console_text.setter
-    def console_text(self, text):
+    def console_text(self, text: str) -> None:
         if text != self._console_text:
             self._console_text = text
             self.console_text_changed.emit()
 
-    def attached(self):
+    def attached(self) -> None:
         if self._limit_message:
             from ..ui.timers import call_later
             call_later(0, self, self._announce_limit)
 
     # -- runs ----------------------------------------------------------------------------
 
-    def run_console(self, code):
+    def run_console(self, code: str) -> RunResult | None:
         return self._run(code, "<console>")
 
-    def run_snippet(self, name):
+    def run_snippet(self, name: str) -> RunResult | None:
         snippet = self.snippets().get(name)
         if snippet is None:
             self.report("warning", NO_SNIPPET.format(name=name))
@@ -164,7 +174,7 @@ class ScriptController(ToolController):
                 show()
         return result
 
-    def _run(self, code, filename):
+    def _run(self, code: str, filename: str) -> RunResult | None:
         if self._running:
             self.report("warning", RUNNING)
             return None
@@ -195,7 +205,7 @@ class ScriptController(ToolController):
         self.report("info" if result.ok else "error", result.summary)
         return result
 
-    def _view(self):
+    def _view(self) -> ScriptView | None:
         host = self.host
         if host is None:
             return None
@@ -211,7 +221,7 @@ class ScriptController(ToolController):
             cursor = (float(point[0]), float(point[1]))
         return scripting.ScriptView(centre, cursor, self.hub.session_controller.get("tool"))
 
-    def _select(self, ids):
+    def _select(self, ids: tuple[int, ...]) -> None:
         objects = self.hub.objects
         wanted = tuple(dict.fromkeys(ids))
         pickable = [oid for oid in wanted if objects.pickable(oid)]
@@ -231,14 +241,14 @@ class ScriptController(ToolController):
         whole log."""
         return self._log_clears, self._log_trimmed
 
-    def clear_output(self):
+    def clear_output(self) -> None:
         self._log = ""
         self._pending_cr = False
         self._log_clears += 1
         self._log_trimmed = 0
         self.output_appended.emit("")
 
-    def _append(self, text):
+    def _append(self, text: str) -> None:
         """Add ``text`` with its line ends as the log shows them (CRLF and a
         lone CR are a line end, as a QPlainTextEdit shows them), then cap. A
         trailing CR is held back until the next append or ``flush_output``,
@@ -250,13 +260,13 @@ class ScriptController(ToolController):
             text = text[:-1]
         self._add(text.replace("\r\n", "\n").replace("\r", "\n"))
 
-    def flush_output(self):
+    def flush_output(self) -> None:
         """The output ends here (a run ended): a held-back CR is a line end."""
         if self._pending_cr:
             self._pending_cr = False
             self._add("\n")
 
-    def _add(self, text):
+    def _add(self, text: str) -> None:
         if not text:
             return
         log = self._log + text
@@ -268,7 +278,7 @@ class ScriptController(ToolController):
 
     # -- the time limit ----------------------------------------------------------------------
 
-    def _qsettings(self):
+    def _qsettings(self) -> QSettings | None:
         return getattr(self.host, "settings", None)
 
     def _read_limit(self) -> int:
@@ -282,7 +292,7 @@ class ScriptController(ToolController):
             return scripting.DEFAULT_LIMIT_S
         return limit
 
-    def _announce_limit(self):
+    def _announce_limit(self) -> None:
         message, self._limit_message = self._limit_message, ""
         if message:
             self.report("warning", message)
@@ -290,7 +300,7 @@ class ScriptController(ToolController):
     def time_limit(self) -> int:
         return self._limit
 
-    def set_time_limit(self, seconds) -> bool:
+    def set_time_limit(self, seconds: float | str) -> bool:
         limit = seconds if isinstance(seconds, int) else None
         if limit is None or limit_from(limit) is None:
             self.report("warning", LIMIT_RANGE.format(low=scripting.MIN_LIMIT_S, high=scripting.MAX_LIMIT_S))
@@ -323,13 +333,13 @@ class ScriptController(ToolController):
             self._tell(messages)
         return self._library
 
-    def _tell(self, messages):
+    def _tell(self, messages: tuple) -> None:
         if messages != self._library_messages:
             self._library_messages = messages
             for message in messages:
                 self.report("warning", message)
 
-    def snippet_code(self, name) -> str | None:
+    def snippet_code(self, name: str) -> str | None:
         snippet = self.snippets().get(name)
         if snippet is None:
             self.report("warning", NO_SNIPPET.format(name=name))
@@ -337,7 +347,7 @@ class ScriptController(ToolController):
         self._loaded_name = snippet.name
         return snippet.code
 
-    def save_snippet(self, code) -> bool:
+    def save_snippet(self, code: str) -> bool:
         """Save ``code`` (the editor text, read by the caller before this)
         under a name asked with ``prompts.text``."""
         code = str(code)
@@ -370,7 +380,7 @@ class ScriptController(ToolController):
         self.report("info", f"Saved snippet {name}")
         return True
 
-    def delete_snippet(self, name) -> bool:
+    def delete_snippet(self, name: str) -> bool:
         library = self.snippets()
         snippet = library.get(name)
         if snippet is None:
@@ -389,7 +399,7 @@ class ScriptController(ToolController):
         self.report("info", f"Deleted snippet {snippet.name}")
         return True
 
-    def _write(self, change) -> bool:
+    def _write(self, change: Callable[..., Any]) -> bool:
         path = snippets.path_of()
         try:
             updated = snippets.update(change, path)
@@ -413,7 +423,7 @@ class ScriptController(ToolController):
 
     # -- batch -----------------------------------------------------------------------------------
 
-    def _batch_code(self, source):
+    def _batch_code(self, source: str | tuple[str, str]) -> tuple[str | None, str]:
         """(code, source name) for the batch's source identity, (kind, name)
         (Ruling R17: never a caption); code is None for a snippet that is not
         in the library."""
@@ -423,7 +433,8 @@ class ScriptController(ToolController):
         snippet = self.snippets().get(name)
         return (None, name) if snippet is None else (snippet.code, snippet.name)
 
-    def batch_inputs(self, maps, source, output, overwrite) -> batch.BatchInputs:
+    def batch_inputs(self, maps: list[Path] | tuple, source: str | tuple[str, str],
+                     output: Path | str | None, overwrite: bool) -> batch.BatchInputs:
         """Every input a run uses, taken now (before any confirmation): the
         library is read once, here."""
         code, name = self._batch_code(source)
@@ -436,21 +447,24 @@ class ScriptController(ToolController):
             provider=batch.provider_parts(self.hub.objects.provider), missing=code is None)
 
     @staticmethod
-    def _refusal(inputs) -> str:
+    def _refusal(inputs: BatchInputs) -> str:
         """The whole-run refusal, from the captured inputs alone (Ruling R10 a)."""
         if inputs.missing and inputs.maps:
             return NO_SNIPPET.format(name=inputs.source_name)
         return batch.inputs_refusal(inputs)
 
-    def batch_refusal(self, maps, source, output, overwrite) -> str:
+    def batch_refusal(self, maps: tuple, source: tuple[str, str], output: Path | str | None,
+                      overwrite: bool) -> str:
         """The whole-run refusal ("" when Run may start)."""
         return self._refusal(self.batch_inputs(maps, source, output, overwrite))
 
-    def batch_targets(self, maps, source, output, overwrite) -> tuple:
+    def batch_targets(self, maps: tuple[Path, ...], source: tuple[str, str], output: str | None,
+                      overwrite: bool) -> tuple:
         """The planned targets (the dialog's preview before Run)."""
         return batch.plan_targets(self.batch_inputs(maps, source, output, overwrite))
 
-    def start_batch(self, maps, source, output, overwrite) -> bool:
+    def start_batch(self, maps: list[Path] | tuple[Path, ...], source: tuple[str, str],
+                    output: Path | str | None, overwrite: bool) -> bool:
         inputs = self.batch_inputs(maps, source, output, overwrite)      # before the confirmation
         refusal = self._refusal(inputs)
         if refusal:
@@ -488,7 +502,7 @@ class ScriptController(ToolController):
         self.report("info", "Batch cancelling")
         return True
 
-    def _reap_cancelled(self, job):
+    def _reap_cancelled(self, job) -> None:
         """Ruling R13: STOP_GRACE_S after a Cancel, a cancelled job whose
         worker is still alive (a snippet inside a C call, a map still
         opening) is killed, unless the worker reports a save: then this runs
@@ -515,7 +529,7 @@ class ScriptController(ToolController):
     def batch_running(self) -> bool:
         return self._job is not None and not self._job.finished
 
-    def _poll_batch(self):
+    def _poll_batch(self) -> None:
         job = self._job
         if job is None:
             self._poll_timer.stop()
@@ -534,7 +548,7 @@ class ScriptController(ToolController):
             self._reported = job        # once, on the finishing transition (Ruling R10 c)
             self.report("info", batch_summary(rows))
 
-    def stop_runs(self):
+    def stop_runs(self) -> None:
         """The window is closing: cancel the current job and every replaced
         one still alive, give them one shared grace period, then kill and
         reap the worker processes that did not stop (``BatchJob.stop``), so
@@ -552,10 +566,10 @@ class ScriptController(ToolController):
 
     # -- commands ----------------------------------------------------------------------------------
 
-    def open_console(self):
+    def open_console(self) -> ConsolePanel | None:
         show = getattr(self.host, "show_console", None)
         return show() if callable(show) else None
 
-    def open_batch(self):
+    def open_batch(self) -> BatchDialog | None:
         opener = getattr(self.host, "batch_dialog", None)
         return opener() if callable(opener) else None

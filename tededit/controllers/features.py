@@ -6,14 +6,22 @@ evaluates the kernel gates, and runs the commands. View effects go through
 host hooks the main window provides; without a host they are skipped.
 """
 
+from __future__ import annotations
+
 import math
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 if TYPE_CHECKING:
     from ..document import MapDocument
     from ..features import ZoneInfo
+    import numpy as np
+    from . import Controllers
+    from ..features import DecalInfo, TrackInfo, ZoneInfo
+    from ..history import Stroke
+    from ..model import MapModel
 
 from PySide6.QtCore import Signal
 
@@ -74,11 +82,11 @@ NO_ZONE = "Select a zone"
 ATLAS_CELLS = 4
 
 
-def _text(value):
+def _text(value: int | str | tuple[float | tuple[int, int], ...] | None) -> str:
     return "" if value is None else str(value)
 
 
-def _connection_choices(controller):
+def _connection_choices(controller: ZonesController) -> tuple[tuple[str, str], ...]:
     try:
         return tuple((name, name) for name in connection_types().values())
     except (ImportError, RuntimeError):
@@ -99,14 +107,14 @@ def _field(name: str, type: type, default: object, label: str, order: int, *,
                    applicability=lambda c, k=name: c.field_gate(k))
 
 
-def _view(name, label, group, order, editor_id, *, surface="details"):
+def _view(name: str, label: str, group: str, order: int, editor_id: str, *, surface: str = "details") -> Setting:
     """A setting whose bespoke editor reads and sets controller state (the record
     list, the picker, the point list, the hint table) rather than a draft value."""
     return Setting(name, object, None, label, group, order, editor_id=editor_id, surface=surface,
                    applicability=lambda controller: controller.selector_applicability(name))
 
 
-def _zone_mode_choices(controller):
+def _zone_mode_choices(controller: ZonesController) -> tuple[tuple[str, str, bool, str] | tuple[str, str], ...]:
     return (("", "None"), *((mode, label, controller.gate(mode).enabled, controller.gate(mode).reason)
                             for mode, label in ZONE_MODE_LABELS.items()))
 
@@ -115,7 +123,7 @@ def _zone_mode_choices(controller):
 COMMAND_ALIASES = {"zones.generate": "Automatically Generate AI Hint Zones"}
 
 
-def _commands(family):
+def _commands(family: str) -> tuple[Command, ...]:
     return tuple(Command(f"{family}.{command}", label, f"cmd_{command}",
                          legacy_alias=COMMAND_ALIASES.get(f"{family}.{command}"),
                          availability=lambda c, command=command: c.gate(command))
@@ -126,18 +134,18 @@ class FeatureController(ToolController):
     record_loaded = Signal()
     family = ""
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.model = None
         self.editable_land = False
         self.record = -1
 
     # Host hooks.
-    def _host(self, name, *args):
+    def _host(self, name: str, *args) -> tuple[float, float] | None:
         hook = getattr(self.host, name, None)
         return hook(*args) if callable(hook) else None
 
-    def _run(self, operation):
+    def _run(self, operation: Callable[..., Any]):
         try:
             return operation()
         except Exception as exc:
@@ -153,35 +161,35 @@ class FeatureController(ToolController):
                                       "Select a track with control points")
         return Applicability()
 
-    def records(self):
+    def records(self) -> tuple:
         return getattr(self.model, self.family, None) or ()
 
-    def current(self):
+    def current(self) -> DecalInfo | TrackInfo | ZoneInfo | None:
         records = self.records()
         return records[self.record] if 0 <= self.record < len(records) else None
 
-    def kind(self):
+    def kind(self) -> str:
         return self.model.kind if self.model is not None else "unknown"
 
-    def record_label(self, record):
+    def record_label(self, record: DecalInfo) -> str:
         return "Decal"
 
-    def labels(self):
+    def labels(self) -> list:
         return [f"{i}: {self.record_label(record) or '(unnamed)'}" for i, record in enumerate(self.records())]
 
-    def error(self):
+    def error(self) -> str:
         return self.model.errors.get(self.family, "") if self.model is not None else "Open a map"
 
-    def notice(self):
+    def notice(self) -> str:
         error = self.error()
         return (error + "\n" if error else "") + capability(self.family, self.kind()).reason
 
-    def configure_model(self, model, editable_land=False):
+    def configure_model(self, model: MapModel | None, editable_land: bool = False) -> None:
         self.model, self.editable_land = model, editable_land
         self.record = min(max(0, self.record), len(self.records()) - 1)
         self.load_record()
 
-    def select_record(self, index):
+    def select_record(self, index: int) -> None:
         self.record = index if 0 <= index < len(self.records()) else -1
         self.load_record()
 
@@ -189,17 +197,17 @@ class FeatureController(ToolController):
         return (self.record,)
 
     # The record list (editor feature_record) reads and sets the selection.
-    def get(self, name):
+    def get(self, name: str) -> float | str | tuple[float, float, float] | None:
         if name == "record":
             return self.record
         return super().get(name)
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: float | str, *, force: bool = False) -> bool:
         if name == "record":
             return self.choose(value)
         return super().set(name, value, force=force)
 
-    def choose(self, index, point=-1):
+    def choose(self, index: int, point: float = -1) -> bool:
         """Select a record from a record list, as the Legacy dock's list does:
         the tool follows and every view selects it."""
         self.select_record(index if type(index) is int else -1)
@@ -239,7 +247,7 @@ class FeatureController(ToolController):
             number = min(max(number, bounds[0]), bounds[1])
         return int(number) if setting.type is int else number
 
-    def load_record(self):
+    def load_record(self) -> None:
         values = {setting.name: self._reset(setting) for setting in self.SETTINGS
                   if setting.state_source is StateSource.RECORDS}
         values.update(self.record_values(self.current()))
@@ -251,7 +259,7 @@ class FeatureController(ToolController):
         return tuple(float(v.strip()) for v in self.get(key).strip("()[] ").split(","))
 
     # Gates (formerly FeaturesDock._gates).
-    def _available(self):
+    def _available(self) -> bool:
         model = self.model
         return model is not None and self.family not in model.errors and getattr(model, self.family, None) is not None
 
@@ -261,7 +269,7 @@ class FeatureController(ToolController):
     GATE_ALIASES = {"finish_track": "new_track", "cancel_track": "new_track", "place_centre": "add",
                     "browse_texture": "set_texture", "mark_all_user_defined": "set", "reset": "reset_connections"}
 
-    def gate(self, command):
+    def gate(self, command: str) -> Applicability:
         kind, records = self.kind(), getattr(self.model, self.family, None)
         gate = capability(self.family, kind, self.GATE_ALIASES.get(command, command))
         selected = self.command_selected(command, self.record >= 0 or (self.family == "decals" and command == "add"),
@@ -275,10 +283,10 @@ class FeatureController(ToolController):
     def field_command(self, key):
         return "set"
 
-    def field_enabled(self, key, enabled, available, kind):
+    def field_enabled(self, key: str, enabled: bool, available: bool, kind: str) -> bool:
         return enabled
 
-    def field_gate(self, key):
+    def field_gate(self, key: str) -> Applicability:
         kind, index, available = self.kind(), self.record, self._available()
         command = self.field_command(key)
         gate = capability(self.family, kind, command)
@@ -295,11 +303,11 @@ class FeatureController(ToolController):
             tooltip = "Select a record" if index < 0 else "Unavailable"
         return Applicability.when(enabled, tooltip, self.field_tooltip(key, enabled, tooltip))
 
-    def field_tooltip(self, key, enabled, tooltip):
+    def field_tooltip(self, key: str, enabled: bool, tooltip: str) -> str:
         return tooltip
 
     # Commands (formerly MainWindow._feature_command).
-    def execute(self, command):
+    def execute(self, command: str):
         doc = self.session.map_document
         if doc is None:
             return None
@@ -311,11 +319,11 @@ class FeatureController(ToolController):
             return self.perform(doc, command)
         return self._run(run)
 
-    def perform(self, doc, command):
+    def perform(self, doc, command) -> None:
         raise NotImplementedError
 
     # Viewport gestures share one gate: a map, land, and the kernel capability.
-    def _gesture_gate(self, command):
+    def _gesture_gate(self, command: str) -> Applicability:
         doc = self.session.map_document
         if doc is None:
             return Applicability.when(False, "Open a map", "Open a map")
@@ -324,7 +332,7 @@ class FeatureController(ToolController):
         gate = doc.feature_capability(self.family, command)
         return Applicability.when(gate.enabled, gate.reason or "Unavailable", gate.reason)
 
-    def _refused(self, command):
+    def _refused(self, command: str) -> bool:
         state = self._gesture_gate(command)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -357,7 +365,7 @@ class DecalsController(FeatureController):
     COMMANDS = _commands("decals")
     selection_changed = Signal(tuple)
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.selection = ()      # ordered; the last index is the primary, mirrored by record
         self.drag = None
@@ -367,11 +375,11 @@ class DecalsController(FeatureController):
         self._decals_seen = ()   # the decal records the selection was last reconciled against
 
     # Selection (H5): indices into the map's decals.
-    def _decals(self):
+    def _decals(self) -> tuple:
         doc = self.session.map_document
         return (doc.decals or ()) if doc is not None else ()
 
-    def _set_selection(self, selection, *, notify=True):
+    def _set_selection(self, selection: tuple, *, notify: bool = True) -> None:
         count = len(self._decals())
         selection = tuple(dict.fromkeys(i for i in selection if 0 <= i < count))
         changed = selection != self.selection
@@ -383,7 +391,7 @@ class DecalsController(FeatureController):
         if notify:
             self._host("select_feature_record", "decals", self.record, False)
 
-    def select_record(self, index):
+    def select_record(self, index: int) -> None:
         """The record selector picks one decal; a selected decal becomes the primary."""
         if index in self.selection:
             selection = tuple(i for i in self.selection if i != index) + (index,)
@@ -391,7 +399,7 @@ class DecalsController(FeatureController):
             selection = (index,) if index >= 0 else ()
         self._set_selection(selection, notify=False)
 
-    def select_decal(self, index, *, toggle=False):
+    def select_decal(self, index: int | None, *, toggle: bool = False) -> None:
         """None clears (a plain click on empty ground); toggle is Ctrl."""
         if index is None:
             selection = self.selection if toggle else ()
@@ -403,7 +411,7 @@ class DecalsController(FeatureController):
             selection = (index,)
         self._set_selection(selection)
 
-    def document_changed(self, document=None, *, replaced=False):
+    def document_changed(self, document: MapDocument | None = None, *, replaced: bool = False) -> None:
         """Reconcile the selection after an edit, an undo or redo, or a replacement."""
         history = getattr(document, "history", None)
         decals, seen = self._decals(), self._decals_seen
@@ -428,14 +436,14 @@ class DecalsController(FeatureController):
             return
         self._set_selection(self.selection, notify=False)
 
-    def _edit(self, label, operation, after):
+    def _edit(self, label: str, operation: Callable[..., Any], after: Callable[..., Any] | tuple) -> bool:
         """Run decal edits as one entry and record the selection around them."""
         doc = self.session.map_document
         if doc is None:
             return False
         before = self.selection
 
-        def run():
+        def run() -> Stroke | None:
             with doc.grouped(label) as stroke:
                 result = operation(doc)
                 stroke.selections["decals"] = (before, after(doc) if callable(after) else tuple(after))
@@ -446,7 +454,7 @@ class DecalsController(FeatureController):
         self._set_selection(stroke.selections["decals"][1])
         return True
 
-    def decal_at(self, x, y):
+    def decal_at(self, x: float, y: float) -> int | None:
         """The topmost decal whose footprint contains the world point (x, y)."""
         decals = self._decals()
         for index in range(len(decals) - 1, -1, -1):
@@ -463,7 +471,7 @@ class DecalsController(FeatureController):
                 return index
         return None
 
-    def footprint(self, x, y):
+    def footprint(self, x: float, y: float) -> list[tuple[float, float]]:
         """The four world corners of a decal placed at (x, y) with the current settings."""
         angle = math.radians(self.get("angle") or 0.)
         hx, hy = abs(self.get("scale_x") or 0.) / 2, abs(self.get("scale_y") or 0.) / 2
@@ -472,31 +480,31 @@ class DecalsController(FeatureController):
                 for px, py in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))]
 
     # Placement (H4, §3.2).
-    def place_world(self, x, y):
+    def place_world(self, x: float, y: float) -> bool:
         if self._refused("add"):
             return False
         settings = self.decal_settings()
         return self._edit("Add decals", lambda doc: doc.add_decal(x, y, **settings),
                           lambda doc: (len(doc.decals) - 1,))
 
-    def place_centre(self):
+    def place_centre(self) -> bool:
         hit = self._host("view_centre_ground")
         if hit is None:
             self.report("warning", NO_TERRAIN)
             return False
         return self.place_world(*hit[:2])
 
-    def delete_selection(self):
+    def delete_selection(self) -> bool:
         selection = self.selection
         if not selection or self._refused("delete"):
             return False
 
-        def delete(doc):
+        def delete(doc: MapDocument) -> bool:
             return all([doc.delete_decal(i) for i in sorted(selection, reverse=True)])
         return self._edit("Delete decals", delete, ())
 
     # Dragging the selection (H5).
-    def begin_drag(self, x, y):
+    def begin_drag(self, x: float, y: float) -> bool:
         decals = self._decals()
         origins = {i: tuple(decals[i].position[:2]) for i in self.selection
                    if decals[i].position is not None}
@@ -505,36 +513,36 @@ class DecalsController(FeatureController):
         self.drag = DecalDrag((x, y), origins)
         return True
 
-    def drag_to(self, x, y):
+    def drag_to(self, x: float, y: float) -> None:
         if self.drag is not None:
             self.drag.delta = (x - self.drag.start[0], y - self.drag.start[1])
 
-    def cancel_drag(self):
+    def cancel_drag(self) -> None:
         self.drag = None
 
-    def end_drag(self):
+    def end_drag(self) -> bool:
         drag, self.drag = self.drag, None
         if drag is None or drag.delta == (0.0, 0.0) or self._refused("move"):
             return False
         positions, selection = drag.positions(), self.selection
 
-        def move(doc):
+        def move(doc: MapDocument) -> bool:
             return all([doc.move_decal(i, x, y) for i, (x, y) in positions.items()])
         return self._edit("Move decals", move, selection)
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.drag = None
 
     # Picker (H1) and scale lock (H6).
-    def set_atlas(self, rgba):
+    def set_atlas(self, rgba: np.ndarray | None) -> None:
         self._atlas = rgba
         self.changed.emit("atlas")
 
-    def atlas(self):
+    def atlas(self) -> np.ndarray | None:
         return self._atlas
 
-    def atlas_cell(self, column, row):
+    def atlas_cell(self, column: int, row: int) -> np.ndarray | None:
         atlas = self._atlas
         if atlas is None or not (0 <= column < ATLAS_CELLS and 0 <= row < ATLAS_CELLS):
             return None
@@ -542,7 +550,7 @@ class DecalsController(FeatureController):
         return atlas[row*h//ATLAS_CELLS:(row+1)*h//ATLAS_CELLS,
                      column*w//ATLAS_CELLS:(column+1)*w//ATLAS_CELLS]
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: float, *, force: bool = False) -> bool:
         result = super().set(name, value, force=force)
         if result and name in ("scale_x", "scale_y") and self._values.get("scale_lock"):
             other = "scale_y" if name == "scale_x" else "scale_x"
@@ -550,7 +558,7 @@ class DecalsController(FeatureController):
                 super().set(other, self._values.get(name), force=force)
         return result
 
-    def configure_model(self, model, editable_land=False):
+    def configure_model(self, model: MapModel | None, editable_land: bool = False) -> None:
         # A newly opened map selects its first decal, as before; afterwards a
         # cleared selection stays clear across edits.
         self.model, self.editable_land = model, editable_land
@@ -560,7 +568,7 @@ class DecalsController(FeatureController):
         self._fresh = model is None
         self._set_selection(selection, notify=False)
 
-    def record_values(self, record):
+    def record_values(self, record: DecalInfo | None) -> dict[str, float | str] | dict[str, float]:
         if record is None:
             # Clearing the selection keeps the placement settings, as the editor's
             # placement globals do (inventory §13).
@@ -577,10 +585,10 @@ class DecalsController(FeatureController):
             values.update(zip(("column", "row"), record.picker))
         return values
 
-    def field_command(self, key):
+    def field_command(self, key: str) -> str:
         return "move" if key == "position" else "add"
 
-    def field_tooltip(self, key, enabled, tooltip):
+    def field_tooltip(self, key: str, enabled: bool, tooltip: str) -> str:
         if key in DECAL_PLACEMENT and enabled:
             tooltip = "Current placement settings. " + capability("decals", self.kind(), "set").reason
         record = self.current()
@@ -588,16 +596,16 @@ class DecalsController(FeatureController):
             tooltip += f"\nStored cell: {record.picker}; authoring clamps to 0..3"
         return tooltip
 
-    def decal_settings(self):
+    def decal_settings(self) -> dict[str, float | tuple[float, float] | tuple[int, int]]:
         mode = self.get("render_mode")
         return dict(render_mode=-1 if mode is None else mode, angle=math.radians(self.get("angle")),
                     scale=(self.get("scale_x"), self.get("scale_y")), intensity=self.get("intensity"),
                     picker=(self.get("column"), self.get("row")))
 
-    def command_selected(self, command, selected, records, kind):
+    def command_selected(self, command: str, selected: bool, records: tuple | None, kind: str) -> bool:
         return True if command == "place_centre" else selected
 
-    def perform(self, doc, command):
+    def perform(self, doc: MapDocument, command: str) -> bool | None:
         if command == "place_centre":
             return self.place_centre()
         if command == "delete":
@@ -619,7 +627,7 @@ class DecalsController(FeatureController):
             return doc.set_decal_fields(index, **settings)
         return doc.delete_decal(index)
 
-    def place_at(self, gx, gy):
+    def place_at(self, gx: float, gy: float) -> bool | None:
         doc = self.session.map_document
         if doc is None:
             return None
@@ -670,7 +678,7 @@ class TracksController(FeatureController):
     COMMANDS = _commands("tracks")
     pending_changed = Signal()
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.pending = PendingTrack()
         self.point = -1
@@ -679,32 +687,32 @@ class TracksController(FeatureController):
         self.point_drag = None
 
     # Gestures (H8). Points are world (x, y); z follows the terrain.
-    def _ground(self, doc, x, y):
+    def _ground(self, doc: MapDocument, x: float, y: float) -> float:
         from ..terrain import sample_height
         if doc.heights is None:
             return 0.
         return float(sample_height(doc.heights, x, y) * doc.height_scale)
 
-    def _pending_changed(self):
+    def _pending_changed(self) -> None:
         self.pending_changed.emit()
         self.request_refresh()
 
-    def pending_edited(self):
+    def pending_edited(self) -> None:
         """A view edited the shared PendingTrack; every view redraws it."""
         self._pending_changed()
 
-    def clear_pending(self):
+    def clear_pending(self) -> None:
         self.pending.active = False
         self.pending.points.clear()
         self._pending_changed()
 
-    def arm_pending(self):
+    def arm_pending(self) -> None:
         """The New track command: an empty pending track that clicks extend."""
         self.pending.active = True
         self.pending.points.clear()
         self._pending_changed()
 
-    def start_at(self, x, y):
+    def start_at(self, x: float, y: float) -> bool:
         if self._refused("new_track"):
             return False
         if self.pending.active and self.pending.points:
@@ -715,7 +723,7 @@ class TracksController(FeatureController):
         self._pending_changed()
         return True
 
-    def extend_at(self, x, y):
+    def extend_at(self, x: float, y: float) -> bool:
         if self.pending.active:
             self.pending.points.append((float(x), float(y)))
             self._pending_changed()
@@ -729,12 +737,12 @@ class TracksController(FeatureController):
         index = self.record
         width = record.widths[-1] if record.widths else 10.
 
-        def add():
+        def add() -> bool:
             with doc.grouped("Add track point"):
                 return doc.add_control_point(index, x, y, self._ground(doc, x, y), width=width)
         return bool(self._run(add))
 
-    def point_at(self, x, y, radius):
+    def point_at(self, x: float, y: float, radius: float) -> tuple[int, int] | None:
         """The nearest control point within radius world units, as (track, point)."""
         best = None
         for track, record in enumerate(self.records()):
@@ -747,7 +755,7 @@ class TracksController(FeatureController):
                     best = (distance, track, point)
         return None if best is None else best[1:]
 
-    def begin_point_drag(self, track, point):
+    def begin_point_drag(self, track: int, point: float) -> bool:
         records = self.records()
         if not (0 <= track < len(records) and 0 <= point < len(records[track].points)):
             return False
@@ -760,30 +768,30 @@ class TracksController(FeatureController):
         self.point_drag = PointDrag(track, point, origin, origin)
         return True
 
-    def drag_point_to(self, x, y):
+    def drag_point_to(self, x: float, y: float) -> None:
         doc = self.session.map_document
         if self.point_drag is not None and doc is not None:
             self.point_drag.position = (float(x), float(y), self._ground(doc, x, y))
 
-    def cancel_point_drag(self):
+    def cancel_point_drag(self) -> None:
         self.point_drag = None
 
-    def end_point_drag(self):
+    def end_point_drag(self) -> bool:
         drag, self.point_drag = self.point_drag, None
         doc = self.session.map_document
         if drag is None or doc is None or drag.position[:2] == drag.origin[:2] or self._refused("move_point"):
             return False
 
-        def move():
+        def move() -> bool:
             with doc.grouped("Move track point"):
                 return doc.move_control_point(drag.track, drag.point, *drag.position)
         return bool(self._run(move))
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.point_drag = None
 
-    def record_label(self, record):
+    def record_label(self, record: TrackInfo) -> str:
         return record.texture
 
     def browse_texture(self) -> bool:
@@ -794,21 +802,21 @@ class TracksController(FeatureController):
         self.set("texture", texture_name)
         return bool(self.execute("set_texture"))
 
-    def set_textures(self, names):
+    def set_textures(self, names: tuple) -> None:
         self.textures = tuple(names)
         self.changed.emit("texture_names")
 
-    def set_texture_images(self, images):
+    def set_texture_images(self, images: dict) -> None:
         self.texture_images = dict(images or {})
         self.changed.emit("texture_images")
 
-    def texture_names(self):
+    def texture_names(self) -> list:
         unique = {}
         for name in list(self.textures) + [t.texture for t in getattr(self.model, "tracks", None) or ()]:
             unique.setdefault(name.casefold(), name)
         return sorted(unique.values(), key=str.casefold)
 
-    def point_values(self, record):
+    def point_values(self, record: TrackInfo | None) -> dict[str, float | str | None]:
         point = self.point
         if record is not None and 0 <= point < len(record.points):
             width = record.widths[point] if point < len(record.widths) else None
@@ -817,7 +825,7 @@ class TracksController(FeatureController):
             return {"point_position": _text((0., 0., 0.)), "point_width": 10.0}
         return {}
 
-    def record_values(self, record):
+    def record_values(self, record: TrackInfo | None) -> dict:
         self.point = min(max(0, self.point), (len(record.points) if record else 0) - 1)
         if record is None:
             return {}
@@ -828,7 +836,7 @@ class TracksController(FeatureController):
         values.update(self.point_values(record))
         return values
 
-    def select_point(self, point):
+    def select_point(self, point: float) -> bool:
         self.point = point
         record = self.current()
         self.load({name: self._fit(name, value) for name, value in self.point_values(record).items()})
@@ -841,24 +849,24 @@ class TracksController(FeatureController):
         return super().get_numeric_record_indices(name)
 
     # The point list (editor track_points) reads and sets the current point.
-    def get(self, name):
+    def get(self, name: str) -> float | str | None:
         if name == "point":
             return self.point
         return super().get(name)
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: float | str, *, force: bool = False) -> bool:
         if name == "point":
             return self.choose_point(value)
         return super().set(name, value, force=force)
 
-    def choose_point(self, point):
+    def choose_point(self, point: float) -> bool:
         """Select a control point from the point list; every view follows."""
         if type(point) is not int or not self.select_point(point):
             return False
         self._host("feature_chosen", "tracks", self.record, self.point)
         return True
 
-    def command_selected(self, command, selected, records, kind):
+    def command_selected(self, command: str, selected: bool, records: tuple[TrackInfo, ...] | None, kind: str) -> bool:
         if command in ("new_track", "finish_track", "cancel_track"):
             selected = command == "new_track" or self.pending.active
             if command == "finish_track":
@@ -867,7 +875,7 @@ class TracksController(FeatureController):
             selected = selected and self.point >= 0
         return selected
 
-    def gate(self, command):
+    def gate(self, command: str) -> Applicability:
         kind = self.kind()
         if command == "apply_river_passability":
             records = self.records()
@@ -884,18 +892,18 @@ class TracksController(FeatureController):
                                  or "Append a copy of the selected complete track record")
         return state
 
-    def field_command(self, key):
+    def field_command(self, key: str) -> str:
         return {"texture": "set_texture", "point_position": "move_point", "point_width": "set_point",
                 "track_width": "set_width"}.get(key, "set")
 
-    def field_enabled(self, key, enabled, available, kind):
+    def field_enabled(self, key: str, enabled: bool, available: bool, kind: str) -> bool:
         if key in ("point_position", "point_width"):
             return available and self.record >= 0 and capability("tracks", kind, "add_point").enabled
         if key == "track_width":
             return enabled and self.point >= 0
         return enabled
 
-    def execute(self, command):
+    def execute(self, command: str) -> bool | None:
         if command == "cancel_track":
             self.clear_pending()
             return None
@@ -992,7 +1000,7 @@ class ZonesController(FeatureController):
     )
     COMMANDS = _commands("zones")
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.hint = -1
         choices = self.choices("connection_type")
@@ -1000,7 +1008,7 @@ class ZonesController(FeatureController):
         self.stroke = None
         self._owner_cache = None
 
-    def select_record(self, index):
+    def select_record(self, index: int) -> None:
         super().select_record(index)
         # Selecting a zone by any route leaves connect mode (inventory §15), and
         # no mode outlives the selection, so no toggle can stick.
@@ -1008,12 +1016,12 @@ class ZonesController(FeatureController):
         if mode == "connect" or (mode and self.record < 0):
             self.set("zone_mode", "")
 
-    def _select_zone(self, index):
+    def _select_zone(self, index: int) -> None:
         self.select_record(index)
         self._host("select_feature_record", "zones", self.record, True)
 
     # Cells (H15-H17). Grid coordinates are world / 20; a cell is its floor.
-    def _owners(self):
+    def _owners(self) -> dict:
         zones = self.records()
         if self._owner_cache is None or self._owner_cache[0] is not zones:
             owners = {}
@@ -1023,11 +1031,11 @@ class ZonesController(FeatureController):
             self._owner_cache = (zones, owners)
         return self._owner_cache[1]
 
-    def zone_at(self, gx, gy):
+    def zone_at(self, gx: float, gy: float) -> int | None:
         """The zone owning the cell under (gx, gy); a shared cell belongs to the lower index."""
         return self._owners().get((math.floor(gx), math.floor(gy)))
 
-    def click_cell(self, gx, gy):
+    def click_cell(self, gx: float, gy: float) -> bool:
         """Plain LMB: select the zone there, or act by the Connect / Set centre mode."""
         mode, owner = self.get("zone_mode"), self.zone_at(gx, gy)
         if mode in ("connect", "set_centre"):
@@ -1044,7 +1052,7 @@ class ZonesController(FeatureController):
         self._select_zone(owner)
         return True
 
-    def ctrl_click(self, x, y):
+    def ctrl_click(self, x: float, y: float) -> bool:
         """Ctrl+LMB: create on an unowned cell, move the selected zone centre, or
         select another zone (H14, H16). It never paints."""
         doc = self.session.map_document
@@ -1059,7 +1067,7 @@ class ZonesController(FeatureController):
             return False
         index = self.record
 
-        def run():
+        def run() -> bool:
             position = kernel.object_position(doc.tree, doc.heights, x, y, 0.)
             if owner is None:
                 return doc.add_zone(None, position)
@@ -1069,7 +1077,7 @@ class ZonesController(FeatureController):
             self._select_zone(len(doc.zones) - 1)
         return result
 
-    def footprint(self, gx, gy, *, shift=False):
+    def footprint(self, gx: float, gy: float, *, shift: bool = False) -> frozenset[tuple[int, int]] | None:
         """The brush cells to outline, or None when no ring shows (no zone, or
         neither Shift nor a paint or erase mode)."""
         mode = self.get("zone_mode")
@@ -1078,7 +1086,7 @@ class ZonesController(FeatureController):
         return frozenset(zone_brush_cells(gx, gy, self.get("brush"), self.get("cell_radius"),
                                           self.model.width, self.model.height))
 
-    def begin_stroke(self, mode):
+    def begin_stroke(self, mode: str) -> bool:
         command = "paint_cells" if mode == "paint" else "erase_cells"
         if self.record < 0:
             self.report("warning", NO_ZONE)
@@ -1089,7 +1097,7 @@ class ZonesController(FeatureController):
         self.stroke = ZoneStroke(mode, self.record, own=frozenset(own))
         return True
 
-    def stroke_to(self, gx, gy):
+    def stroke_to(self, gx: float, gy: float) -> frozenset | frozenset[tuple[int, int]]:
         """Add the brush cells along the move to the stroke; nothing is written yet."""
         stroke = self.stroke
         if stroke is None or self.model is None:
@@ -1106,23 +1114,23 @@ class ZonesController(FeatureController):
         stroke.last = (gx, gy)
         return frozenset(stroke.cells)
 
-    def cancel_stroke(self):
+    def cancel_stroke(self) -> None:
         self.stroke = None
 
-    def end_stroke(self):
+    def end_stroke(self) -> bool:
         stroke, self.stroke = self.stroke, None
         doc = self.session.map_document
         if stroke is None or doc is None or not stroke.cells:
             return False
         label = "Paint zone cells" if stroke.mode == "paint" else "Erase zone cells"
 
-        def run():
+        def run() -> bool:
             with doc.grouped(label):
                 method = doc.paint_zone_cells if stroke.mode == "paint" else doc.erase_zone_cells
                 return method(stroke.zone, tuple(sorted(stroke.cells)))
         return bool(self._run(run))
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.stroke = None
 
@@ -1138,10 +1146,10 @@ class ZonesController(FeatureController):
             if document.zones[index].zone_id not in marked:
                 document.delete_zone(index)
 
-    def record_label(self, record):
+    def record_label(self, record: ZoneInfo) -> str:
         return record.name
 
-    def hint_values(self, record):
+    def hint_values(self, record: ZoneInfo | None) -> dict[str, float | str]:
         if record is not None and 0 <= self.hint < len(record.hints):
             token, value = record.hints[self.hint]
             return {"token": token, "value": value}
@@ -1166,7 +1174,7 @@ class ZonesController(FeatureController):
             values.update(self.hint_values(record))
         return values
 
-    def select_hint(self, row):
+    def select_hint(self, row: int) -> None:
         self.hint = row
         self.load({name: self._fit(name, value) for name, value in self.hint_values(self.current()).items()})
         self.request_refresh()
@@ -1196,7 +1204,7 @@ class ZonesController(FeatureController):
             return True
         return super().set(name, value, force=force)
 
-    def refresh(self):
+    def refresh(self) -> None:
         # A zone mode whose command closed is switched off (the old checkable buttons did this).
         mode = self.get("zone_mode")
         if mode and not self.gate(mode).enabled:
@@ -1231,12 +1239,12 @@ class ZonesController(FeatureController):
                                  for component in record.colour[:3])
         return Applicability.when(can_pick_rgb, "Zone RGB is outside the colour picker's 0..1 range")
 
-    def field_enabled(self, key, enabled, available, kind):
+    def field_enabled(self, key: str, enabled: bool, available: bool, kind: str) -> bool:
         if key == "preserve":
             return available and self.editable_land and kind == "land" and capability("zones", kind, "generate").enabled
         return enabled
 
-    def execute(self, command):
+    def execute(self, command: str):
         result = super().execute(command)
         if result and command == "add":
             doc = self.session.map_document
@@ -1296,11 +1304,11 @@ class ZonesController(FeatureController):
         return doc.add_zone(None, kernel.object_position(doc.tree, doc.heights, x, y, 0.))
 
     # View gestures.
-    def activate_mode(self, mode):
+    def activate_mode(self, mode: str) -> bool:
         """True when the view should enter mode; a closed gate clears it and reports."""
         doc = self.session.map_document
 
-        def check():
+        def check() -> bool:
             gate = doc.feature_capability("zones", mode)
             if not gate.enabled:
                 self.set("zone_mode", "")
@@ -1308,15 +1316,15 @@ class ZonesController(FeatureController):
             return self.record >= 0
         return bool(self._run(check))
 
-    def paint(self, index, mode, cells):
+    def paint(self, index: int, mode: str, cells: tuple[tuple[int, int], ...]) -> bool | None:
         doc = self.session.map_document
         command = doc.paint_zone_cells if mode == "paint_cells" else doc.erase_zone_cells
         return self._run(lambda: command(index, cells))
 
-    def connect(self, index, other):
+    def connect(self, index: int, other: int) -> bool:
         doc = self.session.map_document
 
-        def execute():
+        def execute() -> bool:
             type_name = self.get("connection_type") or ""
             code = connection_code(type_name)
             zone, target = doc.zones[index], doc.zones[other]
@@ -1325,16 +1333,16 @@ class ZonesController(FeatureController):
             return command(index, other, type_name)
         return self._run(execute)
 
-    def set_centre(self, index, gx, gy):
+    def set_centre(self, index: int, gx: float, gy: float) -> bool:
         doc = self.session.map_document
 
-        def execute():
+        def execute() -> bool:
             x, y = grid_to_world(gx, gy)
             return doc.set_zone_centre(index, kernel.object_position(doc.tree, doc.heights, x, y, 0.))
         return self._run(execute)
 
 
-def _handler(command):
+def _handler(command: str) -> Callable[..., Any]:
     def run(self):
         return self.execute(command)
     run.__name__ = f"cmd_{command}"

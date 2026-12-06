@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 import json
 import math
-from typing import Any, NoReturn, NotRequired, TypedDict, cast
+from typing import Any, Literal, NoReturn, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 import zlib
 
@@ -586,7 +586,7 @@ def check_interior(interior: InteriorRelief) -> None:
             f"{INTERIOR_SHAPING_HINT}")
 
 
-def open_frame_reference(context: AgentContext, arguments: dict[str, Any]) -> tuple[str, MapDocument] | None:
+def open_frame_reference(context: AgentContext, arguments: FrameMapArguments) -> tuple[str, MapDocument] | None:
     """reference_map if named, else the planet's nearest-size map in the document's role;
     None without a configured game or a planet, where only the shipped cohort bounds the frame."""
     if "reference_map" in arguments:
@@ -606,14 +606,14 @@ def open_frame_reference(context: AgentContext, arguments: dict[str, Any]) -> tu
 _PREPARED_FRAME_REFERENCES: WeakKeyDictionary[MapDocument, FrameReference | None] = WeakKeyDictionary()
 
 
-def _prepare_frame_map(context: AgentContext, arguments: dict[str, Any]) -> None:
+def _prepare_frame_map(context: AgentContext, arguments: FrameMapArguments) -> None:
     if context.document.kind == "land" and arguments.get("frame_type") != "none":
         _PREPARED_FRAME_REFERENCES[context.document] = read_frame_reference(context, arguments)
         # The uncovered stretches' fill counts share the C1 budget, which the gate's reference counts set.
         tools_review.prepare_reference_check_counts(context, arguments)
 
 
-def read_frame_reference(context: AgentContext, arguments: dict[str, Any]) -> FrameReference | None:
+def read_frame_reference(context: AgentContext, arguments: FrameMapArguments) -> FrameReference | None:
     found: tuple[str, MapDocument] | None = open_frame_reference(context, arguments)
     return None if found is None else measure_frame_reference(*found)
 
@@ -1578,7 +1578,7 @@ def read_open_gaps(document: MapDocument, entries: list[OpenGapInput]) -> tuple[
     return tuple(gaps)
 
 
-def frame_request_from(document: MapDocument, arguments: dict[str, Any]) -> frame_builder.FrameRequest:
+def frame_request_from(document: MapDocument, arguments: FrameMapArguments) -> frame_builder.FrameRequest:
     frame_type: str = arguments["frame_type"]
     mass_count: int = arguments.get("mass_count", choose_mass_count(document))
     default_spurs: int = (mass_count + DEFAULT_MOUNTAIN_EXTRA_SPURS if frame_type in LOBED_MASS_FRAME_TYPES
@@ -1601,7 +1601,7 @@ def frame_request_from(document: MapDocument, arguments: dict[str, Any]) -> fram
                                       read_open_gaps(document, cast(list[OpenGapInput], arguments.get("open_gaps", []))))
 
 
-def read_area_target(frame_type: str, arguments: dict[str, Any], play_mask: np.ndarray,
+def read_area_target(frame_type: str, arguments: FrameMapArguments, play_mask: np.ndarray,
                      frame_reference: FrameReference | None) -> float:
     area_range: MetricRange = COHORT_RANGES[frame_type]["rim_area_share"]
     default_ratio: float = DEFAULT_PLATEAU_AREA_TARGET_RATIO
@@ -1711,7 +1711,7 @@ def refuse_lost_approaches(before: dict[int, playability.BaseApproach],
                              "add an open_gaps entry on the map edge facing that base, or change seed")
 
 
-def frame_map(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def frame_map(context: AgentContext, arguments: FrameMapArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     if arguments["frame_type"] == "none":
         return ToolResult("Frame type none: no frame built; the map edge stays at playable height",
@@ -1829,6 +1829,30 @@ def describe_fill_budget(budget: tools_review.OutsideBoundsBudget | None,
     fill_count: int = sum(stretch["fill_count"] or 0 for stretch in stretches)
     return {"limit": budget.limit_count, "outside_now": budget.outside_count, "frame_fill_count": fill_count,
             "left_after_fills": budget.left_count - fill_count}
+
+
+class OpenGap(TypedDict, total=False):
+    """One road or river exit frame_map leaves through the rim: a point or a perimeter position, and its clear width."""
+    point: list[float]
+    perimeter_world_units: float
+    width_world_units: float
+
+
+class _FrameMapArgumentsRequired(TypedDict):
+    """The keys frame_map's schema requires."""
+    frame_type: Literal["mountain", "plateau", "dunes", "none"]
+
+
+class FrameMapArguments(_FrameMapArgumentsRequired, total=False):
+    """The frame_map tool's optional arguments, over the required base (schema in register_frame_tools)."""
+    reference_map: str
+    mass_count: int
+    spur_count: int
+    gap_count: int
+    open_gaps: list[OpenGap]
+    rim_area_target: float
+    seed: int
+    texture_slot: int
 
 
 def register_frame_tools() -> None:

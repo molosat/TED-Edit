@@ -19,11 +19,18 @@ alpha; the editor leaves stage 0 as the previous draw set it (pass46 section
 3), so its darken depends on what was drawn before it.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
 
 from .prims import FVF_LINE, LINE_VERTEX
 from .renderer import (COPY_FRAME_DRAW, FRAME_TEXTURE, STATE_RENDER, STATE_SAMPLER, STATE_STAGE,
                        TOPOLOGY_SCREEN, RendererError)
+
+if TYPE_CHECKING:
+    from .terrain_lighting import TerrainLighting
 
 DARKEN, TO_ALPHA, FINAL_BLUR = "StencilDarken", "StencilDarkenToAlpha", "StencilDarkenFinalBlur"
 # Render state preset ids: terrain 0, prims 1..5, water 6/8/9, objects 7/14,
@@ -46,7 +53,7 @@ DARKEN_STATES = ((STATE_RENDER, 0, 28, 0), (STATE_RENDER, 0, 137, 0), (STATE_REN
     for state, value in ((1, 1), (2, 1), (5, 2), (6, 2), (7, 0)))
 
 
-def darken_colour(lighting):
+def darken_colour(lighting: TerrainLighting) -> int:
     """The darken quads' D3DCOLOR: trunc(c * 255) per channel, alpha 0
     (DECOMPILED FUN_1401054a0 / FUN_140105510; OBSERVED Naboo 0x666a99,
     Bothawui 0x7f7f7f for 0.5)."""
@@ -54,7 +61,7 @@ def darken_colour(lighting):
     return (r << 16) | (g << 8) | b
 
 
-def darken_vertices(colour):
+def darken_vertices(colour: int) -> np.ndarray:
     """Twelve FVF 0x142 vertices: the darken quad (uv 0) then the blur quad."""
     vertices = np.zeros(12, dtype=LINE_VERTEX)
     vertices["position"][:, :2] = np.tile(_CORNERS, (2, 1))
@@ -63,12 +70,12 @@ def darken_vertices(colour):
     return vertices
 
 
-def _recoverable(exc):
+def _recoverable(exc: RendererError) -> bool:
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
 class ShadowScene:
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self.lighting = None
         self._soft = False
@@ -81,28 +88,28 @@ class ShadowScene:
 
     # --- inputs -----------------------------------------------------------
 
-    def set_lighting(self, lighting):
+    def set_lighting(self, lighting: TerrainLighting) -> None:
         self.lighting = lighting
 
-    def set_soft(self, soft):
+    def set_soft(self, soft: bool) -> None:
         """The editor's View > Soft Shadows (off by default)."""
         self._soft = bool(soft)
 
-    def set_destination_alpha(self, alpha):
+    def set_destination_alpha(self, alpha: bool) -> None:
         """Whether the frame keeps alpha (soft shadows need it)."""
         self._alpha = bool(alpha)
 
     @property
-    def soft(self):
+    def soft(self) -> bool:
         """Soft shadows as drawn: asked for, destination alpha, both effects."""
         return (self._soft and self._alpha and TO_ALPHA in self._effects and FINAL_BLUR in self._effects)
 
     @property
-    def effect_names(self):
+    def effect_names(self) -> tuple[str, ...]:
         return tuple(self._effects) + tuple(self._failed_effects)
 
     @property
-    def failures(self):
+    def failures(self) -> list:
         out = [f"Shadow effect {name} unavailable: {error}" for name, error in self._failed_effects.items()
                if name == DARKEN or self._soft]
         if self._soft and not self._alpha:
@@ -113,7 +120,7 @@ class ShadowScene:
 
     # --- device resources ---------------------------------------------------
 
-    def _load(self, name):
+    def _load(self, name: str) -> None:
         if name in self._effects or name in self._failed_effects:
             return
         effect = None
@@ -131,7 +138,7 @@ class ShadowScene:
             return
         self._effects[name] = effect
 
-    def reload_effect(self, name):
+    def reload_effect(self, name: str) -> bool:
         if name not in self.effect_names:
             return False
         old = self._effects.pop(name, None)
@@ -141,7 +148,7 @@ class ShadowScene:
         self._load(name)
         return True
 
-    def clear(self):
+    def clear(self) -> None:
         """Release every device resource (the renderer is being replaced)."""
         for effect in self._effects.values():
             self.renderer.release_effect(effect)
@@ -151,7 +158,7 @@ class ShadowScene:
         self._mesh = self._colour = None
         self._preset = False
 
-    def sync(self):
+    def sync(self) -> None:
         """Load the effects in use, the quad mesh for the current shadow
         colour and the darken preset. A pending device reset (-4) raises and
         the work is retried on the next frame."""
@@ -171,7 +178,7 @@ class ShadowScene:
                 self.renderer.release_mesh(self._mesh)
             self._mesh, self._colour = mesh, colour
 
-    def draws(self, volumes):
+    def draws(self, volumes: list) -> list:
         """The darken draws after ``volumes`` (the frame's shadow volume
         draws). OBSERVED: the editor darkens only when the shadow phase drew
         (no darken under Hide Objects or on space maps)."""

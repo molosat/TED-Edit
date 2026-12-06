@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+from typing import Literal
 
 from tededit import district
 from tededit.structure_facing import (
@@ -26,6 +27,8 @@ FAMILY_URBAN = "urban"
 FAMILIES: tuple[str, ...] = (
     FAMILY_TEMPERATE, FAMILY_ARID, FAMILY_FROZEN, FAMILY_SWAMP, FAMILY_VOLCANIC, FAMILY_URBAN,
 )
+# The same six families as a type, for tool arguments that name one (keep it in step with FAMILIES).
+Family = Literal["temperate", "arid", "frozen", "swamp", "volcanic", "urban"]
 # Shipped land skirmish planets by the ground and props their maps use (map.planet_name tags).
 PLANET_FAMILIES: dict[str, str] = {
     "alderaan": FAMILY_TEMPERATE, "bothawui": FAMILY_TEMPERATE, "corellia": FAMILY_TEMPERATE,

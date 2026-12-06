@@ -67,15 +67,17 @@ class ToolSpec:
     description: str
     input_schema: dict[str, object]
     mutates: bool
-    run: Callable[[AgentContext, dict[str, object]], ToolResult]
-    compute: Callable[[AgentContext, dict[str, object]], object] | Callable[[object], object] | None = None
+    # The arguments are Any: each handler takes its own tool's arguments TypedDict (or dict[str, object]), whose
+    # shape the registry checks against input_schema before the call, so no one parameter type fits every handler.
+    run: Callable[[AgentContext, Any], ToolResult]
+    compute: Callable[[AgentContext, Any], object] | Callable[[object], object] | None = None
     commit: Callable[[AgentContext, object], ToolResult] | None = None
     transaction: Literal["agent_step", "own"] = "agent_step"
     # With capture, the caller retains inputs before the worker runs compute(snapshot).
-    capture: Callable[[AgentContext, dict[str, object]], object] | None = None
+    capture: Callable[[AgentContext, Any], object] | None = None
     dynamic_properties: Callable[[], dict[str, object]] | None = None
     # Runs before the undo step opens: reading reference maps constructs documents, which a step refuses.
-    prepare: Callable[[AgentContext, dict[str, object]], None] | None = None
+    prepare: Callable[[AgentContext, Any], None] | None = None
     # Live calls can stage an agent_step edit (or a layout plan) on a detached document.
     stage_on_worker: bool = False
 

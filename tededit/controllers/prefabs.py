@@ -14,6 +14,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from zlib import crc32
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 import numpy as np
 from PySide6.QtCore import Signal
@@ -22,6 +24,14 @@ from .. import kernel, prefabs
 from ..document import PrefabPlacement
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import Carried, MapDocument
+    from ..prefabs import Library, Prefab, PrefabObject
+    from ..replay import ReplayDocument
+    from ..templates import TemplateChoice, TemplateProvider
 
 STARTER_NAME = "That name belongs to a starter prefab"
 STARTER_LOCKED = "Starter prefabs cannot be changed"
@@ -47,7 +57,7 @@ class _Armed:
     catalogue: tuple = ()      # what the types resolved against (_catalogue)
 
 
-def _catalogue(provider):
+def _catalogue(provider: TemplateProvider):
     """The objects a prefab's types resolve against: the provider and its
     index, game catalogues and XML. A refresh for the map's own types
     (a type placed or undone) keeps them; new game data replaces one."""
@@ -55,7 +65,7 @@ def _catalogue(provider):
             getattr(provider, "xml", None))
 
 
-def _arm_reason(c):
+def _arm_reason(c: PrefabController) -> tuple[bool, str]:
     doc = c.session.map_document
     if doc is None or not hasattr(doc, "place_prefab"):
         return False, "Open a map"
@@ -72,11 +82,11 @@ def _arm_reason(c):
     return True, ""
 
 
-def _place(c):
+def _place(c: PrefabController) -> Applicability:
     return Applicability.when(*_arm_reason(c))
 
 
-def _save(c):
+def _save(c: PrefabController) -> Applicability:
     library = c.known_library()
     if not library.writable:
         return Applicability.when(False, library.reason)
@@ -86,7 +96,7 @@ def _save(c):
     return Applicability.when(bool(c.hub.objects.selected_ids()), "Select objects")
 
 
-def _user_prefab(c):
+def _user_prefab(c: PrefabController) -> Applicability:
     library = c.known_library()
     if not library.writable:
         return Applicability.when(False, library.reason)
@@ -96,7 +106,7 @@ def _user_prefab(c):
     return Applicability.when(not prefab.builtin, STARTER_LOCKED)
 
 
-def _armed(c):
+def _armed(c: PrefabController) -> Applicability:
     return Applicability.when(c.armed(), "Place a prefab first")
 
 
@@ -129,13 +139,13 @@ class PrefabController(ToolController):
                 tooltip="Delete the chosen prefab from your library"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._library = None
         self._armed = None
         self._angle = 0.0
 
-    def attached(self):
+    def attached(self) -> None:
         objects = self.hub.objects
         objects.transients_cleared.connect(self._transients_cleared)
         objects.changed.connect(self._objects_changed)
@@ -159,7 +169,7 @@ class PrefabController(ToolController):
         (every write re-reads the file and refuses an unreadable one)."""
         return self._library if self._library is not None else prefabs.Library()
 
-    def reload(self):
+    def reload(self) -> None:
         """Read the library again; notify only when it differs from the one
         shown (the window reads it at idle after it shows)."""
         before = self.known_library()
@@ -170,19 +180,19 @@ class PrefabController(ToolController):
             self.library_changed.emit()
             self.notify()
 
-    def shown(self, *, load=True) -> tuple[prefabs.Prefab, ...]:
+    def shown(self, *, load: bool = True) -> tuple[prefabs.Prefab, ...]:
         """The starters, then the user's prefabs (``load=False``: as last
         read, without reading the file)."""
         library = self.library if load else self.known_library()
         return (*prefabs.STARTERS, *library.prefabs)
 
-    def find(self, name):
+    def find(self, name: str | None) -> Prefab | None:
         return next((p for p in self.shown(load=False) if p.name == name), None)
 
-    def current(self):
+    def current(self) -> Prefab | None:
         return self.find(self.get("prefab"))
 
-    def arm_reason(self, prefab=None):
+    def arm_reason(self, prefab: Prefab | None = None) -> tuple[bool, str]:
         """(ok, reason) for placing ``prefab`` (default: the current one)."""
         if prefab is None:
             return _arm_reason(self)
@@ -191,12 +201,12 @@ class PrefabController(ToolController):
             return False, f"{prefab.name} was saved from a {prefab.kind} map"
         return True, ""
 
-    def notify(self):
+    def notify(self) -> None:
         self.availability_changed.emit()
         if hasattr(self.hub, "notify_actions"):
             self.hub.notify_actions()
 
-    def _write(self, change):
+    def _write(self, change: Callable[..., Any]) -> bool:
         """Apply ``change(library) -> library`` to the file as it is now and
         save, under the library's lock (prefabs.update). Returns False
         (reported) when the file cannot be written."""
@@ -218,7 +228,7 @@ class PrefabController(ToolController):
         self.notify()
         return True
 
-    def _ask_name(self, title, default=""):
+    def _ask_name(self, title: str, default: str = ""):
         name = self.prompts.text(title, "Name", default)
         if name is None or not name.strip():
             return None
@@ -228,7 +238,7 @@ class PrefabController(ToolController):
             return None
         return name
 
-    def save_selection(self, name=None):
+    def save_selection(self, name: str | None = None) -> bool:
         state = _save(self)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -273,7 +283,7 @@ class PrefabController(ToolController):
             prefab = replace(prefab, thumbnail=thumbnail(ids))
         conflict = []
 
-        def add(library):
+        def add(library: Library) -> Library | None:
             # Checked again under the lock: another window may have saved
             # this name since the question (never replaced unasked).
             if not replacing and any(p.name == name for p in library.prefabs):
@@ -288,7 +298,7 @@ class PrefabController(ToolController):
         self.report("info", f"Saved prefab {name} ({len(rows)} objects)")
         return True
 
-    def rename(self):
+    def rename(self) -> bool:
         state = _user_prefab(self)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -318,7 +328,7 @@ class PrefabController(ToolController):
         self.report("info", f"Renamed prefab {old} to {name}")
         return True
 
-    def delete(self):
+    def delete(self) -> bool:
         state = _user_prefab(self)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -340,10 +350,10 @@ class PrefabController(ToolController):
     def armed(self) -> bool:
         return self._armed is not None
 
-    def armed_crcs(self):
+    def armed_crcs(self) -> tuple:
         return tuple(dict.fromkeys(self._armed.crcs)) if self._armed is not None else ()
 
-    def arm(self, name=None) -> bool:
+    def arm(self, name: str | None = None) -> bool:
         if name is not None:
             self.set("prefab", name)
         ok, reason = _arm_reason(self)
@@ -399,7 +409,7 @@ class PrefabController(ToolController):
         self.report("info", f"Placing {prefab.name}: click the map; R turns it 15°, Shift+R 90°, Esc stops")
         return True
 
-    def disarm(self, reason=None):
+    def disarm(self, reason=None) -> bool:
         if self._armed is None:
             return False
         self._armed = None
@@ -410,17 +420,17 @@ class PrefabController(ToolController):
         self.notify()
         return True
 
-    def rotate_ghost(self, delta):
+    def rotate_ghost(self, delta: float) -> bool:
         if self._armed is None:
             return False
         self._angle = (self._angle + delta) % 360.0
         self.armed_changed.emit(True)
         return True
 
-    def rotate_quarter(self):
+    def rotate_quarter(self) -> bool:
         return self.rotate_ghost(90.0)
 
-    def catalogue_changed(self):
+    def catalogue_changed(self) -> None:
         armed = self._armed
         if armed is None:
             return
@@ -428,20 +438,20 @@ class PrefabController(ToolController):
         if len(now) != len(armed.catalogue) or any(a is not b for a, b in zip(now, armed.catalogue)):
             self.disarm(CATALOGUE_CHANGED)
 
-    def _transients_cleared(self):
+    def _transients_cleared(self) -> None:
         self.disarm()
 
-    def _objects_changed(self, name):
+    def _objects_changed(self, name: str) -> None:
         if name == "placement_type" or (name == "mode" and self.hub.objects.get("mode") != "Place"):
             self.disarm()
 
-    def _replaced(self, kind, _document):
+    def _replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self.disarm()
 
     # -- the ghost and placing ----------------------------------------------
 
-    def _layout(self, point):
+    def _layout(self, point: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Each kept object's (x, y, z offset or z, heading) at ``point``."""
         armed = self._armed
         theta = math.radians(self._angle)
@@ -452,7 +462,7 @@ class PrefabController(ToolController):
         headings = (armed.headings + self._angle) % 360.0
         return xs, ys, headings
 
-    def _images(self, xs, ys, headings):
+    def _images(self, xs: np.ndarray, ys: np.ndarray, headings: np.ndarray) -> list:
         """The live-mirror images, one ``seen`` set for the whole prefab:
         (source index, x, y, heading)."""
         from .. import symmetry
@@ -465,7 +475,7 @@ class PrefabController(ToolController):
             result.extend((n, ix, iy, h) for ix, iy, h in images)
         return result
 
-    def ghost(self, point):
+    def ghost(self, point: tuple[float, float, float] | None) -> tuple[tuple[tuple, ...], tuple]:
         """``(ghosts, images)`` at ``point``, each ``(crc, (x, y, z),
         heading)``; ``((), ())`` when nothing is armed."""
         armed, doc = self._armed, self.session.map_document
@@ -485,14 +495,14 @@ class PrefabController(ToolController):
                            for (n, x, y, h), z in zip(images, izs))
         return ghosts, tuple(images)
 
-    def place_at(self, point):
+    def place_at(self, point: tuple[float, float, float] | None) -> tuple[int, ...] | None:
         armed, doc = self._armed, self.session.map_document
         if armed is None or doc is None or point is None:
             return None
         xs, ys, headings = self._layout(point)
         land = doc.kind == "land"
 
-        def z_of(n):
+        def z_of(n: int) -> float:
             return float(armed.z[n]) if land else float(armed.z[n] + point[2])
 
         placements = [PrefabPlacement(armed.choices[n], float(xs[n]), float(ys[n]), z_of(n),
@@ -522,7 +532,7 @@ class PrefabController(ToolController):
         return result.ids
 
 
-def choice_for(provider, name, by_name):
+def choice_for(provider: TemplateProvider, name: str, by_name: dict) -> TemplateChoice | None:
     """The choice placing ``name``: the XML's with the game XML, else the
     map's own type of that name, else the template index's (``by_name``:
     the provider's choices by upper-case name). Place prefab and the object
@@ -533,13 +543,13 @@ def choice_for(provider, name, by_name):
     return by_name.get(name.upper())
 
 
-def _ground(doc, xs, ys):
+def _ground(doc: MapDocument, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
     """World ground heights under (xs, ys): the sampled raw heights times
     the height scale, never a whole-plane conversion."""
     from ..terrain import sample_heights
     return sample_heights(doc.heights, xs, ys) * doc.height_scale
 
 
-def _carried(o):
+def _carried(o: PrefabObject) -> Carried:
     from ..document import Carried
     return Carried(tuple(o.fields), o.marker_hint, o.starting_object)

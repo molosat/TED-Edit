@@ -4,6 +4,8 @@ Nothing here is document state: a drag or stroke writes once, at its end,
 through the controller, and cancelling one discards it (the recorded test results).
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 
 
@@ -14,7 +16,7 @@ class DecalDrag:
     origins: dict[int, tuple[float, float]]
     delta: tuple[float, float] = (0.0, 0.0)
 
-    def positions(self):
+    def positions(self) -> dict[int, tuple[float, float]]:
         dx, dy = self.delta
         return {index: (x + dx, y + dy) for index, (x, y) in self.origins.items()}
 

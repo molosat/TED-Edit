@@ -9,12 +9,21 @@ Recents (``objects.add_list``) are a separate list and are never touched."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+
 from PySide6.QtCore import Signal
 
 from .. import favourites
 from ..favourites import Favourites
 from .base import ToolController
 from .schema import Applicability, Choice, Command
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
 
 NO_MAP = "Open a map"
 NO_TYPE = "Choose a type to place first"
@@ -26,12 +35,12 @@ UNPIN_TIP = "Remove the type to place from this map kind's Favourites"
 SOURCES = ("map", "index", "game", "xml")      # the order _reconcile_add_list prefers
 
 
-def _refused(reason):
+def _refused(reason: str) -> Applicability:
     """Unavailable, with the reason as the menu action's tooltip."""
     return Applicability.when(False, reason, reason)
 
 
-def _state(c, pin):
+def _state(c: FavouritesController, pin: bool) -> Applicability:
     kind = c.kind()
     if kind is None:
         return _refused(NO_MAP)
@@ -62,25 +71,25 @@ class FavouritesController(ToolController):
                 tooltip=UNPIN_TIP),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._stored = None
 
-    def attached(self):
+    def attached(self) -> None:
         self.hub.objects.changed.connect(self._objects_changed)
         self.session.document_replaced.connect(self._document_replaced)
 
-    def _objects_changed(self, name):
+    def _objects_changed(self, name: str) -> None:
         if name == "placement_type":
             self.availability_changed.emit()
 
-    def _document_replaced(self, kind, _document):
+    def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self.availability_changed.emit()     # the map kind picks the list
 
     # -- state -----------------------------------------------------------------
 
-    def kind(self):
+    def kind(self) -> str | None:
         """The shown map's kind ("land" or "space"), or None."""
         doc = self.session.map_document
         kind = getattr(doc, "kind", None)
@@ -90,11 +99,11 @@ class FavouritesController(ToolController):
         """The file as last read, without reading it."""
         return self._stored if self._stored is not None else Favourites()
 
-    def names(self, kind=None) -> tuple[str, ...]:
+    def names(self, kind: str | None = None) -> tuple[str, ...]:
         kind = kind or self.kind()
         return favourites.names(self.known_library(), kind) if kind in favourites.KINDS else ()
 
-    def is_pinned(self, name, kind=None) -> bool:
+    def is_pinned(self, name: str, kind: str | None = None) -> bool:
         kind = kind or self.kind()
         return kind in favourites.KINDS and favourites.is_pinned(self.known_library(), kind, name)
 
@@ -122,7 +131,7 @@ class FavouritesController(ToolController):
 
     # -- the file --------------------------------------------------------------
 
-    def load_library(self):
+    def load_library(self) -> None:
         """Read the file (at idle after the window shows). Notifies only
         when what is known differs."""
         before = self.known_library()
@@ -132,13 +141,13 @@ class FavouritesController(ToolController):
         if self.known_library() != before:
             self._changed()
 
-    def _changed(self):
+    def _changed(self) -> None:
         self.library_changed.emit()
         self.availability_changed.emit()
         if hasattr(self.hub, "notify_actions"):
             self.hub.notify_actions()
 
-    def _write(self, change):
+    def _write(self, change: Callable[..., Any]) -> bool:
         """Apply ``change`` to the file as it is now, under its lock. False
         (reported) when the file cannot be written; the file is then untouched."""
         try:
@@ -159,7 +168,7 @@ class FavouritesController(ToolController):
 
     # -- commands --------------------------------------------------------------
 
-    def _target(self, name, kind, pin):
+    def _target(self, name: str | None, kind: str | None, pin: bool) -> tuple[str, str] | None:
         """(name, kind) to act on, or None (reported): the type to place by
         default, or a card's."""
         if name is None:
@@ -174,7 +183,7 @@ class FavouritesController(ToolController):
             return None
         return name, kind          # a read-only file refuses at the write, under its lock
 
-    def pin(self, name=None, kind=None):
+    def pin(self, name: str | None = None, kind: str | None = None) -> bool:
         target = self._target(name, kind, True)
         if target is None:
             return False
@@ -184,7 +193,7 @@ class FavouritesController(ToolController):
         self.report("info", f"Pinned {name} to Favourites")
         return True
 
-    def unpin(self, name=None, kind=None):
+    def unpin(self, name: str | None = None, kind: str | None = None) -> bool:
         target = self._target(name, kind, False)
         if target is None:
             return False

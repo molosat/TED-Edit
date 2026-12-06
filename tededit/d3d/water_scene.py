@@ -6,7 +6,10 @@ the water chunks through the mode's game effect. The sky scene (pass43) draws
 its domes into the cube faces and the Ice reflection; objects are a later phase.
 """
 
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -24,6 +27,11 @@ from .water import (BAKE_CLEAR, BAKE_SIZE, BAKED_EFFECT, BAKED_TECHNIQUE, CUBE_S
                     water_constants, water_settings, water_texture_parameters)
 from .terrain_passes import chunks_touching
 
+if TYPE_CHECKING:
+    from ..model import MapModel
+    from .terrain_lighting import TerrainLighting
+    from .water import PassCamera, WaterSettings
+
 # Render state presets beside the prims' 1..5 (tracks start at 32): env fog
 # and the editor's cull mode, CW for the main and refraction passes and CCW
 # for the mirrored reflection (OBSERVED, pass42 section 5).
@@ -37,31 +45,31 @@ WHITE = 0xFFFFFFFF
 WATER_CAMERA_MATRIX_BASE = 4103
 
 
-def _recoverable(exc):
+def _recoverable(exc: RendererError) -> bool:
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
-def water_texture_key(role):
+def water_texture_key(role: str) -> tuple[str, str]:
     return ("water", role)
 
 
-def is_water_texture_key(key):
+def is_water_texture_key(key: int | str | tuple[str, str]) -> bool:
     return isinstance(key, tuple) and key[:1] == ("water",)
 
 
-def water_texture_names(document):
+def water_texture_names(document) -> dict:
     """Raw texture requests for the map's water, lava or ice textures."""
     if document is None:
         return {}
     return {water_texture_key(role): name for role, name in water_module.water_texture_names(document).items()}
 
 
-def _holes(lighting):
+def _holes(lighting: TerrainLighting) -> frozenset | frozenset[int]:
     return frozenset(slot for slot, layer in lighting.layers.items() if layer.hidden)
 
 
 class WaterScene:
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self._model = self._document = None
         self.settings = None
@@ -105,11 +113,11 @@ class WaterScene:
 
     # --- inputs -----------------------------------------------------------
 
-    def _mark_dirty(self):
+    def _mark_dirty(self) -> None:
         self._dirty = True
         self._suspended = False
 
-    def set_model(self, model):
+    def set_model(self, model: MapModel) -> None:
         """The next sync rebuilds the water chunks whose heights or hole
         vertices changed. Hole layers cut the terrain and show the water
         (pass49); only the hole mask matters, so painting other layers does
@@ -119,7 +127,7 @@ class WaterScene:
         if self._suspended and self._input_key() != self._suspended_key:
             self._mark_dirty()
 
-    def _input_key(self):
+    def _input_key(self) -> tuple[tuple[tuple, int], None]:
         """The heights and hole mask, hashed: a suspended scene resumes when they change."""
         model = self._model
         heights = None if model is None else model.heights
@@ -127,7 +135,7 @@ class WaterScene:
         holes = None if model is None else hole_vertices(model.layers, self.lighting)
         return key, None if holes is None else hash(np.packbits(holes).tobytes())
 
-    def _changed_vertices(self):
+    def _changed_vertices(self) -> bool | np.ndarray | None:
         """The vertices whose height or hole flag changed since the water
         chunks were built (None: none; True: the grid itself changed)."""
         model, built = self._model, self._built
@@ -142,12 +150,12 @@ class WaterScene:
             changed |= holes != built[1]
         return changed if changed.any() else None
 
-    def set_document(self, document):
+    def set_document(self, document) -> None:
         """Settings are read at the next sync, with the lighting's environment."""
         self._document = document
         self._settings_stale = True
 
-    def set_lighting(self, lighting):
+    def set_lighting(self, lighting: TerrainLighting) -> None:
         """The terrain's lighting: env constants, fog and the current environment."""
         if lighting is not self.lighting:
             if _holes(lighting) != _holes(self.lighting):
@@ -155,7 +163,7 @@ class WaterScene:
             self.lighting = lighting
             self._settings_stale = True
 
-    def _refresh_settings(self):
+    def _refresh_settings(self) -> None:
         if not self._settings_stale:
             return
         self._settings_stale = False
@@ -165,48 +173,48 @@ class WaterScene:
             self.settings = settings
             self._mark_dirty()
 
-    def set_terrain(self, terrain):
+    def set_terrain(self, terrain) -> None:
         """The TerrainScene whose chunk passes the reflections bake."""
         if terrain is not self._terrain:
             self._cube_key = self._pass_key = None    # the passes drew the old scene
         self._terrain = terrain
 
-    def set_sky(self, sky):
+    def set_sky(self, sky) -> None:
         """The SkyScene whose domes the sky cube and the Ice reflection draw."""
         if sky is not self._sky:
             self._cube_key = self._pass_key = None    # the cube and the Ice passes drew the old sky
         self._sky = sky
 
-    def set_visible(self, visible):
+    def set_visible(self, visible: bool) -> None:
         self._visible = bool(visible)
 
-    def set_texture_bytes(self, textures):
+    def set_texture_bytes(self, textures: dict) -> None:
         textures = {k: v for k, v in dict(textures).items() if is_water_texture_key(k)}
         if textures != self._texture_bytes:
             self._texture_bytes = textures
             self._mark_dirty()
 
     @property
-    def draws(self):
+    def draws(self) -> list:
         return list(self._draws) if self._visible else []
 
     @property
-    def effect_names(self):
+    def effect_names(self) -> tuple[str, str]:
         """Loaded water effects, which a changed loose file may reload."""
         names = (self._effect_name,) if self._effect is not None else ()
         return names + ((BAKED_EFFECT,) if self._baked is not None else ())
 
     @property
-    def suspended(self):
+    def suspended(self) -> bool:
         return self._suspended
 
-    def suspend(self):
+    def suspend(self) -> None:
         """Draw nothing after a failure until an input changes."""
         self._draws = []
         self._suspended = True
         self._suspended_key = self._input_key()
 
-    def reload_effect(self, name):
+    def reload_effect(self, name: str) -> bool:
         """Replace a water effect; a failed load raises and keeps the previous one."""
         if name == self._effect_name and self._effect is not None:
             candidate = self._load_effect(name, WATER_TECHNIQUE)
@@ -224,7 +232,8 @@ class WaterScene:
 
     # --- helpers ----------------------------------------------------------
 
-    def _bind(self, effect, method, key, value):
+    def _bind(self, effect: int, method: str, key: str,
+              value: int | np.ndarray | tuple[float, float, float, int]) -> None:
         if (effect, key) in self._missing:
             return
         try:
@@ -232,13 +241,13 @@ class WaterScene:
         except UnknownParameterError:
             self._missing.add((effect, key))
 
-    def _bind_value(self, effect, key, value):
+    def _bind_value(self, effect: int, key: str, value: np.ndarray) -> None:
         value = np.asarray(value, dtype=np.float32)
         method = ("set_matrix_array" if value.ndim == 3 else "set_vector" if value.shape == (4,)
                   else "set_float_array")
         self._bind(effect, method, key, value)
 
-    def _bind_camera(self, effect, camera, width, height):
+    def _bind_camera(self, effect: int, camera: EditorCamera | PassCamera, width: int, height: int) -> None:
         world, view, projection = camera.matrices(width, height)
         for key, value in (("WORLD", world), ("VIEW", view), ("PROJECTION", projection),
                            ("WORLDVIEW", world @ view), ("VIEWPROJECTION", view @ projection),
@@ -247,7 +256,7 @@ class WaterScene:
         for key in ("EYE_POSITION", "EYE_OBJ_POSITION"):
             self._bind(effect, "set_vector", key, (*camera.eye, 1))
 
-    def _release(self, meshes=(), textures=(), blocks=()):
+    def _release(self, meshes: list | tuple = (), textures: list | tuple = (), blocks: list | tuple = ()) -> None:
         for block in blocks:
             self.renderer.delete_param_block(block)
         for mesh in meshes:
@@ -255,7 +264,7 @@ class WaterScene:
         for texture in textures:
             self.renderer.release_texture(texture)
 
-    def _release_bake(self):
+    def _release_bake(self) -> None:
         self._release(blocks=self._baked_blocks)
         self._release(textures=self._baked_textures)
         self._bake_chunks = {}
@@ -263,7 +272,7 @@ class WaterScene:
         self._bake_key = None
         self._bake_serial += 1
 
-    def _load_effect(self, name, technique):
+    def _load_effect(self, name: str, technique: str) -> int:
         effect = self.renderer.load_effect(self.effects.resolve(name).data)
         try:
             self.renderer.set_technique(effect, technique)
@@ -273,7 +282,7 @@ class WaterScene:
         self._missing = {entry for entry in self._missing if entry[0] != effect}
         return effect
 
-    def clear(self):
+    def clear(self) -> None:
         """Release every device resource (the renderer is being replaced)."""
         self._release_bake()
         self._release(self._meshes, self._textures + list(self._targets.values()))
@@ -291,7 +300,7 @@ class WaterScene:
 
     # --- building ---------------------------------------------------------
 
-    def _rebuild(self):
+    def _rebuild(self) -> None:
         # Until it completes: a failure (a pending reset) retries all of it.
         self._dirty = True
         settings, model = self.settings, self._model
@@ -349,7 +358,7 @@ class WaterScene:
         # Cleared only after a complete rebuild, so a pending reset (-4) retries it.
         self._dirty = self._geometry_dirty = False
 
-    def _build_chunks(self, keys, holes, meshes):
+    def _build_chunks(self, keys: list[tuple[int, int]], holes: np.ndarray | None, meshes: list) -> tuple[dict, dict]:
         """({key: (mesh, triangle count)}, {key: failure}) for the chunks
         ``keys`` that have water; their meshes are added to ``meshes``."""
         settings, heights = self.settings, self._model.heights
@@ -371,7 +380,7 @@ class WaterScene:
             chunks[cx, cy] = (resource, len(indices) // 3)
         return chunks, failures
 
-    def _update_geometry(self):
+    def _update_geometry(self) -> None:
         """Rebuild only the water chunks whose heights or hole vertices
         changed, and those whose upload failed. While a texture or effect
         has failed, every change rebuilds it all, which retries them."""
@@ -399,7 +408,7 @@ class WaterScene:
             self._assemble()
         self._geometry_dirty = False
 
-    def _assemble(self):
+    def _assemble(self) -> None:
         """The meshes, draws and failures from the chunks, row-major."""
         row_major = lambda item: item[0][::-1]
         self._chunks = dict(sorted(self._chunks.items(), key=row_major))
@@ -409,7 +418,7 @@ class WaterScene:
         self.failures = (self._texture_failures + [f for _, f in sorted(self._chunk_failures.items(), key=row_major)]
                          + self._target_failures)
 
-    def _ensure_targets(self, settings):
+    def _ensure_targets(self, settings: WaterSettings) -> None:
         wanted = {"sky_cube": (CUBE_SIZE, True)} if settings.mode == MODE_WATER and self.water_lod == WATER_LOD_HIGH else {}
         if settings.needs_reflection and self.water_lod > WATER_LOD_LOW:
             wanted["reflection"] = (REFLECTION_SIZE, False)
@@ -434,7 +443,7 @@ class WaterScene:
                     self._target_failures = [f"Water reflections not drawn: {BAKED_EFFECT} unavailable ({exc})"]
         self._assemble()
 
-    def _bake(self):
+    def _bake(self) -> None:
         """Render each terrain chunk top-down into 256x256, as FUN_14012ebc0.
         A chunk bakes again only when the terrain rebuilds it."""
         terrain = self._terrain
@@ -503,7 +512,7 @@ class WaterScene:
 
     # --- per frame --------------------------------------------------------
 
-    def sync(self, camera, width, height, seconds=0.):
+    def sync(self, camera: EditorCamera, width: int, height: int, seconds: float = 0.) -> None:
         self._refresh_settings()
         if self._suspended:
             return
@@ -557,7 +566,8 @@ class WaterScene:
             states.append((STATE_TRANSFORM, 0, kind, number))
         self.renderer.set_state_preset(WATER_PRESET, states)
 
-    def _render_targets(self, settings, camera, width, height, seconds=0.):
+    def _render_targets(self, settings: WaterSettings, camera: EditorCamera, width: int, height: int,
+                        seconds: float = 0.) -> None:
         """Render the sky cube and the reflection and refraction targets. A
         target keeps its contents until a device reset, so a pass is rendered
         again only when what it draws changed: the sky (its cube_signature),

@@ -14,12 +14,12 @@ and ends with fit_base_approaches' split pass (base_approaches.split_short_bases
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -28,6 +28,7 @@ from tededit import fields, headless, landmarks, relief_generator, relief_profil
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
 from tededit.templates import TemplateProvider
+from tededit.landmarks import Family
 
 from . import (base_backing, base_separators, census, layer_profiles, novelty_calibration, playability, reference,
                tools_reference)
@@ -275,7 +276,7 @@ def _family_default(family: str | None) -> LearnedRelief:
     return LearnedRelief(profile, label, frame_type, None, None, None)
 
 
-def read_learned_relief(context: AgentContext, arguments: dict[str, Any]) -> LearnedRelief:
+def read_learned_relief(context: AgentContext, arguments: Mapping[str, Any]) -> LearnedRelief:
     """reference_map if named; else family if named; else the planet's nearest-size map in the role's pool; else
     the planet family's default. A shipped map is measured once and cached in _LEARNED_RELIEF."""
     planet: str = str(fields.read_value(context.document, "map.planet_name") or "")
@@ -327,7 +328,7 @@ def _build_whole_map_window(document: MapDocument) -> shaping.Window:
                           np.zeros(shape))
 
 
-def _choose_window(document: MapDocument, arguments: dict[str, Any],
+def _choose_window(document: MapDocument, arguments: ShapeReferenceReliefArguments,
                    learned: LearnedRelief) -> tuple[str, shaping.Window]:
     """Keep explicit polygons local and let the rim layer follow the campaign's broad ground to the map edge."""
     if "polygon" in arguments or "falloff" in arguments:
@@ -688,7 +689,7 @@ def _generate_separated_relief(context: AgentContext, learned: LearnedRelief, wi
                            base_separators.count_separation_misses(approaches, approach_range, separation))
 
 
-def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def shape_reference_relief(context: AgentContext, arguments: ShapeReferenceReliefArguments) -> ToolResult:
     """Replace (or add to) the interior relief with new seeded relief generated from the learned profile.
 
     Plates, district pavement and stored road, river and canyon corridors are held as smooth_relief holds them;
@@ -865,6 +866,17 @@ def shape_reference_relief(context: AgentContext, arguments: dict[str, Any]) -> 
     if warnings:
         data["warnings"] = warnings
     return ToolResult(summary, data)
+
+
+class ShapeReferenceReliefArguments(TypedDict, total=False):
+    """The shape_reference_relief tool's arguments (schema in register_relief_tools): all optional."""
+    reference_map: str
+    family: Family
+    polygon: list[list[float]]
+    falloff: float
+    seed: int
+    strength_ratio: float
+    mode: Literal["replace", "add"]
 
 
 def register_relief_tools() -> None:

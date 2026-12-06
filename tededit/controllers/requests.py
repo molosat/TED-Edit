@@ -2,6 +2,15 @@
 analysis overlays and the import and export controller (Phase 8 M7).
 Qt-free."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..document import MapDocument
+    from ..generators import JobInputs
+
 
 class Request:
     """One background request's identity, taken when it starts (a review
@@ -14,8 +23,9 @@ class Request:
 
     __slots__ = ("handler", "serial", "document", "inputs", "__weakref__")
 
-    def __init__(self, handler, serial, document, inputs=None):
+    def __init__(self, handler: Callable[..., Any], serial: int, document: MapDocument | None,
+                 inputs: str | JobInputs | tuple | None = None) -> None:
         self.handler, self.serial, self.document, self.inputs = handler, serial, document, inputs
 
-    def deliver(self, result):
+    def deliver(self, result) -> bool | None:
         return self.handler(result, self)

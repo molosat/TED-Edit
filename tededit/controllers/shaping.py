@@ -7,8 +7,12 @@ blend, the optional passability reset over the shape's area and one
 ``MapDocument.apply_shape`` (one undo entry, "Ramp" or "Plateau").
 """
 
+from __future__ import annotations
+
 import math
 from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 import numpy as np
 from PySide6.QtCore import Signal
@@ -20,6 +24,14 @@ from .schema import Applicability, Command, CommitPolicy, Setting
 from .terrain import (GESTURE_SHAPE_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS, SHAPE_CONTROLLER_TOOLS, _height_bounds,
                       view_tool)
 
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
+    from ..shaping import PredictedSurface, Window
+    from .schema import GestureEntry
+
 PROFILES = {"Linear": "linear", "S-curve": "s-curve"}
 PLATEAU_MODES = {"Raise and lower": "both", "Raise only": "raise", "Lower only": "lower"}
 RULE = "editor's Reset slope rule"
@@ -28,25 +40,25 @@ HANDLE_PIXELS = 12
 END_MISMATCH = 2.0
 
 
-def _editable(controller):
+def _editable(controller: ShapeController) -> bool:
     doc = controller.session.map_document
     return (doc is not None and doc.editable and doc.kind == "land" and doc.heights is not None)
 
 
-def _for(tool):
+def _for(tool: str) -> Callable[..., Any]:
     return lambda c: Applicability.when(_editable(c) and c.hub.tool() == tool, f"Used by {tool}")
 
 
-def _shape_tool(c):
+def _shape_tool(c: ShapeController) -> Applicability:
     return Applicability.when(_editable(c) and c.hub.tool() in ("Ramp", "Plateau"), "Used by Ramp and Plateau")
 
 
-def _typed_ends(c):
+def _typed_ends(c: ShapeController) -> Applicability:
     return Applicability.when(_editable(c) and c.hub.tool() == "Ramp" and c.get("ramp_ends") == "Typed",
                               "Used when Ramp end heights are Typed")
 
 
-def _typed_target(c):
+def _typed_target(c: ShapeController) -> Applicability:
     return Applicability.when(_editable(c) and c.hub.tool() == "Plateau" and c.get("plateau_target_mode") == "Typed",
                               "Used when the Plateau target is Typed")
 
@@ -58,12 +70,12 @@ OUTLINE_TOOLS = ("Protect", *FILLS, MASK_POLYGON_TOOL)                # closed o
 MASK_TIP = "Mask polygon: click corners or Shift+drag a lasso, then Enter; Esc cancels"
 
 
-def _pending(c):
+def _pending(c: ShapeController) -> Applicability:
     return Applicability.when(_editable(c) and c.tool() is not None and c.pending(),
                               "Click on the terrain to start a Ramp, Plateau, protect region or fill polygon")
 
 
-def _choices(*values):
+def _choices(*values) -> tuple[tuple[str, str], ...]:
     return tuple((v, v) for v in values)
 
 
@@ -119,7 +131,7 @@ class ShapeController(ToolController):
                 tooltip="Discard the pending Ramp or Plateau (Esc)"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.points = []           # world (x, y): the ramp ends or the plateau corners
         self.ends = []             # the ramp end heights sampled when each end was placed
@@ -135,7 +147,7 @@ class ShapeController(ToolController):
         self._edits = 0            # map edits seen, so the surface follows the terrain
         self.mask_family = None    # the family whose mask polygon is being drawn (row 1.7)
 
-    def attached(self):
+    def attached(self) -> None:
         self.hub.session_controller.changed.connect(self._session_changed)
         self.hub.height.changed.connect(self._mask_changed)
         # A paint tool's mode decides its fill pseudo-tool (X2).
@@ -147,23 +159,23 @@ class ShapeController(ToolController):
 
     # -- state ---------------------------------------------------------------
 
-    def pending(self):
+    def pending(self) -> bool:
         """A shape is pending, or a mask polygon is being drawn (Esc ends it)."""
         return bool(self.points) or self.mask_family is not None
 
-    def tool(self):
+    def tool(self) -> str | None:
         tool = view_tool(self.hub)
         return tool if tool in GESTURE_SHAPE_TOOLS else None
 
-    def preview(self):
+    def preview(self) -> ShapeOverlay | None:
         return self._preview
 
-    def gesture_available(self, entry):
+    def gesture_available(self, entry: GestureEntry) -> bool:
         if entry.operation_id == "shape.handle":
             return self.hover_handle is not None
         return True
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name == "tool":
             # Choosing any tool ends a mask polygon being drawn, as it cancels a shape.
             if not self._end_mask():
@@ -171,7 +183,7 @@ class ShapeController(ToolController):
         elif name == "mirror" and self.points and self.dragging is None and not self.lasso:
             self._update()    # the mirrored outlines and predicted surface follow the mode
 
-    def _tool_changed(self):
+    def _tool_changed(self) -> None:
         tool = self.tool()
         if tool != self._tool:
             self.cancel(quiet=True, keep_mask=True)
@@ -180,7 +192,7 @@ class ShapeController(ToolController):
 
     # -- the mask polygon (row 1.7) ------------------------------------------
 
-    def begin_mask(self, family):
+    def begin_mask(self, family: str) -> bool:
         """Route the mask polygon gesture for ``family`` (its Draw mask
         polygon command): the session tool stays, the views take corners or
         a lasso, Enter stores the polygon in the family's mask_polygon."""
@@ -200,7 +212,7 @@ class ShapeController(ToolController):
         self.report("info", MASK_TIP)
         return True
 
-    def _end_mask(self):
+    def _end_mask(self) -> bool:
         """Stop drawing a mask polygon; True when one was being drawn."""
         family, self.mask_family = self.mask_family, None
         if family is None:
@@ -209,7 +221,7 @@ class ShapeController(ToolController):
         self.hub.by_id(family).changed.emit("mask_draw")
         return True
 
-    def _apply_mask(self, doc):
+    def _apply_mask(self, doc: MapDocument) -> bool:
         """Store the pending polygon as the family's mask polygon: a setting,
         not a map edit, so no undo entry."""
         from .. import masking
@@ -226,15 +238,15 @@ class ShapeController(ToolController):
         self.report("info", f"{controller.title} mask polygon set ({count} vertices inside)")
         return True
 
-    def _family_changed(self, name):
+    def _family_changed(self, name: str) -> None:
         if name == "mode":
             self._tool_changed()
 
-    def mirror(self):
+    def mirror(self) -> str:
         """The live mirror mode (W4) the preview and Apply use."""
         return self.hub.session_controller.mirror_mode()
 
-    def _mirrored(self, window, shape):
+    def _mirrored(self, window: Window | None, shape: tuple[int, int]) -> tuple[Window | None, tuple]:
         """``window`` and its live-mirror images: (combined, images)."""
         mode = self.mirror()
         if window is None or mode == "Off":
@@ -242,18 +254,18 @@ class ShapeController(ToolController):
         images = shaping.mirror_windows(window, mode, shape)
         return shaping.combine(images), images
 
-    def _masked(self, doc, window):
+    def _masked(self, doc: MapDocument, window: Window | None) -> Window | None:
         """The height mask filters (X1) and the protect regions on a
         (mirrored) shape window: weight 0 where a vertex is refused."""
         if window is None:
             return None
         return masking.apply_to_window(doc, window, self.hub.height.filters())
 
-    def _mask_changed(self, name):
+    def _mask_changed(self, name: str) -> None:
         if name.startswith("mask_") and self.points:
             self._update()
 
-    def _images(self, overlay):
+    def _images(self, overlay: ShapeOverlay | None) -> ShapeOverlay | None:
         """The overlay with every image of its outline (W4). Its steep marks
         already cover every image (_steep_points judges the combined window
         on the terrain each image lands on)."""
@@ -263,11 +275,11 @@ class ShapeController(ToolController):
         images = symmetry.image_points(mode, overlay.outline, doc.width, doc.height) if overlay.outline else ()
         return replace(overlay, images=images)
 
-    def _document_replaced(self, kind, _document):
+    def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self.cancel(quiet=True)
 
-    def _document_edited(self, kind, _document):
+    def _document_edited(self, kind: str, _document) -> None:
         if kind != "map":
             return
         self._edits += 1
@@ -277,25 +289,25 @@ class ShapeController(ToolController):
         if self.points and not self._applying and self.dragging is None and not self.lasso:
             self._update()
 
-    def _setting_changed(self, _name):
+    def _setting_changed(self, _name: str) -> None:
         if self.points:
             self._update()
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.cancel(quiet=True)
 
     # -- gestures ------------------------------------------------------------
 
-    def _document(self):
+    def _document(self) -> MapDocument | None:
         return self.session.map_document if _editable(self) else None
 
-    def _ground(self, x, y):
+    def _ground(self, x: float, y: float) -> float:
         from ..terrain import sample_height
         doc = self.session.map_document
         return float(sample_height(doc.heights, x, y)) * doc.height_scale
 
-    def add_point(self, x, y):
+    def add_point(self, x: float, y: float) -> bool:
         """A click: a ramp end (a third click starts a new ramp) or a plateau corner."""
         tool = self.tool()
         if tool is None or self._document() is None:
@@ -313,7 +325,7 @@ class ShapeController(ToolController):
         self._update()
         return True
 
-    def remove_last(self):
+    def remove_last(self) -> bool:
         if not self.points or self.lasso:
             return False
         self.points.pop()
@@ -324,7 +336,7 @@ class ShapeController(ToolController):
         self._update()
         return True
 
-    def pick_target(self, x, y):
+    def pick_target(self, x: float, y: float) -> bool:
         if self.tool() != "Plateau" or self._document() is None:
             return False
         self.picked = self._ground(x, y)
@@ -332,14 +344,14 @@ class ShapeController(ToolController):
         self._update()
         return True
 
-    def begin_lasso(self, x, y):
+    def begin_lasso(self, x: float, y: float) -> bool:
         if self.tool() not in POLYGON_TOOLS or self._document() is None:
             return False
         self.points, self.lasso = [(float(x), float(y))], True
         self._update()
         return True
 
-    def extend_lasso(self, x, y):
+    def extend_lasso(self, x: float, y: float) -> bool:
         """Sample the freehand path every LASSO_STEP world units."""
         if not self.lasso:
             return False
@@ -354,7 +366,7 @@ class ShapeController(ToolController):
         self._update(outline_only=True)
         return True
 
-    def end_lasso(self, x=None, y=None):
+    def end_lasso(self, x: float | None = None, y: float | None = None) -> bool:
         if not self.lasso:
             return False
         if x is not None:
@@ -363,7 +375,7 @@ class ShapeController(ToolController):
         self._update()
         return True
 
-    def handle_points(self):
+    def handle_points(self) -> tuple:
         """The ramp ends as drawn on screen: Lengthen's moved end, not the
         clicked one, so hit testing matches the handles."""
         if self.tool() != "Ramp":
@@ -372,7 +384,7 @@ class ShapeController(ToolController):
             return (self._spec.start, self._spec.end)
         return tuple(self.points)
 
-    def begin_handle(self, index):
+    def begin_handle(self, index: int | None) -> bool:
         handles = self.handle_points()
         if self.tool() != "Ramp" or index is None or not 0 <= index < len(handles):
             return False
@@ -382,7 +394,7 @@ class ShapeController(ToolController):
         self.dragging = index
         return True
 
-    def drag_handle(self, x, y):
+    def drag_handle(self, x: float, y: float) -> bool:
         if self.dragging is None:
             return False
         self.points[self.dragging] = (float(x), float(y))
@@ -390,7 +402,7 @@ class ShapeController(ToolController):
         self._update(outline_only=True)
         return True
 
-    def end_handle(self):
+    def end_handle(self) -> bool:
         index, self.dragging = self.dragging, None
         if index is None:
             return False
@@ -399,7 +411,7 @@ class ShapeController(ToolController):
         self._update()
         return True
 
-    def cancel_drag(self):
+    def cancel_drag(self) -> None:
         """A drag cancelled from outside (focus loss, Esc): the outline returns
         to the placed ends."""
         if self.dragging is not None:
@@ -409,7 +421,7 @@ class ShapeController(ToolController):
             self.lasso = False
             self._update()
 
-    def cancel(self, quiet=False, keep_mask=False):
+    def cancel(self, quiet: bool = False, keep_mask: bool = False) -> bool:
         had = bool(self.points) or self._preview is not None
         self.points, self.ends = [], []
         self.picked, self.lasso, self.dragging, self.hover_handle = None, False, None, None
@@ -426,7 +438,7 @@ class ShapeController(ToolController):
 
     # -- specs and preview ---------------------------------------------------
 
-    def ramp_spec(self):
+    def ramp_spec(self) -> RampSpec | None:
         if self.tool() != "Ramp" or len(self.points) < 2:
             return None
         if self.get("ramp_ends") == "Typed":
@@ -436,7 +448,7 @@ class ShapeController(ToolController):
         return RampSpec(self.points[0], self.points[1], self.get("ramp_width"), self.get("ramp_side_falloff"),
                         PROFILES[self.get("ramp_profile")], float(h0), float(h1))
 
-    def plateau_target(self):
+    def plateau_target(self) -> float | None:
         if self.get("plateau_target_mode") == "Typed":
             base = self.get("plateau_target")
         elif self.get("plateau_target_mode") == "Pick from selection":
@@ -452,7 +464,7 @@ class ShapeController(ToolController):
             return None
         return shaping.tier_snap(base, self.get("plateau_tiers"))
 
-    def plateau_spec(self):
+    def plateau_spec(self) -> PlateauSpec | None:
         if self.tool() != "Plateau" or not self.points:
             return None
         if self.plateau_target() is None:
@@ -460,7 +472,7 @@ class ShapeController(ToolController):
         return PlateauSpec(tuple(self.points), self.plateau_target(), self.get("plateau_border"),
                            PLATEAU_MODES[self.get("plateau_mode")])
 
-    def _update(self, outline_only=False):
+    def _update(self, outline_only: bool = False) -> None:
         doc = self.session.map_document
         tool = self.tool()
         overlay, self._spec = None, None
@@ -483,7 +495,7 @@ class ShapeController(ToolController):
             self.preview_changed.emit()
         self.request_refresh()
 
-    def _ramp_preview(self, doc, outline_only):
+    def _ramp_preview(self, doc: MapDocument, outline_only: bool) -> ShapeOverlay:
         spec = self.ramp_spec()
         if spec is None:
             return ShapeOverlay(handles=tuple(self.points))
@@ -517,7 +529,7 @@ class ShapeController(ToolController):
         return ShapeOverlay(outline=shaping.ramp_outline(spec), handles=handles, steep=steep,
                             surface=None if outline_only else self._predicted(doc, spec))
 
-    def _predicted(self, doc, spec):
+    def _predicted(self, doc: MapDocument, spec: PlateauSpec | RampSpec) -> PredictedSurface:
         """The 3D views' predicted surface for ``spec``: the window and the
         blend Apply runs, sampled by shaping.predicted_surface. Rebuilt only
         when the spec or the terrain changes, never per hover."""
@@ -537,7 +549,7 @@ class ShapeController(ToolController):
         self._surface = (key, surface)
         return surface
 
-    def _steep_points(self, spec, doc):
+    def _steep_points(self, spec: RampSpec, doc: MapDocument) -> tuple[tuple[float, float], ...]:
         """The vertices Apply would leave Steep by the rule. Under a live
         mirror, the combined window of every image blended into the terrain
         each image covers, so asymmetric terrain is judged where it lies."""
@@ -551,7 +563,7 @@ class ShapeController(ToolController):
 
     # -- commit --------------------------------------------------------------
 
-    def _apply_protect(self, doc):
+    def _apply_protect(self, doc: MapDocument) -> bool:
         """Add the pending polygon as a protect region (X1): one undo entry,
         the planes untouched, the region kept in the sidecar."""
         points = shaping._distinct(self.points)
@@ -573,7 +585,7 @@ class ShapeController(ToolController):
             self.report("info", f"Protect region added ({count} vertices)")
         return added
 
-    def fill_window(self, doc, family=None):
+    def fill_window(self, doc: MapDocument | None, family: str | None = None) -> Window | None:
         """The pending fill polygon's window (X2), combined with its live-mirror
         images; with ``family``, also through that family's mask filters and
         the protect regions. None under three distinct corners or off the map."""
@@ -585,7 +597,7 @@ class ShapeController(ToolController):
             window = masking.apply_to_window(doc, window, self.hub.by_id(family).filters())
         return window
 
-    def _apply_fill(self, doc, tool):
+    def _apply_fill(self, doc: MapDocument, tool: str) -> bool:
         """Fill texture or Fill passability: one plane write (one entry) of the
         slot or code inside the polygon and its images, masked and protected."""
         family, plane, setting = FILLS[tool]
@@ -614,7 +626,7 @@ class ShapeController(ToolController):
         self.report("info", f"{tool}: {changed} vertices" if changed else f"{tool}: nothing to change")
         return bool(changed)
 
-    def _window(self, doc):
+    def _window(self, doc: MapDocument) -> tuple[Window | None, str]:
         tool = self.tool()
         if tool == "Ramp":
             if len(self.points) < 2:
@@ -631,7 +643,7 @@ class ShapeController(ToolController):
         window = shaping.plateau_window(spec, doc.heights.shape)
         return window, "The plateau must lie on the map"
 
-    def apply(self):
+    def apply(self) -> bool:
         tool, doc = self.tool(), self._document()
         if tool is None or doc is None:
             self.report("warning", "Open an editable land map and choose Ramp or Plateau")

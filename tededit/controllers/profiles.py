@@ -12,6 +12,9 @@ memory until a write stores it with the first profile change.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+
 from PySide6.QtCore import Signal
 
 from .. import profiles
@@ -20,17 +23,20 @@ from .base import ToolController
 from .prefabs import CATALOGUE_CHANGED
 from .schema import Applicability, Command, Setting, StateSource
 
+if TYPE_CHECKING:
+    from . import Controllers
+
 ACTIVE_KEY = "profiles/active"
 NO_DEFAULT_RENAME = "The Default profile cannot be renamed"
 
 
-def _writable(c):
+def _writable(c: ProfileController) -> Applicability:
     library = c.known_library()
     return Applicability.when(library.writable, library.reason)
 
 
-def _named(reason):
-    def state(c):
+def _named(reason: str) -> Callable[..., Any]:
+    def state(c: ProfileController) -> Applicability:
         library = c.known_library()
         if not library.writable:
             return Applicability.when(False, library.reason)
@@ -66,7 +72,7 @@ class ProfileController(ToolController):
                 tooltip="Delete the active profile from your library"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._stored = None          # the file as last read (None: not read yet)
         self._default = None         # the in-memory Default (the settings when the library was read)
@@ -93,7 +99,7 @@ class ProfileController(ToolController):
         default = self._default if self._default is not None else self.current()
         return profiles.with_default(self.known_library(), default)
 
-    def load_library(self):
+    def load_library(self) -> None:
         """Read the file (at idle after the window shows, never in a combo
         change) and select the active profile QSettings names. Notifies
         only when what is shown differs (the window reads it at idle)."""
@@ -109,12 +115,12 @@ class ProfileController(ToolController):
         if (self.known_library(), self.library, active) != before:
             self._changed()
 
-    def _active_name(self):
+    def _active_name(self) -> str:
         settings = getattr(self.host, "settings", None)
         name = str(settings.value(ACTIVE_KEY, DEFAULT) or DEFAULT) if settings is not None else DEFAULT
         return name if self.library.get(name) is not None else DEFAULT
 
-    def _select(self, name):
+    def _select(self, name: str) -> None:
         """Show ``name`` as active without switching (force: a refused
         choice's combo goes back too)."""
         self._restoring = True
@@ -123,12 +129,12 @@ class ProfileController(ToolController):
         finally:
             self._restoring = False
 
-    def _remember(self, name):
+    def _remember(self, name: str) -> None:
         settings = getattr(self.host, "settings", None)
         if settings is not None:
             settings.setValue(ACTIVE_KEY, name)
 
-    def _changed(self):
+    def _changed(self) -> None:
         self.library_changed.emit()
         self.availability_changed.emit()
         if hasattr(self.hub, "notify_actions"):
@@ -136,7 +142,7 @@ class ProfileController(ToolController):
 
     # -- the switch --------------------------------------------------------
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: str, *, force: bool = False) -> bool:
         if name != "active" or self._restoring:
             return super().set(name, value, force=force)
         value = str(value) if value is not None else DEFAULT
@@ -144,7 +150,7 @@ class ProfileController(ToolController):
             return True
         return self.switch(value)
 
-    def switch(self, name) -> bool:
+    def switch(self, name: str) -> bool:
         """Make ``name`` the active profile: its folders are checked before
         anything changes; then the window writes QSettings and reloads the
         game data. A refusal puts the combo back and changes nothing."""
@@ -173,14 +179,14 @@ class ProfileController(ToolController):
 
     # -- the write commands ------------------------------------------------
 
-    def _write(self, change):
+    def _write(self, change: Callable[..., Any]) -> bool:
         """Apply ``change(profiles) -> profiles`` to the file as it is now,
         under its lock, with the in-memory Default stored when the file has
         none. False (reported) when the file cannot be written or the
         change declined."""
         default = self._default if self._default is not None else self.current()
 
-        def apply(current):
+        def apply(current: Profiles) -> Profiles | None:
             return change(profiles.with_default(current, default))
         try:
             updated = profiles.update(apply)
@@ -198,13 +204,13 @@ class ProfileController(ToolController):
         self._changed()
         return True
 
-    def _ask_name(self, title, default=""):
+    def _ask_name(self, title: str, default: str = "") -> str | None:
         name = self.prompts.text(title, "Name", default)
         if name is None or not name.strip():
             return None
         return name.strip()
 
-    def save_as(self):
+    def save_as(self) -> bool:
         state = _writable(self)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -220,7 +226,7 @@ class ProfileController(ToolController):
         values = self.current()
         conflict = []
 
-        def add(library):
+        def add(library: Profiles) -> Profiles | None:
             # Checked again under the lock: another window may have saved
             # this name since the question (never replaced unasked).
             if not replacing and library.get(name) is not None and name != DEFAULT:
@@ -236,7 +242,7 @@ class ProfileController(ToolController):
         self.report("info", f"Saved profile {name}")
         return True
 
-    def update(self):
+    def update(self) -> bool:
         state = _writable(self)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -249,7 +255,7 @@ class ProfileController(ToolController):
         self.report("info", f"Updated profile {name} from the current settings")
         return True
 
-    def rename(self):
+    def rename(self) -> bool:
         state = _named(NO_DEFAULT_RENAME)(self)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -260,7 +266,7 @@ class ProfileController(ToolController):
             return False
         conflict = []
 
-        def rename(library):
+        def rename(library: Profiles) -> Profiles | None:
             if library.get(old) is None:
                 conflict.append(f"The profile {old} is no longer in the library")
                 return None
@@ -278,7 +284,7 @@ class ProfileController(ToolController):
         self.report("info", f"Renamed profile {old} to {name}")
         return True
 
-    def delete(self):
+    def delete(self) -> bool:
         state = _named(profiles.DEFAULT_REASON)(self)
         if not state.enabled:
             self.report("warning", state.reason)

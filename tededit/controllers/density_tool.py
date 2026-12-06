@@ -52,8 +52,11 @@ preview and placement. Handle drags move the outline immediately and queue
 the fill on a throttled timer. Focus loss ends the drag and keeps the field.
 """
 
+from __future__ import annotations
+
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 import numpy as np
 from PySide6.QtCore import QTimer
@@ -70,6 +73,7 @@ from .spline_tool import type_crc
 if TYPE_CHECKING:
     from ..document import MapDocument
     from .objects import ObjectsController
+    from ..scatter import Filters
 
 WorldPoint = tuple[float, float]
 MODE, FILL = "Scatter", "Density"
@@ -118,7 +122,7 @@ def _clamp_field_dimension(requested_world: float) -> float:
 class Stroke:
     """One density press-drag-release: its stamp centres and their result."""
 
-    def __init__(self, document, gesture, press, erase):
+    def __init__(self, document, gesture: int, press: tuple[float, ...], erase: bool) -> None:
         self.document, self.gesture, self.press, self.erase = document, gesture, tuple(press[:2]), erase
         self.centres = []          # world (x, y) of each stamp, in order
         self.position = np.asarray(press[:2], dtype=float)
@@ -129,7 +133,7 @@ class Stroke:
         self.shape = None          # its scatter.Ring or PolygonShape, when complete
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.placements = []       # (x, y, heading, choice)
         self.zs = []               # Layer depth: each placement's z (binary32) ...
         self.offsets = []          # ... and its offset from the type's layer depth
@@ -177,10 +181,10 @@ class DensityTool:
 
     # -- state ---------------------------------------------------------------
 
-    def active(self):
+    def active(self) -> bool:
         return self.c.get("mode") == MODE and self.c.get("scatter_fill") == FILL
 
-    def _active_document(self):
+    def _active_document(self) -> MapDocument | None:
         doc = self.c.session.map_document
         if doc is None:
             return None
@@ -191,7 +195,7 @@ class DensityTool:
             self._editable = (doc, state, doc.objects_editable)
         return doc if self._editable[2] else None
 
-    def map_edited(self):
+    def map_edited(self) -> None:
         """Any map edit, Undo and Redo of other edits included."""
         self._edits += 1
         if self.stroke is not None:
@@ -199,7 +203,7 @@ class DensityTool:
         else:
             self.schedule_prepare()
 
-    def map_replaced(self):
+    def map_replaced(self) -> None:
         self.cancel_field(quiet=True)
         self._edits += 1
         self._map = self._editable = self._choices = None
@@ -207,23 +211,23 @@ class DensityTool:
         self._drop_depths()
         self.schedule_prepare()
 
-    def types_changed(self):
+    def types_changed(self) -> None:
         self._choices = None
         if self.stroke is not None:
             self.refresh()
         else:
             self.schedule_prepare()
 
-    def _catalogue_state(self):
+    def _catalogue_state(self) -> tuple:
         provider = self.c.provider
         return (getattr(self.c.host, "game_data", None), provider,
                 *(getattr(provider, name, None) for name in ("xml", "index", "game", "names")))
 
-    def _catalogue_current(self):
+    def _catalogue_current(self) -> bool:
         state = self._catalogue
         return state is not None and all(a is b for a, b in zip(state, self._catalogue_state()))
 
-    def catalogue_changed(self):
+    def catalogue_changed(self) -> None:
         if self._catalogue_current():
             return
         self.cancel_field(quiet=True)
@@ -233,16 +237,16 @@ class DensityTool:
         else:
             self.schedule_prepare()
 
-    def _drop_catalogue(self):
+    def _drop_catalogue(self) -> None:
         self._catalogue = self._catalogue_state()
         self._footprints = {}
         self._choices = self._map = None
         self._drop_depths()
 
-    def _drop_depths(self):
+    def _drop_depths(self) -> None:
         self._depths, self._hazards, self._depths_for = {}, {}, None
 
-    def footprints_changed(self):
+    def footprints_changed(self) -> None:
         """The host delivered footprints: the retained states and inputs are
         read again (a held stroke replays; its release refuses on a failure)."""
         self._footprints, self._map = {}, None
@@ -268,13 +272,13 @@ class DensityTool:
             else:
                 self.schedule_prepare()
 
-    def mirror_changed(self):
+    def mirror_changed(self) -> None:
         if self.stroke is not None:
             self.refresh()
 
     # -- retained inputs -----------------------------------------------------
 
-    def schedule_prepare(self):
+    def schedule_prepare(self) -> None:
         """Read the retained inputs at the next idle turn (the Density fill
         only), so the press finds them ready."""
         if self._idle or not self.active():
@@ -293,7 +297,7 @@ class DensityTool:
             return  # an unreadable map reports when a stroke starts (prepare runs again)
         self.c.density_inputs_prepared.emit()
 
-    def _ready(self, doc):
+    def _ready(self, doc: MapDocument) -> bool:
         """Whether a replay can run on the retained inputs alone: nothing it
         needs is left to read from the kernel or the game data."""
         if self._editable is None or self._editable[0] is not doc or not self._catalogue_current():
@@ -341,7 +345,7 @@ class DensityTool:
             self._preview_failed(stroke)
             self.c.report("warning", f"Scatter preview failed: {kernel.error_message(exc)}")
 
-    def _preview_failed(self, stroke):
+    def _preview_failed(self, stroke: Stroke) -> None:
         """A replay that failed (at idle or at the release) leaves no
         preview, never the previous or a partial one, and the stroke stale
         (not queued again): a later replay or the release reads again, and
@@ -351,7 +355,7 @@ class DensityTool:
             self.c.scatter_ghosts = ()
             self.c.scatter_changed.emit()
 
-    def prepare(self, doc=None):
+    def prepare(self, doc: MapDocument | None = None) -> dict | None:
         """Read everything the stamps need into retained inputs; a no-op when
         they are current. Never called by a stamp that finds them current."""
         doc = self._active_document() if doc is None else doc
@@ -370,11 +374,11 @@ class DensityTool:
             self._layer_depths(doc)
         return inputs
 
-    def _layered(self, doc):
+    def _layered(self, doc: MapDocument | None) -> bool:
         """Whether z comes from the layer depths: Layer depth on a space map."""
         return doc is not None and doc.kind == "space" and self.c.get("scatter_depth") == LAYER_DEPTH
 
-    def _layer_depths(self, doc):
+    def _layer_depths(self, doc: MapDocument) -> dict[int, None] | dict[int, float | None] | dict[int, float]:
         """Every usable palette type's layer depth and hazard, through their
         one owners (``space_props.layer_depth``, and ``hazard`` on
         ``TypeTable.space``), each read once per catalogue, document and
@@ -395,7 +399,7 @@ class DensityTool:
                 self._hazards[crc] = space_props.hazard(table.space(crc))
         return self._depths
 
-    def _inputs(self, doc):
+    def _inputs(self, doc: MapDocument) -> dict:
         # Kept per document, map edit and roster (the roster object held and
         # compared by identity, so a freed one's id is never mistaken for it).
         key = (doc, self._edits, doc.objects, doc.footprint_revision())
@@ -419,7 +423,7 @@ class DensityTool:
         self._map = (key, inputs)
         return inputs
 
-    def _footprint_cache(self, doc):
+    def _footprint_cache(self, doc: MapDocument) -> dict:
         """The raw states read this session, dropped when the document's
         footprint revision moves (a delivery, success or failure)."""
         revision = doc.footprint_revision()
@@ -427,7 +431,7 @@ class DensityTool:
             self._footprints, self._footprints_revision = {}, revision
         return self._footprints
 
-    def _footprint(self, doc, crc):
+    def _footprint(self, doc: MapDocument, crc: int) -> tuple[float, float, float, float] | None:
         """The type's raw footprint state, read once per footprint revision
         (prepare warms it): the previews' and stamps' state only."""
         footprints = self._footprint_cache(doc)
@@ -480,7 +484,7 @@ class DensityTool:
         far_y_world: float = abs(extent.centre_y_world) + extent.size_y_world * scatter.HALF_RATIO
         return MODEL_DIAMETER_PER_RADIUS * math.hypot(far_x_world, far_y_world)
 
-    def _retained(self, doc, crc):
+    def _retained(self, doc: MapDocument, crc: int) -> tuple[float, float, float, float] | None:
         """The type's footprint for the preview and the stroke's stamps: the
         retained state, a failed one refused with the document's reason.
         Never staged on: the release and Reapply read the current states
@@ -491,18 +495,18 @@ class DensityTool:
             raise refusal
         return state
 
-    def _known(self, doc, crc):
+    def _known(self, doc: MapDocument, crc: int) -> tuple[float, float, float, float] | None:
         """The type's footprint at staging, through the document's one check,
         which reads the current state and refuses a
         failed one."""
         return doc.known_footprint(crc)
 
-    def _consulted(self, doc, names):
+    def _consulted(self, doc: MapDocument, names: tuple[str, ...]) -> set[int]:
         """The types Skip occupied consults: the map's objects' and ``names``'."""
         return {obj.type_crc for obj in doc.objects if obj.type_crc is not None} | {
             scatter.name_crc(name) for name in names}
 
-    def _unknown_footprint(self, doc):
+    def _unknown_footprint(self, doc: MapDocument) -> str:
         """Why Skip occupied cannot judge the cells: the first retained type
         (the map's objects' and the palette's) whose footprint failed to
         resolve; else ""."""
@@ -514,7 +518,7 @@ class DensityTool:
                 return kernel.error_message(refusal)
         return ""
 
-    def _palette_choices(self):
+    def _palette_choices(self) -> dict:
         provider = self.c.provider
         key = (provider, self.c._map_types)
         if self._choices is None or self._choices[0][0] is not provider or self._choices[0][1] != key[1]:
@@ -526,7 +530,7 @@ class DensityTool:
             self._choices = (key, found)
         return self._choices[1]
 
-    def _choice(self, name):
+    def _choice(self, name: str) -> TemplateChoice | None:
         current = self.c.get("placement_type")
         if current is not None and current.name.upper() == name.upper() and not self.c.get("palette"):
             provider = self.c.provider
@@ -541,7 +545,7 @@ class DensityTool:
         return scatter.field_palette(pal, lambda name: self._choice(name) is not None,
                                      current.name if current is not None else None)
 
-    def members(self):
+    def members(self) -> tuple[str, ...]:
         """The palette's names, by which Erase and Reapply know their objects
         (the current type alone while the palette is empty)."""
         pal = self.c.get("palette")
@@ -550,14 +554,14 @@ class DensityTool:
         current = self.c.get("placement_type")
         return (current.name,) if current is not None else ()
 
-    def filters(self):
+    def filters(self) -> Filters:
         c = self.c
         return scatter.Filters(max_slope=float(c.get("scatter_max_slope") or 0.0),
                                height_min=c.get("scatter_height_min"), height_max=c.get("scatter_height_max"),
                                codes=frozenset(c.get("scatter_codes")),
                                skip_occupied=bool(c.get("scatter_skip_occupied")))
 
-    def _key(self):
+    def _key(self) -> tuple:
         """The inputs a stroke's result depends on, by value: the map edits
         seen, the footprint revision, the live mirror and the settings."""
         c = self.c
@@ -566,7 +570,7 @@ class DensityTool:
         return (self._edits, revision, c.mirror_mode(), tuple(_value(c.get(name)) for name in INPUTS),
                 tuple(self.field_points), self._inner_radius_world)
 
-    def _current(self, stroke):
+    def _current(self, stroke: Stroke) -> bool:
         """Whether the stroke's result was computed from the current inputs
         (the catalogue's long-lived objects compared by identity, as the
         Spline mode keeps them)."""
@@ -575,7 +579,7 @@ class DensityTool:
 
     # -- strokes -------------------------------------------------------------
 
-    def refusal(self, erase):
+    def refusal(self, erase: bool) -> str:
         """Why a stroke cannot start, or ""."""
         doc = self._active_document()
         if doc is None:
@@ -606,7 +610,7 @@ class DensityTool:
                 return self._inputs(doc)["unknown"] or self._unknown_footprint(doc)
         return ""
 
-    def begin(self, point, *, erase=False):
+    def begin(self, point: tuple[float, ...], *, erase: bool = False) -> bool:
         c = self.c
         if self.stroke is not None:
             self._clear()
@@ -626,7 +630,7 @@ class DensityTool:
         self._compute()
         return True
 
-    def move(self, point):
+    def move(self, point: tuple[float, float, float]) -> None:
         """Stamp every radius / 4 along the drag, as the terrain brushes."""
         stroke = self.stroke
         if stroke is None:
@@ -647,7 +651,7 @@ class DensityTool:
             stroke.centres.extend(added)
             self._compute(added)
 
-    def refresh(self, *, prepared=False):
+    def refresh(self, *, prepared: bool = False) -> None:
         """An input changed under a stroke: replay its stamps, and the views
         redraw them with the pointer still. A pending field always waits
         for the idle turn."""
@@ -660,7 +664,7 @@ class DensityTool:
             if self._compute(prepared=prepared):
                 self.c.scatter_changed.emit()
 
-    def _compute(self, added=None, *, prepared=False):
+    def _compute(self, added: list[tuple[float, float]] | None = None, *, prepared: bool = False) -> bool:
         """The stroke's result: the new stamps when its inputs are those it was
         computed from, else every stamp from the start. A replay that needs a
         read waits for the next idle turn (False: nothing recomputed), unless
@@ -698,7 +702,7 @@ class DensityTool:
         self.c.scatter_ghosts = tuple(stroke.ghosts)
         return True
 
-    def _setup(self, stroke):
+    def _setup(self, stroke: Stroke) -> None:
         """A replay's start: the seeded streams and the retained inputs."""
         stroke.rng = seeded.rng_for(self.c.get("scatter_seed"), stroke.gesture)
         if self._layered(stroke.document):
@@ -712,7 +716,7 @@ class DensityTool:
             [obj.position[:2] for obj in inputs["roster"] if obj.type_crc in names],
             self.c.get("scatter_spacing"))
 
-    def _compute_field(self, prepared):
+    def _compute_field(self, prepared: bool) -> bool:
         """The pending field's fill, from the start: one area_points call on
         the shape (computed at idle, or by Enter after reading the inputs)."""
         stroke, c = self.stroke, self.c
@@ -729,7 +733,7 @@ class DensityTool:
             filters = self.filters()
             ground = stroke.ground
 
-            def accept(points):
+            def accept(points: list[tuple[float, float]]) -> np.ndarray:
                 return scatter.accept_mask(points, ground, filters)
             # Each accepted point places itself and, under live mirror, its images.
             per_point = 1 + symmetry.image_count(c.mirror_mode())
@@ -748,13 +752,13 @@ class DensityTool:
         c.scatter_ghosts = tuple(stroke.ghosts)
         return True
 
-    def _stamp(self, centre):
+    def _stamp(self, centre: tuple[float, float]) -> None:
         stroke, c = self.stroke, self.c
         filters = self.filters()
         ground = stroke.ground
         mode = c.mirror_mode()
 
-        def accept(points):
+        def accept(points: np.ndarray) -> np.ndarray:
             return scatter.accept_mask(points, ground, filters)
         sample_accept, discs = accept, ()
         if mode != "Off":
@@ -766,7 +770,7 @@ class DensityTool:
             discs = tuple((mx, my) for mx, my, _k in symmetry.images(mode, *centre, doc.width, doc.height))
             rules = symmetry.rules(mode)
 
-            def sample_accept(points):
+            def sample_accept(points: np.ndarray) -> np.ndarray:
                 # A candidate is eligible when any of its positions is.
                 points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
                 ok = accept(points)
@@ -778,12 +782,13 @@ class DensityTool:
                                c.get("scatter_spacing"), stroke.index, sample_accept,
                                claim=lambda x, y, pick: self._claim(x, y, pick, accept), discs=discs)
 
-    def _exhaust(self, stroke, name):
+    def _exhaust(self, stroke: Stroke, name: str) -> None:
         """A Team_NN type is drawn once under Mirror: later draws skip it."""
         stroke.teams.add(name.upper())
         stroke.live = Palette(tuple(entry for entry in stroke.live.entries if entry[0].upper() not in stroke.teams))
 
-    def _claim(self, x, y, pick, accept):
+    def _claim(self, x: float, y: float, pick: np.ndarray, accept: Callable[..., Any],
+               ) -> list[tuple[float, float]] | None:
         """Judge one candidate: its type and heading from ``pick``; its
         positions (the candidate, and under Mirror its images) each on the
         filters, the free cells, the spacing and the gesture's dedupe.
@@ -839,7 +844,7 @@ class DensityTool:
             stroke.mirrored += k != 0
         return placed or None
 
-    def _place(self, x, y, heading, choice):
+    def _place(self, x: float, y: float, heading: float, choice: TemplateChoice) -> None:
         stroke = self.stroke
         crc = type_crc(choice)
         if self.c.get("scatter_skip_occupied"):
@@ -863,7 +868,7 @@ class DensityTool:
             z = sample_height(stroke.ground.world, x, y)
         stroke.ghosts.append((crc, tuple(float(np.float32(v)) for v in (x, y, z)), float(np.float32(heading))))
 
-    def _erase_stamp(self, centre):
+    def _erase_stamp(self, centre: tuple[float, float]) -> None:
         stroke = self.stroke
         roster = [obj for obj in self._inputs(stroke.document)["roster"] if obj.objectid not in stroke.erased]
         found = scatter.erase_ids(roster, stroke.members, centre, self.c.get("scatter_radius"))
@@ -871,7 +876,7 @@ class DensityTool:
         for objectid in object_ops.spare_protected(stroke.document, found)[0]:
             stroke.erased[objectid] = None
 
-    def cancel(self):
+    def cancel(self) -> bool:
         """Drop a held stroke. A pending field stays (as a pending spline
         does through focus loss): only its handle drag ends, keeping the
         point where it was moved."""
@@ -1216,7 +1221,7 @@ class DensityTool:
             self._schedule_replay()
         return True
 
-    def cancel_field(self, quiet=False):
+    def cancel_field(self, quiet: bool = False) -> bool:
         if not self.field_pending():
             return False
         self._clear()
@@ -1233,7 +1238,7 @@ class DensityTool:
             return False
         return self.end()
 
-    def end(self):
+    def end(self) -> bool:
         """Release: place (or erase) the stroke's result as one undo entry.
         A pending field's refusal keeps it pending."""
         c = self.c
@@ -1283,7 +1288,7 @@ class DensityTool:
             if not keep:
                 self._clear()
 
-    def _shell_refresh(self, operation):
+    def _shell_refresh(self, operation: Callable[..., Any]) -> bool | list[int] | None:
         hub = self.c.hub
         begin = getattr(hub.host, "_begin_shell_refresh", None)
         token = begin() if callable(begin) else None
@@ -1293,7 +1298,7 @@ class DensityTool:
             if token is not None:
                 hub.host._end_shell_refresh(token)
 
-    def _commit(self, doc, stroke):
+    def _commit(self, doc: MapDocument, stroke: Stroke) -> bool:
         c = self.c
         if not stroke.placements:
             c.report("warning", "Scatter objects: nothing placed; the filters, the spacing or the "
@@ -1330,7 +1335,7 @@ class DensityTool:
         c.report("info", f"Scattered {len(ids)} objects" + (f" ({'; '.join(notes)})" if notes else ""))
         return True
 
-    def _erase(self, doc, stroke):
+    def _erase(self, doc: MapDocument, stroke: Stroke) -> bool:
         c = self.c
         ids = list(stroke.erased)
         if not ids:
@@ -1343,7 +1348,7 @@ class DensityTool:
 
     # -- Reapply -------------------------------------------------------------
 
-    def reapply(self):
+    def reapply(self) -> bool:
         """Delete the palette members (in the selection, or anywhere with none
         selected) that now break the filters or the spacing; one entry."""
         c = self.c

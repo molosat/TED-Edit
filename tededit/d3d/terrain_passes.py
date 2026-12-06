@@ -1,5 +1,7 @@
 """Editor terrain geometry and passes, from pass40 sections 2 and 4 (no GPU)."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -10,8 +12,8 @@ CHUNK_VERTICES = 32
 
 
 @lru_cache(maxsize=1)
-def editor_normal_table():
-    def halton(index, base):
+def editor_normal_table() -> np.ndarray:
+    def halton(index: int, base: int) -> float:
         value, weight = np.float32(0), np.float32(1)
         while index:
             weight = np.float32(weight / np.float32(base))
@@ -30,7 +32,7 @@ def editor_normal_table():
     return table
 
 
-def quantize_normals(normals, table=None):
+def quantize_normals(normals: list[list[int]] | np.ndarray, table: np.ndarray | None = None) -> np.ndarray:
     """Largest dot product; numpy argmax preserves the first index on ties."""
     table = editor_normal_table() if table is None else np.asarray(table, dtype=np.float32)
     normals = np.asarray(normals, dtype=np.float32)
@@ -46,7 +48,7 @@ def quantize_normals(normals, table=None):
     return result.reshape(normals.shape)
 
 
-def stencil_normals(z, cell=20.0):
+def stencil_normals(z: np.ndarray, cell: float = 20.0) -> np.ndarray:
     z = np.asarray(z, dtype=np.float32)
     if z.ndim != 2 or not z.size or not np.isfinite(z).all() or not np.isfinite(cell) or cell <= 0:
         raise ValueError("Expected finite nonempty heights and positive cell size")
@@ -65,13 +67,13 @@ _NORMALS_CACHE_SIZE = 2
 NORMALS_STATS = {"full": 0, "partial": 0}   # computations, for the call-count tests
 
 
-def changed_box(changed):
+def changed_box(changed: np.ndarray) -> tuple[int, int, int, int] | None:
     """(r0, r1, c0, c1), inclusive, around the True cells, or None."""
     rows, cols = np.flatnonzero(changed.any(axis=1)), np.flatnonzero(changed.any(axis=0))
     return None if not rows.size else (int(rows[0]), int(rows[-1]), int(cols[0]), int(cols[-1]))
 
 
-def _updated_normals(z, base_z, base_normals, cell):
+def _updated_normals(z: np.ndarray, base_z: np.ndarray, base_normals: np.ndarray, cell: float) -> np.ndarray:
     """``base_normals`` with the vertices whose 3x3 stencil reads a changed
     height recomputed. The stencil and the quantization are per vertex, so
     the result is the whole map's computation, bit for bit."""
@@ -89,7 +91,7 @@ def _updated_normals(z, base_z, base_normals, cell):
     return normals
 
 
-def editor_normals(z, cell=20.0):
+def editor_normals(z: np.ndarray, cell: float = 20.0) -> np.ndarray:
     """The editor's quantized vertex normals. The terrain, the prims and the
     overlays ask for the same heights in one sync, and the quantization costs
     seconds on a large map, so the last results are kept (read-only). An
@@ -115,7 +117,7 @@ def editor_normals(z, cell=20.0):
     return normals
 
 
-def chunk_grid(grid, cx, cy):
+def chunk_grid(grid: np.ndarray, cx: int, cy: int) -> np.ndarray:
     """THEORY: partial final chunks repeat the last row/column by clamping.
     Every shipped land map is a whole number of 31-cell chunks (pass49), so
     no trace can show the editor's rule; a map whose size is not 31k + 1
@@ -125,7 +127,8 @@ def chunk_grid(grid, cx, cy):
     return grid[rows[:, None], cols]
 
 
-def chunk_geometry(z, normals, cx, cy, cell=20.0):
+def chunk_geometry(z: np.ndarray, normals: np.ndarray, cx: int, cy: int,
+                   cell: float = 20.0) -> tuple[np.ndarray, np.ndarray]:
     rows = np.minimum(CHUNK_CELLS * cy + np.arange(CHUNK_VERTICES), z.shape[0] - 1)
     cols = np.minimum(CHUNK_CELLS * cx + np.arange(CHUNK_VERTICES), z.shape[1] - 1)
     x, y = np.meshgrid(cols * cell, rows * cell)
@@ -144,11 +147,12 @@ class TerrainPass:
     blendTexOffset: np.ndarray
 
     @property
-    def primitive_count(self):
+    def primitive_count(self) -> int:
         return self.indices.size // 3
 
 
-def baked_chunk_indices(slots, cx, cy, hidden_slots=()):
+def baked_chunk_indices(slots: np.ndarray, cx: int, cy: int,
+                        hidden_slots: list[int] | set[int] | tuple = ()) -> np.ndarray:
     """The chunk's TerrainRenderBaked triangle list: every cell, row-major,
     (a, a+1, b+1), (a, b+1, b), except cells whose four corners are all on
     hole layers (OBSERVED trace_hole, pass49: 1626 of 1922 triangles where
@@ -161,7 +165,7 @@ def baked_chunk_indices(slots, cx, cy, hidden_slots=()):
     return np.stack((a, a + 1, a + 33, a, a + 33, a + 32), axis=-1).ravel().astype(np.uint32)
 
 
-def terrain_passes(slots, hidden_slots=(), hard_slots=()):
+def terrain_passes(slots: np.ndarray, hidden_slots=(), hard_slots=()):
     """Yield row-major chunks, ascending slots, and row-major cells per pass.
 
     DECOMPILED FUN_1400b5c00 (pass49): the layer loader stores mini 0x23
@@ -178,7 +182,7 @@ def terrain_passes(slots, hidden_slots=(), hard_slots=()):
             yield from chunk_passes(slots, cx, cy, hidden, hard)
 
 
-def present_slots(slots):
+def present_slots(slots: np.ndarray) -> np.ndarray:
     """The slots on the grid, ascending (np.unique's answer, by counting)."""
     slots = np.asarray(slots)
     if slots.dtype == np.uint8:
@@ -186,12 +190,13 @@ def present_slots(slots):
     return np.unique(slots)
 
 
-def chunk_counts(shape):
+def chunk_counts(shape: tuple[int, int]) -> tuple[int, int]:
     """(rows, columns) of 31-cell chunks over a vertex grid of ``shape``."""
     return (shape[0] - 2) // 31 + 1, (shape[1] - 2) // 31 + 1
 
 
-def chunk_passes(slots, cx, cy, hidden_slots=(), hard_slots=()):
+def chunk_passes(slots: np.ndarray, cx: int, cy: int, hidden_slots: list | set | tuple = (),
+                 hard_slots: list | set | tuple = ()):
     """One chunk's passes in terrain_passes' order (ascending slots); they
     read only the chunk's own 32x32 slot grid."""
     hidden, hard = set(hidden_slots), set(hard_slots)
@@ -222,7 +227,8 @@ _PASS_TABLE_CACHE_SIZE = 2
 PASS_TABLE_STATS = {"built": 0}   # computations, for the call-count tests
 
 
-def chunk_pass_table(slots, hidden_slots=(), hard_slots=(), grid_shape=None):
+def chunk_pass_table(slots: np.ndarray, hidden_slots: list | tuple = (), hard_slots: list | tuple = (),
+                     grid_shape: tuple[int, int] | None = None) -> dict[tuple[int, int], list[TerrainPass]]:
     """Every chunk's passes (chunk_passes, row-major keys) for the chunk grid
     of ``grid_shape`` (the heights'; the slots' when omitted), kept for the
     last two grids and hole/hard sets. The ~600 chunks of a land map cost
@@ -247,7 +253,7 @@ def chunk_pass_table(slots, hidden_slots=(), hard_slots=(), grid_shape=None):
     return table
 
 
-def chunks_touching(changed):
+def chunks_touching(changed: np.ndarray) -> list:
     """Row-major (cx, cy) of the chunks whose 32x32 vertex grid (chunk_grid)
     holds a True vertex of the ``changed`` grid. Edge rows and columns
     belong to both neighbouring chunks."""

@@ -4,9 +4,12 @@ TerrainScene builds every chunk's passes and draws only the chunks the camera
 can see; it does not cull water, overlay or object draws (their scenes own them).
 """
 
+from __future__ import annotations
+
 import struct
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -18,7 +21,13 @@ from .terrain_passes import (baked_chunk_indices, changed_box, chunk_counts, chu
                              chunk_passes, chunks_touching, editor_normals, present_slots)
 
 if TYPE_CHECKING:
+    from ..document import MapDocument
+    from ..gamedata import GameData
+    from ..model import MapModel
     from .camera import EditorCamera, LookThroughCamera, TopDownCamera
+    from .camera import EditorCamera, TopDownCamera
+    from .terrain_lighting import LayerLighting, TerrainLighting
+    from .terrain_passes import TerrainPass
 
 TERRAIN_EFFECT = "TerrainRenderBump.fx"
 TERRAIN_PRESET = 0
@@ -30,9 +39,15 @@ WHOLE_CHUNK = np.stack((_a, _a + 1, _a + 33, _a, _a + 33, _a + 32), axis=-1).rav
 del _r, _c, _a
 # A box's eight corners as (min = 0, max = 1) picks per axis x, y, z.
 BOX_CORNER_PICKS: np.ndarray = np.array([(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)])
+# Where a loaded texture is used: a layer slot's colour texture (the slot number), that slot's
+# normal map ((slot, "normal")), a named texture ("cloud", "decal_atlas", the overlay textures), or a
+# role-and-name pair from another scene (("track", name), ("water", role)).
+type TextureKey = int | str | tuple[int, Literal["normal"]] | tuple[str, str]
 
 
-def terrain_texture_names(model, document=None):
+def terrain_texture_names(model: "MapModel", document: "MapDocument | None" = None) -> dict[TextureKey, str]:
+    """The texture file name of every visible layer slot's colour and normal map and of the clouds;
+    a hidden slot has no entry, and an unset name is ""."""
     slots = np.unique(model.layers) if model.layers is not None else (0,)
     lighting = terrain_lighting(document, slots, model.layer_names)
     names = {}
@@ -44,11 +59,14 @@ def terrain_texture_names(model, document=None):
     return names
 
 
-def load_texture_bytes(gamedata, names):
+def load_texture_bytes(gamedata: "GameData", names: dict[TextureKey, str] | Iterable[str],
+                       ) -> tuple[dict[TextureKey, bytes], list[str]]:
     """Resolve original DDS/TGA bytes; D3DX, rather than Python, decodes them.
 
-    An iterable retains the old colour-slot API. A mapping also resolves
-    (slot, "normal") and "cloud", with the same mount precedence.
+    An iterable of file names retains the old colour-slot API (keys are their
+    positions). A dict resolves each of its TextureKey keys the same way, with the
+    same mount precedence; any other mapping counts as an iterable. Returns the
+    bytes by the same keys, and one "key: error" line per name that failed.
     """
     textures, failures = {}, []
     entries = names.items() if isinstance(names, dict) else enumerate(names)
@@ -65,7 +83,7 @@ def load_texture_bytes(gamedata, names):
     return textures, failures
 
 
-def prepare_terrain(model, document):
+def prepare_terrain(model, document: MapDocument | None) -> None:
     """Fill, off the GUI thread, the caches the first frame of ``model``
     reads: the editor normals of its heights, every chunk's passes for
     the document's hole and hard layers (TerrainScene._rebuild asks for the
@@ -106,7 +124,7 @@ def boxes_in_view(corners: np.ndarray, world_view_projection: np.ndarray) -> np.
     return ~is_outside_one_plane
 
 
-def solid_texture(r, g, b, a=255):
+def solid_texture(r: int, g: int, b: int, a: int = 255) -> bytes:
     """One-pixel uncompressed top-origin BGRA TGA, decoded by D3DX."""
     return struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, 1, 1, 32, 0x28) + bytes((b, g, r, a))
 
@@ -128,7 +146,7 @@ class _Chunk:
 
 
 class TerrainScene:
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self.effect = None
         self._model = self._document = None
@@ -180,14 +198,14 @@ class TerrainScene:
         return list(self._visible_draws)
 
     @property
-    def mesh(self):
+    def mesh(self) -> int | None:
         return next(iter(self._meshes), None)
 
     @property
-    def texture(self):
+    def texture(self) -> int | None:
         return next(iter(self._textures), None)
 
-    def set_fog_off(self, off):
+    def set_fog_off(self, off: bool) -> None:
         """View > Wireframe turns fog off for every draw of the frame
         (OBSERVED pass48 §2). The other scenes take this lighting, so the
         switch reaches them without a terrain rebuild."""
@@ -195,28 +213,29 @@ class TerrainScene:
             self._fog_off = bool(off)
             self.lighting = self._frame_lighting(self._environment_lighting)
 
-    def _frame_lighting(self, lighting):
+    def _frame_lighting(self, lighting: TerrainLighting) -> TerrainLighting:
         return replace(lighting, fog_enabled=False) if self._fog_off and lighting.fog_enabled else lighting
 
-    def set_model(self, model):
+    def set_model(self, model) -> None:
         """The next sync rebuilds only the chunks whose heights, normals or
         slots changed: none for an object edit."""
         self._model = model
         self._dirty = True
 
-    def set_document(self, document):
+    def set_document(self, document) -> None:
         if document is not self._document:
             self._full = True
         self._document = document
         self._dirty = True
 
-    def set_texture_bytes(self, textures):
+    def set_texture_bytes(self, textures: dict) -> None:
         textures = dict(textures)
         if textures != self._texture_bytes:
             self._texture_bytes = textures
             self._dirty = self._retexture = True
 
-    def _bind(self, effect, method, key, value):
+    def _bind(self, effect: int, method: str, key: str,
+              value: int | np.ndarray | tuple[float, float, float, int]) -> None:
         if (effect, key) in self._missing:
             return
         try:
@@ -225,7 +244,7 @@ class TerrainScene:
             # A mod may intentionally omit a parameter the retail effect uses.
             self._missing.add((effect, key))
 
-    def _bind_camera(self, effect, camera, width, height):
+    def _bind_camera(self, effect: int, camera: EditorCamera | TopDownCamera, width: int, height: int) -> None:
         world, view, projection = camera.matrices(width, height)
         for key, value in (("WORLD", world), ("VIEW", view), ("PROJECTION", projection),
                            ("WORLDVIEW", world @ view), ("VIEWPROJECTION", view @ projection),
@@ -234,7 +253,7 @@ class TerrainScene:
         for key in ("EYE_POSITION", "EYE_OBJ_POSITION"):
             self._bind(effect, "set_vector", key, (*camera.eye, 1))
 
-    def _bind_globals(self, effect):
+    def _bind_globals(self, effect: int) -> None:
         for key, value in self.lighting.constants.items():
             method = ("set_matrix_array" if value.ndim == 3 else
                       "set_float_array" if len(value) == 2 else "set_vector")
@@ -246,15 +265,16 @@ class TerrainScene:
             self._bind_camera(effect, *self._camera_args)
 
     @property
-    def pass_inputs(self):
+    def pass_inputs(self) -> list[tuple[int | LayerLighting | TerrainPass, ...]]:
         return list(self._pass_inputs)
 
-    def chunk_pass_inputs(self, key):
+    def chunk_pass_inputs(self, key: tuple[int, int]) -> list[tuple[int | LayerLighting | TerrainPass, ...]]:
         """Chunk ``key``'s (cx, cy) pass inputs, in draw order."""
         chunk = self._chunks.get(key)
         return [] if chunk is None else list(chunk.inputs)
 
-    def _make_blocks(self, effect, inputs):
+    def _make_blocks(self, effect: int,
+                     inputs: list[tuple[int | LayerLighting | TerrainPass, ...]]) -> tuple[list[int], list[tuple]]:
         blocks, draws = [], []
         try:
             for mesh, start, terrain_pass, layer, colour, normal, blend, cloud in inputs:
@@ -283,7 +303,7 @@ class TerrainScene:
             raise
         return blocks, draws
 
-    def _chunk_blocks(self, effect, chunks):
+    def _chunk_blocks(self, effect: int, chunks) -> list:
         """[(blocks, draws)] per chunk; a failure deletes them all."""
         made = []
         try:
@@ -296,7 +316,7 @@ class TerrainScene:
             raise
         return made
 
-    def reload_effect(self, name=TERRAIN_EFFECT):
+    def reload_effect(self, name: str = TERRAIN_EFFECT) -> None:
         """Load and rebuild every pass block before committing a replacement."""
         candidate = None
         try:
@@ -324,7 +344,7 @@ class TerrainScene:
             self.renderer.release_effect(old)
             self._missing = {entry for entry in self._missing if entry[0] != old}
 
-    def _release_resources(self, blocks, meshes, textures):
+    def _release_resources(self, blocks: list | tuple, meshes: list | tuple, textures: list | tuple) -> None:
         for block in blocks:
             self.renderer.delete_param_block(block)
         for mesh in meshes:
@@ -332,11 +352,11 @@ class TerrainScene:
         for texture in textures:
             self.renderer.release_texture(texture)
 
-    def _release_chunks(self, chunks):
+    def _release_chunks(self, chunks) -> None:
         for chunk in chunks:
             self._release_resources(chunk.blocks, [chunk.mesh], chunk.blends)
 
-    def _assemble(self):
+    def _assemble(self) -> None:
         """The scene's lists from the chunks, in row-major chunk order."""
         self._chunks = dict(sorted(self._chunks.items(), key=lambda item: item[0][::-1]))
         chunks = list(self._chunks.values())
@@ -353,11 +373,11 @@ class TerrainScene:
         self.chunk_meshes = {key: (chunk.mesh, *chunk.whole) for key, chunk in self._chunks.items()}
         self.chunk_serials = {key: chunk.serial for key, chunk in self._chunks.items()}
 
-    def _slots(self):
+    def _slots(self) -> np.ndarray:
         model = self._model
         return np.zeros_like(model.heights, dtype=np.uint8) if model.layers is None else model.layers
 
-    def _current_lighting(self, slots):
+    def _current_lighting(self, slots: np.ndarray) -> tuple[TerrainLighting, tuple]:
         """(lighting, key). The current object while the document's settings
         revision, the slots present and the layer names are unchanged (a
         brush stroke), or when a new read equals it: the other scenes take
@@ -375,11 +395,14 @@ class TerrainScene:
         return lighting, key
 
     @staticmethod
-    def _hole_and_hard(lighting):
+    def _hole_and_hard(lighting: TerrainLighting) -> tuple[list, list]:
         return ([s for s, l in lighting.layers.items() if l.hidden],
                 [s for s, l in lighting.layers.items() if l.hard])
 
-    def _build_chunks(self, keys, heights, normals, slots, lighting, per_slot, cloud, created, table=None):
+    def _build_chunks(self, keys: list, heights: np.ndarray, normals: np.ndarray, slots: np.ndarray,
+                      lighting: TerrainLighting, per_slot: dict[int, tuple[int, int]], cloud: int,
+                      created: tuple[list, list, list],
+                      table: dict[tuple[int, int], list[TerrainPass]] | None = None) -> dict:
         """{key: new chunk, or None where every slot is a hole} for the
         chunks ``keys``; the resources are also added to ``created``
         (blocks, meshes, textures). ``table`` holds every chunk's passes
@@ -415,10 +438,11 @@ class TerrainScene:
                 created[0].extend(blocks)
         return chunks
 
-    def _shared_textures(self, lighting, slots, created, failures):
+    def _shared_textures(self, lighting: TerrainLighting, slots: np.ndarray, created: tuple[list, list, list],
+                         failures: list) -> tuple[int, dict[int, tuple], list[int]]:
         """(cloud, {slot: (colour, normal)}, [every texture loaded]) for the
         slots present; the resources are also added to ``created[2]``."""
-        def texture(key, fallback):
+        def texture(key: int | str | tuple[int, str], fallback: bytes) -> int:
             data = self._texture_bytes.get(key)
             if data is None and isinstance(key, int):
                 failures.append(f"Missing colour texture for slot {key}: {lighting.layers[key].colour}; using grey")
@@ -434,7 +458,7 @@ class TerrainScene:
                               texture((slot, "normal"), solid_texture(128, 128, 255)))
         return cloud, per_slot, list(created[2])
 
-    def _rebuild(self, lighting, key):
+    def _rebuild(self, lighting: TerrainLighting, key: tuple) -> None:
         """Rebuild every chunk and the textures they share."""
         model = self._model
         slots = self._slots()
@@ -458,7 +482,7 @@ class TerrainScene:
         self._commit(lighting, key, slots, normals, keys)
         self._full = self._retexture = False
 
-    def _reload_textures(self, lighting, slots):
+    def _reload_textures(self, lighting: TerrainLighting, slots: np.ndarray) -> None:
         """A new texture set for the built chunks (the delivery after the
         first frame): load the shared textures again and record every pass
         block again; the meshes, passes and blend textures stay. The chunk
@@ -491,7 +515,7 @@ class TerrainScene:
         self.generation += 1
         self._retexture = False
 
-    def _rebuild_changed(self, lighting, key):
+    def _rebuild_changed(self, lighting: TerrainLighting, key: tuple) -> None:
         """Rebuild only the chunks whose heights, normals or slots changed."""
         heights, slots = self._model.heights, self._slots()
         built_heights, built_slots, built_normals = self._built
@@ -518,7 +542,8 @@ class TerrainScene:
         self._chunks.update((k, chunk) for k, chunk in chunks.items() if chunk is not None)
         self._commit(lighting, key, slots, normals, keys)
 
-    def _commit(self, lighting, key, slots, normals, keys):
+    def _commit(self, lighting: TerrainLighting, key: tuple, slots: np.ndarray, normals: np.ndarray,
+                keys: list) -> None:
         if keys:
             self._assemble()
             self.generation += 1
@@ -537,7 +562,7 @@ class TerrainScene:
             self.renderer.release_effect(self.effect)
             self.effect = None
 
-    def _release_all(self):
+    def _release_all(self) -> None:
         self._release_chunks(self._chunks.values())
         self._release_resources((), (), self._shared)
         self._chunks, self._shared, self._per_slot, self._cloud = {}, [], {}, None
@@ -558,7 +583,7 @@ class TerrainScene:
         self._visible_draws = [draw for chunk_draws, is_visible in zip(self._chunk_draws, visible) if is_visible
                                for draw in chunk_draws]
 
-    def sync(self, camera, width, height, seconds=0.):
+    def sync(self, camera: EditorCamera | TopDownCamera, width: int, height: int, seconds: float = 0.) -> None:
         """``seconds`` is the scene clock since the map opened (cloud scroll)."""
         self._camera_args, self._seconds = (camera, width, height), float(seconds)
         if self._model is None or self._model.heights is None or min(self._model.heights.shape) < 2:

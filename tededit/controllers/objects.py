@@ -4,9 +4,13 @@ Edits go through the map document and its undo history. The 2D view's marker
 selection mirrors the ordered session selection; the session is authoritative.
 """
 
+from __future__ import annotations
+
 import math
 import random
 from time import monotonic
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Sequence
 from PySide6.QtCore import Signal
 from .object_tools import PlacementState, ScatterStroke, RulerState
 from .spline_tool import MODE as SPLINE, SPLINE_SETTING_NAMES, SPLINE_TYPES, SplineTool, reroll
@@ -33,6 +37,14 @@ from .base import ToolController
 from .schema import (ANGLE_PRESENTATION, WORLD_POSITION_PRESENTATION, Applicability, Choice,
                      Command, CommitPolicy, NumericPresentation, Setting, StateSource, Visibility)
 
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..changes import Change
+    from ..document import MapDocument, ObjectClipboardEntry, ReplaceResult
+    from ..kernel import ObjectOperation
+    from ..model import ObjectInfo
+    from PySide6.QtCore import QSettings
+
 OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate")
 FALLBACK_NOTE = "; model bounds unavailable, using Spacing + 20 world units"
@@ -41,16 +53,16 @@ PALETTE_PRESET_ROW_ORDER = 41
 SAVED_PALETTE_ROW_ORDER = 42
 
 
-def off_grid_note(count):
+def off_grid_note(count: int) -> str:
     return f"{count} mirrored image{'s' if count != 1 else ''} off the map skipped" if count else ""
 
 
-def _verified():
+def _verified() -> bool:
     from .. import templates  # read at call time; tests patch it
     return templates.IN_MAP_DUPLICATE_VERIFIED
 
 
-def _selected(controller):
+def _selected(controller: ObjectsController) -> bool:
     editable, _, _ = controller.capabilities()
     return (editable and bool(controller.selected_ids()) and not controller.active()
             and controller.hub.tool() == "Select")
@@ -59,11 +71,11 @@ def _selected(controller):
 SELECT_REASON = "Select objects with the Select tool on an editable map"
 
 
-def _delete(c):
+def _delete(c: ObjectsController) -> Applicability:
     return Applicability.when(_selected(c) and c.capabilities()[2], SELECT_REASON)
 
 
-def _rotate(c):
+def _rotate(c: ObjectsController) -> Applicability:
     # R (and Q, E) turn an armed prefab's ghost (X5) and change no object.
     prefabs = getattr(c.hub, "prefabs", None)
     if prefabs is not None and prefabs.armed():
@@ -71,11 +83,11 @@ def _rotate(c):
     return Applicability.when(_selected(c) and c.capabilities()[1], SELECT_REASON)
 
 
-def _copy(c):
+def _copy(c: ObjectsController) -> Applicability:
     return Applicability.when(_selected(c) and _verified(), SELECT_REASON)
 
 
-def _cut(c):
+def _cut(c: ObjectsController) -> Applicability:
     return Applicability.when(_selected(c) and c.capabilities()[2] and _verified(), SELECT_REASON)
 
 
@@ -88,13 +100,13 @@ def _duplicate(controller: "ObjectsController") -> Applicability:
     return Applicability.when(_selected(controller), SELECT_REASON)
 
 
-def _paste(c):
+def _paste(c: ObjectsController) -> Applicability:
     editable, _, _ = c.capabilities()
     return Applicability.when(bool(editable and not c.active() and c.hub.tool() == "Select"
                                    and c.clipboard and _verified()), "Copy objects first")
 
 
-def _placing(c):
+def _placing(c: ObjectsController) -> Applicability:
     return Applicability.when(c.capabilities()[0], "Open a map whose objects can be edited")
 
 
@@ -104,18 +116,18 @@ PLACE_MODES = ("Place", "Scatter", SPLINE)
 SPLINE_REASON = "Used by the Spline mode"
 
 
-def _spline(c):
+def _spline(c: ObjectsController) -> Applicability:
     return Applicability.when(c.get("mode") == SPLINE, SPLINE_REASON)
 
 
-def _spline_land(c):
+def _spline_land(c: ObjectsController) -> Applicability:
     doc = c.session.map_document
     land = getattr(doc, "kind", None) == "land" and getattr(doc, "heights", None) is not None
     return Applicability.when(c.get("mode") == SPLINE and land,
                               SPLINE_REASON if c.get("mode") != SPLINE else "Space maps have no terrain height")
 
 
-def _spline_fixed(c):
+def _spline_fixed(c: ObjectsController) -> Applicability:
     applies = _spline_land(c)
     if not applies.enabled:
         return applies
@@ -125,14 +137,14 @@ def _spline_fixed(c):
 SPLINE_HEIGHT_RANGE = (-100000.0, 100000.0)    # both shells' Height editors (row 3.1a)
 
 
-def _spline_height(c, value):
+def _spline_height(c: ObjectsController, value: float | None) -> str:
     if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)
                          and math.isfinite(value) and abs(value) <= 100000):
         return ""
     return "Expected a world height, or off"
 
 
-def _spline_pending(c):
+def _spline_pending(c: ObjectsController) -> Applicability:
     return Applicability.when(c.get("mode") == SPLINE and c.spline.pending() and c.capabilities()[0],
                               "Click on the map to start a spline in the Spline mode")
 
@@ -154,17 +166,17 @@ def _can_detach_spline(controller: "ObjectsController") -> Applicability:
                               "Open a spline group or select one of its objects")
 
 
-def _palette_add(c):
+def _palette_add(c: ObjectsController) -> Applicability:
     return Applicability.when(c.get("placement_type") is not None, "Choose a type to add")
 
 
-def _palette_remove(c):
+def _palette_remove(c: ObjectsController) -> Applicability:
     choice = c.get("placement_type")
     return Applicability.when(choice is not None and c.get("palette").contains(choice.name),
                               "The current type is not in the palette")
 
 
-def _palette_clear(c):
+def _palette_clear(c: ObjectsController) -> Applicability:
     return Applicability.when(bool(c.get("palette")), "The palette is empty")
 
 
@@ -188,11 +200,11 @@ DENSITY_REASON = "Used by the Scatter mode's Density fill"
 SPACE_FILTER_REASON = "Space maps have no terrain: the slope, height and passability filters are off"
 
 
-def _density(c):
+def _density(c: ObjectsController) -> Applicability:
     return Applicability.when(c.get("mode") == "Scatter" and c.get("scatter_fill") == "Density", DENSITY_REASON)
 
 
-def _density_terrain(c):
+def _density_terrain(c: ObjectsController) -> Applicability:
     if c.space():
         return Applicability.when(False, SPACE_FILTER_REASON)
     return _density(c)
@@ -205,13 +217,13 @@ FIELD_SPACE_REASON = "Space maps only"
 ZERO_DEPTH_REASON = "Choose Layer depth to spread z"
 
 
-def _field_space(c):
+def _field_space(c: ObjectsController) -> Applicability:
     if not (c.space() and c.get("scatter_fill") == "Density"):
         return Applicability(Visibility.HIDDEN, FIELD_SPACE_REASON)
     return _density(c)
 
 
-def _z_spread(c):
+def _z_spread(c: ObjectsController) -> Applicability:
     state = _field_space(c)
     if not state.enabled:
         return state
@@ -248,7 +260,7 @@ def _field_dimensions(controller: "ObjectsController", shape: str) -> Applicabil
     return Applicability.when(controller.density.field_pending(), FIELD_PENDING_REASON)
 
 
-def _field_pending(c):
+def _field_pending(c: ObjectsController) -> Applicability:
     return Applicability.when(c.density.field_shape_name() is not None and c.density.field_pending()
                               and c.capabilities()[0], FIELD_PENDING_REASON)
 
@@ -256,7 +268,7 @@ def _field_pending(c):
 NO_SAVED_PALETTES = "No saved palettes: type a palette name to save one"
 
 
-def _palette_load(c):
+def _palette_load(c: ObjectsController) -> Applicability:
     """The "Saved palettes" row (M9 Decision 5): shown with the Density
     fill on land and space alike (the built-ins are listed on space only);
     hidden while there is nothing to list (land with no saved palette)."""
@@ -282,7 +294,7 @@ def _palette_presets(controller: "ObjectsController") -> Applicability:
     return Applicability(Visibility.HIDDEN, "Space maps in Scatter mode")
 
 
-def _reapply(c):
+def _reapply(c: ObjectsController) -> Applicability:
     density = _density(c)
     if not density.enabled:
         return density
@@ -290,7 +302,7 @@ def _reapply(c):
                               "Add types to the palette on a map whose objects can be deleted")
 
 
-def _height_bound(c, value):
+def _height_bound(c: ObjectsController, value: float | None) -> str:
     if value is None:
         return ""
     if isinstance(value, (int, float)) and math.isfinite(value) and abs(value) <= 5000:
@@ -298,13 +310,13 @@ def _height_bound(c, value):
     return "Expected a height from -5000 to 5000, or off"
 
 
-def _codes(c, value):
+def _codes(c: ObjectsController, value: frozenset | frozenset[int]) -> str:
     from ..scatter import CODE_NAMES
     known = {code for code, _name in CODE_NAMES}
     return "" if isinstance(value, frozenset) and value <= known else "Expected a set of passability codes"
 
 
-def _palette_name(c, value):
+def _palette_name(c: ObjectsController, value: str) -> str:
     return "" if str(value).strip() and "/" not in str(value) else "A palette name is required (no '/')"
 
 
@@ -314,17 +326,17 @@ ARRANGE = "Arrange"
 NO_TERRAIN = "Space maps have no terrain"
 
 
-def _arrange_ready(c):
+def _arrange_ready(c: ObjectsController) -> bool:
     editable, writes, _ = c.capabilities()
     return bool(editable and writes and c._select_tool_active() and not c.active())
 
 
-def _arrange(c):
+def _arrange(c: ObjectsController) -> Applicability:
     return Applicability.when(_arrange_ready(c) and bool(c.selected_ids()), SELECT_REASON)
 
 
-def _arrange_command(minimum, *, land=False):
-    def availability(c):
+def _arrange_command(minimum: int, *, land: bool = False) -> Callable[..., Any]:
+    def availability(c: ObjectsController) -> Applicability:
         if not (_arrange_ready(c) and c.selected_ids()):
             return Applicability.when(False, SELECT_REASON)
         if land and c.space():
@@ -336,7 +348,7 @@ def _arrange_command(minimum, *, land=False):
 FACE_MODE = "Switch to Select mode to face a point"
 
 
-def _face_point(c):
+def _face_point(c: ObjectsController) -> Applicability:
     """Face a point fires on a Select press only (the viewport routes the
     other modes' presses to their own action), so it arms in Select mode."""
     state = _arrange_command(1)(c)
@@ -345,7 +357,7 @@ def _face_point(c):
     return state
 
 
-def _relative(c):
+def _relative(c: ObjectsController) -> Applicability:
     """The ± box shows only with a selection (nothing to offset otherwise), so
     an empty Properties surface keeps its layout."""
     if c.selected_ids():
@@ -353,15 +365,15 @@ def _relative(c):
     return Applicability(Visibility.HIDDEN, SELECT_REASON)
 
 
-def _select_mode(c):
+def _select_mode(c: ObjectsController) -> Applicability:
     return Applicability.when(c.get("mode") == "Select", "Used by the Select mode")
 
 
 NO_CATEGORY = "Select by category needs the game XML"
 
 
-def _select_by(kind):
-    def availability(c):
+def _select_by(kind: str) -> Callable[..., Any]:
+    def availability(c: ObjectsController) -> Applicability:
         doc = c.session.map_document
         if doc is None or c.primary() is None:
             return Applicability.when(False, "Select an object first")
@@ -374,7 +386,7 @@ def _select_by(kind):
 
 
 # Groups (X5): a click on one member selects the group (pick).
-def _group(c):
+def _group(c: ObjectsController) -> Applicability:
     doc = c.session.map_document
     if getattr(doc, "sidecar", None) is None:
         return Applicability.when(False, "Open a map")
@@ -383,7 +395,7 @@ def _group(c):
     return Applicability.when(len(c.selected_ids()) >= 2, "Select at least 2 objects")
 
 
-def _ungroup(c):
+def _ungroup(c: ObjectsController) -> Applicability:
     doc = c.session.map_document
     if getattr(doc, "sidecar", None) is None:
         return Applicability.when(False, "Open a map")
@@ -398,7 +410,7 @@ REPLACE_SCOPES = ("Selection", "Whole map", "Inside the last lasso")
 NO_LASSO = "Draw a lasso with the Select tool's Lasso shape first"
 
 
-def _replace(c):
+def _replace(c: ObjectsController) -> Applicability:
     editable, _, deletes = c.capabilities()
     doc = c.session.map_document
     return Applicability.when(bool(editable and deletes and _verified() and c.provider is not None
@@ -702,7 +714,7 @@ class ObjectsController(ToolController):
                         "the team entry and every field the new type holds"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.clipboard = []
         self.placement = PlacementState()
@@ -790,7 +802,7 @@ class ObjectsController(ToolController):
             return "Choose a type, or add placeable types to the palette, to scatter"
         return ""
 
-    def gesture_available(self, entry):
+    def gesture_available(self, entry) -> bool:
         operation = entry.operation_id
         field = self.density.field_shape_name() is not None
         if operation in ("objects.field_point", "objects.field_drag", "objects.field_remove"):
@@ -830,7 +842,7 @@ class ObjectsController(ToolController):
         self.session.document_replaced.connect(self._on_document_replaced)
         self._load_palette()
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         # Another tool (not Select or Place) cancels a pending spline.
         if name == "tool":
             self.face_pending = False
@@ -844,16 +856,17 @@ class ObjectsController(ToolController):
 
     # Live mirror (W4): object creation only (single, line, spline and Rate
     # scatter), never moves, rotates, deletes or field edits.
-    def mirror_mode(self):
+    def mirror_mode(self) -> str:
         return self.hub.session_controller.mirror_mode()
 
-    def team_once(self, choice):
+    def team_once(self, choice: TemplateChoice | None) -> bool:
         """Whether a gesture with ``choice`` places one object, at the press
         point, with no images: a Team_NN type under live mirror (W4; one
         team never gets a second marker). Off, every mode is unchanged."""
         return self.mirror_mode() != "Off" and choice is not None and team_of(choice.name) is not None
 
-    def mirror_images(self, points, heading, choice, seen=None):
+    def mirror_images(self, points: list[tuple[float, float]], heading: float, choice: TemplateChoice | None,
+                      seen: set | None = None) -> tuple[list, str]:
         """([(x, y, heading), ...], note): the mirrored images of ``points``
         placed facing ``heading``. A Team_NN type gets none (it is placed
         once); an image off the grid is skipped and counted. ``seen`` holds
@@ -879,7 +892,7 @@ class ObjectsController(ToolController):
         return result, off_grid_note(off)
 
     # The Spline mode (W3).
-    def _spline_setting_changed(self, name):
+    def _spline_setting_changed(self, name: str) -> None:
         if name in SPLINE_SETTING_NAMES and self.spline.pending():
             self.spline.update()
             self._spline_status()
@@ -925,10 +938,10 @@ class ObjectsController(ToolController):
 
     PALETTE_KEY = "objects/palettes/"
 
-    def _qsettings(self):
+    def _qsettings(self) -> QSettings | None:
         return getattr(self.host, "settings", None)
 
-    def _load_palette(self):
+    def _load_palette(self) -> None:
         """The last palette name and its palette, saved in QSettings; a
         built-in name loads the built-in, never a user key of that name."""
         settings = self._qsettings()
@@ -947,7 +960,7 @@ class ObjectsController(ToolController):
         if text is not None:
             self._values["palette"] = Palette.from_text(text)
 
-    def _save_palette(self):
+    def _save_palette(self) -> None:
         settings = self._qsettings()
         if settings is None:
             return
@@ -962,7 +975,7 @@ class ObjectsController(ToolController):
             return
         settings.setValue(self.PALETTE_KEY + name, self.get("palette").to_text())
 
-    def _palette_name_changed(self):
+    def _palette_name_changed(self) -> None:
         """A built-in name loads the built-in (read-only); a saved name loads
         its palette; a new name saves the current one under it."""
         settings = self._qsettings()
@@ -998,7 +1011,7 @@ class ObjectsController(ToolController):
         self.set("palette_name", name, force=True)    # chosen again: loaded again
         self.set(setting_name, "")
 
-    def _read_palette_names(self):
+    def _read_palette_names(self) -> None:
         """The user's saved names: the child keys of objects/palettes, read
         here only (at the fill's change and a map replacement),
         casefold-sorted, without built-in names."""
@@ -1031,13 +1044,13 @@ class ObjectsController(ToolController):
             self._read_palette_names()
         return tuple((name, name) for name in self._palette_names)
 
-    def reapply_scatter(self):
+    def reapply_scatter(self) -> bool:
         return self.density.reapply()
 
-    def reroll_seed(self):
+    def reroll_seed(self) -> bool:
         return self.set("scatter_seed", reroll(self.get("scatter_seed")))
 
-    def z_spread_50(self):
+    def z_spread_50(self) -> bool:
         """The ±50 preset: Layer depth, offsets -50 to 50 (view state only)."""
         self.set("scatter_depth", "Layer depth")
         # Never an empty range in between (a held stroke would report it):
@@ -1051,19 +1064,19 @@ class ObjectsController(ToolController):
             self.set("scatter_z_min", -50.0)
         return True
 
-    def field_ready(self):
+    def field_ready(self) -> bool:
         """Whether the lazy "Field" group is wanted: once the Density fill
         has been chosen this session (M5's lazy-widget rule)."""
         if not self._field_seen and self.get("scatter_fill") == "Density":
             self._field_seen = True
         return self._field_seen
 
-    def _spline_status(self):
+    def _spline_status(self) -> None:
         text = self.spline.status_text()
         if text:
             self.report("info", text)
 
-    def spline_add_point(self, x, y):
+    def spline_add_point(self, x: float, y: float) -> bool:
         if self.get("mode") != SPLINE:
             return False
         added = self.spline.add_point(x, y)
@@ -1071,7 +1084,7 @@ class ObjectsController(ToolController):
             self._spline_status()
         return added
 
-    def spline_apply(self):
+    def spline_apply(self) -> bool:
         return self.spline.apply()
 
     def spline_edit(self, group_id: int | None = None) -> bool:
@@ -1087,7 +1100,7 @@ class ObjectsController(ToolController):
     def spline_detach(self) -> bool:
         return self.spline.detach()
 
-    def catalogue_changed(self):
+    def catalogue_changed(self) -> None:
         """The host's game data or template catalogue changed (the Spline
         mode's and the Density fill's retained footprints and types are read
         again at idle)."""
@@ -1098,7 +1111,7 @@ class ObjectsController(ToolController):
         if prefabs is not None:
             prefabs.catalogue_changed()     # its types resolve again only when armed again
 
-    def footprints_changed(self):
+    def footprints_changed(self) -> None:
         """The host delivered obstacle footprints (success or failure; the
         document's footprint_revision moved): the Spline mode's and the
         Density fill's previews read them again."""
@@ -1106,7 +1119,7 @@ class ObjectsController(ToolController):
         self.density.footprints_changed()
         self.footprints_updated.emit()
 
-    def spline_cancel(self):
+    def spline_cancel(self) -> bool:
         return self.spline.cancel()
 
     # The Ring and Polygon fields (M9 Decision 6): the routers feed world
@@ -1114,25 +1127,25 @@ class ObjectsController(ToolController):
     def field_add_point(self, x: float, y: float) -> bool:
         return self.density.field_add_point(x, y)
 
-    def field_remove(self, index):
+    def field_remove(self, index: int) -> bool:
         return self.density.field_remove(index)
 
-    def field_remove_last(self):
+    def field_remove_last(self) -> bool:
         return self.density.field_remove_last()
 
-    def field_begin_drag(self, index):
+    def field_begin_drag(self, index: int) -> bool:
         return self.density.field_begin_drag(index)
 
     def field_drag_to(self, x: float, y: float) -> bool:
         return self.density.field_drag_to(x, y)
 
-    def field_end_drag(self):
+    def field_end_drag(self) -> bool:
         return self.density.field_end_drag()
 
-    def field_apply(self):
+    def field_apply(self) -> bool:
         return self.density.field_apply()
 
-    def field_cancel(self):
+    def field_cancel(self) -> bool:
         return self.density.cancel_field()
 
     def spline_reroll(self) -> bool:
@@ -1142,7 +1155,7 @@ class ObjectsController(ToolController):
                 return False
         return self.set("spline_seed", reroll(self.get("spline_seed")))
 
-    def palette_add(self):
+    def palette_add(self) -> bool:
         choice = self.get("placement_type")
         if choice is None:
             self.report("warning", "Choose a type to add")
@@ -1160,10 +1173,10 @@ class ObjectsController(ToolController):
             name = choice.name
         return self.set("palette", self.get("palette").remove(name))
 
-    def palette_clear(self):
+    def palette_clear(self) -> bool:
         return self.set("palette", Palette(()))
 
-    def set_palette_weight(self, name, weight):
+    def set_palette_weight(self, name: str, weight: float) -> bool:
         try:
             return self.set("palette", self.get("palette").with_weight(name, int(weight)))
         except (KeyError, ValueError) as exc:
@@ -1173,7 +1186,7 @@ class ObjectsController(ToolController):
     def rotate_left(self): return self.rotate(-5.)
     def rotate_right(self): return self.rotate(5.)
 
-    def _remember_choice(self):
+    def _remember_choice(self) -> None:
         choice = self.get("placement_type")
         if choice is not None:
             self.set("add_list", (choice,) + tuple(c for c in self.get("add_list") if c.name != choice.name)[:9])
@@ -1197,7 +1210,7 @@ class ObjectsController(ToolController):
         if current is not None and current not in choices:
             self.set("placement_type", reconcile(current))
 
-    def add_list_choices(self):
+    def add_list_choices(self) -> tuple:
         reason = "The map no longer has this type and no other source offers it"
         result = []
         for choice in self.get("add_list"):
@@ -1205,18 +1218,18 @@ class ObjectsController(ToolController):
             result.append(Choice(choice, choice.name, enabled, "" if enabled else reason))
         return tuple(result)
 
-    def cycle_add_list(self, direction: int):
+    def cycle_add_list(self, direction: int) -> bool:
         return self.cycle_placement(direction)
 
-    def clear_add_list(self):
+    def clear_add_list(self) -> bool:
         return self.set("add_list", ())
 
-    def ghost_at(self, point):
+    def ghost_at(self, point: tuple[float, float, float] | None) -> PlacementState:
         self.placement.choice = self.get("placement_type")
         self.placement.ghost = tuple(point) if point is not None and self.placement.choice is not None else None
         return self.placement
 
-    def begin_place(self, point, *, line: bool) -> bool:
+    def begin_place(self, point: tuple[float, float, float], *, line: bool) -> bool:
         if not self.can_place():
             self.report("warning", "Choose a type to place" if self.get("placement_type") is None else "This type cannot be placed")
             return False
@@ -1227,7 +1240,7 @@ class ObjectsController(ToolController):
         self.placement.heading = self.rng.uniform(0, 360) if self.get("random_angle") else 0.
         return True
 
-    def drag_place(self, point):
+    def drag_place(self, point: tuple[float, float, float]) -> None:
         state = self.placement
         if state.pressed is None: return
         points, heading, fallback = self.placement_geometry(state.pressed[0]/20, state.pressed[1]/20,
@@ -1237,7 +1250,7 @@ class ObjectsController(ToolController):
             state.heading = 0. if abs((heading % 360)-360) < 1e-4 else heading % 360
         state.ghost = tuple(point)
 
-    def refresh_placement(self):
+    def refresh_placement(self) -> None:
         """Recompute a pending placement's positions for its last point (a
         Mirror change makes a Team_NN line its press alone, W4)."""
         state = self.placement
@@ -1252,7 +1265,7 @@ class ObjectsController(ToolController):
             self.report("warning", "This type cannot be placed")
             self.cancel_place()
             return False
-        def commit():
+        def commit() -> bool:
             doc.begin_stroke("Place line" if state.line else "Place object")
             try:
                 fallback = False
@@ -1273,10 +1286,10 @@ class ObjectsController(ToolController):
         finally:
             self.cancel_place()
 
-    def cancel_place(self):
+    def cancel_place(self) -> None:
         self.placement = PlacementState()
 
-    def eyedrop(self, objectid: int, *, keep: bool):
+    def eyedrop(self, objectid: int, *, keep: bool) -> bool:
         if not self.visible(objectid) or self.provider is None: return False
         crc = self.session.map_document.object(objectid).type_crc
         choice = next((c for c in self.provider.choices() if c.source == "map" and c.type_crc == crc), None)
@@ -1286,7 +1299,7 @@ class ObjectsController(ToolController):
         if not keep: self.set("mode", "Select")
         return True
 
-    def centre_availability(self):
+    def centre_availability(self) -> Applicability:
         if self.get("placement_type") is None: return Applicability.when(False, "Choose a type to place")
         if not self.can_place(): return Applicability.when(False, "This type cannot be placed")
         try:
@@ -1307,7 +1320,7 @@ class ObjectsController(ToolController):
             return False
         return bool(self.place([point[:2]], 0., False, False))
 
-    def begin_scatter(self, point, *, erase=False):
+    def begin_scatter(self, point: tuple[float, float, float], *, erase: bool = False) -> bool:
         if self.get("scatter_fill") == "Density":
             return self.density.begin(point, erase=erase)
         if self.get("placement_type") is None:
@@ -1353,13 +1366,13 @@ class ObjectsController(ToolController):
         self.tick_scatter(monotonic())
         return self.scatter is not None
 
-    def move_scatter(self, point):
+    def move_scatter(self, point: tuple[float, float, float]) -> None:
         if self.density.stroke is not None:
             self.density.move(point)
             return
         if self.scatter is not None: self.scatter.centre = tuple(point)
 
-    def tick_scatter(self, now):
+    def tick_scatter(self, now: float) -> None:
         if self.scatter is None: return
         doc = self._scatter_document
         if doc is not self.session.map_document:
@@ -1402,7 +1415,7 @@ class ObjectsController(ToolController):
                 ghosts.append((self._scatter_crc, position, float(np.float32(angle))))
         self.scatter_ghosts += tuple(ghosts)
 
-    def _scatter_position_at(self, x, y):
+    def _scatter_position_at(self, x: float, y: float) -> tuple[float, float, float]:
         from ..terrain import sample_height
         if self._scatter_world is None:
             return x, y, 0.
@@ -1410,7 +1423,7 @@ class ObjectsController(ToolController):
         x, y = max(0., min(float(x), (w-1)*20.)), max(0., min(float(y), (h-1)*20.))
         return x, y, sample_height(self._scatter_world, x, y)
 
-    def end_scatter(self):
+    def end_scatter(self) -> bool:
         if self.density.stroke is not None:
             return self.density.end()
         if self.scatter is None: return False
@@ -1434,7 +1447,7 @@ class ObjectsController(ToolController):
         finally:
             self.cancel_scatter()
 
-    def cancel_scatter(self):
+    def cancel_scatter(self) -> None:
         self.density.cancel()           # a pending field stays: only its handle drag ends
         self._scatter_world = self._scatter_passability = None
         self._scatter_blocked = set()
@@ -1447,7 +1460,7 @@ class ObjectsController(ToolController):
         self._scatter_headings = []
         self._scatter_snaps = []
 
-    def ruler_click(self, point):
+    def ruler_click(self, point: tuple[float, float, float]) -> None:
         point = tuple(point)
         if self.ruler.start is None or self.ruler.fixed:
             self.ruler = RulerState(point, point, False)
@@ -1455,16 +1468,16 @@ class ObjectsController(ToolController):
             self.ruler.end, self.ruler.fixed = point, True
         self.readout_changed.emit()
 
-    def ruler_hover(self, point):
+    def ruler_hover(self, point: tuple[float, float, float] | None) -> None:
         if self.ruler.start is not None and not self.ruler.fixed and point is not None:
             self.ruler.end = tuple(point)
             self.readout_changed.emit()
 
-    def ruler_clear(self):
+    def ruler_clear(self) -> None:
         self.ruler = RulerState()
         self.readout_changed.emit()
 
-    def set_hovered(self, objectid):
+    def set_hovered(self, objectid: int | None) -> None:
         if objectid != self.hovered_id:
             self.hovered_id = objectid
             self.readout_changed.emit()
@@ -1502,7 +1515,7 @@ class ObjectsController(ToolController):
     def count_text(self) -> str:
         return f"{len(getattr(self._selection_model(), 'objects', ()))} Objects"
 
-    def cancel_transients(self, *, cancel_drag=True):
+    def cancel_transients(self, *, cancel_drag: bool = True) -> None:
         # A pending spline stays (as a pending shape does) through focus loss;
         # only its point drag is dropped. Mode, tool, shell and map changes cancel it.
         self.face_pending = False
@@ -1541,7 +1554,7 @@ class ObjectsController(ToolController):
         if selected != previous:
             self.set("placement_type", selected)
 
-    def placement_choices(self):
+    def placement_choices(self) -> tuple:
         from ..templates import IN_MAP_NOTICE
         if self.provider is None:
             return ()
@@ -1554,7 +1567,7 @@ class ObjectsController(ToolController):
         return tuple(Choice(value, f"{value.name} ({value.source})", state, "" if state else IN_MAP_NOTICE)
                      for value, state in ((value, enabled(value)) for value in values))
 
-    def cycle_placement(self, direction):
+    def cycle_placement(self, direction: float) -> bool:
         if not direction or self.hub.tool() not in ("Select", "Place") or not self.applicability("placement_type").enabled:
             return False
         recent = [c.value for c in self.add_list_choices() if c.enabled]
@@ -1568,7 +1581,7 @@ class ObjectsController(ToolController):
             index = 0 if direction > 0 else -1
         return self.set("placement_type", candidates[index]) if candidates[index] != current else False
 
-    def capabilities(self):
+    def capabilities(self) -> tuple[bool, bool, bool]:
         doc = self.session.map_document
         editable = doc is not None and getattr(doc, "objects_editable", False)
         writes = deletes = False
@@ -1579,14 +1592,14 @@ class ObjectsController(ToolController):
                 editable = False
         return editable, writes, deletes
 
-    def active(self):
+    def active(self) -> bool:
         doc = self.session.map_document
         return doc is not None and doc.history.stroke is not None
 
     def _select_tool_active(self) -> bool:
         return self.hub.tool() == "Select"
 
-    def space(self):
+    def space(self) -> bool:
         return getattr(self.session.map_document, "kind", None) == "space"
 
     def selected_ids(self) -> tuple[int, ...]:
@@ -1611,7 +1624,7 @@ class ObjectsController(ToolController):
         ids = self.selected_ids()
         return ids[-1] if ids else None
 
-    def select(self, ids, *, mode="replace"):
+    def select(self, ids, *, mode: str = "replace") -> None:
         ids = list(dict.fromkeys(oid for oid in ids if self.pickable(oid)))
         current = list(self.selected_ids())
         if mode == "replace":
@@ -1628,7 +1641,7 @@ class ObjectsController(ToolController):
             raise ValueError(f"Unknown selection mode: {mode}")
         self.session.set_selection(result)
 
-    def pick(self, ids, *, mode="replace"):
+    def pick(self, ids: list | tuple, *, mode: str = "replace") -> None:
         """A view's pick (a click, the marquee or the lasso): each id brings
         its group's pickable members, the picked id last (X5). The list
         views call ``select``, so a row selects one member."""
@@ -1657,7 +1670,7 @@ class ObjectsController(ToolController):
         self.hub.notify_actions()
         return True
 
-    def ungroup(self):
+    def ungroup(self) -> bool:
         """Remove every group with a selected member (one "Ungroup" entry)."""
         from dataclasses import replace
         doc = self.session.map_document
@@ -1676,10 +1689,10 @@ class ObjectsController(ToolController):
         self.hub.notify_actions()
         return True
 
-    def select_in_rect(self, ids_inside, *, additive):
+    def select_in_rect(self, ids_inside: list[int], *, additive: bool) -> None:
         self.select(ids_inside, mode="add" if additive else "replace")
 
-    def select_type_of(self, objectid):
+    def select_type_of(self, objectid: int) -> None:
         doc = self._selection_model()
         if not self.visible(objectid):
             return
@@ -1690,7 +1703,7 @@ class ObjectsController(ToolController):
         """Read-only viewer snapshots support selection, but never edits."""
         return self.session.map_document or getattr(self.host, "model", None)
 
-    def _visible_object(self, obj):
+    def _visible_object(self, obj: ObjectInfo | None) -> bool:
         owners = self.hub.view.get("faction_filter")
         return bool(obj is not None and self.hub.view.get("objects_visible") and
                     (not owners or obj.owner is None or obj.owner in owners)
@@ -1703,7 +1716,7 @@ class ObjectsController(ToolController):
     def locked_ids(self) -> frozenset[int]:
         return self._layers.locked
 
-    def _read_layers(self, doc) -> bool:
+    def _read_layers(self, doc: MapDocument | None) -> bool:
         """Take the document's hide and lock filter; True when it changed."""
         found = object_layers.EMPTY_FILTER if doc is None else object_layers.layer_filter(doc)
         if getattr(doc, "sidecar", None) is not None:
@@ -1724,7 +1737,7 @@ class ObjectsController(ToolController):
         self.reconcile_visibility()
         return True
 
-    def layers_resolved(self):
+    def layers_resolved(self) -> None:
         """The window set the document's automatic-layer map (Decision 10)."""
         self.refresh_layers()
 
@@ -1751,11 +1764,11 @@ class ObjectsController(ToolController):
         return frozenset(o.objectid for o in doc.objects
                          if not (o.owner is None or o.owner in owners)) | layered
 
-    def reconcile_visibility(self):
+    def reconcile_visibility(self) -> None:
         self._field_states.clear()
         self._reconcile(self.hidden_ids())
 
-    def _reconcile(self, hidden):
+    def _reconcile(self, hidden: frozenset | frozenset[int]) -> None:
         locked = self._layers.locked
         self.session.reconcile_selection(o.objectid for o in getattr(self._selection_model(), "objects", ())
                                          if o.objectid not in hidden and o.objectid not in locked)
@@ -1767,13 +1780,13 @@ class ObjectsController(ToolController):
             self.locked_changed.emit(locked)
         self.request_refresh()
 
-    def _hover_numbers(self, roster):
+    def _hover_numbers(self, roster: dict) -> dict:
         by_type = {}
         for obj in roster.values():
             by_type.setdefault(obj.type_crc, []).append(obj.objectid)
         return {oid: (number, len(ids)) for ids in by_type.values() for number, oid in enumerate(ids, 1)}
 
-    def _roster_delta(self, doc, ids):
+    def _roster_delta(self, doc: MapDocument, ids: frozenset[int]) -> bool:
         """Update the roster for the object ids an edit names; False when
         only a rebuild keeps it exact (objects added or removed elsewhere
         than the end reorder it, and duplicated ids share one entry)."""
@@ -1809,7 +1822,7 @@ class ObjectsController(ToolController):
             self.objects_changed.emit(changed)
         return True
 
-    def _roster_membership_delta(self, doc, ids):
+    def _roster_membership_delta(self, doc: MapDocument, ids: frozenset[int]) -> bool:
         """_roster_delta when the named ids add or remove objects: exact
         when the document lists unique ids in the roster's order with the
         removed ids gone and the added ones at the end (a placement, a
@@ -1855,7 +1868,7 @@ class ObjectsController(ToolController):
             self.objects_changed.emit(changed)
         return True
 
-    def document_changed(self, *, replaced=False, change=None):
+    def document_changed(self, *, replaced: bool = False, change: Change | None = None) -> None:
         """``change`` (a changes.Change) limits the roster work to the ids it
         names; without one the roster is rebuilt."""
         self._field_states.clear()
@@ -1913,7 +1926,7 @@ class ObjectsController(ToolController):
         self.readout_changed.emit()
         self.hub.view.request_refresh()
 
-    def _validate_ids(self, ids):
+    def _validate_ids(self, ids: list[int] | tuple[int, ...]) -> bool:
         doc = self.session.map_document
         if doc is None:
             self.report("warning", "Open a map")
@@ -1934,11 +1947,11 @@ class ObjectsController(ToolController):
             return False
         return True
 
-    def prepared_target(self):
+    def prepared_target(self) -> PreparedTarget:
         from ..object_fields import PreparedTarget
         return PreparedTarget(id(self.session.map_document), self.selected_ids())
 
-    def validate_target(self, target):
+    def validate_target(self, target: PreparedTarget) -> bool:
         if target.document_id != id(self.session.map_document):
             self.report("warning", "The pending edit's document was replaced")
             return False
@@ -1947,7 +1960,7 @@ class ObjectsController(ToolController):
             return False
         return self._validate_ids(target.objectids)
 
-    def field_state(self, key):
+    def field_state(self, key: str):
         from ..object_fields import field_for, field_gate, MIXED
         doc, ids = self.session.map_document, self.selected_ids()
         preview = doc.preview_bytes if doc is not None else None
@@ -1964,7 +1977,8 @@ class ObjectsController(ToolController):
     # Records kept by the per-record memo before it starts again.
     RECORD_GATE_LIMIT = 20000
 
-    def _record_gate(self, key, record, compute, inputs=None):
+    def _record_gate(self, key: str, record: ObjectInfo, compute: Callable[..., Any],
+                     inputs: Callable[..., Any] | None = None) -> tuple[bool, str] | None:
         """A pure memo of one record's mini-field check: the same record
         object (roster records are immutable; Undo restores the earlier
         ones), else a record with the same ``inputs`` (object_fields.
@@ -1986,7 +2000,7 @@ class ObjectsController(ToolController):
         self._record_gates[memo_key] = (record, result)
         return result
 
-    def _record_payloads(self, record):
+    def _record_payloads(self, record: ObjectInfo) -> Callable[..., Any]:
         """``payloads(mini_id)``: the record's payloads of one mini id, in
         record order, from one grouping per record object."""
         held = self._record_gate_payloads.get(id(record))
@@ -1997,7 +2011,7 @@ class ObjectsController(ToolController):
             held = self._record_gate_payloads[id(record)] = (record, lambda mini_id: index.get(mini_id, ()))
         return held[1]
 
-    def _hold_record_gates(self):
+    def _hold_record_gates(self) -> None:
         """Start the record memo again unless the document, its settings
         revision, the catalogue, the Layer_Z_Adjust reader, the map kind and
         the kernel's write-verification flag are the ones it was built
@@ -2028,7 +2042,7 @@ class ObjectsController(ToolController):
             self._record_gate_contents, self._record_gate_payloads = {}, {}
             self._record_gate_inputs = inputs
 
-    def _drop_stale_field_states(self, preview):
+    def _drop_stale_field_states(self, preview: bytes | None) -> None:
         """The cache holds for one preview and one catalogue object: a
         rebuilt catalogue clears it (an id() key could be reused once the
         old catalogue is freed)."""
@@ -2037,7 +2051,7 @@ class ObjectsController(ToolController):
             self._field_states.clear()
             self._field_preview, self._field_catalogue = preview, xml
 
-    def field_choices(self, key):
+    def field_choices(self, key: str) -> tuple:
         """A choice field's (label, value) pairs for the selection, () when
         the field is not a choice or is disabled."""
         from ..object_fields import field_choices, field_for
@@ -2049,11 +2063,11 @@ class ObjectsController(ToolController):
             self._field_states[cache_key] = field_choices(field_for(key), doc, ids, self.provider) or ()
         return self._field_states[cache_key]
 
-    def set_field(self, key, value, *, target: PreparedTarget | None = None) -> bool:
+    def set_field(self, key: str, value: float | str, *, target: PreparedTarget | None = None) -> bool:
         target = self.prepared_target() if target is None else target
         if not self.validate_target(target): return False
         doc = self.session.map_document
-        def commit():
+        def commit() -> bool:
             doc.set_object_fields(target.objectids, key, value)
             return True
         return bool(self._edit(commit, refusal_level="warning"))
@@ -2075,7 +2089,8 @@ class ObjectsController(ToolController):
         positions = {oid: (*doc.object(oid).position[:2], z) for oid in target.objectids}
         return bool(self._edit(lambda: doc.move_objects(positions)))
 
-    def property_operations(self, key, value, *, target):
+    def property_operations(self, key: str, value: float | str | tuple[float, float], *,
+                            target: PreparedTarget) -> list[ObjectOperation]:
         """Validate and plan the same frozen-target operation used at commit."""
         if not self.validate_target(target):
             raise ValueError("The pending target is unavailable (replaced, missing or hidden)")
@@ -2101,7 +2116,7 @@ class ObjectsController(ToolController):
         return operations
 
     # The ± mode (X3, P8-D10 c): typed numbers add to each object's own value.
-    def _relative_targets(self, key, target):
+    def _relative_targets(self, key: str, target: PreparedTarget) -> tuple[tuple[int, int, int], tuple, int]:
         """(ids with a value, ids without one, locked count) of ``target``,
         through the lock hook; a field's gate is checked on the ids with a
         value (refusal raises ValueError after a warning)."""
@@ -2126,7 +2141,8 @@ class ObjectsController(ToolController):
                 raise ValueError(reason)
         return valued, missing, locked
 
-    def _apply_offset(self, doc, key, delta, ids):
+    def _apply_offset(self, doc: MapDocument, key: str, delta: tuple[float, float],
+                      ids: tuple[int, int, int]) -> tuple[bool, tuple]:
         """The offset write of ``key`` on ``ids``: (changed, skipped ids)."""
         from ..object_fields import field_for
         if key == "xy":
@@ -2139,10 +2155,10 @@ class ObjectsController(ToolController):
         return bool(written), skipped
 
     @staticmethod
-    def _zero_delta(key, delta):
+    def _zero_delta(key: str, delta: tuple[float, float]) -> bool:
         return all(not v for v in delta) if key == "xy" else not delta
 
-    def relative_state(self, key):
+    def relative_state(self, key: str) -> tuple[bool, str]:
         """(enabled, reason) of a ± field: its gate on the selected objects
         that have a value (the others are skipped)."""
         from ..object_fields import display_value, field_for, field_gate
@@ -2158,7 +2174,8 @@ class ObjectsController(ToolController):
             return False, f"No selected object has a {field.label}"
         return field_gate(field, doc, valued, hidden_ids=self._hidden, provider=self.provider)
 
-    def offset_operations(self, key, delta, *, target):
+    def offset_operations(self, key: str, delta: tuple[float, float], *,
+                          target: PreparedTarget) -> list[ObjectOperation]:
         """Validate and plan the ± edit ``offset_field`` commits, without
         staging it (the pending edit's stage)."""
         from copy import copy
@@ -2171,7 +2188,7 @@ class ObjectsController(ToolController):
         self._apply_offset(scratch, key, delta, ids)
         return operations
 
-    def offset_field(self, key, delta, *, target=None) -> bool:
+    def offset_field(self, key: str, delta: tuple[float, float], *, target: PreparedTarget | None = None) -> bool:
         """Add ``delta`` to each target's own ``key`` (x/y as "xy", "z", or
         a field key): one "Offset ..." entry. Objects with no stored value
         are skipped and counted; a delta of 0 changes nothing."""
@@ -2199,14 +2216,14 @@ class ObjectsController(ToolController):
         self.report("info", f"Offset {label} on {len(ids)} objects{notes}")
         return True
 
-    def can_place(self):
+    def can_place(self) -> bool:
         editable, _, _ = self.capabilities()
         choice = self.get("placement_type")
         provider = self.provider
         return bool(editable and choice is not None and provider is not None and provider.enabled(choice)
                     and not self.active())
 
-    def record_value(self, name):
+    def record_value(self, name: str):
         doc, ids = self.session.map_document, self.selected_ids()
         if doc is None or len(ids) != 1:
             return None
@@ -2215,12 +2232,12 @@ class ObjectsController(ToolController):
         except Exception:
             return None
 
-    def commit_record(self, name, value):
+    def commit_record(self, name: str, value) -> bool:
         if "heading" in value:
             return self.rotate_object(value["objectid"], value["heading"]) is not None
         return self.move_object(value["objectid"], value["x"], value["y"], value.get("z")) is not None
 
-    def _edit(self, operation, *, refusal_level="error"):
+    def _edit(self, operation: Callable[..., Any], *, refusal_level: str = "error"):
         try:
             return operation()
         except Exception as exc:
@@ -2229,13 +2246,13 @@ class ObjectsController(ToolController):
             return None
 
     # Commands.
-    def delete(self, objectids=None):
+    def delete(self, objectids: Sequence[int] | None = None) -> bool | None:
         doc = self.session.map_document
         ids = tuple(self.session.selection if objectids is None else objectids)
         if self._validate_ids(ids):
             return self._edit(lambda: doc.delete_objects(ids))
 
-    def rotate(self, delta=15.0, *, objectids=None):
+    def rotate(self, delta: float = 15.0, *, objectids: Sequence[int] | None = None) -> bool | None:
         prefabs = getattr(self.hub, "prefabs", None)
         if objectids is None and prefabs is not None and prefabs.armed():
             return prefabs.rotate_ghost(delta)      # the ghost turns; no object changes
@@ -2252,7 +2269,8 @@ class ObjectsController(ToolController):
         from .. import object_ops
         return object_ops.unlocked(self.session.map_document, self.selected_ids())
 
-    def _bulk(self, label, apply, done, *, ids=None, locked=0):
+    def _bulk(self, label: str, apply: Callable[..., Any], done: Callable[..., Any], *, ids=None,
+              locked: int = 0) -> bool:
         """Run ``apply(doc, ids) -> bool`` on the unlocked targets and report
         ``done(n)``, or "{label}: nothing to change" when it changed nothing."""
         from ..object_ops import locked_note
@@ -2272,28 +2290,28 @@ class ObjectsController(ToolController):
         self.hub.notify_actions()
         return True
 
-    def _points(self, doc, ids):
+    def _points(self, doc: MapDocument, ids: tuple[int, int, int]) -> dict[int, tuple[float, float]]:
         return {oid: tuple(doc.object(oid).position[:2]) for oid in ids}
 
-    def align(self):
+    def align(self) -> bool:
         from .. import arrange
         axis, to = self.get("align_axis"), self.get("align_to")
         return self._bulk("Align objects", lambda doc, ids: doc.move_objects_keeping_offset(
             arrange.align(self._points(doc, ids), axis.lower(), to.lower()), label="Align objects"),
             lambda n: f"Aligned {n} objects ({axis} {to})")
 
-    def distribute(self):
+    def distribute(self) -> bool:
         from .. import arrange
         axis = self.get("align_axis")
         return self._bulk("Distribute objects", lambda doc, ids: doc.move_objects_keeping_offset(
             arrange.distribute(self._points(doc, ids), axis.lower()), label="Distribute objects"),
             lambda n: f"Distributed {n} objects on {axis}")
 
-    def arrange_circle(self):
+    def arrange_circle(self) -> bool:
         from .. import arrange
         radius, start, facing = self.get("circle_radius"), self.get("circle_start"), self.get("circle_facing")
 
-        def apply(doc, ids):
+        def apply(doc: MapDocument, ids: tuple[int, int, int]) -> bool:
             points = self._points(doc, ids)
             placed = arrange.circle(points, radius, start)
             centre = (sum(x for x, _ in points.values()) / len(points),
@@ -2305,28 +2323,28 @@ class ObjectsController(ToolController):
         return self._bulk("Arrange on circle", apply,
                           lambda n: f"Arranged {n} objects on a circle of radius {radius:g}")
 
-    def arrange_grid(self):
+    def arrange_grid(self) -> bool:
         from .. import arrange
         columns, spacing = self.get("grid_columns"), self.get("grid_spacing")
         return self._bulk("Arrange on grid", lambda doc, ids: doc.move_objects_keeping_offset(
             arrange.grid(self._points(doc, ids), columns, spacing), label="Arrange on grid"),
             lambda n: f"Arranged {n} objects on a {columns}-column grid")
 
-    def snap_headings(self):
+    def snap_headings(self) -> bool:
         from .. import arrange
         step = self.get("snap_step")
         return self._bulk("Snap headings", lambda doc, ids: doc.rotate_objects(
             {oid: arrange.snap_heading(doc.object(oid).rotation[2], step) for oid in ids}, label="Snap headings"),
             lambda n: f"Snapped {n} headings to {step}°")
 
-    def face_point(self):
+    def face_point(self) -> bool:
         """Arm Face a point: the next Select press on the ground turns the
         selection to face it. Esc, a mode, tool or map change disarms it."""
         self.face_pending = True
         self.report("info", "Click the point to face (Esc cancels)")
         return True
 
-    def face_at(self, point) -> bool:
+    def face_at(self, point: tuple[float, float, float]) -> bool:
         from .. import arrange
         self.face_pending = False
         x, y = float(point[0]), float(point[1])
@@ -2334,18 +2352,18 @@ class ObjectsController(ToolController):
             {oid: arrange.face(doc.object(oid).position[:2], (x, y)) for oid in ids}, label="Face point"),
             lambda n: f"{n} objects face ({x:.0f}, {y:.0f})")
 
-    def drop_to_terrain(self):
+    def drop_to_terrain(self) -> bool:
         return self._bulk("Drop to terrain", lambda doc, ids: doc.drop_objects_to_terrain(ids),
                           lambda n: f"Dropped {n} objects to the terrain")
 
-    def raise_by(self):
+    def raise_by(self) -> bool:
         offset = self.get("raise_offset")
         return self._bulk("Raise by", lambda doc, ids: doc.offset_objects_z(
             {oid: offset for oid in ids}, label="Raise by"), lambda n: f"Raised {n} objects by {offset:g}")
 
     # Select by (X3).
     @staticmethod
-    def _shift_held():
+    def _shift_held() -> bool:
         from PySide6.QtCore import Qt
         from PySide6.QtGui import QGuiApplication
         return bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -2355,7 +2373,7 @@ class ObjectsController(ToolController):
     def select_by_type(self): return self.select_by("type", add=self._shift_held())
     def select_in_zone(self): return self.select_by("zone", add=self._shift_held())
 
-    def select_by(self, kind, *, add) -> int:
+    def select_by(self, kind: str, *, add: bool) -> int:
         """Select the visible, unlocked objects that share the primary's
         owner, category, type or AI zone, the primary last; ``add`` adds
         them to the selection. Returns how many were selected."""
@@ -2422,14 +2440,14 @@ class ObjectsController(ToolController):
         return len(ids)
 
     # Replace type (X3).
-    def lasso_polygon(self):
+    def lasso_polygon(self) -> tuple[tuple[float, float], ...] | None:
         """The last object lasso's outline in world (x, y), or None."""
         return self._lasso_polygon
 
-    def set_lasso_polygon(self, polygon):
+    def set_lasso_polygon(self, polygon: list[tuple[float, float]] | None) -> None:
         self._lasso_polygon = None if polygon is None else tuple(tuple(map(float, p)) for p in polygon)
 
-    def replace_candidates(self, from_crc, scope) -> tuple[tuple[int, ...], int]:
+    def replace_candidates(self, from_crc: int | None, scope: str) -> tuple[tuple[int, ...], int]:
         """The visible objects of ``from_crc`` in ``scope``, through the lock
         hook: (ids, locked). "Selection" with no From type is every selected
         object."""
@@ -2455,7 +2473,8 @@ class ObjectsController(ToolController):
             ids = tuple(o.objectid for o in objects)
         return object_ops.unlocked(doc, ids)
 
-    def replace_type(self, from_crc=None, to=None, scope=None):
+    def replace_type(self, from_crc: int | None = None, to: TemplateChoice | None = None,
+                     scope: str | None = None) -> ReplaceResult | None:
         """Replace type: with no arguments, the host's dialog; with them, the
         command (one "Replace type" entry, the new ids selected)."""
         from .. import cinematic
@@ -2494,11 +2513,11 @@ class ObjectsController(ToolController):
         self.hub.notify_actions()
         return result
 
-    def _ordered_selection(self):
+    def _ordered_selection(self) -> list[int]:
         doc = self.session.map_document
         return list(self.session.selection)
 
-    def copy(self):
+    def copy(self) -> list[ObjectClipboardEntry] | None:
         doc, ids = self.session.map_document, self._ordered_selection()
         if not self._validate_ids(self.session.selection):
             return None
@@ -2521,7 +2540,7 @@ class ObjectsController(ToolController):
         self.hub.notify_actions()
         return clipboard
 
-    def paste(self, point=None):
+    def paste(self, point: tuple[float, ...] | None = None) -> list[int] | None:
         doc = self.session.map_document
         if point is None:
             point = self.host._paste_point()
@@ -2547,18 +2566,18 @@ class ObjectsController(ToolController):
             self.select(ids)
         return ids
 
-    def move_object(self, oid, x, y, z=None):
+    def move_object(self, oid: int, x: float, y: float, z=None) -> bool | None:
         doc = self.session.map_document
         if self._validate_ids([oid]):
             return self._edit(lambda: doc.move_object(oid, x, y, z=z))
 
-    def rotate_object(self, oid, heading):
+    def rotate_object(self, oid: int, heading: float) -> bool | None:
         doc = self.session.map_document
         if self._validate_ids([oid]):
             return self._edit(lambda: doc.rotate_object(oid, heading))
 
     # Drag gesture (transient; dropped by close_transients).
-    def begin_drag(self, gx, gy):
+    def begin_drag(self, gx: float, gy: float) -> None:
         doc = self.session.map_document
         if doc is None or not doc.objects_editable or not self._validate_ids(self.session.selection):
             return
@@ -2566,7 +2585,8 @@ class ObjectsController(ToolController):
         self._drag_origin = np.array(grid_to_world(gx, gy))
         self._drag_positions = {oid: doc.object(oid).position[:2] for oid in self.session.selection}
 
-    def move_drag(self, gx, gy, keep_z, *, resolved=None, consulted=None):
+    def move_drag(self, gx: float, gy: float, keep_z: bool, *,
+                  resolved: dict[int, tuple[float, float, float]] | None = None, consulted: dict | None = None) -> None:
         if self._drag_origin is None:
             return
         doc = self.session.map_document
@@ -2585,7 +2605,7 @@ class ObjectsController(ToolController):
         positions = {oid: tuple(np.asarray(position) + delta) for oid, position in self._drag_positions.items()}
         snap = self.get("cell_snap")
 
-        def stage():
+        def stage() -> bool:
             # A preview's snapped positions stage only through the
             # document's boundary, which reads the current footprints
             #; unsnapped ones consulted none.
@@ -2601,29 +2621,32 @@ class ObjectsController(ToolController):
         if automatic and not changed:
             doc.history.cancel_stroke()
 
-    def end_drag(self):
+    def end_drag(self) -> None:
         self._drag_origin = self._drag_positions = None
         self._drag_pending = None
 
-    def preview_drag(self, gx, gy, keep_z, *, resolved=None, consulted=None):
+    def preview_drag(self, gx: float, gy: float, keep_z: bool, *,
+                     resolved: dict[int, tuple[float, float, float]] | None = None,
+                     consulted: dict | None = None) -> None:
         """Retain input and running positions without kernel work on motion
         (``consulted``: the footprints a snapped resolution read)."""
         if self._drag_origin is not None:
             self._drag_pending = (gx, gy, keep_z, resolved, consulted)
 
-    def finish_drag(self):
+    def finish_drag(self) -> None:
         pending, self._drag_pending = self._drag_pending, None
         if pending is not None:
             self.move_drag(*pending[:3], resolved=pending[3], consulted=pending[4])
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.cancel_transients()
         self.spline.cancel(quiet=True)
         self.density.cancel_field(quiet=True)
 
     # Placement.
-    def placement_geometry(self, gx, gy, endx, endy, line):
+    def placement_geometry(self, gx: float, gy: float, endx: float, endy: float, line: bool,
+                           ) -> tuple[list[tuple], float, bool]:
         from ..placement_tools import facing_angle, line_positions
         press, cursor = grid_to_world(gx, gy), grid_to_world(endx, endy)
         heading = facing_angle(press, cursor)
@@ -2633,7 +2656,7 @@ class ObjectsController(ToolController):
         step, fallback = self.line_step(self.get("placement_type"))
         return line_positions(press, cursor, step), heading, fallback
 
-    def line_step(self, choice):
+    def line_step(self, choice: TemplateChoice | None) -> tuple[float, bool]:
         """The line tool's step for ``choice``: Spacing plus the model's X
         extent, or Spacing + 20 when the bounds are unavailable (the second
         value says so). The extent is read once per type and cached."""
@@ -2678,7 +2701,8 @@ class ObjectsController(ToolController):
         self.report("info", f"Placement preview: {len(points)} objects" + (FALLBACK_NOTE if fallback else ""))
         return positions
 
-    def place(self, points, heading, fallback, line):
+    def place(self, points: list[tuple[float, float]] | tuple[tuple[float, float], ...], heading: float, fallback: bool,
+              line: bool) -> list[int] | None:
         doc, choice = self.session.map_document, self.get("placement_type")
         label = "Place line" if line else "Place object"
         if self.team_once(choice):

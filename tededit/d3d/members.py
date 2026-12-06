@@ -17,10 +17,10 @@ from __future__ import annotations
 
 import math
 import zlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -49,13 +49,14 @@ class MemberInstance:
     index: int = 0       # the member's place among its company's spawned members
 
 
-def formation_step(box):
+def formation_step(box: tuple[np.ndarray | tuple[float, float, float], np.ndarray | tuple[float, float, float]],
+                   ) -> float:
     """1.2 x the larger of the box's x width and y depth (pass54 §1.2)."""
     low, high = (np.asarray(b, dtype=np.float64) for b in box)
     return STEP_FACTOR * float(max(high[0] - low[0], high[1] - low[1]))
 
 
-def candidates(centre, step, limit=SEARCH_LIMIT):
+def candidates(centre: tuple[float, float], step: float, limit: float = SEARCH_LIMIT):
     """(x, y) candidates in the editor's order: the centre, then ring k at
     radius k * step for angles 0, 22.5, ..., 360 (360 repeats 0, as the
     editor's loop does), while the radius is under ``limit``."""
@@ -70,7 +71,8 @@ def candidates(centre, step, limit=SEARCH_LIMIT):
         k += 1
 
 
-def box_xy(box, matrix=None):
+def box_xy(box: tuple[np.ndarray | tuple[float, float, float], np.ndarray | tuple[float, float, float]],
+           matrix: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(centre, extents) on x and y of a (low, high) box: raw without a matrix,
     else through the row-vector placement (centre through M, extents through
     |M|: FUN_1401cdaf0)."""
@@ -85,7 +87,7 @@ def box_xy(box, matrix=None):
     return world_centre[:2], world_extents[:2]
 
 
-def overlaps(a_centre, a_extents, b_centre, b_extents):
+def overlaps(a_centre: tuple[float, float], a_extents: np.ndarray, b_centre: np.ndarray, b_extents: np.ndarray) -> bool:
     """AABB overlap on x and y (the editor's z compare is degenerate)."""
     return (abs(a_centre[0] - b_centre[0]) <= a_extents[0] + b_extents[0]
             and abs(a_centre[1] - b_centre[1]) <= a_extents[1] + b_extents[1])
@@ -94,17 +96,19 @@ def overlaps(a_centre, a_extents, b_centre, b_extents):
 class Occupancy:
     """World boxes (centre, extents on x and y) that block candidates."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.boxes = []
 
-    def add(self, centre, extents):
+    def add(self, centre: np.ndarray, extents: np.ndarray) -> None:
         self.boxes.append((np.asarray(centre, dtype=np.float64), np.asarray(extents, dtype=np.float64)))
 
-    def blocks(self, centre, extents):
+    def blocks(self, centre: tuple[float, float], extents: np.ndarray) -> bool:
         return any(overlaps(centre, extents, c, e) for c, e in self.boxes)
 
 
-def free_position(centre, box, blocked, *, limit=SEARCH_LIMIT):
+def free_position(centre: tuple[float, float],
+                  box: tuple[np.ndarray | tuple[float, float, float], np.ndarray | tuple[float, float, float]],
+                  blocked: Callable[..., Any], *, limit: float = SEARCH_LIMIT) -> tuple[float, float] | None:
     """The first candidate whose member box (``box`` translated to it) the
     ``blocked(centre_xy, extents_xy, point_xy)`` predicate clears; None
     within ``limit``. ``point_xy`` is the candidate itself (the editor's cell
@@ -116,7 +120,7 @@ def free_position(centre, box, blocked, *, limit=SEARCH_LIMIT):
     return None
 
 
-def idle_animation(otype):
+def idle_animation(otype) -> str:
     """``<stem>_IDLE_00.ALA`` of the type's Land_Model_Anim_Override_Name,
     else of its land model (pass45 §4: Rebel and Bothan members override to
     RI_INFANTRY, the Stormtrooper to its own EI_TROOPER)."""
@@ -125,12 +129,14 @@ def idle_animation(otype):
     return stem + IDLE_SUFFIX
 
 
-def idle_frame(rng, frames):
+def idle_frame(rng: np.random.Generator, frames: int) -> int:
     """The member's idle frame: one integer draw from the company's generator."""
     return int(rng.integers(frames))
 
 
-def spawn_members(company, otype, *, terrain_height, blocked, resolve_type, collision_box, frame_count, seed=None):
+def spawn_members(company: ObjectInfo, otype, *, terrain_height: Callable[..., Any], blocked: Callable[..., Any] | None,
+                  resolve_type: Callable[..., Any], collision_box: Callable[..., Any], frame_count: Callable[..., Any],
+                  seed: int | None = None) -> tuple[tuple, tuple]:
     """(members, report lines) for one company. ``resolve_type(name)`` gives
     the member ObjectType or None; ``collision_box(model_file)`` its (low,
     high) collision box or None when the model is not loaded;
@@ -151,7 +157,7 @@ def spawn_members(company, otype, *, terrain_height, blocked, resolve_type, coll
     members, reports, missing = [], [], set()
     prefix = f"{oid} {otype.name}: "
 
-    def is_blocked(c, e, point):
+    def is_blocked(c: tuple[float, float], e: np.ndarray, point: tuple[float, float]) -> bool:
         return occupied.blocks(c, e) or (blocked is not None and bool(blocked(c, e, point)))
 
     for index, name in enumerate(otype.company_units, 1):
@@ -197,7 +203,7 @@ RAY_STEP = 4.            # TED-Edit's march step along the ray (THEORY: the edit
 NEIGHBOURS = ((0, 0), (1, 0), (0, 1), (-1, 0), (0, -1))
 
 
-def _clear_cells(passability):
+def _clear_cells(passability: np.ndarray | None) -> np.ndarray | None:
     """Cells the formation may use: the code carries no bit but Clear (1)
     (DECOMPILED FUN_1401f85e0, pass54 §1.2 (4)); None accepts every cell."""
     if passability is None:
@@ -209,7 +215,7 @@ def _clear_cells(passability):
 BUCKET = 64.             # the blockers' lookup grid (world units); exact, only a speed-up
 
 
-def _buckets(centre, extents):
+def _buckets(centre: tuple[float, float], extents: tuple[float, float]):
     """The lookup buckets a closed box covers: any two boxes that overlap share one."""
     x0, x1 = math.floor((centre[0] - extents[0]) / BUCKET), math.floor((centre[0] + extents[0]) / BUCKET)
     y0, y1 = math.floor((centre[1] - extents[1]) / BUCKET), math.floor((centre[1] + extents[1]) / BUCKET)
@@ -223,21 +229,22 @@ class Blockers:
     sit in a BUCKET grid, so a candidate tests only the boxes near it (the
     editor's spatial query); the answer equals testing every box."""
 
-    def __init__(self, clear=None, boxes=()):
+    def __init__(self, clear: np.ndarray | None = None, boxes: list | tuple = ()) -> None:
         self.clear = clear
         self.boxes = []
         self._grid = {}
         for centre, extents in boxes:
             self.add(centre, extents)
 
-    def add(self, centre, extents):
+    def add(self, centre: np.ndarray, extents: np.ndarray) -> None:
         box = (float(centre[0]), float(centre[1]), float(extents[0]), float(extents[1]))
         index = len(self.boxes)
         self.boxes.append(box)
         for bucket in _buckets(box[:2], box[2:]):
             self._grid.setdefault(bucket, []).append(index)
 
-    def blocked(self, centre, extents, point=None):
+    def blocked(self, centre: tuple[float, float], extents: np.ndarray | tuple[float, float],
+                point: tuple[float, float] | None = None) -> bool:
         """Whether the member box (``centre``, ``extents``) overlaps a box or
         the candidate ``point`` (the box centre when None) lies in a cell
         that is not Clear: the editor tests the candidate's cell, and the
@@ -323,14 +330,14 @@ def company_members(objects: Iterable[ObjectInfo], assets: ObjectAssets | None, 
         placed_boxes = placed_blocker_boxes(objects, assets, hidden)
     blockers = Blockers(_clear_cells(passability), placed_boxes)
 
-    def collision(model_file):
+    def collision(model_file: str) -> tuple[np.ndarray, np.ndarray] | None:
         model = assets.models.get(model_file)
         if model is None:
             return None
         box = collision_box(model)
         return UNIT_BOX if box is None else box
 
-    def frames(animation):
+    def frames(animation: str) -> int | None:
         parsed = assets.animations.get(animation)
         return None if parsed is None else int(parsed.frame_count)
 
@@ -360,7 +367,10 @@ def memberless_team_ids(objects: Iterable[ObjectInfo], assets: ObjectAssets, hei
     return [objectid for objectid, spawned in members.items() if not spawned]
 
 
-def occluded_mask(positions, eye, heights, boxes=None, own=None):
+def occluded_mask(positions: list[tuple[float, float, float]] | np.ndarray,
+                  eye: np.ndarray | tuple[float, float, float], heights: np.ndarray | None,
+                  boxes: tuple[list | np.ndarray, list | np.ndarray] | None = None,
+                  own: list[int] | np.ndarray | None = None) -> np.ndarray:
     """Which of the ``positions`` (n, 3) are occluded from ``eye``: for each,
     rays from the terrain sample of its cell (floor(x / cell + 0.5)) and of
     the four neighbouring cells, starting RAY_START_ABOVE over the sample,
@@ -404,7 +414,8 @@ REACH = RAY_LENGTH + 2 * CELL_SIZE    # a ray starts within a cell of its positi
 WIDE = 64.                            # a box wider than this is paired with every position
 
 
-def _reachable_pairs(positions, centres, extents, own=None):
+def _reachable_pairs(positions: list[tuple[float, float, float]] | np.ndarray, centres: np.ndarray, extents: np.ndarray,
+                     own: list[int] | np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(position index, box index) pairs a ray could enter: the boxes in the
     3 x 3 REACH + WIDE buckets around each position (a box's centre lies
     within REACH + its extent of a position it can block), the few boxes
@@ -452,12 +463,14 @@ def _reachable_pairs(positions, centres, extents, own=None):
     return pi[keep], bi[keep]
 
 
-def _bucket_keys(cells, span):
+def _bucket_keys(cells: np.ndarray, span: float) -> np.ndarray:
     """One sortable int64 per (kx, ky) bucket (offset so negatives sort too)."""
     return (cells[:, 0] + span // 2) * span + (cells[:, 1] + span // 2)
 
 
-def _rays_hit_boxes(starts, direction, length, boxes, own=None, chunk=65536):
+def _rays_hit_boxes(starts: np.ndarray, direction: np.ndarray, length: np.ndarray,
+                    boxes: tuple[list | np.ndarray, list | np.ndarray],
+                    own: list[int] | np.ndarray | None = None, chunk: int = 65536) -> np.ndarray:
     """Whether any of each position's rays (segments of ``length``) enters
     one of the (centre, half extents) ``boxes`` from outside, the position's
     ``own`` box left out. A ray that starts inside a box does not count: a

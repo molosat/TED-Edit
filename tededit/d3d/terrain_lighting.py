@@ -1,5 +1,7 @@
 """Pure terrain constants from kernel field values, following pass40 section 3."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 import math
 
@@ -8,12 +10,12 @@ import numpy as np
 from .. import fields, kernel
 
 
-def light_direction(z, tilt):
+def light_direction(z: float, tilt: float) -> np.ndarray:
     z, t = math.radians(z), math.radians(tilt)
     return np.array((math.cos(t)*math.sin(z), -math.cos(t)*math.cos(z), math.sin(t)), dtype=np.float32)
 
 
-def texgen(scale=100., z=0., tilt=0.):
+def texgen(scale: float = 100., z: float = 0., tilt: float = 0.) -> tuple[np.ndarray, np.ndarray]:
     if not math.isfinite(scale) or scale <= 0:
         scale = 100.
     z, t = math.radians(z), math.radians(tilt)
@@ -21,11 +23,11 @@ def texgen(scale=100., z=0., tilt=0.):
             np.array((math.sin(z)*math.cos(t), math.cos(z)*math.cos(t), -math.sin(t), 0), dtype=np.float32)/scale)
 
 
-def fog_values(start, end):
+def fog_values(start: float, end: float) -> np.ndarray:
     return np.array((1/(start-end), -end/(start-end)) if start != end else (0, 1), dtype=np.float32)
 
 
-def sph_matrices(lights, ambient=(0, 0, 0)):
+def sph_matrices(lights: list, ambient: np.ndarray | tuple[float, float, float] = (0, 0, 0)) -> np.ndarray:
     """Project directional RGB lights onto the nine real SH basis functions."""
     sh = np.zeros((9, 3), dtype=np.float64)
     for colour, direction in lights:
@@ -49,7 +51,7 @@ _ENV_MARKER = (("c", 1), ("c", 0x100), ("c", 8))
 _ENV_LIST = (("c", 1), ("c", 0x100), ("c", 4))
 
 
-def _env_marker(document):
+def _env_marker(document) -> tuple[bytes, int] | None:
     """The marker record's bytes and the list's record count from the field
     view's parse (``fields.view``, which every lighting read shares), or None
     if they cannot be read."""
@@ -67,7 +69,7 @@ def _env_marker(document):
     return bytes(payload), len(children)
 
 
-def settings_revision(document):
+def settings_revision(document) -> tuple:
     """Objects whose identities change whenever terrain_lighting's reads can:
     a MapDocument's settings revision, else the preview bytes."""
     if document is None:
@@ -78,7 +80,7 @@ def settings_revision(document):
     return (getattr(document, "preview_bytes", None),)
 
 
-def same_lighting(a, b):
+def same_lighting(a, b) -> bool:
     """Whether two lightings (or any of their values) are equal, arrays by
     dtype, shape and content."""
     if a is b:
@@ -96,7 +98,7 @@ def same_lighting(a, b):
     return bool(a == b)
 
 
-def current_environment(document):
+def current_environment(document) -> int:
     """The map's current environment index.
 
     Every scene asks on each document change. The document shares the read
@@ -132,7 +134,8 @@ def current_environment(document):
     return 0
 
 
-def _read(document, name, target, default):
+def _read(document, name: str, target: dict[str, float] | None,
+          default: float | str | tuple[float, float, float] | None) -> float | str | tuple[float, float, float] | None:
     if document is None or not hasattr(document, "preview_bytes"):
         return default
     overrides = getattr(document, "colour_overrides", None)
@@ -185,7 +188,7 @@ class TerrainLighting:
     cloud: tuple = (500., (0., 0.))
 
 
-def cloud_planes(lighting, seconds):
+def cloud_planes(lighting: TerrainLighting, seconds: float) -> tuple[np.ndarray, np.ndarray]:
     """m_cloudTexU and m_cloudTexV at scene time ``seconds``.
 
     DECOMPILED (pass49): FUN_1400fca20 inverts diag(size) with translation
@@ -202,9 +205,9 @@ def cloud_planes(lighting, seconds):
             np.array((0, inverse, 0, -(np.float32(vy) * t) / size), dtype=np.float32))
 
 
-def terrain_lighting(document, slots=(), layer_names=()):
+def terrain_lighting(document, slots: list[int] | np.ndarray | tuple = (), layer_names: tuple = ()) -> TerrainLighting:
     env = current_environment(document)
-    def e(name, default):
+    def e(name: str, default: float | str | tuple[float, float, float]) -> float | str | tuple[float, float, float]:
         return _read(document, "env."+name, {"env": env}, default)
     sun_colour, intensity = tuple(map(float, e("sun_diffuse", (1, 1, 1)))), float(e("sun_intensity", .75))
     sun = np.asarray(sun_colour, dtype=np.float32) * intensity
@@ -234,7 +237,7 @@ def terrain_lighting(document, slots=(), layer_names=()):
                  "m_cloudTexV": np.array((0, 1/size, 0, 0), dtype=np.float32)}
     layers = {}
     for slot in slots:
-        def l(name, default):
+        def l(name: str, default: int | str | tuple[float, float, float]) -> float | str | tuple[float, float, float]:
             return _read(document, "terrain.layer_"+name, {"slot": int(slot)}, default)
         u, v = texgen(l("texture_scale", 100), l("z_angle", 0), l("tilt_angle", 0))
         colour = layer_names[slot] if slot < len(layer_names) else ""
@@ -256,7 +259,7 @@ def terrain_lighting(document, slots=(), layer_names=()):
                            (float(size), _cloud_velocity(e("wind_speed2", 0.), e("wind_heading", 0.))))
 
 
-def _cloud_velocity(speed, heading):
+def _cloud_velocity(speed: float, heading: float) -> tuple[float, float]:
     """wind_speed2 * (cos h, sin h), h = wind_heading in degrees (FUN_1401e94f0)."""
     h = np.float32(heading) * np.float32(2 * np.pi) / np.float32(360)
     speed = np.float32(speed)

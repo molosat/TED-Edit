@@ -16,16 +16,23 @@ Pure numpy, no Qt and no device, so the view and render_capture share one recipe
   only (DECOMPILED FUN_1401e9d90, identity object transform DAT_140bcf640).
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..alo import AloError, engine_vertices, parse_alo, static_meshes
 from ..terrain import CELL_SIZE
 from .terrain_lighting import _read, current_environment, sph_matrices
+
+if TYPE_CHECKING:
+    from ..document import MapDocument
+    from .terrain_lighting import TerrainLighting
 
 PRIMARY, SECONDARY = 0, 1
 CATEGORIES = {("land", PRIMARY): "LandPrimarySkydome", ("land", SECONDARY): "LandSecondarySkydome",
@@ -52,7 +59,7 @@ CUBE_NEAR, CUBE_FAR = 10., 10000.
 CUBE_SUN_INTENSITY = .5
 
 
-def cube_views():
+def cube_views() -> tuple[np.ndarray, ...]:
     views = []
     for rows in _FACE_ROWS:
         v = np.eye(4, dtype=np.float32)
@@ -61,7 +68,7 @@ def cube_views():
     return tuple(views)
 
 
-def cube_projection():
+def cube_projection() -> np.ndarray:
     a, b = CUBE_FAR / (CUBE_NEAR - CUBE_FAR), CUBE_NEAR * CUBE_FAR / (CUBE_NEAR - CUBE_FAR)
     return np.array(((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, a, -1), (0, 0, b, 0)), dtype=np.float32)
 
@@ -84,7 +91,7 @@ class SkySettings:
     clear: tuple | None    # main-frame clear colour (r, g, b) in 0..1
 
     @property
-    def request(self):
+    def request(self) -> SkyRequest:
         return SkyRequest(self.kind, self.names)
 
 
@@ -110,16 +117,16 @@ class SkyAssets:
     failures: tuple = ()
 
 
-def document_kind(document):
+def document_kind(document: MapDocument) -> str:
     return "space" if getattr(document, "kind", "land") == "space" else "land"
 
 
-def _name(document, field, env):
+def _name(document: MapDocument, field: str, env: int) -> str:
     value = _read(document, field, {"env": env}, None)
     return value.strip() if isinstance(value, str) else ""
 
 
-def sky_settings(document, env=None):
+def sky_settings(document, env: int | None = None) -> SkySettings | None:
     """Dome names, angles and the clear colour, or None without a document.
 
     Pass the current environment when it is known: reading it is not free.
@@ -130,7 +137,7 @@ def sky_settings(document, env=None):
         env = current_environment(document)
     kind = document_kind(document)
     names = (_name(document, "env.skydome_primary", env), _name(document, "env.skydome_secondary", env))
-    def f(field):
+    def f(field: str) -> float:
         return float(_read(document, "env." + field, {"env": env}, 0.) or 0.)
     angles = ((f("dome1_tilt"), f("dome1_z")), (f("dome2_tilt"), f("dome2_z")))
     if kind == "land":
@@ -147,7 +154,7 @@ def sky_settings(document, env=None):
     return SkySettings(kind, int(env), names, angles, clear)
 
 
-def _xml_root(data):
+def _xml_root(data: bytes):
     try:
         from ..kernel import import_kernel_module
         parser = import_kernel_module("xml_tolerant")
@@ -163,33 +170,33 @@ def _children(node):
     return list(children) if children is not None else list(node)
 
 
-def _text(node):
+def _text(node) -> str:
     return (getattr(node, "text", "") or "").strip()
 
 
-def _bool(text):
+def _bool(text: str) -> bool:
     return text.strip().lower() in ("yes", "true", "1")
 
 
-def _float(text, default):
+def _float(text: str | None, default: float) -> float:
     try:
         return float(text)
     except (TypeError, ValueError):
         return default
 
 
-def _xml_name(node):
+def _xml_name(node) -> str | None:
     return next((value for key, value in node.attrib.items() if key.casefold() == "name"), None)
 
 
-def _dome_type(node, category, slot, model_tag):
+def _dome_type(node, category: str, slot: int, model_tag: str) -> DomeType:
     fields = {c.tag.upper(): _text(c) for c in _children(node)}
     return DomeType(slot, category, _xml_name(node), fields.get(model_tag, ""),
                     _float(fields.get("SCALE_FACTOR"), 1.), _float(fields.get("LAYER_Z_ADJUST"), 0.),
                     _bool(fields.get("IN_BACKGROUND", "")), int(_float(fields.get("SORT_ORDER_ADJUST"), 0)))
 
 
-def parse_dome_types(data, category, slot, model_tag):
+def parse_dome_types(data: bytes, category: str, slot: int, model_tag: str) -> dict[str, DomeType]:
     """Name (casefold) -> DomeType for every ``category`` entry of one XML file."""
     out = {}
     for child in _children(_xml_root(data)):
@@ -198,14 +205,14 @@ def parse_dome_types(data, category, slot, model_tag):
     return out
 
 
-def _dome_from(element, kind, slot):
+def _dome_from(element, kind: str, slot: int) -> DomeType | None:
     category = CATEGORIES[kind, slot]
     if element is None or element.tag.casefold() != category.casefold():
         return None
     return _dome_type(element, category, slot, MODEL_TAGS[kind])
 
 
-def find_dome_types(gamedata, kind, names):
+def find_dome_types(gamedata, kind: str, names: list[str] | tuple[str, str]) -> tuple[DomeType | None, DomeType | None]:
     """The dome type the engine makes for each slot's name (None for an
     empty name or when there is none), in one pass over the registry.
 
@@ -225,14 +232,14 @@ def find_dome_types(gamedata, kind, names):
                  for slot, name in enumerate(names))
 
 
-def find_dome_type(gamedata, kind, slot, name):
+def find_dome_type(gamedata, kind: str, slot: int, name: str) -> DomeType | None:
     """The dome type the engine makes for one name in ``slot``, or None."""
     names = ["", ""]
     names[slot] = name
     return find_dome_types(gamedata, kind, names)[slot]
 
 
-def load_sky_assets(gamedata, request):
+def load_sky_assets(gamedata, request: SkyRequest | None) -> SkyAssets:
     """Resolve the request's dome types, ALOs and textures (background thread)."""
     from ..gamedata import texture_path
     types, models, textures, failures = [None, None], {}, {}, []
@@ -293,19 +300,19 @@ class SkyItem:
     distance: float           # billboards: |bone translation|
 
     @property
-    def transparent(self):
+    def transparent(self) -> bool:
         return Path(self.shader).stem.upper().startswith(_TRANSPARENT_PREFIXES)
 
     @property
-    def in_background(self):
+    def in_background(self) -> bool:
         return self.dome.in_background
 
     @property
-    def primitive_count(self):
+    def primitive_count(self) -> int:
         return len(self.indices) // 3
 
 
-def sky_items(assets):
+def sky_items(assets: SkyAssets | None) -> tuple[list[SkyItem], list]:
     """Every drawable sub-mesh, primary dome first, in model order; plus failures."""
     items, failures = [], []
     if assets is None:
@@ -335,7 +342,7 @@ def sky_items(assets):
 
 # --- placement -------------------------------------------------------------
 
-def dome_position(kind, heights, layer_z=0.):
+def dome_position(kind: str, heights: np.ndarray | None, layer_z: float = 0.) -> np.ndarray:
     """DECOMPILED FUN_1401e99c0: half the terrain box, (cols, rows) * cell and
     the height range including 0, in float32; the origin on space maps
     (FUN_1402b27d0). FUN_1401f2020 adds the type's Layer_Z_Adjust to z."""
@@ -349,17 +356,18 @@ def dome_position(kind, heights, layer_z=0.):
                      (high - low) / f(2) + f(layer_z)), dtype=np.float32)
 
 
-def _rz(degrees):
+def _rz(degrees: float) -> np.ndarray:
     a = math.radians(degrees)
     return np.array(((math.cos(a), -math.sin(a), 0), (math.sin(a), math.cos(a), 0), (0, 0, 1)))
 
 
-def _rx(degrees):
+def _rx(degrees: float) -> np.ndarray:
     a = math.radians(degrees)
     return np.array(((1, 0, 0), (0, math.cos(a), -math.sin(a)), (0, math.sin(a), math.cos(a))))
 
 
-def dome_object(position, tilt=0., z=0., scale=1.):
+def dome_object(position: np.ndarray | tuple[float, float, float], tilt: float = 0., z: float = 0.,
+                scale: float = 1.) -> np.ndarray:
     """DECOMPILED FUN_140218420: column-vector Rz(z) Ry(0) Rx(tilt) Rz(90), with
     the degree fields as stored (OBSERVED: ice dome1_z 128 -> 218 degrees);
     returned as a D3D row-vector matrix with the type's uniform scale."""
@@ -370,7 +378,8 @@ def dome_object(position, tilt=0., z=0., scale=1.):
     return m
 
 
-def billboard_world(eye, sun, view, distance, scale=1.):
+def billboard_world(eye: np.ndarray, sun: np.ndarray | tuple[int, int, int], view: np.ndarray, distance: float,
+                    scale: float = 1.) -> np.ndarray:
     """OBSERVED (Naboo, Bothawui, Alderaan main frames and cube faces): the
     quad's local Y faces the eye from eye + distance * sun; local X is
     normalize(view up x normal) and local Z completes the basis. THEORY: the
@@ -390,7 +399,9 @@ def billboard_world(eye, sun, view, distance, scale=1.):
     return m
 
 
-def item_world(item, settings, heights, eye=None, view=None, sun=None, cube=False):
+def item_world(item: SkyItem, settings: SkySettings | None, heights: np.ndarray, eye: np.ndarray | None = None,
+               view: np.ndarray | None = None, sun: np.ndarray | tuple[int, int, int] | None = None,
+               cube: bool = False) -> np.ndarray:
     """World matrix for one item in the main frame (or the cube when ``cube``)."""
     scale = 1. if cube else item.dome.scale
     if item.billboard:
@@ -405,7 +416,7 @@ def item_world(item, settings, heights, eye=None, view=None, sun=None, cube=Fals
 
 # --- lighting --------------------------------------------------------------
 
-def sky_sph(lighting, role):
+def sky_sph(lighting: TerrainLighting, role: str) -> np.ndarray:
     """m_sphAll for the sky in one pass.
 
     main: the scene's (OBSERVED, Naboo #239 matches TED-Edit's terrain value);
@@ -424,11 +435,13 @@ def sky_sph(lighting, role):
                         lighting.ambient)
 
 
-def sun_vector(lighting):
+def sun_vector(lighting: TerrainLighting) -> np.ndarray:
     return np.asarray(lighting.sun[2], dtype=float)
 
 
-def engine_constants(world, view, projection, eye, seconds, sph, lighting):
+def engine_constants(world: np.ndarray, view: np.ndarray, projection: np.ndarray,
+                     eye: np.ndarray | tuple[float, float, float], seconds: float, sph: np.ndarray,
+                     lighting: TerrainLighting) -> dict[str, np.ndarray]:
     """Semantic -> value for the engine globals the sky effects read."""
     world = np.asarray(world, dtype=np.float32)
     world_view = world @ view
@@ -448,7 +461,7 @@ def engine_constants(world, view, projection, eye, seconds, sph, lighting):
     return out
 
 
-def material_values(params):
+def material_values(params: tuple) -> list:
     """ALO material parameters -> (name, kind, value) for binding; textures excluded."""
     out = []
     for p in params:

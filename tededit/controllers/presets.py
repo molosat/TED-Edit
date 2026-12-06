@@ -9,6 +9,9 @@ last read."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+
 from PySide6.QtCore import Signal
 
 from .. import brush_presets
@@ -16,29 +19,32 @@ from ..brush_presets import PRESET_KEYS, Presets
 from .base import ToolController
 from .schema import Applicability, Command
 
+if TYPE_CHECKING:
+    from . import Controllers
+
 NO_FAMILY = "Choose a height, texture or passability tool first"
 SAVE_TIP = "Save the active tool family's shape, size, strength, falloff and filters as a named preset"
 DELETE_TIP = "Delete one of the active tool family's brush presets from your library"
 
 
-def _family(controller):
+def _family(controller: BrushPresetController) -> str | None:
     from .terrain import family_of
     return family_of(controller.hub.tool())
 
 
-def _refused(reason):
+def _refused(reason: str) -> Applicability:
     """Unavailable, with the reason as the menu action's tooltip."""
     return Applicability.when(False, reason, reason)
 
 
-def _writable(c):
+def _writable(c: BrushPresetController) -> Applicability:
     if _family(c) is None:
         return _refused(NO_FAMILY)
     library = c.known_library()
     return Applicability.when(True, tooltip=SAVE_TIP) if library.writable else _refused(library.reason)
 
 
-def _deletable(c):
+def _deletable(c: BrushPresetController) -> Applicability:
     state = _writable(c)
     if not state.enabled:
         return state
@@ -64,14 +70,14 @@ class BrushPresetController(ToolController):
                 tooltip=DELETE_TIP),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._stored = None
 
-    def attached(self):
+    def attached(self) -> None:
         self.hub.session_controller.changed.connect(self._session_changed)
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name == "tool":
             self.availability_changed.emit()
 
@@ -80,10 +86,10 @@ class BrushPresetController(ToolController):
         combos' choices run inside clicks and refreshes)."""
         return self._stored if self._stored is not None else Presets()
 
-    def names(self, family) -> tuple[str, ...]:
+    def names(self, family: str) -> tuple[str, ...]:
         return self.known_library().names(family)
 
-    def load_library(self):
+    def load_library(self) -> None:
         """Read the file (at idle after the window shows). Notifies only
         when what is known differs."""
         before = self.known_library()
@@ -93,13 +99,13 @@ class BrushPresetController(ToolController):
         if self.known_library() != before:
             self._changed()
 
-    def _changed(self):
+    def _changed(self) -> None:
         self.library_changed.emit()
         self.availability_changed.emit()
         if hasattr(self.hub, "notify_actions"):
             self.hub.notify_actions()
 
-    def _write(self, change):
+    def _write(self, change: Callable[..., Any]) -> bool:
         """Apply ``change(presets) -> presets`` to the file as it is now,
         under its lock. False (reported) when the file cannot be written or
         the change declined; the file is then untouched."""
@@ -119,7 +125,7 @@ class BrushPresetController(ToolController):
         self._changed()
         return True
 
-    def save(self):
+    def save(self) -> bool:
         state = _writable(self)
         if not state.enabled:
             self.report("warning", state.reason)
@@ -145,7 +151,7 @@ class BrushPresetController(ToolController):
         preset = brush_presets.capture(family, name, values)
         conflict = []
 
-        def add(library):
+        def add(library: Presets) -> Presets | None:
             # Checked again under the lock: another window may have saved
             # this name since the question (never replaced unasked).
             if not replacing and library.get(family, name) is not None:
@@ -161,7 +167,7 @@ class BrushPresetController(ToolController):
         self.report("info", f"Saved brush preset {name}")
         return True
 
-    def delete(self):
+    def delete(self) -> bool:
         state = _deletable(self)
         if not state.enabled:
             self.report("warning", state.reason)

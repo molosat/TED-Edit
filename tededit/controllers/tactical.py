@@ -12,12 +12,21 @@ from __future__ import annotations
 import math
 import weakref
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Signal
 
 from .. import camera_math, tactical
 from .base import ToolController
 from .schema import Applicability, Command
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..d3d.camera import EditorCamera
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
+    from ..tactical import Footprint, TacticalState, TacticalTable
 
 OPEN_MAP = "Open a map to preview the tactical camera"
 NO_STARTS = "This map has no starts"
@@ -28,11 +37,11 @@ RENDERER_SWITCH = "renderer switch"
 _REPORTED_KEEP = 64   # failure keys remembered so one failure reports once
 
 
-def _ready(controller):
+def _ready(controller: TacticalController) -> Applicability:
     return Applicability.when(controller.map_document is not None, "Open a map")
 
 
-def _inside(footprint):
+def _inside(footprint: Footprint | None) -> str:
     """The status clause for the share inside the bounds: the share when it
     is known; "no playable bounds" only when the map stores none; else the
     view footprint is unavailable, with its reason."""
@@ -63,7 +72,7 @@ class TacticalController(ToolController):
                 tooltip="Show the next start's opening camera in the tactical preview"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._active = False
         self._state = None       # TacticalState while active
@@ -76,7 +85,7 @@ class TacticalController(ToolController):
         self._shown = None       # (key, Footprint)
         self._reported = []      # [(reason, document, table, size)] said while on
 
-    def attached(self):
+    def attached(self) -> None:
         self.session.document_edited.connect(self._edited)
         self.session.document_replaced.connect(self._replaced)
         cinematics = getattr(self.hub, "cinematics", None)
@@ -85,10 +94,10 @@ class TacticalController(ToolController):
 
     # --- Reads ---
 
-    def active(self):
+    def active(self) -> bool:
         return self._active
 
-    def table(self):
+    def table(self) -> TacticalTable:
         game_data = getattr(self.host, "game_data", None)
         doc = self.map_document
         kind = getattr(doc, "kind", None)
@@ -97,7 +106,7 @@ class TacticalController(ToolController):
             cached = self._table = (game_data, kind, tactical.table(game_data, kind == "space"))
         return cached[2]
 
-    def _factions(self):
+    def _factions(self) -> tuple[str, str, str] | None:
         """The loaded catalogue's faction list (None without one): the
         openings judge spawn markers' owners by its Neutral (E2 a)."""
         objects = getattr(self.hub, "objects", None)
@@ -105,7 +114,7 @@ class TacticalController(ToolController):
         factions = getattr(xml, "factions", None)
         return None if factions is None else tuple(factions)
 
-    def openings(self):
+    def openings(self) -> tuple:
         doc = self.map_document
         if doc is None:
             return ()
@@ -115,26 +124,26 @@ class TacticalController(ToolController):
             self._openings = (key, tactical.openings(doc, factions))
         return self._openings[1]
 
-    def footprint(self):
+    def footprint(self) -> Footprint | None:
         if not self._active:
             return None
         self._refresh_footprint()
         return self._shown[1] if self._shown is not None else None
 
-    def opening(self):
+    def opening(self) -> str | None:
         """The shown opening's key, or None (off, or not at an opening)."""
         return self._opening if self._active else None
 
-    def camera(self):
+    def camera(self) -> EditorCamera | None:
         return replace(self._posed) if self._posed is not None else None
 
-    def owns(self, pose):
+    def owns(self, pose: EditorCamera) -> bool:
         """Whether ``pose`` is the camera this preview posed while on. A
         tactical (Hor+) pose is applied only then: no retained pose
         re-applies one after an end (CameraController.set_pose)."""
         return self._active and camera_math.same_pose(pose, self._posed)
 
-    def _size(self):
+    def _size(self) -> tuple[int, int]:
         widget = None
         view_host = getattr(self.host, "view_host", None)
         if view_host is not None:
@@ -146,7 +155,7 @@ class TacticalController(ToolController):
 
     # --- Entering and openings ---
 
-    def set_preview(self, on):
+    def set_preview(self, on: bool) -> bool:
         if not on:
             return self.end(True)
         if self._active:
@@ -156,7 +165,7 @@ class TacticalController(ToolController):
         self._report_pose()
         return True
 
-    def _report_pose(self):
+    def _report_pose(self) -> None:
         """The entry and re-pose status; a fallback table says so and why."""
         table = self.table()
         zoom = self._state.zoom
@@ -164,7 +173,7 @@ class TacticalController(ToolController):
                             f"{tactical.distance_at(table, zoom):.0f}, pitch {tactical.pitch_at(table, zoom):.0f}; "
                             f"{_inside(self.footprint())}" + tactical.built_in_note(table))
 
-    def _enter(self, state, opening=None):
+    def _enter(self, state: TacticalState | None, opening: str | None = None) -> bool:
         """Enter at ``state`` (the opening ``opening``'s), or at the current
         pose's target, yaw and zoom 1. state_changed carries the opening's
         key: the menu syncs from it."""
@@ -191,10 +200,10 @@ class TacticalController(ToolController):
         self.state_changed.emit()
         return True
 
-    def toggle(self):
+    def toggle(self) -> bool:
         return self.set_preview(not self._active)
 
-    def next_opening(self):
+    def next_opening(self) -> bool:
         if self.map_document is None:
             self.report("warning", OPEN_MAP)
             return False
@@ -207,7 +216,7 @@ class TacticalController(ToolController):
         index = keys.index(last) + 1 if self._active and last in keys else 0
         return self.show_opening(keys[index % len(keys)])
 
-    def show_opening(self, key):
+    def show_opening(self, key: str) -> bool:
         if self.map_document is None:
             self.report("warning", OPEN_MAP)
             return False
@@ -233,13 +242,13 @@ class TacticalController(ToolController):
 
     # --- Posing and the footprint ---
 
-    def _pose(self):
+    def _pose(self) -> None:
         camera = tactical.tactical_camera(self._state, self.table(), self.map_document)
         self._posed = camera
         self.hub.camera.set_pose(camera)
         self._refresh_footprint()
 
-    def _refresh_footprint(self):
+    def _refresh_footprint(self) -> None:
         """The one footprint owner: computed when its key (exactly its inputs)
         changes, a failure shown as no polygon. A failure reports once per
         (reason, document, table, size), not per state: every navigation
@@ -264,7 +273,7 @@ class TacticalController(ToolController):
 
     # --- Navigation (the camera lock keeps what the game allows) ---
 
-    def _move(self, state):
+    def _move(self, state: TacticalState) -> bool:
         if not self._active or state == self._state:
             return False
         self._state = state
@@ -274,26 +283,26 @@ class TacticalController(ToolController):
             self.state_changed.emit()
         return True
 
-    def zoom(self, notches):
+    def zoom(self, notches: float) -> bool:
         if not self._active:
             return False
         step = self.table().wheel_step
         zoom = min(max(self._state.zoom - notches * step, 0.), 1.)
         return self._move(replace(self._state, zoom=zoom))
 
-    def pan(self, dx, dy, width):
+    def pan(self, dx: float, dy: float, width: int) -> bool:
         if not self._active:
             return False
         moved = camera_math.pan(self._posed, dx, dy, width)
         return self._move(replace(self._state, x=float(moved.target[0]), y=float(moved.target[1])))
 
-    def orbit(self, dx, dy):
+    def orbit(self, dx: float, dy: float) -> bool:
         if not self._active:
             return False
         moved = camera_math.orbit(self._posed, dx, dy)
         return self._move(replace(self._state, yaw_deg=float(moved.yaw_deg)))
 
-    def arrow(self, names, ctrl, elapsed):
+    def arrow(self, names: str | tuple[str, ...], ctrl: bool, elapsed: float) -> bool:
         """One hold tick of the arrows ``names`` (one name or several held
         together): their steps compose into one move, so the camera is
         posed and the footprint recomputed once per tick."""
@@ -306,7 +315,7 @@ class TacticalController(ToolController):
             return self._move(replace(self._state, yaw_deg=float(moved.yaw_deg)))
         return self._move(replace(self._state, x=float(moved.target[0]), y=float(moved.target[1])))
 
-    def centre_on(self, x, y):
+    def centre_on(self, x: float, y: float) -> bool:
         if not self._active or not (math.isfinite(x) and math.isfinite(y)):
             return False
         self._move(replace(self._state, x=float(x), y=float(y)))
@@ -314,7 +323,7 @@ class TacticalController(ToolController):
 
     # --- Ends ---
 
-    def end(self, restore=True, reason=""):
+    def end(self, restore: bool = True, reason: str = "") -> bool:
         if not self._active:
             return False
         saved = self._saved
@@ -330,28 +339,28 @@ class TacticalController(ToolController):
         self.report("info", ENDED + (f" ({reason})" if reason else ""))
         return True
 
-    def escape(self):
+    def escape(self) -> bool:
         return self.end() if self._active else False
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.end(True, "interface switch")
 
-    def configure(self, document):
+    def configure(self, document) -> None:
         self.end(False, "map switch")
         self._forget()
         super().configure(document)
 
-    def _replaced(self, kind, _document):
+    def _replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self.end(False, "map switch")
             self._forget()
 
-    def _forget(self):
+    def _forget(self) -> None:
         self._openings = None
         self._reported = []
 
-    def game_changed(self):
+    def game_changed(self) -> None:
         self._table = None
         gameplay = getattr(self.hub, "gameplay", None)
         if gameplay is not None:
@@ -360,19 +369,19 @@ class TacticalController(ToolController):
             self._pose()
             self._report_pose()         # the re-pose says its table (a fallback and why)
 
-    def viewport_changed(self):
+    def viewport_changed(self) -> None:
         self._refresh_footprint()
 
-    def _edited(self, kind, document):
+    def _edited(self, kind: str, document) -> None:
         if kind == "map" and self._active and document is self.map_document:
             self._pose()
 
-    def _cinematics_changed(self, name):
+    def _cinematics_changed(self, name: str) -> None:
         cinematics = getattr(self.hub, "cinematics", None)
         if name == "look_through" and cinematics is not None and cinematics.get("look_through"):
             self.end(True, "cinematic look-through")
 
-    def camera_moved(self, pose):
+    def camera_moved(self, pose: EditorCamera) -> None:
         """CameraController.set_pose and _adopt call this before applying a
         pose: another command's move ends the preview and keeps its pose."""
         if self._active and not camera_math.same_pose(pose, self._posed):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import Signal
@@ -19,6 +20,12 @@ from .. import brushes, masking, protection
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 from .terrain import FAMILIES, family_of, view_tool
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
 
 MASK_PREVIEW_POINTS = 2048
 
@@ -45,7 +52,7 @@ class ProtectController(ToolController):
                 tooltip="Delete every protect region (asks first)"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._masked = ()
         self._hover_key = None
@@ -54,7 +61,7 @@ class ProtectController(ToolController):
         self._shown_regions = None
         self._selected = None       # the list's row: view state, not a setting
 
-    def attached(self):
+    def attached(self) -> None:
         self.hub.view.changed.connect(self._view_changed)
         self.session.document_edited.connect(self._document_changed)
         self.session.document_replaced.connect(self._document_changed)
@@ -65,13 +72,13 @@ class ProtectController(ToolController):
 
     # -- regions -------------------------------------------------------------
 
-    def _document(self):
+    def _document(self) -> MapDocument | None:
         doc = self.session.map_document
         if doc is None or not doc.editable or doc.kind != "land" or doc.heights is None:
             return None
         return None if doc.sidecar.raw_top is not None else doc
 
-    def availability(self):
+    def availability(self) -> Applicability:
         doc = self.session.map_document
         if doc is not None and getattr(getattr(doc, "sidecar", None), "raw_top", None) is not None:
             from ..sidecar import UNREADABLE_TEXT
@@ -79,36 +86,36 @@ class ProtectController(ToolController):
         return Applicability.when(self._document() is not None,
                                   "Protect regions need an editable land map (space maps have no heights)")
 
-    def regions(self):
+    def regions(self) -> tuple:
         doc = self.session.map_document
         sidecar = getattr(doc, "sidecar", None)
         return sidecar.protect if sidecar is not None else ()
 
-    def record_value(self, name):
+    def record_value(self, name: str) -> tuple:
         if name == "regions":
             return self.regions()
         return self._values[name]
 
-    def select(self, index):
+    def select(self, index: int | None) -> None:
         """The protect list's current row (None for no row)."""
         index = index if isinstance(index, int) and index >= 0 else None
         if index != self._selected:
             self._selected = index
             self.request_refresh()
 
-    def selected_index(self):
+    def selected_index(self) -> int | None:
         index = self._selected
         return index if isinstance(index, int) and 0 <= index < len(self.regions()) else None
 
-    def selected_availability(self):
+    def selected_availability(self) -> Applicability:
         return Applicability.when(self._document() is not None and self.selected_index() is not None,
                                   "Select a protect region in the list")
 
-    def any_availability(self):
+    def any_availability(self) -> Applicability:
         return Applicability.when(self._document() is not None and bool(self.regions()),
                                   "This map has no protect regions")
 
-    def region_texts(self):
+    def region_texts(self) -> tuple:
         """One row per region: "Region n: k corners, m vertices"."""
         doc = self.session.map_document
         shape = None if doc is None or doc.heights is None else doc.heights.shape
@@ -122,14 +129,15 @@ class ProtectController(ToolController):
     def draw(self):
         return self.hub.session_controller.set("tool", "Protect")
 
-    def add(self, polygon):
+    def add(self,
+            polygon: list[tuple[float, float]] | tuple[tuple[int, int], tuple[int, int], tuple[int, int]]) -> bool:
         """A new region from a closed polygon, as one undo entry."""
         doc = self._document()
         if doc is None:
             return False
         return protection.add_region(doc, polygon)
 
-    def delete(self):
+    def delete(self) -> bool:
         doc, index = self._document(), self.selected_index()
         if doc is None or index is None:
             return False
@@ -141,7 +149,7 @@ class ProtectController(ToolController):
             self.report("info", f"Deleted {name}")
         return changed
 
-    def clear(self):
+    def clear(self) -> bool:
         doc = self._document()
         if doc is None or not doc.sidecar.protect:
             return False
@@ -155,7 +163,7 @@ class ProtectController(ToolController):
 
     # -- outlines ------------------------------------------------------------
 
-    def outlines(self):
+    def outlines(self) -> tuple:
         """Closed world polylines of the regions; empty when the layer is off."""
         regions = self.regions()
         visible = bool(self.hub.view.get("protect_visible"))
@@ -165,7 +173,7 @@ class ProtectController(ToolController):
             self._outlines = (*key, lines)
         return self._outlines[2]
 
-    def mask_outlines(self):
+    def mask_outlines(self) -> tuple:
         """The closed outline of the mask polygon of the family whose mask
         the current tool uses (row 1.7); empty when it has none."""
         from .terrain import _mask_tools
@@ -176,20 +184,20 @@ class ProtectController(ToolController):
             self._mask_outline = (polygon, (tuple(polygon) + (polygon[0],),) if polygon else ())
         return self._mask_outline[1]
 
-    def _mask_tool_changed(self, name):
+    def _mask_tool_changed(self, name: str) -> None:
         if name == "tool" and any(self.hub.by_id(f).get("mask_polygon") for f in FAMILIES):
             self.overlay_changed.emit()
 
-    def _mask_setting_changed(self, name):
+    def _mask_setting_changed(self, name: str) -> None:
         if name == "mask_polygon":
             self._hover_key = None
             self.overlay_changed.emit()
 
-    def _view_changed(self, name):
+    def _view_changed(self, name: str) -> None:
         if name == "protect_visible":
             self.overlay_changed.emit()
 
-    def _document_changed(self, kind, _document):
+    def _document_changed(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         regions = self.regions()
@@ -204,15 +212,15 @@ class ProtectController(ToolController):
 
     # -- the masked-vertex preview (Decision 16) -----------------------------
 
-    def masked_points(self):
+    def masked_points(self) -> tuple:
         return self._masked
 
-    def _set_masked(self, points):
+    def _set_masked(self, points: tuple) -> None:
         if points != self._masked:
             self._masked = points
             self.overlay_changed.emit()
 
-    def hover(self, x, y):
+    def hover(self, x: float, y: float) -> None:
         """Grey the vertices a stamp centred under the cursor would not
         change (mask or protection), for the active brush tool."""
         hub = self.hub

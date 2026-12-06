@@ -4,6 +4,8 @@ Everything here is float32 where the editor computes in float32. Section
 numbers refer to the design notes.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import math
 
@@ -71,21 +73,21 @@ class WaterSettings:
     fallback_opacity: float = 1.0
 
     @property
-    def effect(self):
+    def effect(self) -> str:
         return MODE_EFFECTS[self.mode]
 
     @property
-    def needs_reflection(self):
+    def needs_reflection(self) -> bool:
         """FUN_1400fdb80: Water or Ice (with a ReflectionTexture handle)."""
         return self.mode in (MODE_WATER, MODE_ICE)
 
     @property
-    def needs_refraction(self):
+    def needs_refraction(self) -> bool:
         """FUN_1400fdbd0: Water only."""
         return self.mode == MODE_WATER
 
     @property
-    def texture_names(self):
+    def texture_names(self) -> dict[str, str]:
         """Raw texture requests: +0x208, +0x210 and (lava) +0x218."""
         names = {"bump_high": self.bump_high, "bump_low": self.bump_low}
         if self.mode == MODE_LAVA:
@@ -93,7 +95,7 @@ class WaterSettings:
         return names
 
 
-def water_mode(document):
+def water_mode(document) -> int:
     """terrain +0x204 as an integer; the kernel surfaces the enum's name."""
     value = _read(document, "terrain.water_render_mode", None, MODE_NONE)
     if isinstance(value, str):
@@ -105,19 +107,19 @@ def water_mode(document):
     return value if value in MODE_EFFECTS else MODE_NONE
 
 
-def _bank(document, name):
-    def f(field, default):
+def _bank(document, name: str) -> ScrollBank:
+    def f(field: str, default: float) -> float:
         return _read(document, f"terrain.{name}_scroll_{field}", None, default)
     return ScrollBank(float(f("size", 150.)), math.radians(f("tilt", 0.)),
                       float(f("velocity", .05)), math.radians(f("direction", 0.)))
 
 
-def _texture_name(document, field, default):
+def _texture_name(document, field: str, default: str) -> str:
     name = _read(document, f"terrain.{field}", None, default)
     return name if name else EMPTY_TEXTURE
 
 
-def water_texture_names(document):
+def water_texture_names(document) -> dict:
     """Texture role -> name, without the environment read water_settings needs."""
     mode = water_mode(document)
     if mode == MODE_NONE:
@@ -129,7 +131,7 @@ def water_texture_names(document):
     return names
 
 
-def water_settings(document, env=None):
+def water_settings(document, env: int | None = None) -> WaterSettings | None:
     """The map's water, lava or ice, or None for render mode None (pass42 section 1).
 
     Pass the current environment when it is known: reading it costs ~0.5 s.
@@ -139,7 +141,7 @@ def water_settings(document, env=None):
         return None
     if env is None:
         env = current_environment(document)
-    def t(name, default):
+    def t(name: str, default: float | tuple[float, float, float]) -> float | tuple[float, float, float]:
         return _read(document, "terrain." + name, None, default)
     sky = _read(document, "env.water_sky_color", {"env": env}, (1., 1., 1.))
     return WaterSettings(
@@ -154,7 +156,7 @@ def water_settings(document, env=None):
 
 # --- constants (pass42 section 4) --------------------------------------------
 
-def _cos_sin(angle):
+def _cos_sin(angle: float) -> tuple[float, float]:
     """FUN_140aa2950/2e50, skipped for |angle| below 2**-69 (cos 1, sin angle)."""
     angle = _F(angle)
     if (int(np.array(angle, dtype=np.float32).view(np.uint32)) & 0x7F800000) <= 0x1D000000:
@@ -162,7 +164,7 @@ def _cos_sin(angle):
     return _F(math.cos(angle)), _F(math.sin(angle))
 
 
-def scroll_texgen(bank, time=0.):
+def scroll_texgen(bank: ScrollBank, time: float = 0.) -> tuple[np.ndarray, np.ndarray]:
     """DECOMPILED FUN_1400e5f90: U, V texgen rows from a scroll bank at time."""
     scale = _F(1) / _F(bank.size)
     cos_tilt, sin_tilt = _cos_sin(bank.tilt)
@@ -173,11 +175,11 @@ def scroll_texgen(bank, time=0.):
     return u, v
 
 
-def _turned(bank, angle):
+def _turned(bank: ScrollBank, angle: float) -> ScrollBank:
     return ScrollBank(bank.size, bank.tilt, bank.velocity, float(_F(bank.direction) + angle))
 
 
-def fow_texgen(rows, cols, cell=CELL):
+def fow_texgen(rows: int, cols: int, cell: float = CELL) -> tuple[np.ndarray, np.ndarray]:
     """OBSERVED m_FOWTexU/V: x / (cols*20), 1 - y / (rows*20) (pass42 section 4.4).
 
     THEORY: the 1 is computed as extent * (1/extent) in float32, which gives
@@ -189,7 +191,7 @@ def fow_texgen(rows, cols, cell=CELL):
             np.array((0, -inv_h, 0, height * inv_h), dtype=np.float32))
 
 
-def _rgb1(rgb, scale=1.):
+def _rgb1(rgb: tuple[float, float, float], scale: float = 1.) -> np.ndarray:
     return np.array((*(_F(c) * _F(scale) for c in rgb), 1), dtype=np.float32)
 
 
@@ -223,7 +225,7 @@ def water_constants(settings: WaterSettings, time: float = 0.0, rows: int = 2, c
     return out
 
 
-def water_texture_parameters(mode):
+def water_texture_parameters(mode: int) -> dict[str, str]:
     """Effect texture parameter -> texture role: a texture_names key, or one of
     "reflection", "refraction", "sky_cube" and "fow"."""
     if mode == MODE_WATER:
@@ -238,9 +240,9 @@ def water_texture_parameters(mode):
     return {}
 
 
-def d3dcolor(rgb, alpha=1.):
+def d3dcolor(rgb: tuple[float, float, float], alpha: float = 1.) -> int:
     """D3DCOLOR from float RGB by truncation, as the editor's clears (pass42 section 5)."""
-    def byte(value):
+    def byte(value: float) -> int:
         return int(_F(min(max(float(value), 0.), 1.)) * _F(255))
     r, g, b = (byte(c) for c in rgb)
     return (byte(alpha) << 24) | (r << 16) | (g << 8) | b
@@ -248,12 +250,12 @@ def d3dcolor(rgb, alpha=1.):
 
 # --- geometry (pass42 section 3) --------------------------------------------
 
-def chunk_counts(shape):
+def chunk_counts(shape: tuple[int, int]) -> tuple[int, int]:
     rows, cols = shape
     return (rows - 2) // CHUNK_CELLS + 1, (cols - 2) // CHUNK_CELLS + 1
 
 
-def edge_alpha(depth, fade_depth, fade_opacity):
+def edge_alpha(depth: list[float] | np.ndarray, fade_depth: float, fade_opacity: float) -> np.ndarray:
     """OBSERVED on every water vertex of three traces: trunc(255 * lerp)."""
     inverse = _F(1) / _F(fade_depth) if fade_depth else _F(0)
     t = np.clip(np.asarray(depth, dtype=np.float32) * inverse, 0, 1).astype(np.float32)
@@ -261,7 +263,7 @@ def edge_alpha(depth, fade_depth, fade_opacity):
     return (np.clip(value, 0, 1) * _F(255)).astype(np.float32).astype(np.uint32)
 
 
-def hole_vertices(layers, lighting):
+def hole_vertices(layers: np.ndarray | None, lighting) -> np.ndarray | None:
     """Vertices whose layer slot is a hole layer (layer_hole, record +0x82),
     as a boolean grid, or None when the map has none."""
     hidden = [slot for slot, layer in lighting.layers.items() if layer.hidden]
@@ -270,7 +272,8 @@ def hole_vertices(layers, lighting):
     return np.isin(np.asarray(layers), hidden)
 
 
-def water_chunk(heights, level, cx, cy, fade_depth=10., fade_opacity=0., holes=None):
+def water_chunk(heights: np.ndarray, level: float, cx: int, cy: int, fade_depth: float = 10., fade_opacity: float = 0.,
+                holes: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray] | None:
     """One chunk's water mesh: (vertices, uint16 indices), or None when no cell
     has a corner below the level or on a hole layer. Cells and used vertices
     are row-major; each cell is (a, a+1, b+1), (a, b+1, b) with b the next row.
@@ -319,7 +322,8 @@ def water_chunk(heights, level, cx, cy, fade_depth=10., fade_opacity=0., holes=N
     return vertices, indices.astype(np.uint16)
 
 
-def water_chunks(heights, settings, holes=None):
+def water_chunks(heights: np.ndarray | None, settings: WaterSettings, holes: np.ndarray | None = None,
+                 ) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
     """Row-major (cx, cy, vertices, indices) for every chunk with water."""
     if heights is None or min(np.shape(heights)) < 2:
         return []
@@ -336,14 +340,14 @@ def water_chunks(heights, settings, holes=None):
 
 # --- reflection and refraction cameras (pass42 section 5) ---------------------
 
-def mirror_view(view, level):
+def mirror_view(view: np.ndarray, level: float) -> np.ndarray:
     """OBSERVED: the reflection view is the main view mirrored about z = level."""
     mirror = np.diag((1., 1., -1., 1.))
     mirror[3, 2] = 2 * float(level)
     return np.ascontiguousarray(mirror @ np.asarray(view, dtype=np.float64), dtype=np.float32)
 
 
-def oblique_projection(projection, view, level):
+def oblique_projection(projection: np.ndarray, view: np.ndarray, level: float) -> np.ndarray:
     """OBSERVED: the main projection with column 2 replaced by the water plane
     in view space, oriented so the eye lies on its negative side.
 
@@ -358,7 +362,7 @@ def oblique_projection(projection, view, level):
     return np.ascontiguousarray(result, dtype=np.float32)
 
 
-def reflection_eye(eye, level):
+def reflection_eye(eye: np.ndarray, level: float) -> np.ndarray:
     return np.array((eye[0], eye[1], 2 * float(level) - eye[2]), dtype=np.float32)
 
 
@@ -369,23 +373,23 @@ class PassCamera:
     projection: np.ndarray
     eye: np.ndarray
 
-    def matrices(self, width=1, height=1):
+    def matrices(self, width: int = 1, height: int = 1) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return np.eye(4, dtype=np.float32), self.view, self.projection
 
 
-def reflection_camera(view, projection, eye, level):
+def reflection_camera(view: np.ndarray, projection: np.ndarray, eye: np.ndarray, level: float) -> PassCamera:
     mirrored = mirror_view(view, level)
     return PassCamera(mirrored, oblique_projection(projection, mirrored, level), reflection_eye(eye, level))
 
 
-def refraction_camera(view, projection, eye, level):
+def refraction_camera(view: np.ndarray, projection: np.ndarray, eye: np.ndarray, level: float) -> PassCamera:
     return PassCamera(np.asarray(view, dtype=np.float32), oblique_projection(projection, view, level),
                       np.asarray(eye, dtype=np.float32))
 
 
 # --- chunk bake (pass42 section 6) -------------------------------------------
 
-def baked_texgen(cx, cy):
+def baked_texgen(cx: int, cy: int) -> tuple[np.ndarray, np.ndarray]:
     """OBSERVED diffuseTexU/V of TerrainRenderBaked: the chunk's 620-unit square."""
     inv = _F(1) / _F(CHUNK_SIZE)
     x0, y0 = _F(cx * CHUNK_SIZE), _F(cy * CHUNK_SIZE)
@@ -393,7 +397,7 @@ def baked_texgen(cx, cy):
             np.array((0, -inv, 0, (y0 + _F(CHUNK_SIZE)) * inv), dtype=np.float32))
 
 
-def ortho_off_center_rh(left, right, bottom, top, near, far):
+def ortho_off_center_rh(left: float, right: float, bottom: float, top: float, near: float, far: float) -> np.ndarray:
     """D3DXMatrixOrthoOffCenterRH."""
     return np.array(((2 / (right - left), 0, 0, 0), (0, 2 / (top - bottom), 0, 0),
                      (0, 0, 1 / (near - far), 0),
@@ -401,7 +405,7 @@ def ortho_off_center_rh(left, right, bottom, top, near, far):
                     dtype=np.float32)
 
 
-def bake_camera(heights, cx, cy):
+def bake_camera(heights: np.ndarray, cx: int, cy: int) -> PassCamera:
     """DECOMPILED FUN_14012ebc0: top-down orthographic camera 1000 above the
     chunk's height centre, near 10, far 2000, 0.999999 of the half extents."""
     z = np.asarray(heights, dtype=np.float32)
@@ -411,7 +415,7 @@ def bake_camera(heights, cx, cy):
     return _bake_camera(cx, cy, float(block.min()), float(block.max()))
 
 
-def chunk_extents(heights):
+def chunk_extents(heights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(lowest, highest) heights per chunk, each (rows, columns) of chunks:
     the 32x32 vertex block bake_camera reads, clamped at the map's edge, for
     every chunk in one pass."""
@@ -431,7 +435,7 @@ _BAKE_CAMERAS_SIZE = 4096
 _BAKE_PROJECTION = None
 
 
-def bake_cameras(heights, keys):
+def bake_cameras(heights: np.ndarray, keys: list) -> dict:
     """{(cx, cy): bake_camera(heights, cx, cy)} for the chunks ``keys``."""
     keys = list(keys)
     if not keys:
@@ -440,7 +444,7 @@ def bake_cameras(heights, keys):
     return {(cx, cy): _bake_camera(cx, cy, float(lowest[cy, cx]), float(highest[cy, cx])) for cx, cy in keys}
 
 
-def _bake_camera(cx, cy, lowest, highest):
+def _bake_camera(cx: int, cy: int, lowest: float, highest: float) -> PassCamera:
     global _BAKE_PROJECTION
     from .camera import look_at_rh
     key = (cx, cy, lowest, highest)
@@ -461,7 +465,7 @@ def _bake_camera(cx, cy, lowest, highest):
     return camera
 
 
-def bake_lighting():
+def bake_lighting() -> dict[str, np.ndarray]:
     """DECOMPILED: the bake's light context is ambient 0.5 with zero lights."""
     zero = np.zeros(4, dtype=np.float32)
     sph = sph_matrices([], (BAKE_AMBIENT,) * 3)

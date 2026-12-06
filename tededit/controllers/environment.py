@@ -12,6 +12,7 @@ from pathlib import Path
 import struct
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 from .. import fields, kernel
 from .base import ToolController
@@ -81,18 +82,18 @@ def _environments(controller: EnvironmentController, *, two: bool = False) -> Ap
     return Applicability.when(ok, operation_error or error or "Open a map whose environments can be edited")
 
 
-def _materials(controller):
+def _materials(controller: EnvironmentController) -> Applicability:
     doc = controller.map_document
     return Applicability.when(doc is not None and doc.editable and doc.kind == "land",
                               "Open an editable land map")
 
 
-def _settings_editable(controller):
+def _settings_editable(controller: EnvironmentController) -> Applicability:
     doc = controller.map_document
     return Applicability.when(doc is not None and doc.settings_editable, "Open a map whose settings can be edited")
 
 
-def _path(name):
+def _path(name: str) -> tuple[Parameter, ...]:
     return (Parameter("path", str, name),)
 
 
@@ -129,7 +130,7 @@ class EnvironmentController(ToolController):
                 availability=_materials, legacy_alias="Load Material Set"),
     )
 
-    def configure(self, document):
+    def configure(self, document: MapDocument | None) -> None:
         changed_document = not self._has_configuration or document is not self.map_document
         old = self.map_document if self._has_configuration else None
         if old is not document and old is not None and self._document_changed in old.callbacks:
@@ -173,10 +174,10 @@ class EnvironmentController(ToolController):
             self._environment_error = kernel.error_message(exc)
         return True
 
-    def _document_changed(self, *_):
+    def _document_changed(self, *_) -> None:
         self.reload()
 
-    def normalize_targets(self):
+    def normalize_targets(self) -> None:
         """Only document changes may remove a target; retain every valid choice."""
         targets = dict(self.get("targets") or {})
         available = {}
@@ -192,23 +193,23 @@ class EnvironmentController(ToolController):
         if normalized != targets:
             self.set("targets", normalized)
 
-    def environment_count(self):
+    def environment_count(self) -> tuple[int, str]:
         return getattr(self, "_environment_count", 0), getattr(self, "_environment_error", "")
 
-    def environment_choices(self):
+    def environment_choices(self) -> tuple:
         count, error = self.environment_count()
         if error or not count:
             return ()
         return self._environment_choices
 
-    def environment_applicability(self):
+    def environment_applicability(self) -> Applicability:
         doc = self.map_document
         count, error = self.environment_count()
         return Applicability.when(doc is not None and doc.settings_editable and count > 0,
                                   error or "Open a map whose environments can be edited",
                                   error or ENVIRONMENT_TOOLTIP)
 
-    def record_value(self, name):
+    def record_value(self, name: str):
         doc = self.map_document
         if doc is None:
             return None
@@ -280,7 +281,8 @@ class EnvironmentController(ToolController):
         kind: str = getattr(self.map_document, "kind", "land")
         return getattr(self, "_resource_choices", {}).get((kind, name), ())
 
-    def commit_field(self, name, target, value):
+    def commit_field(self, name: str, target: dict[str, float] | None,
+                     value: float | str | tuple[float, float, float] | None) -> bool:
         return self.set("fields", (name, target, value))
 
     def commit_resource(self, name: str, target: dict[str, int] | None, value: str,
@@ -290,14 +292,14 @@ class EnvironmentController(ToolController):
         return self._apply(lambda: self.map_document.set_field(
             name, target, value, initialize_matching_bump=initialize_matching_bump))
 
-    def reload(self):
+    def reload(self) -> None:
         """The document changed under the panel: re-announce the current environment."""
         if self._capture_environment():
             self.normalize_targets()
             self.changed.emit("environment")
         self.request_refresh()
 
-    def _apply(self, operation):
+    def _apply(self, operation: Callable[..., Any]) -> bool:
         try:
             operation()
         except Exception as exc:
@@ -307,10 +309,10 @@ class EnvironmentController(ToolController):
         self.report("ok", "")
         return True
 
-    def add(self):
+    def add(self) -> bool:
         return self._apply(lambda: self.map_document.add_environment())
 
-    def remove(self):
+    def remove(self) -> bool:
         return self._apply(lambda: self.map_document.remove_environment())
 
     def mirror_sun(self) -> bool:
@@ -336,7 +338,7 @@ class EnvironmentController(ToolController):
             return document.set_field("env.fill1_tilt", target,
                 math.degrees(_float32(tilt_degrees * radians_per_degree_ratio))) or changed
 
-    def save(self, path):
+    def save(self, path: str) -> bool:
         path = Path(path)
         if path.suffix.lower() != ".tee":
             path = path.with_suffix(".tee")
@@ -348,13 +350,13 @@ class EnvironmentController(ToolController):
     def merge(self, path):
         return self._apply(lambda: self.map_document.merge_environment_set(Path(path).read_bytes()))
 
-    def save_material_set(self, path):
+    def save_material_set(self, path: str) -> bool:
         path = Path(path)
         if path.suffix.lower() != ".tem":
             path = path.with_suffix(".tem")
         return self._apply(lambda: path.write_bytes(self.map_document.export_material_set()))
 
-    def load_material_set(self, path):
+    def load_material_set(self, path: str) -> bool:
         for spec in self.hub.texture.material_fields():
             if spec.name == "terrain.layer_lock":
                 for target in spec.targets:

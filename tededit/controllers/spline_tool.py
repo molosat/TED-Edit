@@ -20,6 +20,8 @@ Random choices (jitter, random headings, palette types) come from
 first point is placed, so the preview is exactly what Enter places.
 """
 
+from __future__ import annotations
+
 import math
 import zlib
 from dataclasses import fields, replace
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
     from eaw_formats.ted_templates import Template, TemplateIndex
 
     from .objects import ObjectsController
+    from ..placement_tools import Unresolved
 
 MODE = "Spline"
 LABEL = "Place along spline"
@@ -54,7 +57,7 @@ HANDLE_PIXELS = 12
 SPLINE_SETTING_NAMES = tuple(field.name for field in fields(SplineSettings))
 
 
-def type_crc(choice):
+def type_crc(choice: TemplateChoice) -> int:
     """A choice's type crc without the kernel (as the hover ghost reads it)."""
     if choice.type_crc is not None:
         return choice.type_crc
@@ -102,7 +105,7 @@ class SplineTool:
 
     # -- state ---------------------------------------------------------------
 
-    def pending(self):
+    def pending(self) -> bool:
         return bool(self.points)
 
     def overlay(self) -> SplineOverlay | None:
@@ -112,7 +115,7 @@ class SplineTool:
             return replace(self._overlay, active_index=active_index)
         return self._overlay
 
-    def plan(self):
+    def plan(self) -> SplinePlan:
         return self._plan
 
     def find_group(self, group_id: int | None) -> SplineGroup | None:
@@ -252,7 +255,7 @@ class SplineTool:
             self._placed_key = key
         return self._placed_overlays
 
-    def _active_document(self):
+    def _active_document(self) -> MapDocument | None:
         """The map document when its objects can be edited; the answer is
         retained until the next map edit or replacement."""
         doc = self.c.session.map_document
@@ -287,7 +290,7 @@ class SplineTool:
         if self.c.get("mode") == MODE and self.get_placed_overlays() != previous_overlays:
             self.c.spline_changed.emit()
 
-    def map_replaced(self):
+    def map_replaced(self) -> None:
         """Another document: nothing retained from the last one is reused."""
         self._edits += 1
         self._map = self._editable = self._choices = None
@@ -298,7 +301,7 @@ class SplineTool:
         if self.c.get("mode") == MODE:
             self.c.spline_changed.emit()
 
-    def types_changed(self):
+    def types_changed(self) -> None:
         """The map's types changed: its map-source choices are read again
         (footprints belong to the catalogue, not the map)."""
         self._choices = None
@@ -307,16 +310,16 @@ class SplineTool:
         else:
             self.schedule_prepare()
 
-    def _catalogue_state(self):
+    def _catalogue_state(self) -> tuple:
         provider = self.c.provider
         return (getattr(self.c.host, "game_data", None), provider,
                 *(getattr(provider, name, None) for name in ("xml", "index", "game", "names")))
 
-    def _catalogue_current(self):
+    def _catalogue_current(self) -> bool:
         state = self._catalogue
         return state is not None and all(a is b for a, b in zip(state, self._catalogue_state()))
 
-    def catalogue_changed(self):
+    def catalogue_changed(self) -> None:
         """The host's game data or template catalogue may have changed (names,
         templates or the XML catalogue loaded): the footprints, palette types
         and blocked cells read from the old one are dropped and read again at
@@ -326,12 +329,12 @@ class SplineTool:
         self._drop_catalogue()
         self.schedule_prepare()
 
-    def _drop_catalogue(self):
+    def _drop_catalogue(self) -> None:
         self._catalogue = self._catalogue_state()
         self._footprints = {}
         self._choices = self._map = None
 
-    def footprints_changed(self):
+    def footprints_changed(self) -> None:
         """The host delivered footprints: the retained states and blocked
         cells are read again at idle, and a pending preview follows."""
         self._footprints, self._map = {}, None
@@ -339,7 +342,7 @@ class SplineTool:
 
     # -- retained inputs -----------------------------------------------------
 
-    def schedule_prepare(self):
+    def schedule_prepare(self) -> None:
         """Read the retained inputs at the next idle turn (Spline mode only),
         so the first point's preview finds them ready."""
         if self._idle or self.c.get("mode") != MODE:
@@ -348,7 +351,7 @@ class SplineTool:
         self._idle = True
         call_later(0, self.c, self._idle_prepare)
 
-    def _idle_prepare(self):
+    def _idle_prepare(self) -> None:
         self._idle = False
         if self.c.get("mode") != MODE or self.applying:
             return
@@ -364,7 +367,7 @@ class SplineTool:
         except Exception:
             pass  # an unreadable map reports when a point is placed (prepare runs again)
 
-    def prepare(self, doc=None):
+    def prepare(self, doc: MapDocument | None = None) -> None:
         """Read everything the preview needs from the document, the game data
         and the kernel into retained inputs; a no-op when they are current.
         Never called from preview generation (``_preview``)."""
@@ -391,7 +394,7 @@ class SplineTool:
 
     # -- gestures ------------------------------------------------------------
 
-    def add_point(self, x, y):
+    def add_point(self, x: float, y: float) -> bool:
         if not self.points:
             # The map's editability is read once, when the spline starts.
             doc = self._active_document()
@@ -408,7 +411,7 @@ class SplineTool:
         self.update()
         return True
 
-    def remove_point(self, index):
+    def remove_point(self, index: int | None) -> bool:
         if index is None or not 0 <= index < len(self.points) or self.dragging is not None:
             return False
         self.points.pop(index)
@@ -418,7 +421,7 @@ class SplineTool:
         self.update()
         return True
 
-    def remove_last(self):
+    def remove_last(self) -> bool:
         return self.remove_point(len(self.points) - 1) if self.points else False
 
     def begin_drag(self, index: int | None) -> bool:
@@ -429,7 +432,7 @@ class SplineTool:
             self._drag_start_status = self.status_text()
         return True
 
-    def drag_to(self, x, y):
+    def drag_to(self, x: float, y: float) -> bool:
         if self.dragging is None:
             return False
         self.points[self.dragging] = (float(x), float(y))
@@ -484,7 +487,7 @@ class SplineTool:
 
     # -- preview -------------------------------------------------------------
 
-    def _inputs(self, doc):
+    def _inputs(self, doc: MapDocument) -> dict:
         """The document reads the preview needs, once per map edit (prepare)."""
         group: SplineGroup | None = self.editing_group()
         excluded_ids: frozenset[int] = frozenset(group.member_ids) if group is not None else frozenset()
@@ -518,7 +521,7 @@ class SplineTool:
         self._map = (key, inputs)
         return inputs
 
-    def _footprint(self, doc, crc):
+    def _footprint(self, doc: MapDocument, crc: int) -> Unresolved | tuple[float, float, float, float] | None:
         """The type's raw footprint state, read once per footprint revision
         (prepare warms it; it never raises): the preview's state only."""
         revision = doc.footprint_revision()
@@ -528,7 +531,7 @@ class SplineTool:
             self._footprints[crc] = doc.footprint_state(crc) if doc.kind == "land" else None
         return self._footprints[crc]
 
-    def _retained(self, doc, crc):
+    def _retained(self, doc: MapDocument, crc: int) -> tuple[float, float, float, float] | None:
         """The type's footprint for the preview: the retained state, a failed
         one refused with the document's reason. Never staged on: apply reads
         the current states through MapDocument.known_footprint."""
@@ -570,7 +573,7 @@ class SplineTool:
             return [None] * count, count
         return [choice] * count, 0
 
-    def _compute(self, doc):
+    def _compute(self, doc: MapDocument) -> SplinePlan:
         c = self.c
         distinct = len({p for p in self.points})
         if distinct < 2:
@@ -602,7 +605,7 @@ class SplineTool:
         plan.z = self._fixed_height(inputs)
         return plan
 
-    def _fixed_height(self, inputs):
+    def _fixed_height(self, inputs: dict) -> float | None:
         """The Fixed height z (row 3.1a): the typed Height, else the terrain
         under the first control point, as binary32; None when off or on space."""
         c = self.c
@@ -650,13 +653,13 @@ class SplineTool:
             self.c.request_refresh()
         return changed
 
-    def _preview(self, doc):
+    def _preview(self, doc: MapDocument) -> SplineOverlay:
         """Preview generation: the plan and the overlay from the points, the
         settings and the retained inputs only (no kernel, no game data)."""
         self._plan = self._compute(doc)
         return self._draw(doc, self._plan)
 
-    def _ground(self, inputs, xy):
+    def _ground(self, inputs: dict, xy: np.ndarray | tuple) -> np.ndarray:
         xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
         if inputs["world"] is None or not len(xy):
             return np.zeros(len(xy))
@@ -711,7 +714,7 @@ class SplineTool:
 
     # -- commit --------------------------------------------------------------
 
-    def apply(self):
+    def apply(self) -> bool:
         c = self.c
         doc = self._active_document()
         if doc is None or doc is not self._document:
@@ -817,7 +820,7 @@ class SplineTool:
         return ids
 
 
-def _space_extent(doc):
+def _space_extent(doc: MapDocument) -> tuple[float, float, float, float]:
     try:
         bounds = doc.playable_bounds()
         if bounds is not None:
@@ -832,6 +835,6 @@ def _space_extent(doc):
     return (-math.inf, -math.inf, math.inf, math.inf)
 
 
-def reroll(seed):
+def reroll(seed: int) -> int:
     """A new seed from the old one, deterministically (never an unseeded stream)."""
     return zlib.crc32(f"{int(seed)}:reroll".encode()) & 0x7fffffff

@@ -21,6 +21,8 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from functools import partial
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 import numpy as np
 from PySide6.QtCore import SIGNAL, QTimer, Signal
@@ -32,6 +34,17 @@ from .base import ToolController
 from .overlays import _image
 from .requests import Request
 from .schema import Applicability, Command
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..erosion import ErosionParams
+    from ..generators import ErosionPreview, JobInputs, PaintPreview, Snapshot
+    from ..replay import ReplayDocument
+    from ..ui.generator_windows import AutoPaintWindow, ErosionWindow
+    from PySide6.QtCore import QSettings
+    from PySide6.QtGui import QImage
 
 KINDS = ("erosion", "autopaint")
 LABELS = {"erosion": "Erosion", "autopaint": "Auto-paint"}
@@ -54,17 +67,18 @@ UNREADABLE_SETTINGS = "The saved erosion settings could not be read; using the d
 _UNSET = object()        # no job launched since Preview went on
 
 
-def _editable_land(doc) -> bool:
+def _editable_land(doc: MapDocument | None) -> bool:
     return (doc is not None and getattr(doc, "kind", None) == "land" and doc.heights is not None
             and bool(doc.editable))
 
 
-def _available(c):
+def _available(c: GeneratorController) -> Applicability:
     ok = _editable_land(c.session.map_document)
     return Applicability.when(ok, LAND_ONLY, None if ok else LAND_ONLY)
 
 
-def _run(job, snapshot, inputs, progress):
+def _run(job: Callable[..., Any], snapshot: Snapshot, inputs: JobInputs, progress: Progress,
+         ) -> Cancelled | tuple[ErosionPreview | PaintPreview, QImage]:
     """The worker: the whole preview and its 2D image, or the exception the
     job raised (``Cancelled`` included), delivered as the failure."""
     try:
@@ -78,7 +92,7 @@ def params_text(params: erosion.ErosionParams) -> str:
     return json.dumps(asdict(params), sort_keys=True)
 
 
-def params_from_text(text) -> erosion.ErosionParams | None:
+def params_from_text(text: str) -> erosion.ErosionParams | None:
     """The stored parameters read strictly: None unless ``text`` is a JSON
     object with exactly the parameter keys (a missing or unknown key is a
     TypeError) and values ``erosion.refusal`` accepts."""
@@ -124,7 +138,7 @@ class GeneratorController(ToolController):
                         "texture polygon, previewed before Apply"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._on = dict.fromkeys(KINDS, False)
         self._shown = dict.fromkeys(KINDS)
@@ -161,7 +175,7 @@ class GeneratorController(ToolController):
         self._watched_map = None
         self._map_listener = self._map_notified
 
-    def attached(self):
+    def attached(self) -> None:
         hub = self.hub
         hub.height.changed.connect(self._height_changed)
         hub.texture.changed.connect(self._texture_changed)
@@ -176,10 +190,10 @@ class GeneratorController(ToolController):
 
     # -- parameters ------------------------------------------------------------------
 
-    def _qsettings(self):
+    def _qsettings(self) -> QSettings | None:
         return getattr(self.host, "settings", None)
 
-    def _read_erosion(self):
+    def _read_erosion(self) -> ErosionParams:
         settings = self._qsettings()
         if settings is None:
             return erosion.DEFAULTS
@@ -192,7 +206,7 @@ class GeneratorController(ToolController):
             return erosion.DEFAULTS
         return params
 
-    def _announce_settings(self):
+    def _announce_settings(self) -> None:
         message, self._settings_message = self._settings_message, ""
         if message:
             self.report("warning", message)
@@ -200,7 +214,7 @@ class GeneratorController(ToolController):
     def erosion_params(self) -> erosion.ErosionParams:
         return self._erosion
 
-    def set_erosion_params(self, params) -> bool:
+    def set_erosion_params(self, params: ErosionParams) -> bool:
         if not isinstance(params, erosion.ErosionParams):
             self.report("warning", "Erosion: not a set of erosion parameters")
             return False
@@ -221,7 +235,7 @@ class GeneratorController(ToolController):
     def paint_rules(self) -> tuple:
         return self._rules
 
-    def set_paint_rules(self, rules) -> bool:
+    def set_paint_rules(self, rules: list | tuple) -> bool:
         """Session-only (saved through the rule-set library). A rule that
         cannot run is kept and refused by ``refusal`` with its reason."""
         rules = tuple(rules)
@@ -238,7 +252,7 @@ class GeneratorController(ToolController):
     def paint_seed(self) -> int:
         return self._seed
 
-    def set_paint_seed(self, seed) -> bool:
+    def set_paint_seed(self, seed: int) -> bool:
         if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= paint_rules.MAX_SEED:
             self.report("warning", f"Seed must be a whole number between 0 and {paint_rules.MAX_SEED}")
             return False
@@ -253,10 +267,10 @@ class GeneratorController(ToolController):
         from .spline_tool import reroll
         return self.set_paint_seed(reroll(self._seed))
 
-    def scope(self, kind) -> str:
+    def scope(self, kind: str) -> str:
         return self._scopes[kind]
 
-    def set_scope(self, kind, scope) -> bool:
+    def set_scope(self, kind: str, scope: str) -> bool:
         if scope not in SCOPES[kind]:
             self.report("warning", f"{LABELS[kind]}: the scope must be one of {', '.join(SCOPES[kind])}")
             return False
@@ -269,12 +283,12 @@ class GeneratorController(ToolController):
 
     # -- inputs and refusals -----------------------------------------------------------
 
-    def _polygon(self, kind):
+    def _polygon(self, kind: str) -> tuple[tuple[float, float], ...] | None:
         if kind == "erosion":
             return self.hub.height.pending_plateau()
         return self.hub.texture.pending_polygon()
 
-    def _inputs(self, kind) -> generators.JobInputs | None:
+    def _inputs(self, kind: str) -> generators.JobInputs | None:
         """Exactly what ``kind``'s job reads besides the snapshot; None
         without an editable land map, or under a polygon scope with no
         pending polygon. The launch, the delivery check, the invalidation
@@ -295,12 +309,12 @@ class GeneratorController(ToolController):
             filters, params = self.hub.texture.filters(), (self._rules, self._seed)
         return generators.make_job_inputs(doc, kind, scope, polygon, filters, params)
 
-    def _locked_slots(self, doc) -> frozenset:
+    def _locked_slots(self, doc: MapDocument) -> frozenset:
         # A lock holds whether or not the slot has a texture name.
         names = doc.layer_names or ()
         return frozenset(slot for slot in range(len(names)) if self.hub.texture.locked(slot))
 
-    def refusal(self, kind) -> str:
+    def refusal(self, kind: str) -> str:
         """Why Preview and Apply are unavailable for ``kind`` ("" when they are)."""
         doc = self.session.map_document
         if not _editable_land(doc):
@@ -325,46 +339,46 @@ class GeneratorController(ToolController):
 
     # -- state -----------------------------------------------------------------------
 
-    def preview_on(self, kind) -> bool:
+    def preview_on(self, kind: str) -> bool:
         return self._on[kind]
 
-    def preview(self, kind):
+    def preview(self, kind: str) -> ErosionPreview | PaintPreview | None:
         """The shown preview of ``kind`` (current for its inputs), else None."""
         return self._shown[kind]
 
-    def image(self, kind):
+    def image(self, kind: str) -> QImage | None:
         """The shown preview's 2D tint image (built on the worker), else None."""
         return self._images[kind]
 
-    def state(self, kind) -> str:
+    def state(self, kind: str) -> str:
         return self._states[kind]
 
-    def failure(self, kind) -> str:
+    def failure(self, kind: str) -> str:
         """Why ``kind``'s latest start or delivery failed while its state is
         "failed", else ""."""
         return self._failures[kind]
 
-    def _set_state(self, kind, state, failure=""):
+    def _set_state(self, kind: str, state: str, failure: str = "") -> None:
         """One of "idle", "running", "done" and "failed" (with its reason:
         the one owner of ``failure``); the windows reread."""
         self._states[kind] = state
         self._failures[kind] = failure if state == "failed" else ""
         self.state_changed.emit(kind)
 
-    def _clear(self, kind):
+    def _clear(self, kind: str) -> None:
         had = self._shown[kind] is not None or self._images[kind] is not None
         self._shown[kind] = self._images[kind] = None
         if had:
             self.preview_changed.emit(kind)
 
-    def _drop_request(self, kind):
+    def _drop_request(self, kind: str) -> None:
         """Stop the running job (at its next iteration) and forget its request."""
         progress, self._progress[kind] = self._progress[kind], None
         if progress is not None:
             progress.cancel()
         self._requests[kind] = None
 
-    def _report_once(self, kind, level, text, inputs):
+    def _report_once(self, kind: str, level: str, text: str, inputs: JobInputs | None) -> None:
         if self._reported[kind] == (text, inputs):
             return
         self._reported[kind] = (text, inputs)
@@ -372,7 +386,7 @@ class GeneratorController(ToolController):
 
     # -- the lifecycle ---------------------------------------------------------------
 
-    def set_preview(self, kind, on) -> bool:
+    def set_preview(self, kind: str, on: bool) -> bool:
         """On: start the job at once (no debounce), or report the refusal
         and stay off. Off: clear the shown preview, cancel the job and stop
         the debounce."""
@@ -396,7 +410,7 @@ class GeneratorController(ToolController):
             return True
         return self._start(kind)
 
-    def _recheck(self, kind) -> bool:
+    def _recheck(self, kind: str) -> bool:
         """True when the shown preview is current. Otherwise its inputs
         moved without a notification reaching this controller (a
         ``redeliver`` moves the revision): invalidate now, so it is cleared
@@ -408,7 +422,7 @@ class GeneratorController(ToolController):
         self._refresh(kind)
         return False
 
-    def _end(self, kind) -> bool:
+    def _end(self, kind: str) -> bool:
         """Preview off: view state only, never a document change."""
         was = self._on[kind] or self._requests[kind] is not None or self._shown[kind] is not None
         self._on[kind] = False
@@ -420,7 +434,7 @@ class GeneratorController(ToolController):
         self._poll_progress()
         return was
 
-    def _check_refusal(self, kind):
+    def _check_refusal(self, kind: str) -> None:
         """The one owner of "what moves Preview's availability": every
         trigger (and every setter) runs through ``_refresh``, which calls
         this first, Preview on or off. ``refusal_changed`` is emitted only
@@ -448,7 +462,7 @@ class GeneratorController(ToolController):
             self._reasons[kind] = reason
             self.refusal_changed.emit(kind)
 
-    def prime_refusals(self):
+    def prime_refusals(self) -> None:
         """A reader of ``refusal_changed`` connected (a window opening calls
         this): the reasons forgotten while nobody read them are checked
         again, quietly (the reader reads ``refusal`` itself as it opens). Not
@@ -464,7 +478,7 @@ class GeneratorController(ToolController):
                 else:
                     self._reasons[kind] = self.refusal(kind)
 
-    def _refresh(self, kind):
+    def _refresh(self, kind: str) -> None:
         """The one invalidation: when the inputs moved past the latest
         launch, clear the shown preview at once, cancel and drop the running
         job and, while Preview is on, debounce one recompute."""
@@ -483,10 +497,10 @@ class GeneratorController(ToolController):
         self._reported[kind] = None
         self._timers[kind].start()
 
-    def _erosion_debounced(self):
+    def _erosion_debounced(self) -> None:
         self._debounced("erosion")
 
-    def _autopaint_debounced(self):
+    def _autopaint_debounced(self) -> None:
         self._debounced("autopaint")
 
     def _busy(self) -> bool:
@@ -494,14 +508,14 @@ class GeneratorController(ToolController):
         doc = self.session.map_document
         return (doc is not None and doc.history.stroke is not None) or bool(self.hub.shape.lasso)
 
-    def _debounced(self, kind):
+    def _debounced(self, kind: str) -> None:
         if self._busy():
             self._timers[kind].start()       # wait for the stroke's release or the lasso's end
             return
         if self._on[kind]:
             self._start(kind)
 
-    def _start(self, kind) -> bool:
+    def _start(self, kind: str) -> bool:
         self._timers[kind].stop()
         self._drop_request(kind)
         inputs = self._inputs(kind)
@@ -535,13 +549,16 @@ class GeneratorController(ToolController):
             request.deliver(operation())
         return True
 
-    def _erosion_delivered(self, result, request):
+    def _erosion_delivered(self, result: RuntimeError | Cancelled | tuple[ErosionPreview, QImage],
+                           request: Request) -> bool:
         return self._delivered("erosion", result, request)
 
-    def _autopaint_delivered(self, result, request):
+    def _autopaint_delivered(self, result: RuntimeError | Cancelled | tuple[PaintPreview, QImage],
+                             request: Request) -> bool:
         return self._delivered("autopaint", result, request)
 
-    def _delivered(self, kind, result, request) -> bool:
+    def _delivered(self, kind: str, result: RuntimeError | Cancelled | tuple[ErosionPreview | PaintPreview, QImage],
+                   request: Request) -> bool:
         if request is not self._requests[kind]:
             return False                      # stale: an older request, or the job was ended
         self._requests[kind] = self._progress[kind] = None
@@ -589,7 +606,7 @@ class GeneratorController(ToolController):
         self.report("info", preview.summary)
         return True
 
-    def _poll_progress(self):
+    def _poll_progress(self) -> None:
         """Emit each kind's progress while its job runs, (0, 0) once when it
         is idle; stop when nothing runs."""
         running = False
@@ -603,13 +620,13 @@ class GeneratorController(ToolController):
         if not running:
             self._progress_timer.stop()
 
-    def cancel(self, kind) -> bool:
+    def cancel(self, kind: str) -> bool:
         """Stop the job, turn Preview off and clear; the document is untouched."""
         had = self._end(kind)
         self.report("info", f"{LABELS[kind]} cancelled")
         return had
 
-    def apply(self, kind) -> bool:
+    def apply(self, kind: str) -> bool:
         """Commit the shown preview's own arrays as one undo entry, or
         refuse with nothing changed."""
         preview = self._shown[kind]
@@ -653,7 +670,7 @@ class GeneratorController(ToolController):
         self.report("info", message)
         return True
 
-    def _refuse(self, kind, reason) -> bool:
+    def _refuse(self, kind: str, reason: str) -> bool:
         self.report("warning", f"{LABELS[kind]}: {reason}")
         return False
 
@@ -672,19 +689,19 @@ class GeneratorController(ToolController):
                 self._end(kind)
         return True
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         for kind in KINDS:
             if self._on[kind]:
                 self._end(kind)
                 self.report("info", f"{LABELS[kind]} preview ended (interface switch)")
 
-    def window_closed(self, kind):
+    def window_closed(self, kind: str) -> None:
         """The generator window closed (verification criteria calls this from its release):
         Preview off and the job cancelled."""
         self._end(kind)
 
-    def stop_runs(self):
+    def stop_runs(self) -> None:
         """The main window is closing: every job stops at its next
         iteration, quietly (nothing is delivered or reported)."""
         for kind in KINDS:
@@ -692,7 +709,7 @@ class GeneratorController(ToolController):
             self._drop_request(kind)
         self._progress_timer.stop()
 
-    def _replaced(self, kind, _document):
+    def _replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         for generator in KINDS:
@@ -704,7 +721,7 @@ class GeneratorController(ToolController):
 
     # -- triggers --------------------------------------------------------------------
 
-    def _watch_map(self, document):
+    def _watch_map(self, document: MapDocument | None) -> None:
         """Listen to ``document``'s own notifications (and stop listening to
         the previous map's): the session holds a stroke's stamps back until
         release, but a shown preview must go at the first one."""
@@ -721,7 +738,7 @@ class GeneratorController(ToolController):
             self._watched_map = document
         self._layer_names = tuple(getattr(document, "layer_names", None) or ())
 
-    def _map_notified(self, document):
+    def _map_notified(self, document: MapDocument) -> None:
         """Every notification moves the revision, so both kinds' inputs. A
         change of the slot names (Layer materials) is told to the windows
         even when the refusal stays the same: their slot lists follow it."""
@@ -734,7 +751,7 @@ class GeneratorController(ToolController):
             self._layer_names = names
             self.state_changed.emit("autopaint")
 
-    def _history_changed(self, kind, _document):
+    def _history_changed(self, kind: str, _document: MapDocument) -> None:
         """History notifies at every stroke close (a stroke that changed
         nothing included): the refusal checks the stroke held back run now."""
         doc = self.session.map_document
@@ -744,30 +761,30 @@ class GeneratorController(ToolController):
             if generator in self._unchecked:
                 self._check_refusal(generator)
 
-    def _height_changed(self, _name):
+    def _height_changed(self, _name: str) -> None:
         self._refresh("erosion")           # the height family's mask filters
 
-    def _texture_changed(self, _name):
+    def _texture_changed(self, _name: str) -> None:
         self._refresh("autopaint")         # the texture family's mask filters (and its polygon mode)
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name == "tool":
             for kind in KINDS:
                 self._refresh(kind)
 
-    def _polygon_changed(self):
+    def _polygon_changed(self) -> None:
         for kind in KINDS:
             self._refresh(kind)
 
     # -- commands ----------------------------------------------------------------------
 
-    def open_erosion(self):
+    def open_erosion(self) -> ErosionWindow:
         return self._open("erosion")
 
-    def open_autopaint(self):
+    def open_autopaint(self) -> AutoPaintWindow:
         return self._open("autopaint")
 
-    def _open(self, kind):
+    def _open(self, kind: str) -> AutoPaintWindow | ErosionWindow | None:
         opener = getattr(self.host, "generator_window", None)
         return opener(kind) if callable(opener) else None
 
@@ -777,7 +794,7 @@ class GeneratorController(ToolController):
         """The rule-set library as last read (never read here)."""
         return self._library if self._library is not None else paint_rules.Library()
 
-    def load_library(self):
+    def load_library(self) -> None:
         """Read the library file (at idle, never inside a widget change)."""
         before = self.rule_sets()
         self._library, messages = paint_rules.load()
@@ -788,7 +805,7 @@ class GeneratorController(ToolController):
         if self.rule_sets() != before:
             self.library_changed.emit()
 
-    def _write(self, change) -> bool:
+    def _write(self, change: Callable[..., Any]) -> bool:
         try:
             updated = paint_rules.update(change)
         except paint_rules.LibraryReadOnly as exc:
@@ -826,7 +843,7 @@ class GeneratorController(ToolController):
         self.report("info", f"Saved rule set {name}")
         return True
 
-    def load_rule_set(self, name) -> bool:
+    def load_rule_set(self, name: str) -> bool:
         """Set the rules and the seed from the named set (the loaded rule
         objects themselves, so their unknown keys survive a re-save)."""
         rule_set = self.rule_sets().get(name)
@@ -842,7 +859,7 @@ class GeneratorController(ToolController):
         self.report("info", f"Loaded rule set {rule_set.name}")
         return True
 
-    def delete_rule_set(self, name) -> bool:
+    def delete_rule_set(self, name: str) -> bool:
         library = self.rule_sets()
         rule_set = library.get(name)
         if rule_set is None:

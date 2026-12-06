@@ -11,11 +11,19 @@ once, with why. Replacing the map clears them all.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import Signal
 
 from .. import checkpoints
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
 
 STROKE_CREATE = "Finish the stroke first, then make a checkpoint"
 STROKE_JUMP = "History jump refused while a stroke is open"
@@ -52,62 +60,62 @@ class CheckpointController(ToolController):
                 tooltip="Forget the selected checkpoint"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.items: tuple[checkpoints.Checkpoint, ...] = ()
         self.selected: int | None = None
         self.diff_target: checkpoints.Checkpoint | None = None
         self._redo_side = {}         # id(checkpoint) -> last seen on the redo side
 
-    def attached(self):
+    def attached(self) -> None:
         self.session.history_changed.connect(self._history_changed)
         self.session.document_replaced.connect(self._document_replaced)
 
     # -- state -----------------------------------------------------------------
 
-    def _document(self):
+    def _document(self) -> MapDocument | None:
         return self.session.map_document
 
-    def record_value(self, name):
+    def record_value(self, name: str) -> tuple:
         if name == "rows":
             return self.rows()
         return self._values[name]
 
-    def rows(self):
+    def rows(self) -> tuple:
         """(name, position) per checkpoint, position in history numbering."""
         doc = self._document()
         if doc is None:
             return ()
         return tuple((item.name, checkpoints.position(doc.history, item)) for item in self.items)
 
-    def _map_state(self):
+    def _map_state(self) -> Applicability:
         return Applicability.when(self._document() is not None, OPEN_MAP)
 
-    def _selected_state(self):
+    def _selected_state(self) -> Applicability:
         return Applicability.when(self._document() is not None and self.selected_index() is not None, SELECT)
 
     def selected_index(self):
         index = self.selected
         return index if isinstance(index, int) and 0 <= index < len(self.items) else None
 
-    def select(self, index):
+    def select(self, index) -> None:
         index = index if isinstance(index, int) and 0 <= index < len(self.items) else None
         if index != self.selected:
             self.selected = index
             self._announce()            # the list's Differences button follows the row
 
-    def _announce(self):
+    def _announce(self) -> None:
         self.changed.emit("rows")
         self.availability_changed.emit()
 
-    def _set_diff(self, target):
+    def _set_diff(self, target) -> None:
         if target is not self.diff_target:
             self.diff_target = target
             self.diff_changed.emit()
 
     # -- checks ----------------------------------------------------------------
 
-    def _history_changed(self, kind, document):
+    def _history_changed(self, kind: str, document: MapDocument) -> None:
         if kind != "map" or document is not self._document():
             return
         history, kept, dropped = document.history, [], []
@@ -128,7 +136,7 @@ class CheckpointController(ToolController):
                 self._set_diff(None)
         self._announce()
 
-    def _document_replaced(self, kind, _document):
+    def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         self.items, self.selected, self._redo_side = (), None, {}
@@ -137,7 +145,7 @@ class CheckpointController(ToolController):
 
     # -- commands --------------------------------------------------------------
 
-    def create(self, name=None):
+    def create(self, name: str | None = None) -> bool:
         doc = self._document()
         if doc is None:
             self.report("warning", OPEN_MAP)
@@ -183,7 +191,7 @@ class CheckpointController(ToolController):
             return None
         return index
 
-    def jump(self, index=None):
+    def jump(self, index=None) -> bool:
         index = self._chosen(index)
         doc = self._document()
         if index is None or doc is None:
@@ -196,7 +204,7 @@ class CheckpointController(ToolController):
             return False
         return True
 
-    def delete(self, index=None):
+    def delete(self, index=None) -> bool:
         index = self._chosen(index)
         if index is None:
             return False
@@ -209,7 +217,7 @@ class CheckpointController(ToolController):
         self._announce()
         return True
 
-    def toggle_diff(self, index=None):
+    def toggle_diff(self, index=None) -> bool:
         index = self._chosen(index)
         if index is None:
             return False

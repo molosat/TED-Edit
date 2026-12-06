@@ -6,11 +6,14 @@ callables that take the controller; shells evaluate them when they refresh,
 so both shells show the same state and the same reasons.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import Enum
 import math
 from typing import Any, Callable, Literal
 from itertools import combinations
+from collections.abc import Callable
 
 
 class StateSource(str, Enum):
@@ -46,15 +49,15 @@ class Applicability:
     tooltip: str | None = None  # None leaves the widget's own tooltip alone
 
     @property
-    def enabled(self):
+    def enabled(self) -> bool:
         return self.visibility is Visibility.ENABLED
 
     @property
-    def hidden(self):
+    def hidden(self) -> bool:
         return self.visibility is Visibility.HIDDEN
 
     @classmethod
-    def when(cls, condition, reason="", tooltip=None):
+    def when(cls, condition: bool, reason: str = "", tooltip: str | None = None) -> Applicability:
         if condition:
             return cls(Visibility.ENABLED, "", tooltip)
         return cls(Visibility.READ_ONLY, reason, tooltip)
@@ -78,7 +81,8 @@ class Parameter:
     label: str
 
 
-def _provided(provider, controller):
+def _provided(provider: Callable[..., Any] | tuple[float | str | tuple[int | str, str], ...] | None,
+              controller) -> tuple | None:
     return provider(controller) if callable(provider) else provider
 
 
@@ -143,7 +147,7 @@ class Setting:
     presentation: NumericPresentation | None = None
 
     @property
-    def editor(self):
+    def editor(self) -> str:
         if self.editor_id:
             return self.editor_id
         if self.choices is not None:
@@ -151,22 +155,22 @@ class Setting:
         return _GENERATED.get(self.type, "text")
 
     @property
-    def bespoke(self):
+    def bespoke(self) -> bool:
         return self.editor not in ("choice", *_GENERATED.values())
 
-    def applies(self, controller):
+    def applies(self, controller) -> Applicability:
         return self.applicability(controller) if self.applicability is not None else ENABLED
 
-    def choice_list(self, controller):
+    def choice_list(self, controller) -> tuple:
         if self.choices is None:
             return ()
         return tuple(item if isinstance(item, Choice) else Choice(item, item) if isinstance(item, str) else Choice(*item)
                      for item in _provided(self.choices, controller))
 
-    def bounds(self, controller):
+    def bounds(self, controller) -> tuple[float, float] | None:
         return _provided(self.range, controller)
 
-    def state_of(self, controller):
+    def state_of(self, controller) -> ValueState:
         return self.value_state(controller) if self.value_state is not None else ValueState.CONCRETE
 
     def coerce(self, value):
@@ -183,7 +187,7 @@ class Setting:
             return str(value)
         return value
 
-    def check(self, controller, value):
+    def check(self, controller, value) -> str:
         """'' when value is acceptable, otherwise the reason it is not."""
         if value is None:
             return "" if self.default is None or self.type is object else "A value is required"
@@ -224,15 +228,15 @@ class Command:
     reads_view: bool = False
 
     @property
-    def plain_label(self):
+    def plain_label(self) -> str:
         """The label without its menu mnemonic marker."""
         return self.label.replace("&", "")
 
     @property
-    def description(self):
+    def description(self) -> str:
         return self.tooltip or self.plain_label
 
-    def state(self, controller):
+    def state(self, controller) -> Applicability:
         return self.availability(controller) if self.availability is not None else ENABLED
 
 
@@ -258,11 +262,11 @@ class GestureEntry:
     modes: frozenset[str] | None = None
 
 
-def _sequence(key):
+def _sequence(key: str) -> str:
     return {"std:Open": "Ctrl+O", "std:Quit": "Ctrl+Q"}.get(key, key)
 
 
-def _modifier_overlap(a, b):
+def _modifier_overlap(a: GestureEntry, b: GestureEntry) -> bool:
     universe = tuple(a.modifiers | b.modifiers | a.ignored_modifiers | b.ignored_modifiers)
     return any(frozenset(mods) - a.ignored_modifiers == a.modifiers
                and frozenset(mods) - b.ignored_modifiers == b.modifiers
@@ -272,13 +276,13 @@ def _modifier_overlap(a, b):
 class Registry:
     """Every controller's settings (keyed "<controller id>.<name>") and commands."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._controllers = {}
         self._settings = {}
         self._commands = {}
         self._gestures = {}
 
-    def add(self, controller):
+    def add(self, controller) -> None:
         if not controller.id or controller.id in self._controllers:
             raise SchemaError(f"Duplicate or empty controller id: {controller.id!r}")
         settings = {}
@@ -306,35 +310,35 @@ class Registry:
                 self.add_gesture(GestureEntry(f"{command.id}:{key}", command.id, command.id, None,
                     "shortcut", frozenset(), pieces[-1], frozenset(pieces[:-1]), frozenset(), command.scope, 0))
 
-    def controllers(self):
+    def controllers(self) -> tuple:
         return tuple(self._controllers.values())
 
-    def controller(self, controller_id):
+    def controller(self, controller_id: str):
         return self._controllers[controller_id]
 
-    def setting(self, key):
+    def setting(self, key: str) -> tuple:
         try:
             return self._settings[key]
         except KeyError:
             raise SchemaError(f"Unknown setting {key}") from None
 
-    def command(self, command_id):
+    def command(self, command_id: str):
         try:
             return self._commands[command_id]
         except KeyError:
             raise SchemaError(f"Unknown command {command_id}") from None
 
-    def settings(self):
+    def settings(self) -> tuple[tuple[str, tuple], ...]:
         return tuple(self._settings.items())
 
-    def commands(self):
+    def commands(self) -> tuple[tuple[str, tuple], ...]:
         return tuple(self._commands.items())
 
-    def state(self, command_id):
+    def state(self, command_id: str) -> Applicability:
         controller, command = self.command(command_id)
         return command.state(controller)
 
-    def run(self, command_id, **parameters):
+    def run(self, command_id: str, **parameters):
         controller, command = self.command(command_id)
         state = command.state(controller)
         if not state.enabled:
@@ -342,14 +346,14 @@ class Registry:
             return None
         return getattr(controller, command.handler)(**parameters)
 
-    def bindings(self):
+    def bindings(self) -> dict[str, list[tuple]]:
         result = {}
         for cid, (_, command) in self._commands.items():
             for key in command.shortcut:
                 result.setdefault(_sequence(key), []).append((cid, command.scope))
         return result
 
-    def add_gesture(self, entry):
+    def add_gesture(self, entry: GestureEntry) -> None:
         if not entry.id or entry.id in self._gestures:
             raise SchemaError(f"Duplicate or empty gesture id: {entry.id}")
         if entry.command_id is not None and entry.command_id not in self._commands:
@@ -358,15 +362,17 @@ class Registry:
             raise SchemaError(f"{entry.id}: invalid scope")
         self._gestures[entry.id] = entry
 
-    def gestures(self):
+    def gestures(self) -> tuple[GestureEntry, ...]:
         return tuple(self._gestures.values())
 
-    def _gesture_available(self, entry):
+    def _gesture_available(self, entry: GestureEntry) -> bool:
         controller = self._controllers.get(entry.operation_id.partition(".")[0])
         predicate = getattr(controller,"gesture_available",None)
         return predicate(entry) if predicate is not None else True
 
-    def lookup_gesture(self, *, tool, trigger, buttons, key, modifiers, scope, mode: str | None = None):
+    def lookup_gesture(self, *, tool: str | None, trigger: str, buttons: frozenset | frozenset[str], key: str | None,
+                       modifiers: frozenset | frozenset[str], scope: str,
+                       mode: str | None = None) -> GestureEntry | None:
         matches = [g for g in self.gestures() if g.enabled and g.scope == scope and g.trigger == trigger
                    and g.buttons == buttons and g.key == key and (g.tools is None or tool in g.tools)
                    and (g.modes is None or mode in g.modes) and self._gesture_available(g)
@@ -379,7 +385,7 @@ class Registry:
             raise SchemaError("Ambiguous gestures: " + ", ".join(g.id for g in best))
         return best[0]
 
-    def gesture_conflicts(self):
+    def gesture_conflicts(self) -> list:
         conflicts = []
         for a, b in combinations(self.gestures(), 2):
             if (a.priority != b.priority or a.trigger != b.trigger or a.buttons != b.buttons or a.key != b.key
@@ -390,10 +396,10 @@ class Registry:
                 conflicts.append(f"Overlapping gestures: {a.id}, {b.id}")
         return conflicts
 
-    def conflicts(self):
+    def conflicts(self) -> list:
         return self.gesture_conflicts()
 
-    def find(self, text):
+    def find(self, text: str) -> tuple[str, ...]:
         """Keys and command ids whose label or legacy alias contains text (the palette's matcher)."""
         needle = text.casefold()
         found = [key for key, (_, setting) in self._settings.items()
@@ -401,6 +407,6 @@ class Registry:
         found += [entry.id for entry in self.search(text) if entry.kind == "command"]
         return tuple(found)
 
-    def search(self, text, limit=50):
+    def search(self, text: str, limit: int = 50) -> list:
         from .search import search_registry
         return search_registry(self, text, limit)

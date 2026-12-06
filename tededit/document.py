@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self, TypedDict, Unpack
 
 import numpy as np
 
@@ -917,6 +917,17 @@ def _owned_operation(method):
     return operation
 
 
+class DocumentOptions(TypedDict, total=False):
+    """The keyword options open, from_bytes and new pass on to MapDocument.__init__."""
+    max_entries: int
+    persist_cache: bool
+
+
+class NewDocumentOptions(DocumentOptions, total=False):
+    """new's keyword options: path reaches from_bytes only when the caller gives one, so its own default holds."""
+    path: str | Path | None
+
+
 class MapDocument:
     """Heights are exact s16 samples; brush amounts and model heights are world units.
 
@@ -1519,15 +1530,16 @@ class MapDocument:
                 self.height_reference_range)
 
     @classmethod
-    def open(cls, path, data=None, **kwargs):
+    def open(cls, path: str | Path | None, data: bytes | None = None, **kwargs: Unpack[DocumentOptions]) -> Self:
         return cls(path, data, **kwargs)
 
     @classmethod
-    def from_bytes(cls, data: bytes, path: str | Path | None = None, **kwargs):
+    def from_bytes(cls, data: bytes, path: str | Path | None = None, **kwargs: Unpack[DocumentOptions]) -> Self:
         return cls(path, data, **kwargs)
 
     @classmethod
-    def new(cls, kind, patches=None, extent=None, **kwargs):
+    def new(cls, kind: str, patches: str | None = None, extent: str | None = None,
+            **kwargs: Unpack[NewDocumentOptions]) -> Self:
         return cls.from_bytes(kernel.new_map_bytes(kind, patches=patches, extent=extent), **kwargs)
 
     @staticmethod
@@ -5035,7 +5047,7 @@ class MapDocument:
         return restored
 
     @paused
-    def save(self, path=None, *, backup=True, recompute_lighting=False,
+    def save(self, path: str | Path | None = None, *, backup: bool = True, recompute_lighting: bool = False,
              bake_when_clean: bool = False) -> SaveResult:
         # bake_when_clean: agents ask for a bake on an unchanged map; the editor's Save
         # of a clean map stays a no-op whatever its Recompute lighting setting says.
@@ -5284,7 +5296,7 @@ class MapDocument:
         self._notify_saved()
         return result
 
-    def save_copy(self, path, *, backup=True, recompute_lighting=False) -> SaveResult:
+    def save_copy(self, path: str | Path, *, backup: bool = True, recompute_lighting: bool = False) -> SaveResult:
         """Save As from source bytes, including an unchanged document.
 
         Dirty documents already stage their original bytes through save(). An

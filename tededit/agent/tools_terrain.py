@@ -371,7 +371,7 @@ def polygon_points(value: Any) -> tuple[tuple[float, float], ...]:
     return points
 
 
-def _scope_window(document: MapDocument, arguments: dict[str, Any]) -> shaping.Window:
+def _scope_window(document: MapDocument, arguments: Mapping[str, Any]) -> shaping.Window:
     if "polygon" in arguments:
         window: shaping.Window | None = shaping.polygon_window(polygon_points(arguments["polygon"]),
                                                                document.heights.shape)
@@ -383,7 +383,7 @@ def _scope_window(document: MapDocument, arguments: dict[str, Any]) -> shaping.W
                           np.zeros(shape, np.float64))
 
 
-def sculpt(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def sculpt(context: AgentContext, arguments: SculptArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     brush: brushes.Brush = brushes.Brush(radius=arguments["radius"], strength=arguments["strength"])
     centre: tuple[float, float] = tuple(arguments["centre"])
@@ -532,7 +532,7 @@ def count_and_repaint_stranded_rock(document: MapDocument, slopes_before_degrees
     return StrandedRock({"stranded_rock_vertices": count, "repainted_rock_vertices": repainted}, None)
 
 
-def ramp(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def ramp(context: AgentContext, arguments: RampArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     start: tuple[float, float] = tuple(arguments["start"])
     end: tuple[float, float] = tuple(arguments["end"])
@@ -669,7 +669,7 @@ def _cliff_texture_warnings(document: MapDocument, mask: np.ndarray) -> list[str
 
 
 
-def plateau(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def plateau(context: AgentContext, arguments: PlateauArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     spec: shaping.PlateauSpec = shaping.PlateauSpec(polygon_points(arguments["polygon"]), arguments["height"],
                                                     arguments["falloff"], "both")
@@ -800,7 +800,7 @@ def _dress_canyon_walls(context: AgentContext, points: tuple[tuple[float, float]
     return CanyonDressing(ids, _measure_dressed_length_world(coverage))
 
 
-def shape_landform(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def shape_landform(context: AgentContext, arguments: ShapeLandformArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     # Reference maps cannot load inside an undo step; resolve their budget and a heap's relief profile before editing.
     steep_limit_ratio: float = (_read_landform_steep_limit(context)
@@ -897,7 +897,7 @@ def build_heap_window(document: MapDocument, polygon: tuple[tuple[float, float],
     return shaping.Window(window_rows, window_cols, (raised > 0.0).astype(np.float32), ground_world + raised)
 
 
-def _shape_landform(context: AgentContext, arguments: dict[str, Any], steep_limit_ratio: float,
+def _shape_landform(context: AgentContext, arguments: ShapeLandformArguments, steep_limit_ratio: float,
                     heap_profile: relief_profile.ReliefProfile | None) -> ToolResult:
     document: MapDocument = context.document
     has_polygon: bool = "polygon" in arguments
@@ -1026,7 +1026,7 @@ def _measure_noise_relief(document: MapDocument, window: shaping.Window, origina
             "mean_lift_world_units": float(lift_world.mean()) if lift_world.size else 0.0}
 
 
-def terrace(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def terrace(context: AgentContext, arguments: TerraceArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     window: shaping.Window = _scope_window(document, arguments)
     levels: np.ndarray = np.asarray(arguments["levels"], dtype=np.float64)
@@ -1049,7 +1049,7 @@ def terrace(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
     return _apply_window(document, shaping.Window(window.rows, window.cols, window.weight, target_world), "Terrace")
 
 
-def _relief_window(document: MapDocument, arguments: dict[str, Any], tool_name: str) -> shaping.Window:
+def _relief_window(document: MapDocument, arguments: Mapping[str, Any], tool_name: str) -> shaping.Window:
     """The whole map, or a polygon with a smooth border so its edges never become straight one-cell steps."""
     has_polygon: bool = "polygon" in arguments
     falloff_world: float = arguments.get("falloff", 0.0)
@@ -1071,13 +1071,13 @@ def _relief_window(document: MapDocument, arguments: dict[str, Any], tool_name: 
     return window
 
 
-def _with_polygon_warnings(document: MapDocument, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
+def _with_polygon_warnings(document: MapDocument, arguments: Mapping[str, Any], result: ToolResult) -> ToolResult:
     warnings: list[str] = (_polygon_shape_warnings(document, np.asarray(arguments["polygon"], dtype=float))
                            if "polygon" in arguments else [])
     return replace(result, data={**result.data, "warnings": warnings}) if warnings else result
 
 
-def offset_heights(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def offset_heights(context: AgentContext, arguments: OffsetHeightsArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     window: shaping.Window = _relief_window(document, arguments, "offset_heights")
     heights_world: np.ndarray = document.heights[window.rows, window.cols].astype(np.float64) * document.height_scale
@@ -1086,7 +1086,7 @@ def offset_heights(context: AgentContext, arguments: dict[str, Any]) -> ToolResu
     return _with_polygon_warnings(document, arguments, result)
 
 
-def scale_heights(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def scale_heights(context: AgentContext, arguments: ScaleHeightsArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     window: shaping.Window = _relief_window(document, arguments, "scale_heights")
     if "polygon" not in arguments:
@@ -1099,7 +1099,7 @@ def scale_heights(context: AgentContext, arguments: dict[str, Any]) -> ToolResul
     return _with_polygon_warnings(document, arguments, result)
 
 
-def round_heights(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def round_heights(context: AgentContext, arguments: RoundHeightsArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     window: shaping.Window = _scope_window(document, arguments)
     old: np.ndarray = document.heights[window.rows, window.cols]
@@ -1402,7 +1402,7 @@ def measure_carved_corridor_depths(document: MapDocument) -> list[CorridorDepth]
     return depths
 
 
-def smooth_relief(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def smooth_relief(context: AgentContext, arguments: SmoothReliefArguments) -> ToolResult:
     """Blend heights toward their low-pass, removing folds and rills shorter than the feature scale.
 
     Recorded plates, district pavement, stored path corridors (carve_path rivers and canyons), fitted base
@@ -1470,7 +1470,7 @@ def smooth_relief(context: AgentContext, arguments: dict[str, Any]) -> ToolResul
     return replace(result, data={**result.data, "warnings": warnings})
 
 
-def compute_erode(context: AgentContext, arguments: dict[str, Any]) -> generators.ErosionPreview:
+def compute_erode(context: AgentContext, arguments: ErodeArguments) -> generators.ErosionPreview:
     document: MapDocument = require_land(context)
     preset: str = arguments["preset"]
     if preset not in EROSION_PRESETS:
@@ -1573,11 +1573,11 @@ def _erosion_rill_warnings(document: MapDocument, before_world: float, reference
             f"{reference_world:.1f}): erosion adds rills. Call undo_edit and soften relief with smooth_relief."]
 
 
-def erode(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def erode(context: AgentContext, arguments: ErodeArguments) -> ToolResult:
     return commit_erode(context, compute_erode(context, arguments))
 
 
-def import_height_map(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def import_height_map(context: AgentContext, arguments: ImportHeightMapArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     try:
         image: grey_images.GreyImage | grey_images.R16Samples = grey_images.read_heightfile(Path(arguments["path"]))
@@ -1599,7 +1599,7 @@ def import_height_map(context: AgentContext, arguments: dict[str, Any]) -> ToolR
     return ToolResult(f"Imported {count} vertices", {"changed": count})
 
 
-def protect_region(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def protect_region(context: AgentContext, arguments: ProtectRegionArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     polygon: tuple[tuple[float, float], ...] = polygon_points(arguments["polygon"])
     if arguments["on"]:
@@ -1661,7 +1661,7 @@ def _style_new_river_track(document: MapDocument, style: draped_streams.RibbonSt
         replace(stored, record=replace(stored.record, track=track_ref), record_source=None),)), label="Agent: Carve path")
 
 
-def _build_carve_recipe(document: MapDocument, arguments: dict[str, Any], preset: paths.Recipe,
+def _build_carve_recipe(document: MapDocument, arguments: CarvePathArguments, preset: paths.Recipe,
                         defaults: OrganicPathDefaults) -> paths.OrganicRecipe:
     meander_ratio: float = arguments.get("meander", defaults.meander_ratio)
     variation_ratio: float = arguments.get("width_variation", defaults.width_variation_ratio)
@@ -2573,7 +2573,7 @@ def _describe_ribbon(ribbon: water_profile.RibbonProfile) -> dict[str, object]:
             "clear_share": round(ribbon.clear_share, 2), "lift_world_units": round(ribbon.lift_world, 1)}
 
 
-def carve_path(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def carve_path(context: AgentContext, arguments: CarvePathArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     presets: dict[str, paths.Recipe] = {name.casefold(): recipe for name, recipe in AGENT_PATH_PRESETS.items()}
     name: str = arguments["recipe"].casefold()
@@ -2944,7 +2944,7 @@ def _measure_bridge_catalogue(
     return bridges
 
 
-def list_bridges(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def list_bridges(context: AgentContext, arguments: ListBridgesArguments) -> ToolResult:
     bridges: list[BridgeMeasurement] = _measure_bridge_catalogue(context, {})
     return ToolResult(f"{len(bridges)} bridge catalogue types; world units, visual bounds minus bearing overlap; "
                       "place_bridge refuses a type with a walk_refusal",
@@ -3526,7 +3526,7 @@ def slide_crossing_to_walkable_feet(ground_world: np.ndarray, start: np.ndarray,
         "walkable ground. Nothing was changed; cross where the ground past both banks is walkable for a ramp's length")
 
 
-def place_bridge(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def place_bridge(context: AgentContext, arguments: PlaceBridgeArguments) -> ToolResult:
     """Cross a channel between two bank points: a bridge prop on a graded causeway where the map planet's own maps
     place that bridge type (planet_crossings.choose_crossing), else a natural crossing with the same walkable ground."""
     require_land(context)
@@ -3547,7 +3547,7 @@ def place_bridge(context: AgentContext, arguments: dict[str, Any]) -> ToolResult
     return _place_bridge_prop(context, arguments, bridge_choice, measurements, bridges, warnings)
 
 
-def _read_crossing_banks(arguments: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _read_crossing_banks(arguments: PlaceBridgeArguments) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The caller's start and end bank points, the unit direction from start to end and their midpoint."""
     start: np.ndarray = np.asarray(arguments["start"], dtype=np.float64)
     end: np.ndarray = np.asarray(arguments["end"], dtype=np.float64)
@@ -3557,8 +3557,8 @@ def _read_crossing_banks(arguments: dict[str, Any]) -> tuple[np.ndarray, np.ndar
     return start, end, (end - start) / bank_distance_world, (start + end) * HALF_RATIO
 
 
-def _grade_crossing_ground(context: AgentContext, arguments: dict[str, Any], ramps: BridgeRamps, midpoint: np.ndarray,
-                           direction: np.ndarray, deck_span_world: float, deck_width_world: float,
+def _grade_crossing_ground(context: AgentContext, arguments: PlaceBridgeArguments, ramps: BridgeRamps,
+                           midpoint: np.ndarray, direction: np.ndarray, deck_span_world: float, deck_width_world: float,
                            ground_world: np.ndarray) -> float:
     """Grade a crossing's causeway (Clear, at the ramps' abutment height), its abutment pads and ramps, paint the
     approaches with texture_slot when given, and give pads and ramps raised over the water table their slope code;
@@ -3578,7 +3578,7 @@ def _grade_crossing_ground(context: AgentContext, arguments: dict[str, Any], ram
     return approach_width_world
 
 
-def _place_bridge_prop(context: AgentContext, arguments: dict[str, Any], choice: TemplateChoice,
+def _place_bridge_prop(context: AgentContext, arguments: PlaceBridgeArguments, choice: TemplateChoice,
                        measurements: dict[str, placement_tools.ModelExtent | str], bridges: list[BridgeMeasurement],
                        warnings: list[str]) -> ToolResult:
     document: MapDocument = context.document
@@ -3681,14 +3681,15 @@ def place_skeleton_crossing(
     """Grade a natural crossing sized by measured banks before campaign gameplay and dressing."""
     evidence: planet_crossings.PlanetCrossingEvidence = planet_crossings.read_planet_crossing_evidence(context)
     # Short adjoining banks can host separate fords. The ramp fitter still lengthens each approach for its rise.
-    arguments: dict[str, Any] = {"start": start, "end": end, "approach_length": BRIDGE_RAMP_FOOT_DEPTH_WORLD}
+    arguments: PlaceBridgeArguments = {"start": list(start), "end": list(end),
+                                       "approach_length": BRIDGE_RAMP_FOOT_DEPTH_WORLD}
     with context.document.agent_step("Agent: Connect campaign sites"):
         result: ToolResult = _place_natural_crossing(
             context, arguments, evidence, None, [], site_is_ford=is_ford)
     return cast(int, result.data["crossing_id"])
 
 
-def _place_natural_crossing(context: AgentContext, arguments: dict[str, Any],
+def _place_natural_crossing(context: AgentContext, arguments: PlaceBridgeArguments,
                             evidence: planet_crossings.PlanetCrossingEvidence, off_planet_type: str | None,
                             bridges: list[BridgeMeasurement], *, site_is_ford: bool | None = None) -> ToolResult:
     """Grade a land bridge over a dry channel or a ford across a wet one, with the causeway, pads and ramps a bridge
@@ -3912,6 +3913,180 @@ REPAINT_GROUND_SLOT_SCHEMA: dict[str, Any] = {
     "description": "Ground texture slot painted, in the same undo step, over rock and cliff paint the smoothing leaves "
                    f"on ground under {STRANDED_SLOPE_PAINT_DEGREES:g} degrees (reported as stranded_rock_vertices); base "
                    "plates and stored road paint are kept. Sculpt: op smooth only."}
+
+
+class ListBridgesArguments(TypedDict):
+    """The list_bridges tool takes no arguments: its schema in register_terrain_tools declares none."""
+
+
+class _PlaceBridgeArgumentsRequired(TypedDict):
+    """The keys place_bridge's schema requires."""
+    start: list[float]
+    end: list[float]
+
+
+class PlaceBridgeArguments(_PlaceBridgeArgumentsRequired, total=False):
+    """The place_bridge tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    type: str
+    approach_length: float
+    shoulder: float
+    texture_slot: int
+
+
+class _SculptArgumentsRequired(TypedDict):
+    """The keys sculpt's schema requires."""
+    op: Literal["raise", "lower", "smooth", "flatten", "set", "noise"]
+    centre: list[float]
+    radius: float
+    strength: float
+
+
+class SculptArguments(_SculptArgumentsRequired, total=False):
+    """The sculpt tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    target: float
+    seed: int
+    repaint_ground_slot: int
+
+
+class _RampArgumentsRequired(TypedDict):
+    """The keys ramp's schema requires."""
+    start: list[float]
+    end: list[float]
+    width: float
+
+
+class RampArguments(_RampArgumentsRequired, total=False):
+    """The ramp tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    side_falloff: float
+
+
+class _PlateauArgumentsRequired(TypedDict):
+    """The keys plateau's schema requires."""
+    polygon: list[list[float]]
+    height: float
+    falloff: float
+
+
+class PlateauArguments(_PlateauArgumentsRequired, total=False):
+    """The plateau tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    edge_roughness: float
+    seed: int
+
+
+class _ShapeLandformArgumentsRequired(TypedDict):
+    """The keys shape_landform's schema requires."""
+    kind: Literal["hills", "ridges", "dunes", "mesa", "basin", "canyon", "heap"]
+    amplitude: float
+    feature_scale: float
+    edge_roughness: float
+    seed: int
+
+
+class ShapeLandformArguments(_ShapeLandformArgumentsRequired, total=False):
+    """The shape_landform tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    polygon: list[list[float]]
+    points: list[list[float]]
+    width: float
+    dress_walls: bool
+    direction: float
+    height: float
+
+
+class TerraceArguments(TypedDict):
+    """The terrace tool's arguments (schema in register_terrain_tools): all required."""
+    polygon: list[list[float]]
+    levels: list[float]
+    step: float
+
+
+class _OffsetHeightsArgumentsRequired(TypedDict):
+    """The keys offset_heights's schema requires."""
+    delta: float
+
+
+class OffsetHeightsArguments(_OffsetHeightsArgumentsRequired, total=False):
+    """The offset_heights tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    polygon: list[list[float]]
+    falloff: float
+
+
+class _ScaleHeightsArgumentsRequired(TypedDict):
+    """The keys scale_heights's schema requires."""
+    factor: float
+    pivot_height: float
+
+
+class ScaleHeightsArguments(_ScaleHeightsArgumentsRequired, total=False):
+    """The scale_heights tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    polygon: list[list[float]]
+    falloff: float
+
+
+class _RoundHeightsArgumentsRequired(TypedDict):
+    """The keys round_heights's schema requires."""
+    step: float
+
+
+class RoundHeightsArguments(_RoundHeightsArgumentsRequired, total=False):
+    """The round_heights tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    polygon: list[list[float]]
+
+
+class SmoothReliefArguments(TypedDict, total=False):
+    """The smooth_relief tool's arguments (schema in register_terrain_tools): all optional."""
+    polygon: list[list[float]]
+    feature_scale: float
+    blend: float
+    falloff: float
+    repaint_ground_slot: int
+    keep_heaps: bool
+
+
+class _ErodeArgumentsRequired(TypedDict):
+    """The keys erode's schema requires."""
+    preset: Literal["light", "thermal", "hydraulic"]
+    iterations: int
+
+
+class ErodeArguments(_ErodeArgumentsRequired, total=False):
+    """The erode tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    polygon: list[list[float]]
+
+
+class _ImportHeightMapArgumentsRequired(TypedDict):
+    """The keys import_height_map's schema requires."""
+    path: str
+    scale: float
+
+
+class ImportHeightMapArguments(_ImportHeightMapArgumentsRequired, total=False):
+    """The import_height_map tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    polygon: list[list[float]]
+
+
+class ProtectRegionArguments(TypedDict):
+    """The protect_region tool's arguments (schema in register_terrain_tools): all required."""
+    polygon: list[list[float]]
+    on: bool
+
+
+class _CarvePathArgumentsRequired(TypedDict):
+    """The keys carve_path's schema requires."""
+    points: list[list[float]]
+    recipe: Literal["Road", "Dirt road", "River", "Path carve", "Cliff", "Ford"]
+
+
+class CarvePathArguments(_CarvePathArgumentsRequired, total=False):
+    """The carve_path tool's optional arguments, over the required base (schema in register_terrain_tools)."""
+    texture_slot: int
+    width: float
+    texture_width: float
+    carve_depth: float
+    meander: float
+    use_planned_river_course: bool
+    width_variation: float
+    seed: int
+    crossing_points: list[list[float]]
 
 
 def register_terrain_tools() -> None:

@@ -1,5 +1,7 @@
 """D3DX row-vector matrices for a right-handed, Z-up world (angles in radians)."""
 
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass
 
@@ -8,14 +10,15 @@ import numpy as np
 from .water import ortho_off_center_rh
 
 
-def _xyz(value, name):
+def _xyz(value: np.ndarray | tuple[float, float, float], name: str) -> np.ndarray:
     result = np.asarray(value, dtype=np.float64)
     if result.shape != (3,) or not np.isfinite(result).all():
         raise ValueError(f"{name} must be a finite xyz vector")
     return result
 
 
-def look_at_rh(eye, target, up=(0, 0, 1)) -> np.ndarray:
+def look_at_rh(eye: np.ndarray | tuple[float, float, float], target: np.ndarray | tuple[float, float, float],
+               up: tuple[float, float, float] = (0, 0, 1)) -> np.ndarray:
     """Exactly D3DXMatrixLookAtRH: transform points as [x,y,z,1] @ matrix."""
     eye, target, up = _xyz(eye, "eye"), _xyz(target, "target"), _xyz(up, "up")
     z = eye - target
@@ -35,7 +38,7 @@ def look_at_rh(eye, target, up=(0, 0, 1)) -> np.ndarray:
     return np.ascontiguousarray(result, dtype=np.float32)
 
 
-def perspective_fov_rh(fovy, aspect, near, far) -> np.ndarray:
+def perspective_fov_rh(fovy: float, aspect: float, near: float, far: float) -> np.ndarray:
     """D3DXMatrixPerspectiveFovRH, with D3D depth 0..1 after the w divide."""
     if not all(math.isfinite(v) for v in (fovy, aspect, near, far)):
         raise ValueError("Projection arguments must be finite")
@@ -47,7 +50,7 @@ def perspective_fov_rh(fovy, aspect, near, far) -> np.ndarray:
                      (0, 0, near * far / (near - far), 0)), dtype=np.float32)
 
 
-def orbit_eye(target, yaw, pitch, distance) -> np.ndarray:
+def orbit_eye(target: np.ndarray | tuple[float, float, float], yaw: float, pitch: float, distance: float) -> np.ndarray:
     """Eye offset: yaw 0 looks from +X, positive pitch lifts toward +Z."""
     target = _xyz(target, "target")
     if not all(math.isfinite(v) for v in (yaw, pitch, distance)) or distance <= 0:
@@ -73,7 +76,7 @@ EDITOR_ASPECT = 4 / 3
 SPACE_NEAR, SPACE_FAR = 10., 100000.
 
 
-def for_document(camera, document):
+def for_document(camera: EditorCamera | LookThroughCamera | None, document) -> EditorCamera | LookThroughCamera | None:
     """The camera with the near/far planes the editor uses for the map's kind."""
     if camera is not None and getattr(document, "kind", None) == "space":
         from dataclasses import replace
@@ -100,23 +103,25 @@ PRIM_PLANE_OFFSET = 0.3
 HOR_PLUS_ASPECT = 4 / 3
 
 
-def hor_plus_vertical_deg(fov_deg) -> float:
+def hor_plus_vertical_deg(fov_deg: float) -> float:
     """The game's fixed vertical angle for a horizontal FOV at 4:3."""
     return 2 * math.degrees(math.atan(math.tan(math.radians(fov_deg) / 2) / HOR_PLUS_ASPECT))
 
 
-def prim_projection(camera, width, height):
+def prim_projection(camera: EditorCamera | LookThroughCamera, width: int, height: int) -> np.ndarray:
     """The camera's projection with the engine's prim depth bias."""
     return camera.projection(width, height, camera.near + PRIM_PLANE_OFFSET, camera.far + PRIM_PLANE_OFFSET)
 
 
-def editor_projection(fov_deg=55., near=1., far=60000., aspect=EDITOR_ASPECT) -> np.ndarray:
+def editor_projection(fov_deg: float = 55., near: float = 1., far: float = 60000.,
+                      aspect: float = EDITOR_ASPECT) -> np.ndarray:
     """Horizontal-FOV projection at the given aspect, D3D depth 0..1."""
     vertical = 2 * math.atan(math.tan(math.radians(fov_deg) / 2) / aspect)
     return perspective_fov_rh(vertical, aspect, near, far)
 
 
-def editor_camera_eye(target, pitch_deg, yaw_deg, distance) -> np.ndarray:
+def editor_camera_eye(target: np.ndarray | tuple[float, float, float], pitch_deg: float, yaw_deg: float,
+                      distance: float) -> np.ndarray:
     """DECOMPILED FUN_140282fe0: T(target) Rx(90) Ry(-yaw) Rx(-pitch), eye on local +Z.
 
     eye = target + distance * (-sin(y)*cos(p), -cos(y)*cos(p), sin(p)), after
@@ -135,7 +140,7 @@ def normalize_yaw(yaw_deg: float) -> float:
     return value if value else 0.0
 
 
-def editor_view_basis(pitch_deg, yaw_deg):
+def editor_view_basis(pitch_deg: float, yaw_deg: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     pitch, yaw = math.radians(pitch_deg), math.radians(normalize_yaw(yaw_deg))
     back = np.array((-math.sin(yaw)*math.cos(pitch), -math.cos(yaw)*math.cos(pitch), math.sin(pitch)))
     up = (0, 1, 0) if abs(math.cos(pitch)) < 1e-6 else (0, 0, 1)
@@ -148,7 +153,9 @@ def editor_view_basis(pitch_deg, yaw_deg):
 _EYES, _MATRICES, _CACHE_SIZE = {}, {}, 64
 
 
-def _remember(cache, key, value):
+def _remember(cache: dict, key: tuple[bytes | float, ...],
+              value: np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray],
+              ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
     if len(cache) >= _CACHE_SIZE:
         cache.clear()
     cache[key] = value
@@ -180,7 +187,7 @@ class EditorCamera:
     editor_aspect: bool = False
     hor_plus: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.target = _xyz(self.target, "target").copy()
         if not all(math.isfinite(v) for v in (self.pitch_deg, self.yaw_deg, self.distance)):
             raise ValueError("Camera pose must be finite")
@@ -189,12 +196,12 @@ class EditorCamera:
         self.distance = float(np.clip(self.distance, *EDITOR_DISTANCE_RANGE))
         self.matrices(1, 1)  # Validate the pose and projection before native use.
 
-    def _pose(self):
+    def _pose(self) -> tuple[bytes, float, float, float]:
         """The fields the eye and the view depend on (the instance is mutable)."""
         return (self.target.tobytes(), self.pitch_deg, self.yaw_deg, self.distance)
 
     @property
-    def eye(self):
+    def eye(self) -> np.ndarray:
         pose = self._pose()
         cached = _EYES.get(pose)
         if cached is None:
@@ -202,7 +209,7 @@ class EditorCamera:
                                                                self.distance))
         return cached.copy()
 
-    def projection(self, width, height, near=None, far=None):
+    def projection(self, width: int, height: int, near: float | None = None, far: float | None = None) -> np.ndarray:
         aspect = EDITOR_ASPECT if self.editor_aspect else width / height
         if self.hor_plus:
             return perspective_fov_rh(math.radians(hor_plus_vertical_deg(self.fov_deg)), aspect,
@@ -210,7 +217,7 @@ class EditorCamera:
         return editor_projection(self.fov_deg, self.near if near is None else near,
                                  self.far if far is None else far, aspect)
 
-    def matrices(self, width, height):
+    def matrices(self, width: int, height: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(world, view, projection); the same pose and size answer from a
         small cache (the frame asks a dozen times), as fresh copies."""
         key = (*self._pose(), self.fov_deg, self.near, self.far, self.editor_aspect, self.hor_plus,
@@ -243,17 +250,17 @@ class LookThroughCamera:
     far: float = 60000.0
     editor_aspect: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         object.__setattr__(self, "eye", _xyz(self.eye, "eye").copy())
         object.__setattr__(self, "target", _xyz(self.target, "target").copy())
         object.__setattr__(self, "fov_deg", float(np.clip(self.fov_deg, 0.01, 179.)))
         self.matrices(1, 1)
 
-    def projection(self, width, height, near=None, far=None):
+    def projection(self, width: int, height: int, near: float | None = None, far: float | None = None) -> np.ndarray:
         return perspective_fov_rh(math.radians(self.fov_deg), width / height, self.near if near is None else near,
                                   self.far if far is None else far)
 
-    def matrices(self, width, height):
+    def matrices(self, width: int, height: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if not all(math.isfinite(v) and v > 0 for v in (width, height)):
             raise ValueError("Camera dimensions must be finite and positive")
         from ..cinematic_eval import camera_basis

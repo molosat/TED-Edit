@@ -19,7 +19,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import PurePath
-from typing import Any, NotRequired, TypedDict
+from typing import NotRequired, TypedDict
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -29,6 +29,7 @@ from tededit import (fields, headless, kernel, landmarks, openness, paint_profil
                      relief_raster, seeded, shaping, sites, slope_rule, terrain_noise)
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
+from tededit.landmarks import Family
 
 from . import census, layer_profiles, novelty_calibration, reference
 from .layer_profiles import PaintProfile
@@ -465,7 +466,8 @@ def _learn_pool(game: headless.Game, family: str | None, role: str) -> LearnedPa
     return replace(median_member, source=f"{label} ({len(members)} maps), median-contrast member {member_map}")
 
 
-def read_learned_paint(context: AgentContext, arguments: dict[str, Any]) -> LearnedPaint | None:
+def read_learned_paint(context: AgentContext,
+                       arguments: PaintFromReferenceArguments | PaintCliffFacingsArguments) -> LearnedPaint | None:
     """reference_map if named; else family if named; else the planet's nearest-size map in the role's pool; else
     the planet family's median member; else the cohort's. None without a configured game."""
     if context.game is None:
@@ -2212,7 +2214,7 @@ def describe_ground_zone(zone: ZonePaint | None, profile: PaintProfile) -> dict[
                                        "reference": profile.zone_largest_piece_hectares}}
 
 
-def paint_from_reference(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def paint_from_reference(context: AgentContext, arguments: PaintFromReferenceArguments) -> ToolResult:
     """Repaint every unheld vertex from the learned paint profile; one undo entry."""
     document: MapDocument = _land_document(context)
     seed: int = int(arguments.get("seed", DEFAULT_SEED))
@@ -2303,7 +2305,7 @@ def paint_from_reference(context: AgentContext, arguments: dict[str, Any]) -> To
     return ToolResult(summary, data, warning=" ".join(warnings) or None)
 
 
-def paint_cliff_facings(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def paint_cliff_facings(context: AgentContext, arguments: PaintCliffFacingsArguments) -> ToolResult:
     """Repaint every unheld cliff vertex, channel banks included, in the reference's rock facing set; one undo
     entry."""
     document: MapDocument = _land_document(context)
@@ -2346,6 +2348,19 @@ def paint_cliff_facings(context: AgentContext, arguments: dict[str, Any]) -> Too
     if warnings:
         data["warnings"] = warnings
     return ToolResult(summary, data, warning=" ".join(warnings) or None)
+
+
+class PaintFromReferenceArguments(TypedDict, total=False):
+    """The paint_from_reference tool's arguments (schema in register_paint_reference_tools): all optional."""
+    reference_map: str
+    family: Family
+    seed: int
+
+
+class PaintCliffFacingsArguments(TypedDict, total=False):
+    """The paint_cliff_facings tool's arguments (schema in register_paint_reference_tools): all optional."""
+    reference_map: str
+    family: Family
 
 
 def register_paint_reference_tools() -> None:

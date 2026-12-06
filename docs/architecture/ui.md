@@ -1,0 +1,28 @@
+# Window and Modern shell
+
+Detail for the [architecture map](../architecture.md): what each system owns, its shared state
+and its events.
+
+- **Map load overlay** (`tededit/ui/main_window.py`, `tededit/ui/view_host.py`) covers the shared viewport stack on open or revert and consumes input aimed there. It uses the host's native sibling layering for D3D9. Map task delivery, the renderer's existing upload-complete signal and workspace changes check for completion. A single timer (`MAP_LOAD_OVERLAY_MAX_MS`) bounds the input hold.
+
+- **Overlay style and shapes** (`tededit/overlay_style.py`, `tededit/overlay_shapes.py`) own the Modern viewport's logical-pixel tokens and guide shapes. Direct3D 9 and OpenGL cache projected triangles by guide family and projection. The 2D map caches guide polygons by source shape and view transform. Modern shows tracks by default, and both styles honor an explicit Tracks layer preference.
+
+- **Available Resources** (`tededit/ui/resource_dialog.py`) owns filtered texture selection and the optional matching-bump choice in both shells. Acceptance passes that choice through EnvironmentController to MapDocument; Cancel does not mutate the document.
+
+- **Map Properties** (`tededit/ui/map_properties_dialog.py`) owns local metadata/player-mode/edge-inset drafts. OK calls `MapDocument.apply_map_properties` for a single rollback-capable history group; the existing raw Settings editors remain available.
+
+- **Shell lifecycle** (`tededit/ui/shells/`, `tededit/ui/interface_switch.py`) owns mount, parking, rollback and per-interface layouts. The view host retains native viewport ownership through swaps. Modern reads pending track and spline readouts from the controllers on resume. `MainWindow` retains the current autosave failure until recovery, so Modern can reconcile its warning when it resumes.
+
+- **ContextBar** (`tededit/ui/shells/context_bar.py`) ranks retained Modern controls by tool, operation or mode. Whole controls that fall below the width cutoff and other applicable settings appear in the Tool details menu. The bar emits `details_requested` to open Details or focus the chosen setting in the current mode.
+
+- **KeyHintStrip** (`tededit/ui/shells/chips.py`) accepts the complete gesture sentence from ContextBar when the bar runs out of room. In context hint mode, the strip wraps that sentence in the viewport and shows it even when the user turns off navigation hints.
+
+- **Interface toggle** (`tededit/ui/interface_toggle.py`) is the painted "Modern" switch each shell places (Modern: its context bar, left of Tool details; Legacy: the menu bar's top-right corner). A click or Space runs the existing `interface.modern` / `interface.legacy` command; each shell sets its checked state at mount. No events.
+
+- **Shell tool cursors** (`tededit/ui/shells/`, `tededit/ui/classic/cursors.py`, `tededit/ui/viewport_input.py`, `tededit/ui/interface_switch.py`) route tool cursor selection through the active shell. Modern returns the existing cursor; Legacy supplies independent code drawings rasterised and cached by device pixel ratio. Initial preparation and replacement-shell preparation run outside timed swaps; the switcher owns a rasterisation guard covering the whole timed interval, including gesture cancellation before a pending transaction exists. `ViewportInput` watches each surface for screen and device-ratio changes and refreshes after Qt updates the ratio. Terrain cursors belong to the view so 2D pan can override them. The main window reapplies view cursors on switch completion so the final shell takes effect without another gesture.
+
+- **ThumbnailManager** (`tededit/thumbnails/manager.py`, `identity.py`) fingerprints object types in batches on the task pool and renders cards one job at a time in a worker process. MainWindow parks it behind a map load, and pauses it (`set_paused`) from the 3D view's `stroke_started` until `THUMBNAIL_RESUME_AFTER_GESTURE_MS` after `stroke_finished`: a running batch returns its prefix, no batch starts and no job is sent. Its cache (`cache.py`) keeps `index.json`, the last session's card digest per type, stamped with the renderer build and install (`identity.index_stamp`) and updated as cards publish, confirm, or are invalidated. Index saves from independently running editor windows or processes can arrive in any order because the index is only a hint and fingerprints reconfirm every card. When game data arrives MainWindow calls `load_last_session_cards`, and until a type's fingerprint arrives `shown_path` answers with that card (an index written under another renderer or install shows nothing). Emits `card_ready`, `card_failed`, `progress`, `status`, `last_session_cards_loaded` and `card_outdated`. The Modern asset browser listens for card loading and withdrawal. Its delegate emits `type_thumbnail_painted` when the repaint region intersects the drawn object thumbnail for the native startup test.
+
+- **Thumbnail cache writer** (`tededit/thumbnails/cache.py`) orders saves and rebuild deletions for `index.json` and `failures.json` across caches in the process with the same resolved root. The latest index snapshot wins, and failure changes merge into the current file. Reads see pending updates, and failed writes stay pending for a later save or retry. Request changes queue writes without waiting. At application shutdown all thumbnail render processes and cache writers share one two-second deadline.
+
+- **Modern sequence editors** (`tededit/ui/cinematics.py`, `tededit/ui/events_dock.py`) use in-memory record identities retained in cinematic and replay undo snapshots. Selection and drafts follow the same record through reordering.

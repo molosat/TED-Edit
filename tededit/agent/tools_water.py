@@ -20,7 +20,7 @@ import json
 import math
 from pathlib import PurePath
 from statistics import median
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -34,6 +34,7 @@ from tededit.water_profile import (DRY_WATER_PROFILE, HECTARE_SQUARE_WORLD, MIN_
                                    POND_SHALLOW_DEPTH_WORLD, SHORE_COVER_BAND_WORLD, SHORE_RING_WORLD,
                                    SQUARE_KILOMETRE_SQUARE_WORLD, WET_BLOCKED_DEPTH_BANDS_WORLD, WaterProfile,
                                    build_inner_mask, measure_water_profile, split_wet_components)
+from tededit.landmarks import Family
 
 from . import census, draped_streams, layer_profiles, playability, reference, river_crossings
 from .base_backing import read_start_marker_positions
@@ -347,7 +348,7 @@ def is_pond_share_reached(pond_share: float, reference_pond_share: float) -> boo
     return pond_share >= reference_pond_share * POND_SHARE_REACHED_RATIO
 
 
-def _open_reference_document(context: AgentContext, arguments: dict[str, Any]) -> MapDocument | None:
+def _open_reference_document(context: AgentContext, arguments: SinkPondsArguments) -> MapDocument | None:
     """The planet reference map read_layer_targets measured (named, else the planet's nearest in size); None
     without a game to read it from, when the novelty check is skipped."""
     if context.game is None:
@@ -361,7 +362,7 @@ def _open_reference_document(context: AgentContext, arguments: dict[str, Any]) -
     return found[1] if found is not None else None
 
 
-def read_learned_water(context: AgentContext, arguments: dict[str, Any]) -> LearnedWater:
+def read_learned_water(context: AgentContext, arguments: SinkPondsArguments) -> LearnedWater:
     """The planet reference's water profile, else the family (or cohort) pool's; see read_layer_targets."""
     family: str | None = arguments.get("family")
     targets: layer_profiles.LayerTargets
@@ -389,7 +390,7 @@ def read_learned_water(context: AgentContext, arguments: dict[str, Any]) -> Lear
                         corridor_width_world=corridor_width_world)
 
 
-def _prepare_sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> None:
+def _prepare_sink_ponds(context: AgentContext, arguments: SinkPondsArguments) -> None:
     if context.document.kind == "land":
         _PREPARED_WATER[context.document] = _read_sink_ponds_water(context, arguments)
 
@@ -405,7 +406,7 @@ def read_pond_profiles(rows: Sequence[Mapping[str, Any]]) -> dict[str, WaterProf
     return ponds
 
 
-def _read_sink_ponds_water(context: AgentContext, arguments: dict[str, Any]) -> LearnedWater:
+def _read_sink_ponds_water(context: AgentContext, arguments: SinkPondsArguments) -> LearnedWater:
     learned: LearnedWater = read_learned_water(context, arguments)
     if "lake_at" not in arguments or learned.profile.pond_count_per_km2 > 0:
         return learned
@@ -1440,7 +1441,7 @@ def code_pond_water(document: MapDocument, plans: Sequence[PondPlan], level_worl
     return int(newly_coded.sum())
 
 
-def _choose_region(document: MapDocument, arguments: dict[str, Any], lake_area_square_world: float) -> np.ndarray:
+def _choose_region(document: MapDocument, arguments: SinkPondsArguments, lake_area_square_world: float) -> np.ndarray:
     playable: np.ndarray = reference.build_playable_mask(document)
     if "polygon" in arguments:
         playable &= masking.polygon_plane(polygon_points(arguments["polygon"]), playable.shape)
@@ -1629,7 +1630,7 @@ def _clear_dressing_in_ponds(context: AgentContext, plans: Sequence[PondPlan]) -
     return sorted(cleared_ids)
 
 
-def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def sink_ponds(context: AgentContext, arguments: SinkPondsArguments) -> ToolResult:
     """Sink the learned number of new ponds in open low ground, or top up the ponds already sunk, until the ponds
     outside every River's reach reach the reference's pond share; paint their shores and record them; one undo entry."""
     document: MapDocument = require_land(context)
@@ -1754,6 +1755,15 @@ def sink_ponds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
     if warnings:
         data["warnings"] = warnings
     return ToolResult(summary, data)
+
+
+class SinkPondsArguments(TypedDict, total=False):
+    """The sink_ponds tool's arguments (schema in register_water_tools): all optional."""
+    reference_map: str
+    family: Family
+    polygon: list[list[float]]
+    lake_at: list[float]
+    seed: int
 
 
 def register_water_tools() -> None:

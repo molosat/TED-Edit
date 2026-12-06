@@ -29,9 +29,12 @@ later are shown stale. A replaced map drops them, and the option
 check_on_save runs it after each save.
 """
 
+from __future__ import annotations
+
 from dataclasses import replace
 import itertools
 import threading
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Signal
 
@@ -39,30 +42,42 @@ from .. import balance, drop_zones, gameplay, kernel, lint, space_guides, symmet
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
 
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..balance import BalanceOverlay, BalanceReport
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..drop_zones import ZoneOverlay
+    from ..gameplay import MarkerReport, TypeTable
+    from ..replay import ReplayDocument
+    from ..space_guides import ArrivalOverlay
+    from ..templates import TemplateProvider
+    from pathlib import Path
+
 CHECK_SETTLING = "Waiting for the edits to settle; the check starts over once the map stops changing"
 MAX_CHECK_RESTARTS = 5     # a run's restarts on changed inputs before it stops
 MAX_SETTLE_TURNS = 500     # idle turns of changing inputs a run waits through before it stops
 
 
-def _positive_speed(_controller, value):
+def _positive_speed(_controller: GameplayController, value: float | None) -> str:
     return "" if value is None or value > 0 else "Speed must be above 0"
 
 
-def _can_run(controller):
+def _can_run(controller: GameplayController) -> Applicability:
     reason = controller.balance_refusal()
     return Applicability.when(not reason, reason)
 
 
-def _running(controller):
+def _running(controller: GameplayController) -> Applicability:
     return Applicability.when(controller.balance_state in ("waiting", "running"), "No balance report is running")
 
 
-def _can_check(controller):
+def _can_check(controller: GameplayController) -> Applicability:
     reason = controller.check_refusal()
     return Applicability.when(not reason, reason)
 
 
-def _tolerance(_controller, value):
+def _tolerance(_controller: GameplayController, value: float) -> str:
     return "" if value >= 0 else "The tolerance cannot be negative"
 
 
@@ -70,10 +85,11 @@ class Inputs:
     """A run's inputs, compared by value: the map (identity) and its edit
     count, the catalogue's objects (identity) and the run's own values."""
 
-    def __init__(self, document, edits, catalogue, values):
+    def __init__(self, document: MapDocument, edits: int, catalogue: tuple,
+                 values: tuple[float | str | None, ...]) -> None:
         self.document, self.edits, self.catalogue, self.values = document, edits, catalogue, values
 
-    def same(self, other):
+    def same(self, other: Inputs | None) -> bool:
         return (other is not None and self.document is other.document and self.edits == other.edits
                 and len(self.catalogue) == len(other.catalogue)
                 and all(a is b for a, b in zip(self.catalogue, other.catalogue)) and self.values == other.values)
@@ -118,7 +134,7 @@ class GameplayController(ToolController):
                 shortcut=("F7",), tooltip="Run the Check map rules C1-C12 and list the findings"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._edits = 0            # map edits and replacements seen
         self._report = None
@@ -151,7 +167,7 @@ class GameplayController(ToolController):
         self.check_message = ""
         self._check_run = None     # _CheckRun of the current run
 
-    def attached(self):
+    def attached(self) -> None:
         self.session.document_edited.connect(self._document_edited)
         self.session.document_replaced.connect(self._document_replaced)
         self.hub.session_controller.map_configured.connect(self._map_configured)
@@ -163,7 +179,7 @@ class GameplayController(ToolController):
         self.hub.view.changed.connect(self._view_setting_changed)
 
     # Inputs.
-    def _document_edited(self, kind, document):
+    def _document_edited(self, kind: str, document) -> None:
         if kind != "map":
             return
         if getattr(document, "saving", False):
@@ -177,7 +193,7 @@ class GameplayController(ToolController):
         self.report_stale.emit()
         self.inputs_changed()
 
-    def _document_replaced(self, kind, _document):
+    def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         self._edits += 1
@@ -197,13 +213,13 @@ class GameplayController(ToolController):
             self.check_state, self.check_message = "idle", ""
             self._check_changed()
 
-    def _map_configured(self):
+    def _map_configured(self) -> None:
         # show_document announces the replacement before the window has
         # given the document its catalogue callbacks; read again after.
         self._edits += 1
         self.report_stale.emit()
 
-    def catalogue_changed(self):
+    def catalogue_changed(self) -> None:
         """Names, templates or the XML catalogue arrived or changed (a game
         switch arrives here too, with the old game's catalogue gone)."""
         if ((self._arrival_shown is not None or self._zones_shown is not None)
@@ -218,7 +234,7 @@ class GameplayController(ToolController):
             self._continue_check()
         self._schedule_arrival()
 
-    def occupancy_arrived(self):
+    def occupancy_arrived(self) -> None:
         """The host resolved obstacle footprints: a waiting run continues;
         a report measured without them is stale."""
         self._footprints += 1
@@ -228,11 +244,11 @@ class GameplayController(ToolController):
         if self.check_state == "waiting":
             self._continue_check()
 
-    def mod_folder_changed(self):
+    def mod_folder_changed(self) -> None:
         """The host's mod folder changed (C10's lobby preview path)."""
         self.inputs_changed()
 
-    def _setting_changed(self, name):
+    def _setting_changed(self, name: str) -> None:
         if name == "balance_speed" and self.balance is not None:
             self.balance = balance.with_speed(self.balance, self.get("balance_speed"))
             self.balance_changed.emit()
@@ -242,15 +258,15 @@ class GameplayController(ToolController):
             self.inputs_changed()
             self.request_refresh()
 
-    def _session_setting_changed(self, name):
+    def _session_setting_changed(self, name: str) -> None:
         if name == "mirror":       # C11 compares against the live mirror mode
             self.inputs_changed()
 
-    def _balance_inputs(self):
+    def _balance_inputs(self) -> Inputs:
         return Inputs(self.session.map_document, self._edits, self._catalogue_state(),
                       (self.get("balance_class"), self._footprints))
 
-    def _check_inputs(self):
+    def _check_inputs(self) -> Inputs:
         """Everything a rule reads besides the content an edit changes: the
         tolerance (C2), the file name, the mod folder and whether the lobby
         preview exists there (C10), the footprints (C6), the saves, the
@@ -267,7 +283,7 @@ class GameplayController(ToolController):
                        self.get("symmetry_height_tolerance"), self.hub.tactical.table()))
 
     @staticmethod
-    def _preview_exists(document, mod):
+    def _preview_exists(document: MapDocument | None, mod: Path | None) -> bool | None:
         if document is None or mod is None or getattr(document, "path", None) is None:
             return None
         from ..preview import preview_path
@@ -276,7 +292,7 @@ class GameplayController(ToolController):
         except (ValueError, OSError):
             return None
 
-    def inputs_changed(self):
+    def inputs_changed(self) -> None:
         """An input of the balance report or of Check map may have changed:
         what is shown from older inputs becomes stale (a Check run in
         progress compares its inputs at its next step)."""
@@ -290,19 +306,19 @@ class GameplayController(ToolController):
             self._check_changed()
 
     @property
-    def provider(self):
+    def provider(self) -> TemplateProvider | None:
         return getattr(getattr(self.hub, "objects", None), "provider", None)
 
-    def _catalogue_state(self):
+    def _catalogue_state(self) -> tuple:
         provider = self.provider
         return (getattr(self.host, "game_data", None), provider,
                 *(getattr(provider, name, None) for name in ("xml", "index", "game", "names")))
 
     @staticmethod
-    def _same(a, b):
+    def _same(a: tuple | None, b: tuple) -> bool:
         return a is not None and len(a) == len(b) and all(x is y for x, y in zip(a, b))
 
-    def type_table(self, document):
+    def type_table(self, document: MapDocument) -> TypeTable:
         """The TypeTable of the current catalogue (each type read once)."""
         state = self._catalogue_state()
         kind = getattr(document, "kind", "land")
@@ -311,7 +327,7 @@ class GameplayController(ToolController):
             self._types_key = state
         return self._types
 
-    def marker_report(self):
+    def marker_report(self) -> MarkerReport | None:
         """The marker report of the current map, None without one."""
         doc = self.session.map_document
         if doc is None:
@@ -326,12 +342,12 @@ class GameplayController(ToolController):
         return self._report
 
     # The arrival guide lines (M9 Decision 3).
-    def _arrival_wanted(self):
+    def _arrival_wanted(self) -> bool:
         doc = self.session.map_document
         return (doc is not None and getattr(doc, "kind", "land") == "space"
                 and bool(self.hub.view.get("arrival_visible")))
 
-    def arrival_overlay(self):
+    def arrival_overlay(self) -> ArrivalOverlay | None:
         """The arrival lines the views draw: ``space_guides.overlay`` of the
         current marker report while the map is space and the layer is on
         (None otherwise; nothing is computed then), kept per report object."""
@@ -342,16 +358,16 @@ class GameplayController(ToolController):
             self._arrival = (report, space_guides.overlay(report))
         return self._arrival[1]
 
-    def shown_arrival(self):
+    def shown_arrival(self) -> ArrivalOverlay | None:
         """The arrival overlay the last overlay_changed announced: what the
         views draw (they never compute the report themselves)."""
         return self._arrival_shown
 
     # The reinforcement zones (in-game session 2: E4 drop rings, E12 no-arrival circles).
-    def _zones_wanted(self):
+    def _zones_wanted(self) -> bool:
         return self.session.map_document is not None and bool(self.hub.view.get("drop_zones_visible"))
 
-    def zones_overlay(self):
+    def zones_overlay(self) -> ZoneOverlay | None:
         """The reinforcement zones the views draw: ``drop_zones.overlay`` of
         the current map while the layer is on (None otherwise; nothing is
         computed then), kept per marker report object (a report follows
@@ -364,15 +380,15 @@ class GameplayController(ToolController):
             self._zones = (report, drop_zones.overlay(doc, self.type_table(doc)))
         return self._zones[1]
 
-    def shown_zones(self):
+    def shown_zones(self) -> ZoneOverlay | None:
         """The zone overlay the last overlay_changed announced."""
         return self._zones_shown
 
-    def _view_setting_changed(self, name):
+    def _view_setting_changed(self, name: str) -> None:
         if name in ("arrival_visible", "drop_zones_visible"):
             self._schedule_arrival()
 
-    def _schedule_arrival(self):
+    def _schedule_arrival(self) -> None:
         """One idle push per turn after a report change, a catalogue change
         or the layer's toggle; none while the layer is off with nothing shown.
         Never held for a stroke."""
@@ -383,20 +399,21 @@ class GameplayController(ToolController):
         from ..ui.timers import call_later
         call_later(0, self, self._push_arrival_idle)
 
-    def _drop_arrival(self):
+    def _drop_arrival(self) -> None:
         """An invalidation (a replaced map, another catalogue or game): the
         shown lines go at once; the idle push reads the new inputs."""
         self._arrival = self._zones = (None, None)
         self._arrival_failure = ""         # a failure on the new inputs is reported again
         self._show_arrival(None, None)
 
-    def _show_arrival(self, overlay, state, zones=None):
+    def _show_arrival(self, overlay: ArrivalOverlay | None, state: tuple | None,
+                      zones: ZoneOverlay | None = None) -> None:
         self._arrival_state = state
         if overlay is not self._arrival_shown or zones is not self._zones_shown:
             self._arrival_shown, self._zones_shown = overlay, zones
             self.overlay_changed.emit()
 
-    def _push_arrival_idle(self):
+    def _push_arrival_idle(self) -> None:
         """The idle push of the arrival lines and the reinforcement zones.
         A failed read shows none of that layer (never the previous ones) and
         reports why once per distinct failure; it never raises out of the
@@ -419,7 +436,7 @@ class GameplayController(ToolController):
         self._show_arrival(shown[0], state if not failures else None, shown[1])
 
     # The balance report.
-    def balance_refusal(self):
+    def balance_refusal(self) -> str:
         """Why a balance report cannot run now ("" when it can)."""
         doc = self.session.map_document
         if doc is None:
@@ -428,7 +445,7 @@ class GameplayController(ToolController):
             return "The balance report needs a land map's passability grid"
         return ""
 
-    def run_balance(self):
+    def run_balance(self) -> bool:
         reason = self.balance_refusal()
         if reason:
             self._set_balance_state("failed", reason)
@@ -443,7 +460,7 @@ class GameplayController(ToolController):
             return True
         return self._start_balance()
 
-    def _continue_balance(self):
+    def _continue_balance(self) -> None:
         run = self._balance_run
         if run is None or run[2] is not self.session.map_document:
             return
@@ -452,7 +469,7 @@ class GameplayController(ToolController):
             return
         self._start_balance()
 
-    def _start_balance(self):
+    def _start_balance(self) -> bool:
         run_id, event, doc, _ = self._balance_run
         self._balance_run = (run_id, event, doc, self._balance_inputs())     # captured at launch
         cls, speed = self.get("balance_class"), self.get("balance_speed")
@@ -471,7 +488,7 @@ class GameplayController(ToolController):
         inputs = replace(inputs, notes=tuple(notes))
         self._set_balance_state("running", f"Running the balance report ({balance.class_label(cls)})…")
 
-        def operation():
+        def operation() -> tuple[int, BalanceReport | None]:
             try:
                 return run_id, balance.run(inputs, event.is_set)
             except balance.Cancelled:
@@ -485,7 +502,7 @@ class GameplayController(ToolController):
             self._balance_delivered(operation())
         return True
 
-    def _balance_delivered(self, result):
+    def _balance_delivered(self, result: tuple[int, BalanceReport | None]) -> bool:
         """A finished run, on the GUI thread: dropped unless it is the current
         run on the current map; stale when the map changed since it started."""
         if isinstance(result, Exception):
@@ -514,43 +531,43 @@ class GameplayController(ToolController):
         self._balance_changed()
         return True
 
-    def _done_message(self):
+    def _done_message(self) -> str:
         report = self.balance
         text = f"Balance report: {balance.class_label(report.cls)}"
         if self.balance_stale:
             text += " (stale: the map, catalogue or class changed since it ran; run it again)"
         return text
 
-    def cancel_balance(self):
+    def cancel_balance(self) -> bool:
         if self.balance_state not in ("waiting", "running"):
             return False
         self._cancel_run()
         self._set_balance_state("cancelled", "Balance report cancelled")
         return True
 
-    def stop_runs(self):
+    def stop_runs(self) -> None:
         """The window is closing: a running report stops at its next check,
         quietly (no state change, nothing delivered)."""
         self._cancel_run()
         self._check_run = None
 
-    def _cancel_run(self):
+    def _cancel_run(self) -> None:
         run, self._balance_run = self._balance_run, None
         if run is not None:
             run[1].set()
 
-    def _set_balance_state(self, state, message):
+    def _set_balance_state(self, state: str, message: str) -> None:
         self.balance_state, self.balance_message = state, message
         self._balance_changed()
 
-    def _balance_changed(self):
+    def _balance_changed(self) -> None:
         if self.balance_state == "done" and self.balance is not None:
             self.balance_message = self._done_message()
         self.balance_changed.emit()
         self._push_overlay()
         self.request_refresh()
 
-    def _push_overlay(self):
+    def _push_overlay(self) -> None:
         overlay = None
         if self.get("balance_paths") and self.balance is not None and not self.balance_stale:
             overlay = balance.overlay(self.balance)
@@ -558,16 +575,16 @@ class GameplayController(ToolController):
             self._overlay = overlay
             self.overlay_changed.emit()
 
-    def balance_overlay(self):
+    def balance_overlay(self) -> BalanceOverlay | None:
         """The paths the views draw (None when hidden, stale or absent)."""
         return self._overlay
 
     # Check map.
-    def check_refusal(self):
+    def check_refusal(self) -> str:
         """Why Check map cannot run now ("" when it can)."""
         return "" if self.session.map_document is not None else "Open a map to check it"
 
-    def run_check(self, reveal=True):
+    def run_check(self, reveal: bool = True) -> bool:
         """Start Check map (map.check); ``reveal`` shows the Check panel."""
         reason = self.check_refusal()
         if reason:
@@ -586,7 +603,7 @@ class GameplayController(ToolController):
             return True
         return self._start_check()
 
-    def saved(self):
+    def saved(self) -> bool:
         """The host saved the map (perhaps under a new name, C10's input):
         Check map runs when the option is on."""
         self.inputs_changed()
@@ -594,7 +611,7 @@ class GameplayController(ToolController):
             return self.run_check(reveal=False)
         return False
 
-    def _continue_check(self):
+    def _continue_check(self) -> None:
         run = self._check_run
         if run is None or run.document is not self.session.map_document or run.context is not None:
             return
@@ -603,7 +620,7 @@ class GameplayController(ToolController):
             return
         self._start_check()
 
-    def _start_check(self):
+    def _start_check(self) -> bool:
         run = self._check_run
         doc = run.document
         run.inputs = self._check_inputs()
@@ -626,15 +643,15 @@ class GameplayController(ToolController):
         self._schedule_check_step(run)
         return True
 
-    def _mod_root(self):
+    def _mod_root(self) -> Path | None:
         folder = getattr(self.host, "mod_folder", None)
         return folder() if callable(folder) else None
 
-    def _schedule_check_step(self, run):
+    def _schedule_check_step(self, run: _CheckRun) -> None:
         from ..ui.timers import call_later
         call_later(0, self, self._check_step, run)
 
-    def _check_step(self, run):
+    def _check_step(self, run: _CheckRun) -> None:
         """One rule of ``run`` per idle turn; a run another replaced, or
         whose map was replaced or closed, stops."""
         if run is not self._check_run:
@@ -689,7 +706,7 @@ class GameplayController(ToolController):
         self._check_changed()
         self.report("info", f"Check map: {lint.summary(self.findings)}")
 
-    def _stop_check(self, message):
+    def _stop_check(self, message: str) -> None:
         """End the current run without findings, with its reason; findings
         shown from an earlier run stay, stale when their inputs changed."""
         self._check_run = None
@@ -697,24 +714,24 @@ class GameplayController(ToolController):
         self._set_check_state("stopped", message)
         self.report("warning", message)
 
-    def recheck_inputs(self):
+    def recheck_inputs(self) -> None:
         """Compare the shown reports' inputs again: the host calls it when the
         window is activated and the Check panel when it is shown, for the
         inputs that change outside the editor (C10's lobby preview; there is
         no file watcher). Cheap: one comparison, one file check."""
         self.inputs_changed()
 
-    def _check_done_message(self):
+    def _check_done_message(self) -> str:
         text = f"Check map: {lint.summary(self.findings)}"
         if self.check_stale:
             text += " (stale: the map or the check's settings changed since it ran; check again)"
         return text
 
-    def _set_check_state(self, state, message):
+    def _set_check_state(self, state: str, message: str) -> None:
         self.check_state, self.check_message = state, message
         self._check_changed()
 
-    def _check_changed(self):
+    def _check_changed(self) -> None:
         if self.check_state == "done" and self.findings is not None:
             self.check_message = self._check_done_message()
         self.check_changed.emit()
@@ -725,7 +742,7 @@ class _CheckRun:
     """One Check map run: its map, the inputs its rules read, the rules
     left and the findings so far."""
 
-    def __init__(self, run_id, document):
+    def __init__(self, run_id: int, document: MapDocument) -> None:
         self.run_id, self.document = run_id, document
         self.inputs = None
         self.context = None

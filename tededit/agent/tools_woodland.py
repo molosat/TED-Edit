@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
-from typing import Any
+from typing import TypedDict
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -60,7 +60,7 @@ _PREPARED_WOODLAND: WeakKeyDictionary[MapDocument, LearnedWoodland] = (
 
 
 def read_learned_woodland(
-    context: AgentContext, arguments: dict[str, Any]
+    context: AgentContext, arguments: GenerateWoodlandArguments
 ) -> LearnedWoodland:
     require_land(context)
     if context.game is None:
@@ -98,7 +98,7 @@ def read_learned_woodland(
     )
 
 
-def prepare_woodland(context: AgentContext, arguments: dict[str, Any]) -> None:
+def prepare_woodland(context: AgentContext, arguments: GenerateWoodlandArguments) -> None:
     _PREPARED_WOODLAND[context.document] = read_learned_woodland(context, arguments)
     # The outer margin shares the C1 budget, which the gate's reference counts set.
     tools_review.prepare_reference_check_counts(context, arguments)
@@ -275,7 +275,7 @@ def read_outer_margin_budget(context: AgentContext) -> OuterMarginBudget | None:
     return OuterMarginBudget(budget, tools_frame.count_frame_fill_reserve(context.document, context.provider, budget))
 
 
-def generate_woodland(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def generate_woodland(context: AgentContext, arguments: GenerateWoodlandArguments) -> ToolResult:
     learned: LearnedWoodland = _PREPARED_WOODLAND.pop(context.document)
     seed: int = int(arguments["seed"])
     regions: np.ndarray = build_woodland_regions(
@@ -385,6 +385,17 @@ def describe_outer_margin(document: MapDocument, kept_world: np.ndarray, planned
             "frame_fill_reserve": margin_budget.frame_fill_reserve, "outer_margin_limit": margin_budget.outer_limit,
             "outer_margin_count": outer_count, "outer_margin_dropped": len(planned_world) - len(kept_world),
             "left_after_margin": margin_budget.budget.left_count - outer_count}
+
+
+class _GenerateWoodlandArgumentsRequired(TypedDict):
+    """The keys generate_woodland's schema requires."""
+    seed: int
+
+
+class GenerateWoodlandArguments(_GenerateWoodlandArgumentsRequired, total=False):
+    """The generate_woodland tool's optional arguments, over the required base (schema in register_woodland_tools)."""
+    reference_map: str
+    include_outer_margin: bool
 
 
 def register_woodland_tools() -> None:

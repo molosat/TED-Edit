@@ -7,6 +7,8 @@ pass48 records the evidence for each value: OBSERVED in d3d9trace captures,
 DECOMPILED from the editor, or THEORY.
 """
 
+from __future__ import annotations
+
 import math
 from typing import TYPE_CHECKING
 
@@ -16,13 +18,21 @@ from .. import drop_zones, space_guides, terrain_surface
 
 if TYPE_CHECKING:
     from ..controllers.object_tools import PlacedSplineOverlay
+    from ..controllers.cinematic_tools import CinematicOverlays
+    from ..features import ZoneInfo
+    from ..shaping import PredictedSurface
+    from ..terrain import HeightfieldGeometry
+    from ..terrain_surface import Surface
+    from ..ui.viewport_input import FeatureOverlays, ObjectOverlays
+    from .camera import EditorCamera, LookThroughCamera
+    from .terrain_lighting import TerrainLighting
 
 FIELD_MIDPOINT_HALF_WIDTH_WORLD = 5.0
 PLACED_SPLINE_COLOUR = 0x66FFFF00  # ARGB, shared by the 2D and 3D spline guides.
 PLACED_SPLINE_OPACITY = (PLACED_SPLINE_COLOUR >> 24) / 0xFF
 
 
-def marquee_quad(rect):
+def marquee_quad(rect: tuple[float, float, float, float]) -> tuple[np.ndarray, np.ndarray]:
     """Pixel-space magenta fill, with the shared fixed-function vertex layout."""
     left, top, right, bottom = rect
     vertices = np.zeros((4, 6), np.float32)
@@ -34,7 +44,8 @@ def marquee_quad(rect):
 LASSO_COLOUR = 0xFFFF00FF
 
 
-def lasso_lines(points):
+def lasso_lines(points: list[tuple[float, float]] | tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+                ) -> np.ndarray:
     """The object lasso's closed outline (X3) as pixel-space magenta line
     rows, two per segment, in the marquee's vertex layout."""
     points = np.asarray(points, np.float32).reshape(-1, 2)
@@ -48,7 +59,7 @@ def lasso_lines(points):
     return rows
 
 
-def ghost_list(state):
+def ghost_list(state: ObjectOverlays) -> tuple:
     """Every ghost the object overlays draw: the hover ghost and its live-mirror
     images (W4), the scatter ghosts, the armed prefab's (X5), the backdrop
     helper's (M9) and the pending spline's (W3), as (type crc, (x, y, z), heading)."""
@@ -59,7 +70,8 @@ def ghost_list(state):
     return ghosts + spline.ghosts if spline is not None else ghosts
 
 
-def object_overlay_lines(state, geometry=None, *, ghost_marker=False, surface=terrain_surface.D3D):
+def object_overlay_lines(state: ObjectOverlays, geometry=None, *, ghost_marker: bool = False,
+                         surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """World-space ruler, line-placement points, scatter outline and the
     spline guides and pending handles, CPU only.
     With heights, the spline and the scatter ring lie on ``surface``, the
@@ -163,7 +175,7 @@ _CLEAR, _STEEP, _OBSTACLE, _BIT3, _BIT4, _WATER, _INFANTRY, _IMPASSABLE = (
     0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x80, 0x100)
 
 
-def passability_colours(flags):
+def passability_colours(flags: np.ndarray) -> np.ndarray:
     """FUN_1401e48c0 per vertex, in its test order (DECOMPILED).
 
     The first set bit of 0x2, 0x4, 0x8, 0x10, 0x80 decides; otherwise
@@ -186,7 +198,8 @@ def passability_colours(flags):
     return out.astype(np.uint32)
 
 
-def obstacle_mask(shape, cells):
+def obstacle_mask(shape: tuple[int, int],
+                  cells: frozenset | frozenset[tuple[int, int]] | set[tuple[int, int]]) -> np.ndarray:
     """A (rows, columns) mask of the obstacle cells (x, y) inside the grid."""
     mask = np.zeros(shape, dtype=bool)
     if cells:
@@ -196,7 +209,7 @@ def obstacle_mask(shape, cells):
     return mask
 
 
-def shield_mask(shape, cells):
+def shield_mask(shape: tuple[int, int], cells: dict) -> tuple[np.ndarray, np.ndarray]:
     """(bits, mask) arrays of the base-shield ring cells {(x, y): bits}
     inside the grid (Document.shield_cells)."""
     bits = np.zeros(shape, dtype=np.uint32)
@@ -208,7 +221,8 @@ def shield_mask(shape, cells):
     return bits, mask
 
 
-def overlay_flags(codes, obstacles, shields=None):
+def overlay_flags(codes: np.ndarray, obstacles: np.ndarray,
+                  shields: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
     """The editor's runtime cell flags: the map's passability codes, with an
     object-occupied cell losing Clear and gaining Obstacle (0x4).
 
@@ -231,7 +245,7 @@ def overlay_flags(codes, obstacles, shields=None):
     return flags
 
 
-def wireframe_colours(obstacles):
+def wireframe_colours(obstacles: np.ndarray) -> np.ndarray:
     """View > Wireframe on a freshly opened map: green, occupied vertices
     magenta (OBSERVED trace_o_wire3). The editor keeps the last passability
     colours instead once View > Passability has been on (trace_o_wire2);
@@ -239,7 +253,7 @@ def wireframe_colours(obstacles):
     return np.where(obstacles, np.uint32(OBSTACLE_COLOUR), np.uint32(WIRE_COLOUR)).astype(np.uint32)
 
 
-def chunk_vertices(heights, normals, colours, cx, cy):
+def chunk_vertices(heights: np.ndarray, normals: np.ndarray, colours: np.ndarray, cx: int, cy: int) -> np.ndarray:
     """One 32 x 32 overlay chunk (FVF 338): the terrain chunk's positions and
     normals with the per-vertex overlay colour; uv is the world x, y
     (OBSERVED, unused: the technique samples no texture)."""
@@ -252,7 +266,7 @@ def chunk_vertices(heights, normals, colours, cx, cy):
     return out
 
 
-def chunk_keys(shape):
+def chunk_keys(shape: tuple[int, int]) -> list[tuple[int, int]]:
     """Every chunk (cx, cy) of a heightfield, row by row."""
     rows, columns = shape
     return [(cx, cy) for cy in range(max(1, math.ceil((rows - 1) / 31)))
@@ -261,12 +275,13 @@ def chunk_keys(shape):
 
 # --- Boundary lines -------------------------------------------------------
 
-def _segment(out, a, b, colour):
+def _segment(out: list, a: tuple[float, float, float], b: tuple[float, float, float], colour: int) -> None:
     out.append((a, colour, (0., 0.)))
     out.append((b, colour, (0., 0.)))
 
 
-def land_boundary(heights, bounds, water=0.):
+def land_boundary(heights: np.ndarray, bounds: tuple[tuple[float, float], tuple[float, float]] | None,
+                  water: float = 0.) -> np.ndarray:
     """FUN_140064b60: the playable rectangle draped per 20-unit segment at
     max(terrain at the segment end's cell, water level) + 0.01 (OBSERVED on
     four land maps: top and bottom per x step, then left and right per y step).
@@ -278,7 +293,7 @@ def land_boundary(heights, bounds, water=0.):
     rows, columns = heights.shape
     level = F(water)
 
-    def z(x, y):
+    def z(x: float, y: float) -> float:
         r = min(max(int(float(y) / CELL), 0), rows - 1)
         c = min(max(int(float(x) / CELL), 0), columns - 1)
         return F(max(heights[r, c], level) + BOUNDARY_LIFT)
@@ -294,7 +309,7 @@ def land_boundary(heights, bounds, water=0.):
     return np.array(out, dtype=LINE_VERTEX)
 
 
-def space_rectangle(bounds, colour):
+def space_rectangle(bounds: tuple[tuple[float, float], tuple[float, float]], colour: int) -> np.ndarray:
     """FUN_140068b80 / FUN_140068590 on space: four lines at z = 0 (OBSERVED)."""
     (x0, y0), (x1, y1) = bounds
     out = []
@@ -303,14 +318,15 @@ def space_rectangle(bounds, colour):
     return np.array(out, dtype=LINE_VERTEX)
 
 
-def map_bounds(document):
+def map_bounds(document) -> dict[str, tuple[tuple, tuple]] | None:
     """The document's c:1/c:103 bounds (MapDocument.map_bounds: land playable
     5/6; space extent 4/5 and playable 7/8), read from its settings preview.
     None without a document or a bounds record."""
     return None if document is None else document.map_bounds()
 
 
-def boundary_lines(kind, bounds, heights=None, water=0.):
+def boundary_lines(kind: str, bounds: dict[str, None] | dict[str, tuple[tuple, tuple]] | None,
+                   heights: np.ndarray | None = None, water: float = 0.) -> list:
     """The frame's boundary line list: land, the draped playable rectangle;
     space, the magenta extent then the yellow playable rectangle (one draw
     each in the editor; TED-Edit keeps the two ranges)."""
@@ -334,7 +350,7 @@ _DEGREES = F(0.017453292)           # DAT_140bd3acc
 _COS5, _SIN5 = F(0.9961947), F(0.08715574)   # DAT_140bd3ae4, DAT_140bd3ad8
 
 
-def editor_height(heights, x, y):
+def editor_height(heights: np.ndarray, x: float | np.ndarray, y: float | np.ndarray) -> float | np.ndarray:
     """FUN_1400b6220: the bilinear terrain height at (x, y) in float32, each
     corner's index clamped to the grid on its own and the fractions taken
     from the unclamped cell (DECOMPILED)."""
@@ -346,14 +362,15 @@ def editor_height(heights, x, y):
     tx = (x - ix.astype(np.float32) * F(CELL)) * inv
     ty = (y - iy.astype(np.float32) * F(CELL)) * inv
 
-    def h(r, c):
+    def h(r: int | np.ndarray, c: int | np.ndarray) -> float | np.ndarray:
         return heights[np.clip(r, 0, rows - 1), np.clip(c, 0, columns - 1)]
     a = (h(iy + 1, ix) - h(iy, ix)) * ty + h(iy, ix)
     b = (h(iy + 1, ix + 1) - h(iy, ix + 1)) * ty + h(iy, ix + 1)
     return ((b - a) * tx + a).astype(np.float32)
 
 
-def range_rings(rings, heights=None, water=0.):
+def range_rings(rings: list | tuple[tuple[tuple, float], ...], heights: np.ndarray | None = None,
+                water: float = 0.) -> np.ndarray:
     """FUN_140064720: one line list of 72 five-degree segments per (centre,
     radius), in the given order (the editor walks its object list, which
     holds the map's objects last first, OBSERVED). A segment runs from
@@ -389,7 +406,7 @@ def range_rings(rings, heights=None, water=0.):
 
 # --- Brush blob and selection highlight -------------------------------------
 
-def brush_blob(heights, centre, radius):
+def brush_blob(heights: np.ndarray, centre: tuple[float, float], radius: float) -> tuple[np.ndarray, np.ndarray]:
     """The terrain blob FUN_1400cf8d0 builds for a 2r x 2r square at the
     cursor: every terrain vertex from floor((c - r) * 0.05) to
     floor((c + r) * 0.05) + 1 on each axis (FUN_1400b7400, float32 multiply,
@@ -431,7 +448,7 @@ _QUAD = ((0., 0.), (1., 0.), (1., 1.), (0., 1.))
 _QUAD_UV = ((0., 1.), (1., 1.), (1., 0.), (0., 0.))
 
 
-def selection_size(extents, select_box=0.):
+def selection_size(extents: tuple[float, float, float], select_box: float = 0.) -> float:
     """2 * |extents| (OBSERVED 108.220963 for extents (34.81, 32.91, 25.16));
     an object without a box uses extents 10. A SELECTABLE type's
     Scale_Factor x Select_Box_Scale replaces it when above 1 (DECOMPILED
@@ -445,7 +462,8 @@ def selection_size(extents, select_box=0.):
     return F(2) * F(np.linalg.norm(extents))
 
 
-def selection_quad(centre, extents, select_box=0.):
+def selection_quad(centre: tuple[float, float, float], extents: tuple[float, float, float],
+                   select_box: float = 0.) -> tuple[np.ndarray, np.ndarray]:
     """The highlight of one selected object: a flat square at the box centre's
     height, the editor's world matrix (scale s, translation centre - s/2 in
     x and y) baked into the vertices. Returns 4 vertices and 6 indices (the
@@ -469,12 +487,13 @@ _TSS_COLOROP, _TSS_COLORARG1, _TSS_COLORARG2, _TSS_ALPHAOP, _TSS_ALPHAARG1 = 1, 
 AMBIENTMATERIALSOURCE = 147
 
 
-def _replace(quads, name, value):
+def _replace(quads: list[tuple[int, int, int, int]], name: int | str, value: int) -> list[tuple[int, int, int, int]]:
     state = RS[name] if isinstance(name, str) else name
     return [q for q in quads if not (q[0] == STATE_RENDER and q[2] == state)] + [(STATE_RENDER, 0, state, value)]
 
 
-def passability_states(lighting, wire=False, fog=True):
+def passability_states(lighting: TerrainLighting, wire: bool = False, fog: bool = True,
+                       ) -> list[tuple[int, int, int, int]]:
     """The terrain's engine states for the overlay chunks (OBSERVED): cull CW,
     the environment's fog values, RGB writes. Fog is enabled as the scene's
     under View Passability and off under View Wireframe alone (OBSERVED in
@@ -491,7 +510,7 @@ def passability_states(lighting, wire=False, fog=True):
     return quads
 
 
-def boundary_states(lighting):
+def boundary_states(lighting: TerrainLighting) -> tuple[list[tuple], list[tuple]]:
     """PrimOpaque lines with the line overrides (OBSERVED). The editor leaves
     the alpha write bit as the frame last set it (RGBA on most land frames,
     RGB on space, Hide Objects and Soft Shadows frames); it is inert, since
@@ -500,7 +519,7 @@ def boundary_states(lighting):
     return _replace(before, "COLORWRITEENABLE", 15), after
 
 
-def blob_states(lighting, selection=False):
+def blob_states(lighting: TerrainLighting, selection: bool = False) -> tuple[list[tuple], list[tuple]]:
     """PrimAlpha, unlit and unfogged: the brush blob (CLAMP, RGB writes) and
     the selection highlight (WRAP, RGBA writes), OBSERVED."""
     before, _ = prim_render_states(lighting, unlit=True)
@@ -517,7 +536,7 @@ def blob_states(lighting, selection=False):
     return before, after
 
 
-def reference_states(lighting):
+def reference_states(lighting: TerrainLighting) -> list[tuple[int, int, int, int]]:
     """The reference image (X8): the brush blob's PrimAlpha states (CLAMP,
     linear filters, unlit, unfogged) with mips, without the blob's
     projected texture coordinates: the drape carries its own."""
@@ -525,7 +544,7 @@ def reference_states(lighting):
     return before + [(STATE_SAMPLER, 0, 1, 3), (STATE_SAMPLER, 0, 2, 3)] + _LINEAR_FILTERS
 
 
-def tint_states(lighting):
+def tint_states(lighting: TerrainLighting) -> tuple[list[tuple], list[tuple]]:
     """The analysis tints on their drape (tint_drape), (before, after
     BeginPass): the selection highlight's PrimAlpha states (unlit, unfogged,
     RGBA writes) with CLAMP and POINT filters on level 0, so each cell reads
@@ -539,7 +558,7 @@ def tint_states(lighting):
     return before, after + [(STATE_RENDER, 0, RS["ZWRITEENABLE"], 0)]
 
 
-def shape_xray_states(lighting):
+def shape_xray_states(lighting: TerrainLighting) -> list[tuple[int, int, int, int]]:
     """The blob's after-BeginPass states with no depth test or depth write:
     the pending shape's predicted surface draws as an x-ray, so a lowering
     preview under the current terrain shows as well as a raising one."""
@@ -548,7 +567,7 @@ def shape_xray_states(lighting):
                     (STATE_RENDER, 0, RS["ZFUNC"], 8)]
 
 
-def expected_render_states(quads):
+def expected_render_states(quads: list[tuple[int, int, int, int]]) -> dict[str, int]:
     """{D3DRS name: value} that a state list sets, for the trace verifier."""
     names = {value: name for name, value in RS.items()}
     names[AMBIENTMATERIALSOURCE] = "AMBIENTMATERIALSOURCE"
@@ -557,7 +576,8 @@ def expected_render_states(quads):
 
 # --- Picking ----------------------------------------------------------------
 
-def view_ray(camera, width, height, px, py):
+def view_ray(camera: EditorCamera | LookThroughCamera, width: int, height: int, px: float, py: float,
+             ) -> tuple[np.ndarray, np.ndarray] | None:
     """World ray (origin, unit direction) through pixel (px, py)."""
     _, view, projection = camera.matrices(width, height)
     inverse = np.linalg.inv(np.asarray(view, dtype=np.float64) @ np.asarray(projection, dtype=np.float64))
@@ -572,7 +592,7 @@ def view_ray(camera, width, height, px, py):
     return near, direction / length
 
 
-def _bilinear(heights, x, y):
+def _bilinear(heights: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
     rows, columns = heights.shape
     fx = np.clip(x / CELL, 0, columns - 1)
     fy = np.clip(y / CELL, 0, rows - 1)
@@ -584,7 +604,8 @@ def _bilinear(heights, x, y):
     return (h00 * (1 - tx) + h10 * tx) * (1 - ty) + (h01 * (1 - tx) + h11 * tx) * ty
 
 
-def _slab(origin, direction, low, high):
+def _slab(origin: np.ndarray, direction: np.ndarray, low: np.ndarray, high: np.ndarray,
+          ) -> tuple[float | np.ndarray, float | np.ndarray]:
     with np.errstate(divide="ignore", invalid="ignore"):
         inverse = 1.0 / direction
         t0, t1 = (low - origin) * inverse, (high - origin) * inverse
@@ -593,7 +614,8 @@ def _slab(origin, direction, low, high):
     return near, far
 
 
-def pick_terrain(heights, origin, direction, step=5.0):
+def pick_terrain(heights: np.ndarray | HeightfieldGeometry, origin: np.ndarray, direction: np.ndarray,
+                 step: float = 5.0) -> np.ndarray | None:
     """First intersection of the ray with the bilinear heightfield, or None."""
     from ..terrain import HeightfieldGeometry
     geometry = heights if isinstance(heights, HeightfieldGeometry) else HeightfieldGeometry(heights)
@@ -663,7 +685,8 @@ def pick_terrain(heights, origin, direction, step=5.0):
     return origin + b * direction
 
 
-def pick_boxes(origin, direction, boxes, *, distance=False):
+def pick_boxes(origin: np.ndarray | tuple[float, float, float], direction: np.ndarray | tuple[float, float, float],
+               boxes: list | np.ndarray, *, distance: bool = False) -> int | tuple[int, float] | None:
     """Index of the nearest (centre, extents) box the ray enters, or None;
     with ``distance`` the (index, entry distance along the ray) pair."""
     if not len(boxes):
@@ -717,7 +740,7 @@ MARKER_BOX = 6.0
 _QUAD_INDICES = np.array((0, 1, 2, 0, 2, 3), np.uint32)
 
 
-def argb(rgb, alpha=1.0):
+def argb(rgb: tuple[float, float, float], alpha: float = 1.0) -> int:
     """D3DCOLOR from (r, g, b) floats in 0..1."""
     r, g, b = (int(round(max(0.0, min(1.0, float(v))) * 255)) for v in rgb[:3])
     return (int(round(max(0.0, min(1.0, alpha)) * 255)) << 24) | (r << 16) | (g << 8) | b
@@ -726,14 +749,15 @@ def argb(rgb, alpha=1.0):
 SHAPE_SURFACE_COLOUR = argb(tuple(((CYAN >> s) & 255) / 255 for s in (16, 8, 0)), SHAPE_SURFACE_ALPHA)
 
 
-def zone_colour(zone):
+def zone_colour(zone: ZoneInfo) -> tuple[float, float, float]:
     colour = getattr(zone, "colour", None)
     if colour is not None and len(colour) >= 3 and all(math.isfinite(v) for v in colour[:3]):
         return tuple(float(v) for v in colour[:3])
     return ZONE_DEFAULT_COLOUR
 
 
-def _ground(heights, xy, lift, surface=terrain_surface.D3D):
+def _ground(heights: np.ndarray | None, xy: np.ndarray | tuple[float, float], lift: float,
+            surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """The height of ``surface``, the triangles a view draws, at world
     (x, y) plus ``lift`` (feature lines and markers sat on
     bilinear heights, under uneven cells)."""
@@ -743,7 +767,8 @@ def _ground(heights, xy, lift, surface=terrain_surface.D3D):
     return (surface.heights_at(heights, xy[:, 0], xy[:, 1]) + lift).astype(np.float32)
 
 
-def _draped(a, b, heights, lift, colour, surface):
+def _draped(a: np.ndarray, b: np.ndarray, heights: np.ndarray | None, lift: float, colour: int,
+            surface: Surface) -> np.ndarray:
     """Rows of the segments a[i] -> b[i] (world x, y) on ``surface``: each
     split at the rows, columns and diagonals it crosses, so every piece lies
     on one of the view's terrain triangles (flat at ``lift`` with no heights)."""
@@ -757,7 +782,7 @@ def _draped(a, b, heights, lift, colour, surface):
     return _rows(points, np.full(len(points), colour, np.uint32))
 
 
-def _rows(points, colours):
+def _rows(points: np.ndarray, colours: list[int] | np.ndarray) -> np.ndarray:
     """Vertex rows for points (n, 3) and one ARGB per point."""
     rows = np.zeros((len(points), 6), np.float32)
     if len(points):
@@ -766,7 +791,8 @@ def _rows(points, colours):
     return rows
 
 
-def zone_tint_mesh(zones, selected, heights, step=CELL):
+def zone_tint_mesh(zones: tuple, selected: int | None, heights: np.ndarray,
+                   step: float = CELL) -> tuple[np.ndarray, np.ndarray]:
     """One quad per owned cell, draped at terrain height plus ZONE_LIFT, in
     the zone colour at 35% alpha; the selected zone draws last, in magenta."""
     order = [i for i, _ in enumerate(zones or ()) if i != selected]
@@ -790,7 +816,8 @@ def zone_tint_mesh(zones, selected, heights, step=CELL):
     return vertices, indices
 
 
-def shape_surface_mesh(surface, argb=None):
+def shape_surface_mesh(surface: PredictedSurface | None,
+                       argb: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """The pending Ramp or Plateau's predicted terrain as translucent cyan
     quads (corners 0,0 1,0 1,1 0,1, as the zone tint) ZONE_LIFT above the
     predicted heights; a cell whose four corners the shape leaves alone is
@@ -825,7 +852,8 @@ def shape_surface_mesh(surface, argb=None):
     return vertices, indices
 
 
-def zone_centre_lines(zones, heights, surface=terrain_surface.D3D):
+def zone_centre_lines(zones: tuple[ZoneInfo, ...], heights: np.ndarray,
+                      surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """A cross marker per zone centre plus a 40-unit vertical flag."""
     segments, colours = [], []
     for zone in zones or ():
@@ -840,7 +868,8 @@ def zone_centre_lines(zones, heights, surface=terrain_surface.D3D):
     return _rows(np.asarray(segments, dtype=np.float64).reshape(-1, 3), colours)
 
 
-def cell_outline_lines(cells, heights, colour, step=CELL):
+def cell_outline_lines(cells: frozenset[tuple[int, int]], heights: np.ndarray | None, colour: int,
+                       step: float = CELL) -> np.ndarray:
     """The outer edges of a set of grid cells, for the brush footprint and the
     stroke preview: cell edges, so on both views' triangle edges at the
     vertex heights."""
@@ -855,7 +884,8 @@ def cell_outline_lines(cells, heights, colour, step=CELL):
     return _rows(np.c_[points, _ground(heights, points, FEATURE_LIFT)], np.full(len(points), colour, np.uint32))
 
 
-def _squares(centres, heights, half, colour, surface=terrain_surface.D3D):
+def _squares(centres: tuple[tuple[float, float], ...], heights: np.ndarray | None, half: float, colour: int,
+             surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """A draped square of side 2 * ``half`` round each world (x, y) centre:
     four sides, each split on the terrain triangles, built at once."""
     centres = np.asarray(centres, dtype=np.float64).reshape(-1, 2)
@@ -865,14 +895,15 @@ def _squares(centres, heights, half, colour, surface=terrain_surface.D3D):
     return _draped(a, b, heights, FEATURE_LIFT, colour, surface)
 
 
-def _loop(corners, heights, colour, surface=terrain_surface.D3D):
+def _loop(corners: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]],
+          heights: np.ndarray | None, colour: int, surface: Surface = terrain_surface.D3D) -> np.ndarray:
     corners = np.asarray(corners, dtype=np.float64).reshape(-1, 2)
     if not len(corners):
         return np.zeros((0, 6), np.float32)
     return _draped(corners, np.roll(corners, -1, axis=0), heights, FEATURE_LIFT, colour, surface)
 
 
-def _cross(point, size, colour, flag=0.0):
+def _cross(point: np.ndarray | tuple[float, float, float], size: int, colour: int, flag: float = 0.0) -> np.ndarray:
     x, y, z = point
     segments = [((x - size, y, z), (x + size, y, z)), ((x, y - size, z), (x, y + size, z))]
     if flag:
@@ -880,7 +911,8 @@ def _cross(point, size, colour, flag=0.0):
     return _rows(np.asarray(segments, dtype=np.float64).reshape(-1, 3), np.full(len(segments) * 2, colour, np.uint32))
 
 
-def _crosses(points, heights, size, colour, surface=terrain_surface.D3D):
+def _crosses(points: tuple[tuple[float, float], ...], heights: np.ndarray | None, size: int, colour: int,
+             surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """``_cross`` at many world (x, y) points on the ground, built at once."""
     xy = np.asarray(points, dtype=np.float64).reshape(-1, 2)
     z = np.asarray(_ground(heights, xy, FEATURE_LIFT, surface), dtype=np.float64)
@@ -890,7 +922,7 @@ def _crosses(points, heights, size, colour, surface=terrain_surface.D3D):
     return _rows(ends, np.full(len(ends), colour, np.uint32))
 
 
-def feature_overlay_lines(state, geometry=None, surface=terrain_surface.D3D):
+def feature_overlay_lines(state: FeatureOverlays, geometry=None, surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """Line rows for a FeatureOverlays: decal footprints and selection rings
     in magenta, the zone brush footprint (white) and stroke preview (green to
     paint, red to erase), the pending track polyline and markers in green and
@@ -991,7 +1023,8 @@ def feature_overlay_lines(state, geometry=None, surface=terrain_surface.D3D):
     return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
 
 
-def draped_polyline(points, heights, colour, lift=FEATURE_LIFT, surface=terrain_surface.D3D):
+def draped_polyline(points: np.ndarray | tuple[tuple[float, float], ...], heights: np.ndarray | None, colour: int,
+                    lift: float = FEATURE_LIFT, surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """A polyline draped on the terrain (ground + ``lift``): split at every
     row, column and diagonal of ``surface`` it crosses, so it lies on the
     view's triangles (a review; it was sampled every 10 units on the
@@ -1002,7 +1035,7 @@ def draped_polyline(points, heights, colour, lift=FEATURE_LIFT, surface=terrain_
     return _draped(xy[:-1], xy[1:], heights, lift, colour, surface)
 
 
-def _polyline(points, colour):
+def _polyline(points: tuple[tuple[float, float, float], ...], colour: int) -> np.ndarray:
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if len(points) < 2:
         return np.zeros((0, 6), np.float32)
@@ -1010,13 +1043,14 @@ def _polyline(points, colour):
     return _rows(ends, np.full(len(ends), colour, np.uint32))
 
 
-def _drop_line(point, heights, colour, surface=terrain_surface.D3D):
+def _drop_line(point: tuple[float, float, float], heights: np.ndarray | None, colour: int,
+               surface: Surface = terrain_surface.D3D) -> np.ndarray:
     x, y, z = point
     ground = float(_ground(heights, (x, y), 0.0, surface)[0])
     return _rows(np.asarray(((x, y, z), (x, y, ground)), dtype=np.float64), np.full(2, colour, np.uint32))
 
 
-def _box(point, size, colour):
+def _box(point: tuple[float, float, float], size: float, colour: int) -> np.ndarray:
     """A wire cube of half-size ``size`` around ``point`` (12 edges)."""
     x, y, z = point
     corners = [(x + sx * size, y + sy * size, z + sz * size) for sz in (-1, 1) for sy in (-1, 1) for sx in (-1, 1)]
@@ -1025,19 +1059,19 @@ def _box(point, size, colour):
     return _rows(ends, np.full(len(ends), colour, np.uint32))
 
 
-def cinematic_path_part(state):
+def cinematic_path_part(state: CinematicOverlays) -> tuple[tuple, tuple, tuple, tuple[int, int] | None]:
     """The fields of a CinematicOverlays that change with the document, not
     the frame: the views key their path mesh on this (Decision 5)."""
     return (state.camera_path, state.target_path, state.keys, state.selected)
 
 
-def cinematic_marker_part(state):
+def cinematic_marker_part(state: CinematicOverlays) -> tuple[tuple[float, float, float] | None, ...]:
     """The per-frame fields: the current camera and target, the dragged
     marker and the selected Move destination."""
     return (state.camera, state.target, state.drag, state.event)
 
 
-def cinematic_path_lines(state, geometry=None, surface=terrain_surface.D3D):
+def cinematic_path_lines(state: CinematicOverlays, geometry=None, surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """Line rows that follow the document: the camera path in dark blue and the
     target path in dark red, a green drop line and a small cross per key, and
     a white wire box around the selected key's marker."""
@@ -1054,7 +1088,8 @@ def cinematic_path_lines(state, geometry=None, surface=terrain_surface.D3D):
     return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
 
 
-def cinematic_marker_lines(state, geometry=None, surface=terrain_surface.D3D):
+def cinematic_marker_lines(state: CinematicOverlays, geometry=None,
+                           surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """Line rows that follow the frame: green drop lines from the current
     camera and target, a magenta camera-to-target line, yellow crosses for the
     current camera and target, a white wire box around the dragged marker and
@@ -1074,7 +1109,8 @@ def cinematic_marker_lines(state, geometry=None, surface=terrain_surface.D3D):
     return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
 
 
-def cinematic_overlay_lines(state, geometry=None, surface=terrain_surface.D3D):
+def cinematic_overlay_lines(state: CinematicOverlays, geometry=None,
+                            surface: Surface = terrain_surface.D3D) -> np.ndarray:
     """Line rows for a CinematicOverlays (inventory §16 Overlays): the path
     part and the marker part together."""
     return np.concatenate([cinematic_path_lines(state, geometry, surface),

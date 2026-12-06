@@ -8,7 +8,7 @@ import math
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, TypedDict
+from typing import Any, Literal, Required, TypedDict
 
 import numpy as np
 
@@ -759,7 +759,7 @@ class WalledCityPlan:
     layout: ramparts.RampartLayout
 
 
-def _plan_walled_city(city: reference.UrbanModules | None, arguments: dict[str, Any]) -> WalledCityPlan:
+def _plan_walled_city(city: reference.UrbanModules | None, arguments: BuildDistrictArguments) -> WalledCityPlan:
     height_world: float = DEFAULT_RAMPART_HEIGHT_WORLD if city is None else city.rampart_height_world
     width_world: float = DEFAULT_RAMPART_WIDTH_WORLD
     layout: ramparts.RampartLayout = ramparts.MANDALORE_RAMPART_LAYOUT
@@ -886,7 +886,7 @@ def _measure_district(
     }
 
 
-def build_district(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def build_district(context: AgentContext, arguments: BuildDistrictArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     polygon: district.Polygon = tuple(tuple(point) for point in arguments["area"])
     xmin, xmax, ymin, ymax = document.placement_bounds()
@@ -1412,6 +1412,46 @@ def _build_result(
             "truncated": truncated,
         },
     )
+
+
+class _WeightedTypeRequired(TypedDict):
+    """The key every weighted type entry needs."""
+    type: str
+
+
+class WeightedType(_WeightedTypeRequired, total=False):
+    """One entry of a tool's weighted type list: an object type and its relative weight (default 1)."""
+    weight: float
+
+
+class _BuildDistrictArgumentsRequired(TypedDict):
+    """The keys build_district's schema requires."""
+    area: list[list[float]]
+
+
+class BuildDistrictArguments(_BuildDistrictArgumentsRequired, total=False):
+    """The build_district tool's optional arguments, over the required base (schema in register_district_tools)."""
+    building_types: list[WeightedType]
+    wall_types: list[WeightedType]
+    clutter_types: list[WeightedType]
+    landmark_types: list[WeightedType]
+    composition: Literal["frontage", "walled"]
+    rampart_height: float
+    rampart_width: float
+    spine: bool
+    landmark_block: bool
+    spine_road_slot: int
+    streets: list[list[list[float]]]
+    clear_blocking_ids: list[int]
+    street_width: float
+    block_size_range: list[float]
+    edge_raggedness: float
+    orientation_variation: float
+    density: float
+    seed: int
+    foundation_height: float
+    pavement_slot: int
+    street_slot: int
 
 
 def register_district_tools() -> None:

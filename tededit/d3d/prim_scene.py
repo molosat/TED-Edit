@@ -7,7 +7,10 @@ through its mode's game effect with the first valid technique, plus the
 engine's fixed-function inputs and render states from prims.py.
 """
 
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -21,6 +24,13 @@ from .renderer import (D3DTS_PROJECTION, STATE_TRANSFORM, TOPOLOGY_LINES, TOPOLO
 from .scene import solid_texture
 from .terrain_lighting import _read, terrain_lighting
 from .water import MODE_NONE, water_mode
+
+if TYPE_CHECKING:
+    from ..features import TrackInfo
+    from ..model import MapModel
+    from .camera import EditorCamera
+    from .prims import TrackPrims
+    from .terrain_lighting import TerrainLighting
 
 # Preset ids after the terrain's preset 0. PRESET_UNLIT_AFTER keeps the
 # technique's Lighting = false for UNLIT_DECAL_MODES (pass41 D5).
@@ -47,16 +57,16 @@ _EXTERNAL = object()
 _NOT_READY = -4  # renderer status: a device reset is pending; the view retries
 
 
-def _recoverable(exc):
+def _recoverable(exc: ValueError | RendererError) -> bool:
     """Per-item failures are reported and skipped; a pending reset is not one."""
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
-def track_texture_key(name):
+def track_texture_key(name: str) -> tuple[str, str]:
     return ("track", name.lower())
 
 
-def prim_texture_names(model):
+def prim_texture_names(model: MapModel | None) -> dict:
     """Raw texture requests for the prims: the decal atlas and each track texture."""
     names = {}
     if model is not None and model.decals:
@@ -67,11 +77,11 @@ def prim_texture_names(model):
     return names
 
 
-def is_prim_texture_key(key):
+def is_prim_texture_key(key: int | str | tuple[str, str]) -> bool:
     return key == ATLAS_KEY or (isinstance(key, tuple) and key[:1] == ("track",))
 
 
-def water_level(document):
+def water_level(document) -> float | None:
     """Water plane height, or None when the map has no water.
 
     DECOMPILED (pass42 section 1, answering Q13's water half): the culling
@@ -84,7 +94,7 @@ def water_level(document):
     return float(_read(document, "terrain.water_table_height", None, 0.))
 
 
-def _stage0_filters():
+def _stage0_filters() -> list[tuple[int, int, int, int]]:
     return [(STATE_SAMPLER, 0, state, _LINEAR) for state in (_SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER)]
 
 
@@ -94,7 +104,7 @@ def _stage0_filters():
 TOOL_CURRENT_FLAGS, TOOL_OTHER_FLAGS = 7, 4
 
 
-def with_display_flags(track, flags):
+def with_display_flags(track: TrackInfo, flags: int) -> TrackInfo:
     """The track drawn with other display flags; the map is not changed."""
     props = tuple((key, flags if key == "display_flags" else value) for key, value in track.properties)
     if not any(key == "display_flags" for key, _ in props):
@@ -102,7 +112,7 @@ def with_display_flags(track, flags):
     return replace(track, properties=props)
 
 
-def _scaled_alpha(vertices, opacity):
+def _scaled_alpha(vertices: np.ndarray, opacity: float) -> np.ndarray:
     if opacity >= 1 or not len(vertices):
         return vertices
     vertices = vertices.copy()
@@ -113,7 +123,7 @@ def _scaled_alpha(vertices, opacity):
 
 
 class PrimScene:
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self._model = self._document = None
         self._decals, self._decal_state = (), (True, 1.)
@@ -144,10 +154,10 @@ class PrimScene:
 
     # --- inputs -----------------------------------------------------------
 
-    def _drop_geometry(self):
+    def _drop_geometry(self) -> None:
         self._sampler, self._cache, self._track_cache = None, {}, {}
 
-    def set_model(self, model):
+    def set_model(self, model: MapModel | None) -> None:
         """The prims read only the heights (decals and tracks come from
         set_decals and set_tracks), so an object edit rebuilds nothing,
         unless the last build reported a failure, which it then retries."""
@@ -161,7 +171,7 @@ class PrimScene:
             self._dirty = True
         self._model = model
 
-    def set_document(self, document):
+    def set_document(self, document) -> None:
         # Lighting and fog are re-read on every rebuild, which only re-uploads
         # meshes; geometry is recomputed only when the water level changes.
         water = water_level(document)
@@ -173,19 +183,19 @@ class PrimScene:
             self._document = document
             self._dirty = True
 
-    def set_lighting(self, lighting):
+    def set_lighting(self, lighting: TerrainLighting) -> None:
         """Use the terrain's environment lighting instead of reading it again."""
         if lighting is not self.lighting:
             self.lighting, self._lighting_source = lighting, _EXTERNAL
             self._dirty = True
 
-    def set_decals(self, decals, visible=True, opacity=1.0):
+    def set_decals(self, decals: tuple | None, visible: bool = True, opacity: float = 1.0) -> None:
         state = tuple(decals or ()), (bool(visible), float(opacity))
         if state != (self._decals, self._decal_state):
             self._decals, self._decal_state = state
             self._dirty = True
 
-    def set_tracks(self, tracks, visible=True, opacity=1.0):
+    def set_tracks(self, tracks: tuple | None, visible: bool = True, opacity: float = 1.0) -> None:
         state = tuple(tracks or ()), (bool(visible), float(opacity))
         if state != (self._tracks, self._track_state):
             self._tracks, self._track_state = state
@@ -202,19 +212,19 @@ class PrimScene:
             self._track_tool = state
             self._dirty = True
 
-    def set_texture_bytes(self, textures):
+    def set_texture_bytes(self, textures: dict) -> None:
         textures = {k: v for k, v in dict(textures).items() if is_prim_texture_key(k)}
         if textures != self._texture_bytes:
             self._texture_bytes = textures
             self._dirty = True
 
     @property
-    def effect_names(self):
+    def effect_names(self) -> tuple[str, ...]:
         """Loaded prim effects and those that failed, which a fixed file may reload."""
         return tuple(self._effects) + tuple(self._failed_effects)
 
     @property
-    def draws(self):
+    def draws(self) -> list:
         out = []
         for name, *fields in self._specs:
             if name == HEAT_COPY:
@@ -227,7 +237,7 @@ class PrimScene:
         return out
 
     @property
-    def water_track_draws(self):
+    def water_track_draws(self) -> list:
         """Tracks of track_type 0, which the editor draws in the water phase
         right after the water, with the plain projection (DECOMPILED
         FUN_1400fcc60: task type 5 in phase 7, FUN_140102c50 case 5; OBSERVED
@@ -238,7 +248,7 @@ class PrimScene:
 
     # --- effects and globals ------------------------------------------------
 
-    def _bind(self, effect, method, key, value):
+    def _bind(self, effect: int, method: str, key: str, value: np.ndarray | tuple[float, float, float, float]) -> None:
         if (effect, key) in self._missing:
             return
         try:
@@ -246,7 +256,7 @@ class PrimScene:
         except UnknownParameterError:
             self._missing.add((effect, key))
 
-    def _bind_globals(self, effect, camera_args):
+    def _bind_globals(self, effect: int, camera_args: tuple[EditorCamera, int, int] | None) -> None:
         for key, value in self.lighting.constants.items():
             method = ("set_matrix_array" if value.ndim == 3 else
                       "set_float_array" if len(value) == 2 else "set_vector")
@@ -269,12 +279,12 @@ class PrimScene:
             self._bind(effect, "set_vector", key, (*camera.eye, 1))
         self._bind(effect, "set_vector", "RESOLUTION_CONSTANTS", (width, height, .5 / width, .5 / height))
 
-    def _load_effect(self, name):
+    def _load_effect(self, name: str) -> int:
         effect = self.renderer.load_effect(self.effects.resolve(name).data)
         self._missing = {entry for entry in self._missing if entry[0] != effect}
         return effect
 
-    def _ensure_effects(self, names):
+    def _ensure_effects(self, names: list) -> None:
         for name in names:
             if name in self._effects or name in self._failed_effects:
                 continue
@@ -283,7 +293,7 @@ class PrimScene:
             except Exception as exc:
                 self._failed_effects[name] = str(exc)
 
-    def reload_effect(self, name):
+    def reload_effect(self, name: str) -> bool:
         """Replace one prim effect; a failed load keeps the previous one."""
         if name not in self._effects and name not in self._failed_effects:
             return False
@@ -298,18 +308,18 @@ class PrimScene:
 
     # --- building ---------------------------------------------------------
 
-    def _release(self, meshes, textures):
+    def _release(self, meshes: list, textures: list | tuple) -> None:
         for mesh in meshes:
             self.renderer.release_mesh(mesh)
         for texture in textures:
             self.renderer.release_texture(texture)
 
-    def _sampler_for(self, model):
+    def _sampler_for(self, model: MapModel) -> TerrainSampler:
         if self._sampler is None:
             self._sampler = TerrainSampler(model.heights, water=self._water)
         return self._sampler
 
-    def _track_prims(self, sampler, track):
+    def _track_prims(self, sampler: TerrainSampler, track: TrackInfo) -> TrackPrims:
         """Cached per track; a failure is cached too, as its message."""
         try:
             built = self._track_cache.get(track)
@@ -325,7 +335,7 @@ class PrimScene:
             raise ValueError(built)
         return built
 
-    def _rebuild(self):
+    def _rebuild(self) -> None:
         model = self._model
         if self._lighting_source is not _EXTERNAL and self._lighting_source is not self._document:
             self.lighting, self._lighting_source = terrain_lighting(self._document), self._document
@@ -350,7 +360,7 @@ class PrimScene:
         track_textures, skipped, atlas = {}, {}, None
         white = []
 
-        def texture(key, name):
+        def texture(key: str | tuple[str, str], name: str) -> int:
             """Load once; bad or missing bytes fall back to white and are reported."""
             data = self._texture_bytes.get(key)
             if data is not None:
@@ -399,7 +409,7 @@ class PrimScene:
                     if line_mesh is not None:
                         item_meshes.append(line_mesh)
 
-                    def line_draw(start, count):
+                    def line_draw(start: int, count: int) -> tuple[int | str, ...]:
                         return (MODE_EFFECTS[MARKER_MODE], line_mesh, start, count, -1,
                                 PRESET_LINES_WATER if on_water else PRESET_LINES, PRESET_LINES_AFTER, -1,
                                 TOPOLOGY_LINES, -1)
@@ -469,12 +479,12 @@ class PrimScene:
         self.failures = failures
         self._dirty = False
 
-    def _drop_heat_target(self):
+    def _drop_heat_target(self) -> None:
         if self._heat_target is not None:
             self.renderer.release_texture(self._heat_target)
         self._heat_target = self._heat_size = self._heat_bound = self._heat_failure = None
 
-    def _sync_heat_target(self, width, height):
+    def _sync_heat_target(self, width: int, height: int) -> None:
         """Mode 10 (PrimHeat) samples SceneTexture : HEAT_TEXTURE at the
         screen position plus a distortion from the atlas. The engine never
         binds it (no HEAT_TEXTURE string in the editor or the game, pass47
@@ -504,7 +514,7 @@ class PrimScene:
         if self._heat_failure and self._heat_failure not in self.failures:
             self.failures = list(self.failures) + [self._heat_failure]
 
-    def clear(self):
+    def clear(self) -> None:
         self._release(self._meshes, self._textures)
         self._meshes, self._textures, self._specs, self._tracks_built = [], [], [], []
         self._water_specs = []
@@ -513,7 +523,7 @@ class PrimScene:
             self.renderer.release_effect(effect)
         self._effects, self._failed_effects, self._missing = {}, {}, set()
 
-    def sync(self, camera, width, height, seconds=0.):
+    def sync(self, camera: EditorCamera, width: int, height: int, seconds: float = 0.) -> None:
         model = self._model
         if model is None or model.heights is None or min(model.heights.shape) < 2:
             if self._specs or self._water_specs or self._meshes:

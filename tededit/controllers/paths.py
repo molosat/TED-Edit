@@ -12,6 +12,8 @@ one "Apply path" entry.
 from __future__ import annotations
 
 from dataclasses import fields, replace
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 from PySide6.QtCore import Signal
 
@@ -22,6 +24,14 @@ from ..sidecar import paths_unreadable
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting, StateSource
 from .terrain import PATH_TOOL, _height_bounds, _slot_choices
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument, PathResult
+    from ..replay import ReplayDocument
+    from ..sidecar import Sidecar
+    from .schema import GestureEntry
 
 UNREADABLE = "This map's paths were written by a newer TED-Edit"
 UNAVAILABLE = "Paths need an editable land map (space maps have no heights)"
@@ -35,12 +45,12 @@ GATES = ("new_track", "set", "set_width", "delete", "apply_river_passability")
 KERNEL_MODULES = ("ted_format", "ted_tracks", "ted_river_passability", "ted_edit", "ted_populate")
 
 
-def _editable(c):
+def _editable(c: PathController) -> bool:
     doc = c.session.map_document
     return doc is not None and doc.editable and doc.kind == "land" and doc.heights is not None
 
 
-def _path_state(c):
+def _path_state(c: PathController) -> str:
     """'' when the Path tool can write, else why not."""
     doc = c.session.map_document
     if not _editable(c):
@@ -52,13 +62,13 @@ def _path_state(c):
     return ""
 
 
-def _for_path(c):
+def _for_path(c: PathController) -> Applicability:
     reason = _path_state(c)
     return Applicability.when(not reason, reason)
 
 
-def _when(condition, reason):
-    def applies(c):
+def _when(condition: Callable[..., Any], reason: str) -> Callable[..., Any]:
+    def applies(c: PathController) -> Applicability:
         base = _path_state(c)
         if base:
             return Applicability.when(False, base)
@@ -83,14 +93,15 @@ _target = _when(lambda c: c.storable() or c.selected_index() is not None,
                 "Select a path or click points for a new one")
 
 
-def _choices(*values):
+def _choices(*values) -> tuple[tuple[str, str], ...]:
     return tuple((v, v) for v in values)
 
 
 _ROAD = PRESETS["Road"]
 
 
-def _float(name, label, order, lo, hi, applicability, tooltip=None, decimals=1):
+def _float(name: str, label: str, order: int, lo: float, hi: float, applicability: Callable[..., Any],
+           tooltip: str | None = None, decimals: int = 1) -> Setting:
     return Setting(name, float, getattr(_ROAD, name), label, "Path", order, range=(lo, hi), decimals=decimals,
                    applicability=applicability, commit_policy=CommitPolicy.EDITING_FINISHED, tooltip=tooltip)
 
@@ -156,7 +167,7 @@ class PathController(ToolController):
                 tooltip="Discard the clicked points or the drag (Esc)"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.pending = []           # a new path's points (world x, y); not in the sidecar
         self.hover_handle = None    # the handle under the cursor (set by the routers)
@@ -170,7 +181,7 @@ class PathController(ToolController):
         self._loading = False
         self._tool = None
 
-    def attached(self):
+    def attached(self) -> None:
         self.hub.session_controller.changed.connect(self._session_changed)
         self.session.document_replaced.connect(self._document_replaced)
         self.session.document_edited.connect(self._document_edited)
@@ -178,27 +189,27 @@ class PathController(ToolController):
 
     # -- state ---------------------------------------------------------------
 
-    def _document(self):
+    def _document(self) -> MapDocument | None:
         return self.session.map_document if not _path_state(self) else None
 
-    def stored_paths(self):
+    def stored_paths(self) -> tuple:
         doc = self.session.map_document
         sidecar = getattr(doc, "sidecar", None)
         return sidecar.paths if sidecar is not None else ()
 
-    def record_value(self, name):
+    def record_value(self, name: str) -> tuple:
         if name == "paths":
             return self.stored_paths()
         return self._values[name]
 
-    def selected_index(self):
+    def selected_index(self) -> int | None:
         index = self._selected
         return index if isinstance(index, int) and 0 <= index < len(self.stored_paths()) else None
 
-    def storable(self):
+    def storable(self) -> bool:
         return distinct_points(self.pending) >= 2
 
-    def editing_points(self):
+    def editing_points(self) -> tuple:
         if self._drag_points is not None:
             return tuple(self._drag_points)
         if self.pending:
@@ -206,15 +217,15 @@ class PathController(ToolController):
         index = self.selected_index()
         return self.stored_paths()[index].points if index is not None else ()
 
-    def handle_points(self):
+    def handle_points(self) -> tuple:
         return self.editing_points() if self.hub.tool() == PATH_TOOL else ()
 
-    def path_texts(self):
+    def path_texts(self) -> tuple:
         """One row per path: "{name}: {k} points, {preset or kind}, {applied | not applied}"."""
         return tuple(f"{p.name}: {len(p.points)} points, {_preset_of(p.recipe, p.recipe.kind)}, {_state(p)}"
                      for p in self.stored_paths())
 
-    def gesture_available(self, entry):
+    def gesture_available(self, entry: GestureEntry) -> bool:
         if entry.operation_id in ("paths.handle", "paths.remove"):
             return self.hover_handle is not None
         return True
@@ -224,7 +235,7 @@ class PathController(ToolController):
     def recipe(self) -> Recipe:
         return Recipe(**{name: self._values[name] for name in RECIPE_FIELDS})
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: float | str, *, force: bool = False) -> bool:
         ok = super().set(name, value, force=force)
         if not ok or self._loading:
             return ok
@@ -234,12 +245,12 @@ class PathController(ToolController):
             self._set_preset(_preset_of(self.recipe(), CUSTOM))
         return ok
 
-    def _set_preset(self, name):
+    def _set_preset(self, name: str) -> None:
         if self._values["preset"] != name:
             self._values["preset"] = name
             self.changed.emit("preset")
 
-    def _load_recipe(self, recipe, preset):
+    def _load_recipe(self, recipe: Recipe, preset: str) -> None:
         self._loading = True
         try:
             self.load({name: getattr(recipe, name) for name in RECIPE_FIELDS})
@@ -247,18 +258,18 @@ class PathController(ToolController):
         finally:
             self._loading = False
 
-    def load_preset(self, name):
+    def load_preset(self, name: str) -> None:
         """The preset's recipe, keeping the map's texture slot and end height."""
         recipe = replace(PRESETS[name], **{field: self._values[field] for field in MAP_FIELDS})
         self._load_recipe(recipe, name)
 
-    def _setting_changed(self, name):
+    def _setting_changed(self, name: str) -> None:
         if name in RECIPE_FIELDS:
             self._push()
 
     # -- selection and the list ----------------------------------------------
 
-    def select(self, index):
+    def select(self, index: int | None) -> None:
         """The list's current row (None for none): loads its recipe and shows its handles."""
         index = index if isinstance(index, int) and 0 <= index < len(self.stored_paths()) else None
         if index != self._selected:
@@ -274,7 +285,7 @@ class PathController(ToolController):
             self.request_refresh()
         self._push()
 
-    def new_path(self):
+    def new_path(self) -> bool:
         self.select(None)
         self.pending = []
         self._drop_drag()
@@ -282,7 +293,7 @@ class PathController(ToolController):
         self.report("info", "Click points for a new path")
         return True
 
-    def _commit(self, sidecar, label):
+    def _commit(self, sidecar: Sidecar, label: str) -> bool:
         doc = self._document()
         if doc is None:
             return False
@@ -293,20 +304,20 @@ class PathController(ToolController):
             self.report("error", f"{label} refused: {kernel.error_message(exc)}")
             return False
 
-    def _replace_path(self, index, path, label):
+    def _replace_path(self, index: int, path: StoredPath, label: str) -> bool:
         doc = self.session.map_document
         items = list(doc.sidecar.paths)
         items[index] = path
         return self._commit(replace(doc.sidecar, paths=tuple(items)), label)
 
-    def _next_name(self):
+    def _next_name(self) -> str:
         names = {path.name for path in self.stored_paths()}
         n = 1
         while f"Path {n}" in names:
             n += 1
         return f"Path {n}"
 
-    def store(self):
+    def store(self) -> bool:
         doc = self._document()
         if doc is None or not self.storable():
             self.report("warning", "Click two or more points first")
@@ -321,7 +332,7 @@ class PathController(ToolController):
         self.request_refresh()
         return True
 
-    def rename(self, index, name) -> bool:
+    def rename(self, index: int, name: str) -> bool:
         paths = self.stored_paths()
         if self._document() is None or not isinstance(index, int) or not 0 <= index < len(paths):
             return False
@@ -338,7 +349,7 @@ class PathController(ToolController):
             return False
         return self._replace_path(index, replace(paths[index], name=name), "Rename path")
 
-    def delete(self):
+    def delete(self) -> bool:
         doc, index = self._document(), self.selected_index()
         if doc is None or index is None:
             return False
@@ -352,7 +363,7 @@ class PathController(ToolController):
 
     # -- gestures ------------------------------------------------------------
 
-    def add_point(self, x, y):
+    def add_point(self, x: float, y: float) -> bool:
         """A click: a point appended to the selected path (one "Edit path"
         entry), or to the pending one."""
         if self._document() is None or self.dragging is not None:
@@ -367,7 +378,7 @@ class PathController(ToolController):
         self.request_refresh()
         return True
 
-    def remove_point(self, i):
+    def remove_point(self, i: int) -> bool:
         if self._document() is None or self.dragging is not None:
             return False
         index = self.selected_index()
@@ -389,11 +400,11 @@ class PathController(ToolController):
         self.request_refresh()
         return True
 
-    def remove_last(self):
+    def remove_last(self) -> bool:
         points = self.editing_points()
         return self.remove_point(len(points) - 1) if points else False
 
-    def begin_handle(self, i):
+    def begin_handle(self, i: int | None) -> bool:
         points = self.handle_points()
         if self._document() is None or i is None or not 0 <= i < len(points):
             return False
@@ -401,7 +412,7 @@ class PathController(ToolController):
         self.dragging = i
         return True
 
-    def drag_handle(self, x, y):
+    def drag_handle(self, x: float, y: float) -> bool:
         """The drag's copy and the overlay only: no grid, plan or sidecar work."""
         if self.dragging is None:
             return False
@@ -409,7 +420,7 @@ class PathController(ToolController):
         self._push()
         return True
 
-    def end_handle(self):
+    def end_handle(self) -> bool:
         if self.dragging is None:
             return False
         points = tuple(self._drag_points)
@@ -424,17 +435,17 @@ class PathController(ToolController):
         self._push()
         return True
 
-    def _drop_drag(self):
+    def _drop_drag(self) -> None:
         self.dragging, self._drag_points = None, None
 
-    def cancel_drag(self):
+    def cancel_drag(self) -> bool:
         if self.dragging is None:
             return False
         self._drop_drag()
         self._push()
         return True
 
-    def cancel(self, quiet=False):
+    def cancel(self, quiet: bool = False) -> bool:
         """Esc: the drag, else the pending points, else the selection."""
         if self.cancel_drag():
             return True
@@ -450,7 +461,7 @@ class PathController(ToolController):
             return True
         return False
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self._drop_drag()
         self.pending = []
@@ -458,7 +469,7 @@ class PathController(ToolController):
 
     # -- overlay -------------------------------------------------------------
 
-    def overlay(self):
+    def overlay(self) -> PathOverlay | None:
         if self.hub.tool() != PATH_TOOL:
             return None
         points = self.editing_points()
@@ -479,7 +490,7 @@ class PathController(ToolController):
 
     # -- signals -------------------------------------------------------------
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name != "tool":
             return
         tool = self.hub.tool()
@@ -495,7 +506,7 @@ class PathController(ToolController):
         self._push()
         self.request_refresh()
 
-    def _document_replaced(self, kind, _document):
+    def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         self._drop_drag()
@@ -507,7 +518,7 @@ class PathController(ToolController):
         self._push()
         self.request_refresh()
 
-    def _document_edited(self, kind, _document):
+    def _document_edited(self, kind: str, _document) -> None:
         if kind != "map":
             return
         paths = self.stored_paths()
@@ -523,7 +534,7 @@ class PathController(ToolController):
 
     # -- idle preparation ----------------------------------------------------
 
-    def prepare(self):
+    def prepare(self) -> None:
         """At idle after choosing the tool: import the kernel modules an
         Apply uses and read the track capabilities, so the first Apply pays
         no first-use cost (Review Focus 5)."""
@@ -543,7 +554,7 @@ class PathController(ToolController):
 
     # -- apply ---------------------------------------------------------------
 
-    def apply(self):
+    def apply(self) -> bool:
         doc = self._document()
         if doc is None:
             self.report("warning", _path_state(self) or UNAVAILABLE)
@@ -597,7 +608,7 @@ class PathController(ToolController):
         self._report_result(path.name, recipe, result)
         return True
 
-    def _report_result(self, name, recipe, result):
+    def _report_result(self, name: str, recipe: Recipe, result: PathResult) -> None:
         text = f"Applied {name}: {result.changed} vertices, {result.reseated} objects reseated"
         if result.track is not None:
             text += "; track created"
@@ -618,13 +629,13 @@ class PathController(ToolController):
         self.report("warning" if warn else "info", text)
 
 
-def _state(path):
+def _state(path: StoredPath) -> str:
     if path.held() is not None:
         return "held (unknown data kept)"
     return "applied" if path.record is not None else "not applied"
 
 
-def _preset_of(recipe, otherwise):
+def _preset_of(recipe: Recipe, otherwise: str) -> str:
     """The preset ``recipe`` is, the map's own fields aside, else ``otherwise``."""
     plain = replace(recipe, texture_slot=None, end_height=0.0)
     return next((name for name, preset in PRESETS.items() if preset == plain), otherwise)

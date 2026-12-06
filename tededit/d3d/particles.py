@@ -55,11 +55,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 import numpy as np
 
 from ..particle_alo import (GROUND_BOUNCE, GROUND_DISAPPEAR, GROUND_NONE, GROUND_STICK, GROUP_BOX, GROUP_CUBE,
                             GROUP_CYLINDER, GROUP_EXACT, GROUP_SPHERE, NO_CHILD, ParticleSystem)
+
+if TYPE_CHECKING:
+    from ..particle_alo import Emitter, Group
 
 TWO_PI = 2. * math.pi
 INV_32767 = 1. / 32767.
@@ -95,7 +100,7 @@ class Random:
     _C = 0xBDF
     _BLOCK = 4096
 
-    def __init__(self, seed=0):
+    def __init__(self, seed: int = 0) -> None:
         self.state = int(seed) & 0xFFFFFFFF
         mul = np.empty(self._BLOCK, dtype=np.uint64)
         add = np.empty(self._BLOCK, dtype=np.uint64)
@@ -105,7 +110,7 @@ class Random:
             mul[k], add[k] = a, c
         self._mul, self._add = mul, add
 
-    def raw(self, n):
+    def raw(self, n: int) -> np.ndarray:
         n = int(n)
         out = np.empty(n, dtype=np.uint32)
         done = 0
@@ -117,15 +122,15 @@ class Random:
             done += k
         return out
 
-    def unit(self, n):
+    def unit(self, n: int) -> np.ndarray:
         """r / 32767 in [0, 1] (DAT_140bdfb98)."""
         return self.raw(n) * INV_32767
 
-    def symmetric(self, n, p):
+    def symmetric(self, n: int, p: float) -> np.ndarray:
         """r x p x 2/32767 - p (DAT_140c10c40)."""
         return self.raw(n) * (2. * INV_32767) * p - p
 
-    def randint_range(self, n, lo, hi):
+    def randint_range(self, n: int, lo: int, hi: int) -> np.ndarray:
         """randint for n draws between the same bounds: the same draws, in
         the same order, as randint(np.full(n, lo), np.full(n, hi))."""
         lo, hi = min(int(lo), int(hi)), max(int(lo), int(hi))
@@ -142,7 +147,7 @@ class Random:
             todo = todo[~ok]
         return out + lo
 
-    def randint(self, lo, hi):
+    def randint(self, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
         """FUN_140172cf0, element-wise over arrays of bounds: a draw masked
         to the span's power of two, redrawn until within the span."""
         lo = np.asarray(lo, dtype=np.int64)
@@ -166,7 +171,7 @@ class Random:
 
 # --- groups -----------------------------------------------------------------
 
-def sample_group(group, rng, n):
+def sample_group(group: Group, rng: Random, n: int) -> np.ndarray:
     """FUN_140132740 for n particles: (n, 3)."""
     t = group.type
     if t == GROUP_BOX:
@@ -190,7 +195,7 @@ def sample_group(group, rng, n):
     return np.tile(np.asarray(group.value, dtype=np.float64), (n, 1))
 
 
-def group_reach(group):
+def group_reach(group: Group) -> float:
     """FUN_140132ec0: the group's largest magnitude."""
     t = group.type
     if t == GROUP_BOX:
@@ -205,7 +210,7 @@ def group_reach(group):
     return float(np.linalg.norm(group.value))
 
 
-def sample_lifetimes(group, rng, n):
+def sample_lifetimes(group: Group, rng: Random, n: int) -> np.ndarray:
     """FUN_140132d70: the exact value, or uniform in [low.x, high.x]."""
     if group.type == GROUP_EXACT:
         return np.full(n, float(group.value[0]))
@@ -214,7 +219,7 @@ def sample_lifetimes(group, rng, n):
 
 # --- tracks ---------------------------------------------------------------
 
-def track_points(t):
+def track_points(t: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Where age/life x 31 falls in a 32-entry table: (entry, fraction,
     below 1, from 31). The entry and fraction are those of the linear part
     (1 <= t < 31); the ends take the first or last entry as they are."""
@@ -225,7 +230,8 @@ def track_points(t):
     return i, t - i, low, high
 
 
-def sample_float(table, t, points=None):
+def sample_float(table: np.ndarray, t: np.ndarray | None,
+                 points: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None) -> np.ndarray:
     """age/life x 31 into a 32-entry float table: entry 0 below 1, the last
     from 31, linear between. ``table`` may be (k, 32) for k tracks at once."""
     i, f, low, high = track_points(t) if points is None else points
@@ -234,7 +240,8 @@ def sample_float(table, t, points=None):
     return np.where(low, table[..., :1], np.where(high, table[..., 31:], mid))
 
 
-def sample_bytes(table, t, points=None):
+def sample_bytes(table: np.ndarray, t,
+                 points: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None) -> np.ndarray:
     """As sample_float for a byte (colour) table, truncated to integers."""
     i, f, low, high = track_points(t) if points is None else points
     table = np.asarray(table)
@@ -244,7 +251,7 @@ def sample_bytes(table, t, points=None):
 
 # --- base corners --------------------------------------------------------------
 
-def _rotated_corners():
+def _rotated_corners() -> dict[int, np.ndarray]:
     """FUN_1401411a0: 256 rotations (2 pi / 256 apart) of the quad's corners
     (-1,-1), (-1,1), (1,1), (1,-1) and the triangle's (0,-1), (-1,1), (1,1),
     each turned as (x c - y s, y c + x s)."""
@@ -271,7 +278,7 @@ CORNERS = _rotated_corners()
 # draws of random values and the placements differ between instances.
 
 
-def _ranks(groups):
+def _ranks(groups: np.ndarray) -> np.ndarray:
     """The position of each entry among the earlier entries of its group."""
     groups = np.asarray(groups, dtype=np.int64)
     if not len(groups):
@@ -288,7 +295,7 @@ def _ranks(groups):
 class EmitterState:
     """One emitter (alParticles) of every instance of a system batch."""
 
-    def __init__(self, definition, pool, instances=1):
+    def __init__(self, definition: Emitter, pool: int, instances: int = 1) -> None:
         self.d = definition
         self.n = int(pool)
         self.instances = int(instances)
@@ -306,7 +313,7 @@ class EmitterState:
         self.colour_ranges = [int(np.int8(np.int32(c * 100.) & 0xFF)) for c in definition.random_colours]
         self.vertex_cache, self.vertex_key = (), None   # ParticleSystems.batches' last batches and their key
 
-    def _allocate(self, instances):
+    def _allocate(self, instances: int) -> None:
         n, total = self.n, self.n * instances
         self.pos = np.zeros((total, 3))
         self.base_velocity = np.zeros((total, 3))
@@ -327,7 +334,7 @@ class EmitterState:
         self.top = np.full(instances, n, dtype=np.int64)
         self.rounds = np.zeros(instances, dtype=np.int64)   # +0x124 per instance
 
-    def keep_instances(self, keep):
+    def keep_instances(self, keep: np.ndarray) -> None:
         """Drop the instances not in the boolean mask ``keep``."""
         keep = np.asarray(keep, dtype=bool)
         rows = np.repeat(keep, self.n)
@@ -338,13 +345,13 @@ class EmitterState:
         self.instances = int(keep.sum())
 
     @property
-    def count(self):
+    def count(self) -> int:
         return int(np.count_nonzero(self.age >= 0.))
 
-    def instance_of(self, slots):
+    def instance_of(self, slots: np.ndarray) -> np.ndarray:
         return np.asarray(slots, dtype=np.int64) // max(self.n, 1)
 
-    def take(self, instances):
+    def take(self, instances: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """One free slot per request (requests name their instance, in
         order): (slots, granted mask). Each instance pops its stack's back."""
         instances = np.asarray(instances, dtype=np.int64)
@@ -357,7 +364,7 @@ class EmitterState:
         self.top -= np.bincount(inst, minlength=self.instances)
         return inst * self.n + local, granted
 
-    def release(self, slots):
+    def release(self, slots) -> None:
         """Push the slots back on their instances' stacks, in order."""
         slots = np.asarray(slots, dtype=np.int64)
         if not len(slots):
@@ -377,7 +384,7 @@ class Transform:
     translation: np.ndarray
 
     @staticmethod
-    def from_row_matrix(m):
+    def from_row_matrix(m: np.ndarray) -> Transform:
         m = np.asarray(m, dtype=np.float64)
         return Transform(m[:3, :3].T.copy(), m[3, :3].copy())
 
@@ -391,11 +398,12 @@ class Transform:
 IDENTITY = Transform(np.eye(3), np.zeros(3))
 
 
-def _unlimited(d):
+def _unlimited(d: Emitter) -> bool:
     return not d.use_bursts or d.bursts in (0, 0xFFFFFFFF)
 
 
-def due_rounds(d, clock, last, delay, rounds=0, blocked=False):
+def due_rounds(d: Emitter, clock: float, last: float, delay: float, rounds: int = 0,
+               blocked: bool = False) -> tuple[list[float], float, int]:
     """FUN_140139ec0's schedule: (ages of the rounds due by ``clock``, the new
     last round time, the new round count). The ages are empty when none is
     due."""
@@ -431,15 +439,15 @@ def due_rounds(d, clock, last, delay, rounds=0, blocked=False):
     return ages, last, rounds
 
 
-def _apply(rotations, translations, inst, p):
+def _apply(rotations: np.ndarray, translations: np.ndarray, inst: np.ndarray, p: np.ndarray) -> np.ndarray:
     return np.einsum("mij,mj->mi", rotations[inst], p) + translations[inst]
 
 
-def _rotate_by(rotations, inst, v):
+def _rotate_by(rotations: np.ndarray, inst: np.ndarray, v: np.ndarray) -> np.ndarray:
     return np.einsum("mij,mj->mi", rotations[inst], v)
 
 
-def _bump_colours():
+def _bump_colours() -> np.ndarray:
     """FUN_1401411a0's table (DAT_140f6d0d0): per rotation step i, angle
     i x 2 pi/256 in float32, R = int((cos + 1) x 127.5), G = int((sin + 1)
     x 127.5), B = 127. A bump particle's RGB is its step's entry, alpha its
@@ -455,7 +463,8 @@ def _bump_colours():
 BUMP_COLOURS = _bump_colours()
 
 
-def ground_collider(heights, level=None, cell=20.):
+def ground_collider(heights: np.ndarray | None, level: float | None = None,
+                    cell: float = 20.) -> Callable[..., Any] | None:
     """The ground particles collide with: DECOMPILED (Q15). FUN_14013d120
     tests the segment p0 -> p1 against the scene's collider (+0x260 =
     FUN_1400e5c70, the scene; its +200 slot FUN_140122bb0 hands it to the
@@ -491,7 +500,7 @@ def ground_collider(heights, level=None, cell=20.):
         return None
     level = None if level is None else float(level)
 
-    def terrain(p0, p1, best, normal):
+    def terrain(p0: np.ndarray, p1: np.ndarray, best: np.ndarray, normal: np.ndarray) -> None:
         rows, cols = z.shape
         a, d = p0[:, :2] / cell, (p1[:, :2] - p0[:, :2]) / cell
         # Clip each segment's xy to the grid [0, cols - 1] x [0, rows - 1]
@@ -551,7 +560,7 @@ def ground_collider(heights, level=None, cell=20.):
         seg, flat = pairs[:, 0], pairs[:, 1]
         cy, cx = flat // (cols - 1), flat % (cols - 1)
 
-        def vertex(dx, dy):
+        def vertex(dx: float, dy: float) -> np.ndarray:
             return np.stack(((cx + dx) * cell, (cy + dy) * cell, z[cy + dy, cx + dx]), axis=1)
 
         v00, v10, v11, v01 = vertex(0, 0), vertex(1, 0), vertex(1, 1), vertex(0, 1)
@@ -583,7 +592,7 @@ def ground_collider(heights, level=None, cell=20.):
         best[target] = t[first]
         normal[target] = nrm[first] / np.linalg.norm(nrm[first], axis=1, keepdims=True)
 
-    def collide(p0, p1):
+    def collide(p0: np.ndarray, p1: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         p0 = np.asarray(p0, dtype=np.float64).reshape(-1, 3)
         p1 = np.asarray(p1, dtype=np.float64).reshape(-1, 3)
         best = np.full(len(p0), np.inf)
@@ -608,7 +617,8 @@ class SystemBatch:
     """Placements of one particle system (alParticleGroup each) that started
     together: one clock and schedule, per-instance pools and placements."""
 
-    def __init__(self, system: ParticleSystem, transforms=(IDENTITY,), rng=None):
+    def __init__(self, system: ParticleSystem, transforms: list[Transform] | tuple[Transform, ...] = (IDENTITY,),
+                 rng: Random | None = None) -> None:
         self.system = system
         transforms = list(transforms)
         self.instances = len(transforms)
@@ -649,10 +659,10 @@ class SystemBatch:
         return Transform(self.rotations[0], self.translations[0])
 
     @transform.setter
-    def transform(self, transform):
+    def transform(self, transform) -> None:
         self.set_transforms([transform])
 
-    def set_transforms(self, transforms):
+    def set_transforms(self, transforms: list[Transform]) -> None:
         transforms = list(transforms)
         if len(transforms) != self.instances:
             raise ValueError("One transform per instance")
@@ -661,7 +671,7 @@ class SystemBatch:
         self.translations = np.array([t.translation for t in transforms], dtype=np.float64).reshape(-1, 3)
         self._inverse = None
 
-    def keep_instances(self, keep):
+    def keep_instances(self, keep: np.ndarray) -> None:
         keep = np.asarray(keep, dtype=bool)
         self.changes += 1
         self.rotations, self.translations = self.rotations[keep], self.translations[keep]
@@ -670,12 +680,12 @@ class SystemBatch:
         for state in self.emitters:
             state.keep_instances(keep)
 
-    def _inverse_rotations(self):
+    def _inverse_rotations(self) -> np.ndarray:
         if self._inverse is None:
             self._inverse = np.linalg.inv(self.rotations) if self.instances else np.zeros((0, 3, 3))
         return self._inverse
 
-    def world_points(self, state, slots, points=None):
+    def world_points(self, state: EmitterState, slots: np.ndarray, points=None) -> np.ndarray:
         """World positions of the slots (a linked emitter keeps them in
         system space)."""
         points = state.pos[slots] if points is None else points
@@ -683,7 +693,7 @@ class SystemBatch:
             return _apply(self.rotations, self.translations, state.instance_of(slots), points)
         return points
 
-    def set_intensity(self, intensity):
+    def set_intensity(self, intensity: float) -> None:
         """The weather spawn factor (alParticleGroup parameter 0) and
         FUN_140139a30, which FUN_1401497b0 runs on every change: a weather
         emitter keeps ceil(N x factor) of its N slots enabled with live
@@ -700,7 +710,7 @@ class SystemBatch:
             if state.d.weather:
                 self._apply_intensity(state)
 
-    def _apply_intensity(self, state):
+    def _apply_intensity(self, state: EmitterState) -> None:
         """FUN_140139a30 on one weather emitter at the current factor."""
         n = state.n
         target = int(math.ceil(float(np.float32(n) * np.float32(self.intensity))))
@@ -718,7 +728,7 @@ class SystemBatch:
 
     # --- update ---------------------------------------------------------
 
-    def advance(self, dt):
+    def advance(self, dt: float) -> bool:
         """FUN_140147730: accumulate, then step by the accumulated time."""
         dt = self.accumulate(dt)
         if dt is None:
@@ -726,7 +736,7 @@ class SystemBatch:
         self.step(dt)
         return True
 
-    def accumulate(self, dt):
+    def accumulate(self, dt: float) -> float | None:
         """FUN_140147730's throttle alone: the time to step by now (the whole
         accumulated time once it reaches 0.1 s; the first update after
         creation at once), or None. ``advance`` is accumulate, then step."""
@@ -740,7 +750,7 @@ class SystemBatch:
         self.started = True
         return dt
 
-    def step(self, dt):
+    def step(self, dt: float) -> None:
         self.changes += 1
         # Children first (FUN_140139880): advance their clocks and particles.
         for state in self.emitters:
@@ -755,7 +765,7 @@ class SystemBatch:
             if not state.d.is_child:
                 self._emitter_update(state, dt)
 
-    def _emitter_update(self, state, dt):
+    def _emitter_update(self, state: EmitterState, dt: float) -> None:
         """FUN_140139460: skip time, freeze time, then FUN_140139ec0."""
         d = state.d
         if d.freeze_time and state.clock + dt > d.freeze_time:
@@ -768,7 +778,7 @@ class SystemBatch:
                 self._run(state, THROTTLE)
         self._run(state, dt)
 
-    def _run(self, state, dt):
+    def _run(self, state: EmitterState, dt: float) -> None:
         """FUN_140139ec0 for a top-level emitter."""
         d = state.d
         state.clock += dt
@@ -803,7 +813,7 @@ class SystemBatch:
             inst = np.repeat(np.arange(state.instances), len(per))
             self._spawn(state, np.tile(per, state.instances), inst, None)
 
-    def _spawn(self, state, ages, inst, origin):
+    def _spawn(self, state: EmitterState, ages: np.ndarray, inst: np.ndarray, origin) -> np.ndarray:
         """Spawn one particle per request (FUN_14013b3c0's loop: a draw
         against the spawn factor, FUN_14013a460, then an update by its age).
 
@@ -869,7 +879,7 @@ class SystemBatch:
         self._update(state, slots, ages, children=True)
         return slots
 
-    def _rotate(self, state, slots, dt=None, initial=False):
+    def _rotate(self, state: EmitterState, slots: np.ndarray, dt: float | None = None, initial: bool = False) -> None:
         """FUN_140141600: angle += rotation(t) x 2 pi x dt x (1 + variance x
         (2u - 1)); a random-rotation emitter turns once, at spawn, by its
         rotation track's first value. Deviation (pass53): the editor turns
@@ -895,7 +905,7 @@ class SystemBatch:
         angle[wrap] -= np.floor(angle[wrap] / TWO_PI) * TWO_PI
         state.angle[slots] = angle
 
-    def _update_particles(self, state, dt):
+    def _update_particles(self, state: EmitterState, dt: float) -> None:
         """FUN_14013bdf0: age everything, kill the expired, move the rest."""
         alive = np.flatnonzero(state.age >= 0.)
         if not alive.size:
@@ -910,7 +920,7 @@ class SystemBatch:
             if not state.d.random_rotation:
                 self._rotate(state, living, dt)
 
-    def _kill(self, state, slots):
+    def _kill(self, state, slots) -> None:
         """FUN_1401405a0: free the slots; a death child bursts at each."""
         points = self.world_points(state, slots)
         inst = state.instance_of(slots)
@@ -932,7 +942,7 @@ class SystemBatch:
         self._spawn(cs, np.zeros(int(allowed.sum()) * k), np.repeat(inst[allowed], k),
                     np.repeat(points[allowed], k, axis=0))
 
-    def _update(self, state, slots, dts, children):
+    def _update(self, state: EmitterState, slots: np.ndarray, dts: np.ndarray, children: bool) -> None:
         """FUN_14013d470 (FUN_14013c120 without wind) for the given slots."""
         d = state.d
         if not len(slots):
@@ -980,7 +990,7 @@ class SystemBatch:
         if children and d.life_child != NO_CHILD:
             self._life_children(state, slots, before, dts)
 
-    def _ground(self, state, slots, dts):
+    def _ground(self, state: EmitterState, slots: np.ndarray, dts: np.ndarray) -> None:
         """FUN_14013d120: a segment 1.1 x v x dt ahead against the scene's
         ground (ground_collider); DISAPPEAR kills, BOUNCE reflects by
         (bounciness + 1), STICK freezes the particle with its centre at
@@ -1005,7 +1015,7 @@ class SystemBatch:
             size = np.maximum(.5 * sample_float(d.tracks[4].table, None, points) * (1. + state.random_scale[idx]), 0.)
             state.pos[idx, 2] = np.maximum(state.pos[idx, 2], point[hit][:, 2] + size)
 
-    def _life_children(self, state, slots, before, dts):
+    def _life_children(self, state, slots, before, dts) -> None:
         """FUN_14013d470's tail: the life child (not bursting) spawns along each
         parent's step on the child's shared schedule, parent by parent."""
         cs = self.emitters[state.d.life_child]
@@ -1033,7 +1043,7 @@ class SystemBatch:
 
     # --- weather -----------------------------------------------------------
 
-    def _spawn_weather(self, state):
+    def _spawn_weather(self, state: EmitterState) -> None:
         """FUN_14013b3c0's weather path: every slot at once, random ages."""
         d = state.d
         rng = self.rng
@@ -1061,7 +1071,7 @@ class SystemBatch:
         if self.intensity < 1.:
             self._apply_intensity(state)
 
-    def _weather_move(self, state, dt):
+    def _weather_move(self, state: EmitterState, dt: float) -> None:
         """FUN_14013cec0: v = base (+ link) + wind x 5, p += v dt, wrapped in
         the cube; ages wrap modulo the lifetime."""
         d = state.d
@@ -1088,7 +1098,7 @@ class SystemBatch:
 SystemState = SystemBatch
 
 
-def wrap_cube(p, side):
+def wrap_cube(p: np.ndarray, side: float) -> np.ndarray:
     """FUN_140132ff0 wraps each coordinate into [-side, side]. Deviation
     (pass53): beyond one cube the editor subtracts the whole count of cubes
     instead of that many cube lengths; TED-Edit wraps modulo 2 x side."""
@@ -1111,7 +1121,7 @@ class Camera:
     sy: float
 
     @staticmethod
-    def from_matrices(view, projection):
+    def from_matrices(view: np.ndarray, projection: np.ndarray) -> Camera:
         inv = np.linalg.inv(np.asarray(view, dtype=np.float64))
         return Camera(inv[3, :3].copy(), inv[0, :3].copy(), inv[1, :3].copy(), -inv[2, :3].copy(),
                       float(projection[0][0]), float(projection[1][1]))
@@ -1127,17 +1137,17 @@ class EmitterBatch:
     instance: int = 0
 
     @property
-    def count(self):
+    def count(self) -> int:
         return len(self.centres)
 
 
-def weather_centre(camera, emitter):
+def weather_centre(camera: Camera, emitter: Emitter) -> np.ndarray:
     """FUN_14013baa0: the cube's centre, weatherCubeDistance ahead of the eye
     (OBSERVED trace_rain: the draw's world translation)."""
     return camera.eye + camera.forward * emitter.weather_cube_distance
 
 
-def _reach(d):
+def _reach(d: Emitter) -> float:
     """An upper bound of a particle's half extent from its centre (culling)."""
     size = .5 * float(np.max(np.abs(d.tracks[4].table))) * (1. + abs(d.random_scale)) * math.sqrt(2.)
     return size * (1. + max(d.tail_size, 0.)) if d.has_tail else size
@@ -1146,7 +1156,7 @@ def _reach(d):
 _BOX_CORNERS = np.array([[(b >> k) & 1 for k in range(3)] for b in range(8)], dtype=bool)
 
 
-def _pack(channels, d, rot):
+def _pack(channels: list[np.ndarray] | np.ndarray, d: Emitter, rot: np.ndarray) -> np.ndarray:
     """D3DCOLOR from the channels; a bump emitter's RGB is its rotation step's entry."""
     r, g, b, a = np.asarray(channels).astype(np.uint32)
     colour = (a << 24) | (r << 16) | (g << 8) | b
@@ -1155,7 +1165,7 @@ def _pack(channels, d, rot):
     return colour
 
 
-def particle_data(system, state):
+def particle_data(system: SystemBatch, state: EmitterState) -> dict[str, int | np.ndarray] | None:
     """The camera-independent part of an emitter's vertices (FUN_140138a50):
     the live slots in slot order, their centres, sizes, colours, atlas cells
     and rotation steps (a weather emitter's positions, a tailed emitter's
@@ -1174,7 +1184,8 @@ def particle_data(system, state):
     return data if "alive" in data else None
 
 
-def snapshot(system, state, publish=True):
+def snapshot(system: SystemBatch, state: EmitterState, publish: bool = True,
+             ) -> dict[str, int | np.ndarray] | dict[str, int]:
     """Take particle_data's snapshot of the emitter now: a new dict, never
     changed once published as ``state.cache`` (a frame may read it while
     ParticleSystems' worker takes the next one)."""
@@ -1223,13 +1234,14 @@ def snapshot(system, state, publish=True):
     return data
 
 
-def batch_vertices(system: SystemBatch, state: EmitterState, camera: Camera, view_projection=None):
+def batch_vertices(system: SystemBatch, state: EmitterState, camera: Camera,
+                   view_projection: np.ndarray | None = None) -> list[EmitterBatch]:
     """FUN_140134480 + FUN_140138a50 for one emitter of every instance:
     [EmitterBatch] of the instances with something (in view) to draw."""
     return frame_batches([(system, state)], camera, view_projection)[0]
 
 
-def _boxes(centres, inst, reach):
+def _boxes(centres: np.ndarray, inst: np.ndarray, reach: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Each instance's box (centres +- reach) for the cull: (low, high,
     particles per instance), instances in slot order."""
     starts = np.flatnonzero(np.r_[True, inst[1:] != inst[:-1]])
@@ -1238,7 +1250,7 @@ def _boxes(centres, inst, reach):
     return low, high, np.diff(np.r_[starts, len(inst)])
 
 
-def _visible(low, high, view_projection):
+def _visible(low: np.ndarray, high: np.ndarray, view_projection: np.ndarray) -> np.ndarray:
     """Whether each box (low, high) is in the view. THEORY (Q15): the
     editor's group keeps the box of its emitters' particles (FUN_140147730,
     +0x28c into the render object's +0x98) and draws without a test of its
@@ -1257,7 +1269,9 @@ def _visible(low, high, view_projection):
 _X_AXIS, _Y_AXIS = np.array((1., 0., 0.)), np.array((0., 1., 0.))
 
 
-def frame_batches(items, camera: Camera, view_projection=None, snapshots=None):
+def frame_batches(items: list[tuple[SystemBatch, EmitterState]], camera: Camera,
+                  view_projection: np.ndarray | None = None,
+                  snapshots: list[dict[str, int | np.ndarray] | dict[str, int]] | None = None) -> list[list]:
     """batch_vertices for many emitters at once: ``items`` are (system,
     state) pairs, drawn from their particle_data (or the given
     ``snapshots``, one per item); returns one [EmitterBatch] list per item.
@@ -1276,11 +1290,13 @@ def frame_batches(items, camera: Camera, view_projection=None, snapshots=None):
     return out
 
 
-def _sorted(d, frozen):
+def _sorted(d: Emitter, frozen: bool) -> bool:
     return d.sorted and d.blend in (FROZEN_SORTED_BLENDS if frozen else SORTED_BLENDS) and not d.no_depth_test
 
 
-def _frame_group(items, snapshots, members, nv, camera, view_projection, out):
+def _frame_group(items: list[tuple[SystemBatch, EmitterState]], snapshots: list[dict[str, int | np.ndarray]],
+                 members: list[int], nv: int, camera: Camera, view_projection: np.ndarray | None,
+                 out: list[list]) -> None:
     """frame_batches for the items of one vertex count."""
     eye = camera.eye
     parts = []      # per item: (k, system, state, data, centres, colour)
@@ -1405,7 +1421,8 @@ def _frame_group(items, snapshots, members, nv, camera, view_projection, out):
                                              int(inst[s])))
 
 
-def _tails(d, v, centres, size, camera, nv):
+def _tails(d: Emitter, v: np.ndarray, centres: np.ndarray, size: np.ndarray, camera: Camera, nv: int,
+           ) -> tuple[np.ndarray, np.ndarray] | None:
     """FUN_14013e890's tail: the particle stretched along its screen
     velocity. The screen direction from the particle to a point 100 units
     ahead along its velocity, and its perpendicular, are taken in the
@@ -1421,7 +1438,7 @@ def _tails(d, v, centres, size, camera, nv):
     rel = p - camera.eye
     ahead = rel + vn * TAIL_AHEAD
 
-    def ndc(q):
+    def ndc(q: np.ndarray) -> np.ndarray:
         z = q @ camera.forward
         z = np.where(np.abs(z) < 1e-9, 1e-9, z)
         return np.stack((q @ camera.right * camera.sx / z, q @ camera.up * camera.sy / z), axis=1)
@@ -1446,7 +1463,7 @@ def _tails(d, v, centres, size, camera, nv):
     return mask, out
 
 
-def batch_indices(per_particle, count, first_vertex=0):
+def batch_indices(per_particle: int, count: int, first_vertex: int = 0) -> np.ndarray:
     """Index list for count particles: quads 0 1 2 2 3 0, triangles 0 1 2."""
     if per_particle == 4:
         base = (np.arange(count, dtype=np.uint32) * 4 + first_vertex)[:, None]

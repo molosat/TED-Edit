@@ -35,19 +35,27 @@ Pure numpy, no Qt and no device, so the view and render_capture share one recipe
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from functools import lru_cache
 import math
 from pathlib import Path
 import re
 import threading
 import weakref
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from ..model import MapModel
 from ..alo import (LIGHT_DIRECTIONAL, LIGHT_OMNI, LIGHT_SPOT, AloError, collision_box, engine_lod, max_lod,
                    model_box, object_meshes, parse_alo)
+
+if TYPE_CHECKING:
+    from ..alo import AloModel, Mesh, SubMesh
+    from ..gamedata import GameData
+    from ..model import ObjectInfo
+    from .members import MemberInstance
+    from .terrain_lighting import TerrainLighting
 
 MODEL_TAGS = {"land": "LAND_MODEL_NAME", "space": "SPACE_MODEL_NAME"}
 # DECOMPILED (pass50): the type table has only Land_Damage_Thresholds
@@ -188,7 +196,7 @@ class ObjectAssets:
     names: dict = field(default_factory=dict)
     animations: dict = field(default_factory=dict)
 
-    def type_named(self, name):
+    def type_named(self, name: str) -> ObjectType | None:
         """The ObjectType of a loaded type name (a company's member), or None."""
         crc = self.names.get(name.upper())
         return None if crc is None else self.types.get(crc)
@@ -205,7 +213,7 @@ def editor_marker_ids(model: MapModel | None, assets: ObjectAssets | None) -> fr
     return frozenset(placed.objectid for placed in model.objects if placed.type_crc in editor_types)
 
 
-def object_request(model, document=None, extra_types: Iterable[int] = ()):
+def object_request(model, document=None, extra_types: Iterable[int] = ()) -> ObjectRequest | None:
     """The request for a map snapshot, or None without objects."""
     crcs = {int(o.type_crc) for o in getattr(model, "objects", ()) or ()} | set(map(int, extra_types))
     if not crcs:
@@ -214,7 +222,7 @@ def object_request(model, document=None, extra_types: Iterable[int] = ()):
     return ObjectRequest(kind, tuple(sorted(crcs)))
 
 
-def _numbers(text):
+def _numbers(text: str) -> list:
     out = []
     for token in (text or "").replace(",", " ").split():
         try:
@@ -224,20 +232,20 @@ def _numbers(text):
     return out
 
 
-def _colour(text):
+def _colour(text: str) -> tuple[float, float, float] | None:
     values = _numbers(text)
     return tuple(values[:3]) if len(values) >= 3 else None
 
 
-def _bool(text):
+def _bool(text: str) -> bool:
     return (text or "").strip().lower() in ("yes", "true", "1")
 
 
-def resolve_type(synth, definitions, name, crc, kind):
+def resolve_type(synth, definitions, name: str, crc: int, kind: str) -> ObjectType:
     """ObjectType for one XML type name (no model: model "")."""
     chain = synth._type_chain(definitions, name)
 
-    def text(tag):
+    def text(tag: str) -> str:
         node = synth._nearest(chain, tag)
         return node.text.strip() if node is not None and node.text else ""
 
@@ -274,7 +282,7 @@ def resolve_type(synth, definitions, name, crc, kind):
                       bool(text("MARKER_FOR_SPECIFIC_OBJECT_TYPE")))
 
 
-def _token_list(synth, text):
+def _token_list(synth, text: str) -> tuple[str, str]:
     """The tag's tokens in order with repeats (Company_Units spawns one
     member per entry, pass54 §1): the kernel's ``token_list`` when it has
     one, else the same split here (older kernels only offer the set)."""
@@ -284,18 +292,18 @@ def _token_list(synth, text):
     return tuple(token for token in re.split(r"[,\s]+", text.strip().upper()) if token)
 
 
-def _first(synth, chain, tag, default=0.):
+def _first(synth, chain, tag: str, default: float = 0.) -> float:
     node = synth._nearest(chain, tag)
     values = _numbers(node.text) if node is not None else []
     return np.float32(values[0] if values else default)
 
 
-def _grenade(synth, chain):
+def _grenade(synth, chain) -> bool:
     node = synth._nearest(chain, "PROJECTILE_CATEGORY")
     return node is not None and (node.text or "").strip().upper() == "GRENADE"
 
 
-def range_radius(synth, definitions, chain, behaviours):
+def range_radius(synth, definitions, chain, behaviours: set) -> float:
     """The ring View > Show Object Ranges draws for a placed object of the
     type (FUN_140064720 and FUN_14026d630, DECOMPILED; radii OBSERVED
     trace_c_ranges and trace_c_ranges2): Base_Shield_Radius when positive;
@@ -331,7 +339,7 @@ def range_radius(synth, definitions, chain, behaviours):
     return float(radius) if np.isfinite(radius) and radius > 0 else 0.
 
 
-def load_factions(read):
+def load_factions(read: Callable[..., Any]) -> tuple[Faction, ...]:
     """Factions in FACTIONFILES.XML order with their Color and No_Colorization_Color.
     THEORY: a missing No_Colorization_Color reads as white."""
     from ..kernel import import_kernel_module
@@ -361,7 +369,7 @@ class ObjectAssetCache:
     """Definitions, factions, types, ALOs and texture bytes shared by the
     background loads of one game installation (thread safe)."""
 
-    def __init__(self, definitions=None):
+    def __init__(self, definitions: dict | None = None) -> None:
         self._lock = threading.Lock()
         self.definitions = definitions
         self.factions = None
@@ -374,7 +382,7 @@ class ObjectAssetCache:
         self.failures = {}
 
 
-def _model_textures(model, shown=()):
+def _model_textures(model: AloModel, shown: tuple = ()) -> set:
     """Texture names of the model's drawn meshes: the visible ones and the
     hidden ones named in ``shown`` (a raised base shield's sub-meshes)."""
     shown = {name.lower() for name in shown}
@@ -387,7 +395,8 @@ def _model_textures(model, shown=()):
     return names
 
 
-def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
+def load_object_assets(gamedata, request: ObjectRequest | None, cache: ObjectAssetCache | None = None,
+                       xml_gamedata: GameData | None = None) -> ObjectAssets:
     """Resolve the request's types, ALOs and textures (background thread).
 
     ``xml_gamedata`` reads the type XML (the editor's unpatched view, pass38
@@ -415,14 +424,14 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
                 cache.factions = ()
                 cache.failures["factions"] = f"Factions unreadable ({exc}); objects drawn with white team colours"
 
-        def failed(key):
+        def failed(key: str | tuple[str, str | tuple[str, int]]) -> None:
             if key in cache.failures:
                 failures[key] = cache.failures[key]
 
         failed("factions")
         types, models, textures, names, animations = {}, {}, {}, {}, {}
 
-        def load_type(crc):
+        def load_type(crc: int) -> ObjectType | None:
             key = (request.kind, crc)
             if key not in cache.types:
                 name = cache.names.get(crc)
@@ -468,7 +477,7 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
                     textures[tkey] = cache.textures[tkey]
             return otype
 
-        def load_animation(member_type):
+        def load_animation(member_type: ObjectType) -> None:
             # The member's idle animation (pass45 §4, members.idle_animation).
             from .members import idle_animation
             ala = idle_animation(member_type)
@@ -497,20 +506,20 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
                             names=names, animations=animations)
 
 
-def model_key(otype):
+def model_key(otype) -> str:
     """The type's model as an upper-case file name with .ALO ("" without one)."""
     return "" if otype is None or not otype.model else _model_file(otype.model)
 
 
 @lru_cache(maxsize=4096)
-def _model_file(model):
+def _model_file(model: str) -> str:
     key = Path(model.replace("\\", "/")).name.upper()
     return key if key.endswith(".ALO") else key + ".ALO"
 
 
 # --- per object ---------------------------------------------------------------
 
-def damage_alt(health, thresholds, alternates):
+def damage_alt(health: float | None, thresholds: tuple, alternates: tuple) -> int:
     """The _ALT index for a health: the alternate of the last threshold the
     health is at or below, else 0, compared as float32 (the engine's health
     and Land_Damage_Thresholds are floats). OBSERVED at health 1 (pass44:
@@ -526,7 +535,7 @@ def damage_alt(health, thresholds, alternates):
     return alt
 
 
-def colorization(otype, owner, factions):
+def colorization(otype: ObjectType, owner: int | None, factions: tuple) -> np.ndarray | None:
     """(r, g, b, 1) in 0..1 for the material's Colorization, or None when the
     editor does not draw the object (owner past the faction list). The array
     is shared between calls: treat it as read-only."""
@@ -534,7 +543,7 @@ def colorization(otype, owner, factions):
 
 
 @lru_cache(maxsize=4096)
-def _colorization(otype, owner, factions):
+def _colorization(otype: ObjectType, owner: int, factions: tuple) -> np.ndarray | None:
     if not factions:
         # Factions unreadable (reported by the loader): draw every object,
         # white unless the type has its own colour.
@@ -557,22 +566,23 @@ def _colorization(otype, owner, factions):
     return colour
 
 
-def _rz(degrees):
+def _rz(degrees: float) -> np.ndarray:
     a = math.radians(degrees)
     return np.array(((math.cos(a), -math.sin(a), 0), (math.sin(a), math.cos(a), 0), (0, 0, 1)))
 
 
-def _ry(degrees):
+def _ry(degrees: float) -> np.ndarray:
     a = math.radians(degrees)
     return np.array(((math.cos(a), 0, math.sin(a)), (0, 1, 0), (-math.sin(a), 0, math.cos(a))))
 
 
-def _rx(degrees):
+def _rx(degrees: float) -> np.ndarray:
     a = math.radians(degrees)
     return np.array(((1, 0, 0), (0, math.cos(a), -math.sin(a)), (0, math.sin(a), math.cos(a))))
 
 
-def object_matrix(position, rotation, scale=1.):
+def object_matrix(position: tuple[float, float, float], rotation: tuple[float, float, float],
+                  scale: float = 1.) -> np.ndarray:
     """D3D row-vector object transform: column-vector Rz(z) Ry(y) Rx(x) Rz(90)
     scaled by Scale_Factor, at the stored position (OBSERVED for z, pass44;
     for x and y, pass50 trace_objs)."""
@@ -628,15 +638,15 @@ class ObjectDraw:
     collider: np.ndarray | None = field(default=None, repr=False)
 
     @property
-    def material(self):
+    def material(self) -> tuple[str, int, int]:
         return (self.model, self.mesh, self.submesh)
 
     @property
-    def stem(self):
+    def stem(self) -> str:
         return Path(self.shader.replace("\\", "/")).stem.upper()
 
 
-def _bounds(mesh, sub):
+def _bounds(mesh: Mesh, sub: SubMesh) -> tuple[np.ndarray, float]:
     if mesh.bounds is not None:
         low, high = (np.asarray(b, dtype=float) for b in mesh.bounds)
         if np.all(np.isfinite(low)) and np.all(np.isfinite(high)) and np.all(high >= low):
@@ -661,7 +671,7 @@ BILLBOARD_WIND = 5
 BILLBOARD_SUN = 4
 
 
-def sun_world(world, light, scale=1.):
+def sun_world(world: np.ndarray, light: np.ndarray | tuple[float, float, float], scale: float = 1.) -> np.ndarray:
     """A sun-facing billboard's world matrix: x' = (dy, -dx), y' = (dx, dy)
     for d the horizontal direction away from the light, scaled, at the
     bone's translation. A light straight overhead keeps the placed matrix."""
@@ -676,7 +686,7 @@ def sun_world(world, light, scale=1.):
     return m
 
 
-def wind_world(world, heading=0., scale=1.):
+def wind_world(world: np.ndarray, heading: float = 0., scale: float = 1.) -> np.ndarray:
     """A wind billboard's world matrix: Rz(90 + heading) at the placed
     bone's translation (OBSERVED heading 0 and 60, pass50)."""
     m = np.eye(4)
@@ -717,12 +727,13 @@ class _Shape:
 _PARTS = {}
 
 
-def _forget(identity):
+def _forget(identity: int) -> None:
     for key in [k for k in list(_PARTS) if k[0] == identity]:
         _PARTS.pop(key, None)
 
 
-def _cached(model, key, build):
+def _cached(model: AloModel, key: tuple[int | str, str], build: Callable[..., Any],
+            ) -> _Shape | tuple[tuple[_Part, ...], dict]:
     hit = _PARTS.get((id(model), key))
     if hit is not None and hit[0]() is model:
         return hit[1]
@@ -733,7 +744,7 @@ def _cached(model, key, build):
     return value
 
 
-def model_parts(model, alt, shield=""):
+def model_parts(model: AloModel, alt: int, shield: str = "") -> tuple[tuple[_Part, ...], dict]:
     """(parts, skipped) of a model's meshes for one damage variant, every LOD
     included (each part carries its engine LOD; the scene picks one LOD per
     object and frame). ``shield`` names a raised base shield's sub-mesh,
@@ -741,7 +752,7 @@ def model_parts(model, alt, shield=""):
     return _cached(model, (alt, shield), lambda: _model_parts(model, alt, shield))
 
 
-def model_shape(model, shield=""):
+def model_shape(model: AloModel, shield: str = "") -> _Shape:
     """The model's _Shape: highest LOD and box (cached like model_parts);
     a raised shield's sub-mesh joins the collision box."""
     return _cached(model, ("shape", shield),
@@ -749,7 +760,7 @@ def model_shape(model, shield=""):
                                   collision_box(model, (shield,) if shield else ())))
 
 
-def shield_meshes(shield):
+def shield_meshes(shield: str) -> tuple:
     """The sub-objects a raised base shield shows. DECOMPILED FUN_140455460
     (BaseShieldBehaviorClass): for the type's Shield_Sub_Mesh (ModelClass
     +0xa8) and the sub-object named "shield_cone" it clears the hidden flag
@@ -759,7 +770,7 @@ def shield_meshes(shield):
     return (shield, SHIELD_CONE) if shield else ()
 
 
-def _model_parts(model, alt, shield=""):
+def _model_parts(model: AloModel, alt: int, shield: str = "") -> tuple[tuple[_Part, ...], dict]:
     parts, skipped = [], {}
     for index in object_meshes(model, alt=alt, shown=shield_meshes(shield)):
         mesh = model.meshes[index]
@@ -791,7 +802,9 @@ def _model_parts(model, alt, shield=""):
     return tuple(parts), skipped
 
 
-def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.), lighting=None, silhouettes=False):
+def object_draws(obj: ObjectInfo, assets: ObjectAssets | None, wind_heading: float = 0., shadows: bool = False,
+                 light: tuple[float, float, float] = (0., 0., 1.), lighting: TerrainLighting | None = None,
+                 silhouettes: bool = False) -> tuple[list, dict]:
     """(draws, skipped) for one placed object: skipped counts reasons (owner,
     shadow, bones) for status reporting. ``shadows`` adds the shadow-volume
     sub-meshes as draws (``ObjectDraw.shadow``) instead of counting them as
@@ -828,8 +841,10 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
     return out, skipped
 
 
-def _part_draws(oid, key, model, otype, parts, placement, colour, wind_heading, light, lighting, *, anchor=None,
-                palettes=None):
+def _part_draws(oid: int, key: str, model: AloModel, otype: ObjectType, parts: list[_Part] | tuple[_Part, ...],
+                placement: np.ndarray, colour: np.ndarray, wind_heading: float, light: tuple[float, float, float],
+                lighting: TerrainLighting | None, *, anchor: np.ndarray | None = None,
+                palettes: Callable[..., Any] | None = None) -> list[ObjectDraw]:
     """ObjectDraws of ``parts`` at ``placement``. ``palettes`` (sub-mesh
     skin map -> palette) poses the skinned parts; without it they stand in
     the rest pose."""
@@ -885,7 +900,7 @@ def _part_draws(oid, key, model, otype, parts, placement, colour, wind_heading, 
     return out
 
 
-def silhouette_colour(owner, factions):
+def silhouette_colour(owner: int | None, factions: Sequence[Faction]) -> np.ndarray | None:
     """The owner faction's Color at alpha 128/255 as a float32 RGBA (DECOMPILED
     FUN_140215210: FUN_140154890(colour, 0x80)), or None without a faction."""
     owner = 0 if owner is None else int(owner)
@@ -895,7 +910,7 @@ def silhouette_colour(owner, factions):
     return np.array([*(np.float32(v) / np.float32(255) for v in rgb), SILHOUETTE_ALPHA], dtype=np.float32)
 
 
-def silhouette_draws(draws, colour):
+def silhouette_draws(draws: list[ObjectDraw], colour: np.ndarray | None) -> list[ObjectDraw]:
     """The Occluded-phase draws of an object's drawn parts (not its shadow
     volumes): each sub-mesh again with its kind's OccludedUnit effect, the
     skin palette kept, Color = ``colour`` (none when it is None)."""
@@ -911,8 +926,9 @@ def silhouette_draws(draws, colour):
     return out
 
 
-def member_draws(member, member_type, assets, animation=None, wind_heading=0., shadows=False, light=(0., 0., 1.),
-                 lighting=None, pose=None):
+def member_draws(member: MemberInstance, member_type: ObjectType, assets: ObjectAssets, animation=None,
+                 wind_heading: float = 0., shadows: bool = False, light: tuple[float, float, float] = (0., 0., 1.),
+                 lighting: TerrainLighting | None = None, pose: dict | None = None) -> tuple[list, list]:
     """(draws, silhouette draws) of one spawned company member (members.py):
     its type's land model at the member's position, heading and scale, the
     company owner's team colour, skinned parts and the rigid parts on
@@ -939,7 +955,7 @@ def member_draws(member, member_type, assets, animation=None, wind_heading=0., s
              if part.kind != SKIN and model.mesh_bone(part.mesh) in pose else part for part in parts]
     cache = {}
 
-    def palettes(part):
+    def palettes(part: _Part) -> np.ndarray:
         sub = model.meshes[part.mesh].submeshes[part.submesh]
         if sub.skin_map not in cache:
             cache[sub.skin_map] = posed_palette(model, placement, pose, sub.skin_map)
@@ -961,17 +977,17 @@ def member_draws(member, member_type, assets, animation=None, wind_heading=0., s
 MEMBER_SLOTS = 1024
 
 
-def member_id(member):
+def member_id(member) -> int:
     """The negative draw id of a company member (company objectid, index)."""
     return -(int(member.company_objectid) * MEMBER_SLOTS + int(member.index) + 1)
 
 
-def member_company(oid):
+def member_company(oid: int) -> int | None:
     """The company objectid of a member draw id, or None for a placed object."""
     return None if oid >= 0 else (-oid - 1) // MEMBER_SLOTS
 
 
-def skipped_summary(skipped):
+def skipped_summary(skipped: dict) -> list:
     """Status lines for the objects and sub-meshes the scene leaves out."""
     text = []
     if skipped.get("bones"):
@@ -983,7 +999,7 @@ def skipped_summary(skipped):
 
 # --- skinning, LOD and wind (pass45) -------------------------------------------
 
-def skin_palette(placement):
+def skin_palette(placement: np.ndarray) -> np.ndarray:
     """The SKINMATRIXARRAY palette of a placed skinned object in the rest
     pose, as 24 row-vector 4x4 matrices (384 floats; the device keeps the
     float4x3 part). OBSERVED (every trace, error <= 2e-4): entry 0 identity
@@ -995,7 +1011,7 @@ def skin_palette(placement):
     return palette.reshape(-1)
 
 
-def posed_palette(model, placement, pose, skin_map=()):
+def posed_palette(model: AloModel, placement: np.ndarray, pose: dict, skin_map: tuple = ()) -> np.ndarray:
     """The SKINMATRIXARRAY palette of a skinned object at a pose (a company
     member's idle frame, pass45 §4): entry j is inv(rest) x pose x placement
     of skeleton bone ``skin_map[j]`` (the sub-mesh's 0x10006 map; bone j
@@ -1014,7 +1030,7 @@ def posed_palette(model, placement, pose, skin_map=()):
     return palette.reshape(-1)
 
 
-def idle_pose(model, animation, frame):
+def idle_pose(model: AloModel, animation, frame: int) -> dict:
     """{bone index: model-space 4x4 row-vector world matrix} of the model's
     skeleton at ``frame`` of a kernel ``alamo_anim.Animation`` (clamped to
     the animation, as the kernel does); {} without an animation (the rest
@@ -1029,13 +1045,13 @@ def idle_pose(model, animation, frame):
     return {i: _row_matrix(m) for i, m in enumerate(anim.world_pose(skeleton, locals_))}
 
 
-def _column_matrix(matrix):
+def _column_matrix(matrix: np.ndarray) -> tuple[float, ...]:
     """A row-vector 4x4 as the kernel's row-major 3x4 (column-vector) tuple."""
     m = np.asarray(matrix, dtype=np.float64)
     return tuple(float(m[c, r]) for r in range(3) for c in range(4))
 
 
-def _row_matrix(values):
+def _row_matrix(values: tuple[float, ...]) -> np.ndarray:
     """The kernel's 3x4 column-vector tuple as a row-vector 4x4."""
     m = np.asarray(values, dtype=np.float64).reshape(3, 4)
     out = np.eye(4)
@@ -1056,7 +1072,7 @@ DEFAULT_SHIELD_SUB_MESH = "shield"
 UNIT_BOX = (np.full(3, -1.), np.full(3, 1.))
 
 
-def model_lights(model, placement):
+def model_lights(model: AloModel, placement: np.ndarray) -> list:
     """(colour, direction) world-space SH lights a placed model's own light
     objects add to its draws (DECOMPILED pass52: FUN_1400c12b0 copies the
     frame's light context once the model has a light and FUN_140110500 adds
@@ -1103,7 +1119,8 @@ def model_lights(model, placement):
     return out
 
 
-def object_sph(lighting, lights=()):
+def object_sph(lighting: TerrainLighting,
+               lights: list[tuple[np.ndarray, np.ndarray]] | tuple = ()) -> tuple[np.ndarray, np.ndarray]:
     """(SPH_LIGHT_FILL, SPH_LIGHT_ALL) of one object: the frame's fills and
     ambient (plus the sun for ALL) with the object's own lights added."""
     from .terrain_lighting import sph_matrices
@@ -1117,7 +1134,7 @@ def object_sph(lighting, lights=()):
     return (sph_matrices(fills + lights, lighting.ambient), sph_matrices(fills + [sun] + lights, lighting.ambient))
 
 
-def object_box(box, placement):
+def object_box(box: tuple[np.ndarray, np.ndarray], placement: np.ndarray) -> np.ndarray:
     """(centre, half extents) of a model box placed in the world: the centre
     transformed and the extents through |M| (DECOMPILED FUN_1400e5a50)."""
     low, high = (np.asarray(b, dtype=np.float64) for b in box)
@@ -1145,7 +1162,8 @@ DEFAULT_LOD_BIAS = 4.
 LOD_HYSTERESIS = 0.1
 
 
-def lod_factors(boxes, view, projection, biases=DEFAULT_LOD_BIAS):
+def lod_factors(boxes: np.ndarray, view: np.ndarray, projection: np.ndarray,
+                biases: float | np.ndarray | tuple[float, float] = DEFAULT_LOD_BIAS) -> np.ndarray:
     """The engine's dynamic-LOD factor in [0, 1] per object box ((n, 2, 3)
     centres and half extents): the largest squared screen distance between
     the box centre and the centre moved by one world-axis extent, scaled
@@ -1172,7 +1190,7 @@ def lod_factors(boxes, view, projection, biases=DEFAULT_LOD_BIAS):
     return np.minimum(factor * np.asarray(biases, dtype=np.float64), 1.)
 
 
-def chosen_lods(factors, max_lods):
+def chosen_lods(factors: list[float] | np.ndarray, max_lods: list[int] | np.ndarray) -> np.ndarray:
     """DECOMPILED FUN_1400c3a80: clamp(int((maxLod + 1) * f), 0, maxLod),
     with f the factor times the model's LOD bias (1; OBSERVED, LOD_Bias does
     not apply to placed objects) capped at 1."""
@@ -1180,7 +1198,9 @@ def chosen_lods(factors, max_lods):
     return np.clip(((max_lods + 1) * np.asarray(factors, dtype=np.float64)).astype(np.int64), 0, max_lods)
 
 
-def hysteresis_lods(factors, max_lods, last_factors, last_lods):
+def hysteresis_lods(factors: list[float] | np.ndarray, max_lods: list[int] | np.ndarray,
+                    last_factors: list[float] | np.ndarray,
+                    last_lods: list[int] | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(lods, factors kept) with the engine's hysteresis (DECOMPILED
     FUN_1400c3a80): an object re-chooses only when its factor differs from
     the one it last chose at by LOD_HYSTERESIS or more; otherwise it keeps
@@ -1194,7 +1214,7 @@ def hysteresis_lods(factors, max_lods, last_factors, last_lods):
     return lods, np.where(redo, factors, last_factors)
 
 
-def lod_range(factor, max_lod):
+def lod_range(factor: float, max_lod: int) -> tuple[int, int]:
     """(lowest, highest) LOD the engine can show at this factor: any LOD
     chosen at a factor within LOD_HYSTERESIS of it (FUN_1400c3a80)."""
     low = chosen_lods([max(0., factor - LOD_HYSTERESIS)], [max_lod])[0]
@@ -1207,19 +1227,19 @@ def lod_range(factor, max_lod):
 BEND_PERIOD, WIND_WAVELENGTH, CLOCK_WRAP = 3.0, 1000.0, 28800.0
 
 
-def scene_time(seconds):
+def scene_time(seconds: float) -> float:
     """The editor's scene clock for elapsed seconds (wraps at 28800 s).
     Deviation: the engine also caps each frame's step at 1 s."""
     return float(seconds) % CLOCK_WRAP
 
 
-def wind_vector(speed, heading):
+def wind_vector(speed: float, heading: float) -> np.ndarray:
     """OBSERVED (pass45): the scene wind is wind_speed * (cos h, sin h, 0)."""
     a = math.radians(float(heading))
     return np.array((math.cos(a), math.sin(a), 0.)) * float(speed)
 
 
-def wind_grass_params(wind):
+def wind_grass_params(wind: np.ndarray | tuple[int, int, int]) -> np.ndarray:
     """WIND_GRASS_PARAMS (DECOMPILED FUN_140126530): the wind direction and
     speed, (0, 0, 0, 0) without wind."""
     wind = np.asarray(wind, dtype=np.float64)
@@ -1228,7 +1248,7 @@ def wind_grass_params(wind):
     return np.array((*direction, speed), dtype=np.float32)
 
 
-def wind_bend(sites, seconds, wind):
+def wind_bend(sites: list[tuple[float, float, float]] | np.ndarray, seconds: float, wind: np.ndarray) -> np.ndarray:
     """WIND_BEND_VECTOR per tree (DECOMPILED FUN_140126400 / FUN_140122770,
     OBSERVED to 4 decimals): xyz = 0.5 (sin(2 pi t / 3 + 2 pi sin(2 pi cx /
     1000) sin(2 pi cy / 1000)) + 1) * wind and w = 1 / h^2, for sites (n, 3)
@@ -1249,7 +1269,9 @@ def wind_bend(sites, seconds, wind):
 
 # --- constants ----------------------------------------------------------------
 
-def frame_constants(view, projection, eye, lighting, fow=None, background=False, wind=None, shadow=False):
+def frame_constants(view: np.ndarray, projection: np.ndarray, eye: np.ndarray, lighting: TerrainLighting,
+                    fow: tuple[np.ndarray, np.ndarray] | None = None, background: bool = False,
+                    wind: np.ndarray | None = None, shadow: bool = False) -> dict[str, np.ndarray]:
     """Semantic -> value shared by every object draw in a frame.
 
     OBSERVED (Naboo): the sph, light and fog constants equal the terrain's;
@@ -1284,14 +1306,14 @@ def frame_constants(view, projection, eye, lighting, fow=None, background=False,
     return out
 
 
-def shadow_projection(projection):
+def shadow_projection(projection: np.ndarray) -> np.ndarray:
     """The shadow phase's projection: P[3][2] + SHADOW_DEPTH_BIAS (pass46)."""
     out = np.array(projection, dtype=np.float64)
     out[3, 2] += SHADOW_DEPTH_BIAS
     return out
 
 
-def shadow_extrusions(draws):
+def shadow_extrusions(draws: list) -> np.ndarray:
     """World-space extrusion length per shadow draw: a rigid volume extrudes
     SHADOW_EXTRUSION in object space (scaled by its world matrix), a skinned
     one SHADOW_EXTRUSION in world space (RSkinShadowVolume.fx)."""
@@ -1300,7 +1322,8 @@ def shadow_extrusions(draws):
                     dtype=np.float64)
 
 
-def shadow_bounds(centres, radii, extrusions, lighting):
+def shadow_bounds(centres: np.ndarray, radii: np.ndarray, extrusions: np.ndarray,
+                  lighting) -> tuple[np.ndarray, np.ndarray]:
     """Spheres that hold each volume: its bounds swept along the extrusion
     (away from the light by ``extrusions``). A TED-Edit cull: OBSERVED on
     Naboo, every volume the editor draws whose extruded geometry is in view
@@ -1313,7 +1336,9 @@ def shadow_bounds(centres, radii, extrusions, lighting):
             np.asarray(radii, dtype=np.float64) + half)
 
 
-def draw_constants(world, view, projection, eye, lighting, overrides=()):
+def draw_constants(world: np.ndarray, view: np.ndarray, projection: np.ndarray,
+                   eye: np.ndarray | tuple[float, float, float], lighting,
+                   overrides: tuple = ()) -> dict[str, np.ndarray]:
     """Semantic (or name) -> value that depends on the object's world matrix.
 
     OBSERVED (Naboo, error <= 2.4e-7): m_light0ObjVector is the world light
@@ -1339,7 +1364,7 @@ def draw_constants(world, view, projection, eye, lighting, overrides=()):
     return {k: np.asarray(v, dtype=np.float32) for k, v in out.items()}
 
 
-def draw_centres(draws):
+def draw_centres(draws: list) -> np.ndarray:
     """(n, 3) world bounds centres of draws."""
     return np.array([d.centre for d in draws], dtype=np.float64).reshape(-1, 3)
 
@@ -1348,7 +1373,8 @@ DRAW_KEYS = (("WORLD", 16), ("WORLDINVERSE", 16), ("WORLDVIEW", 16), ("WORLDVIEW
              ("WORLDVIEWINVERSE", 16), ("EYE_OBJ_POSITION", 4), ("DIR_LIGHT_OBJ_VEC_0", 4))
 
 
-def draw_constant_rows(worlds, view, projection, eye, lighting):
+def draw_constant_rows(worlds: list[np.ndarray] | np.ndarray, view: np.ndarray, projection: np.ndarray, eye: np.ndarray,
+                       lighting: TerrainLighting) -> np.ndarray:
     """``draw_constants`` for n world matrices at once, without overrides:
     an (n, 88) float32 array laid out as DRAW_KEYS."""
     worlds = np.asarray(worlds, dtype=np.float64).reshape(-1, 4, 4)
@@ -1368,7 +1394,8 @@ def draw_constant_rows(worlds, view, projection, eye, lighting):
     return np.hstack(columns).astype(np.float32)
 
 
-def visible(draws, view, projection, margin=1., centres=None, radii=None):
+def visible(draws: list | None, view: np.ndarray, projection: np.ndarray, margin: float = 1.,
+            centres: np.ndarray | None = None, radii: np.ndarray | None = None) -> np.ndarray:
     """Bounding-sphere frustum test (a TED-Edit cull; the editor culls too,
     OBSERVED: off-screen objects have no draws). ``centres`` (n, 3) and
     ``radii`` (n,) may be passed precomputed for the draws."""
@@ -1391,7 +1418,7 @@ def visible(draws, view, projection, margin=1., centres=None, radii=None):
     return np.all(distance >= -radii[:, None], axis=1)
 
 
-def back_to_front(draws, eye, centres=None):
+def back_to_front(draws: list, eye: np.ndarray, centres=None) -> list:
     """Transparent order: farthest bounds centre first (OBSERVED pass45: the
     editor sorts by the eye distance to the world sub-mesh bounds centre; no
     inversion on any trace). Stable for ties."""
@@ -1402,7 +1429,7 @@ def back_to_front(draws, eye, centres=None):
     return np.argsort(-distance, kind="stable").tolist()
 
 
-def type_light_counts(cache, kind, crcs):
+def type_light_counts(cache: ObjectAssetCache, kind: str, crcs: tuple[int, ...]) -> tuple[dict, int]:
     """({crc: ALO light count}, missing): the light counts of the types whose
     type and model are loaded in ``cache`` (a type without a model has none);
     the other CRCs are missing. Never waits: while a load holds the cache's

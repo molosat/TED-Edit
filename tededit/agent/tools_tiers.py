@@ -11,7 +11,7 @@ carve canyons (carve_path River) or build a district's ramparts (build_district)
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-from typing import Any
+from typing import Literal, TypedDict
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -21,6 +21,7 @@ from tededit.document import MapDocument
 from tededit.gamedata import GameData
 from tededit.relief_profile import SQUARE_WORLD_PER_HECTARE, ReliefProfile
 from tededit.tier_profile import EdgeVariation, SunkBasin, TierProfile
+from tededit.landmarks import Family
 
 from . import base_backing, census, layer_profiles, playability, reference, tools_water
 from .layer_profiles import LayerProfiles, LayerTargets
@@ -87,7 +88,7 @@ def _pool_family_tiers(targets: LayerTargets, source: str) -> LearnedTiers:
                         tuple(path for path, _ in members))
 
 
-def read_learned_tiers(context: AgentContext, arguments: dict[str, Any]) -> LearnedTiers:
+def read_learned_tiers(context: AgentContext, arguments: ShapeReferenceTiersArguments) -> LearnedTiers:
     """The planet reference's tiers, a family pool's, or the default; a reference of another class is refused."""
     targets: LayerTargets
     source: str
@@ -211,7 +212,7 @@ def build_base_discs(shape: tuple[int, int], bases: tuple[base_backing.TeamBaseS
     return discs
 
 
-def _choose_window(document: MapDocument, arguments: dict[str, Any]) -> tuple[str, shaping.Window]:
+def _choose_window(document: MapDocument, arguments: ShapeReferenceTiersArguments) -> tuple[str, shaping.Window]:
     """A polygon, else the whole map: a playable-area window would fade every tier that reaches the playable edge
     into a straight step along it; levels run on under the band, where frame_map raises the rim."""
     if "polygon" in arguments or "falloff" in arguments:
@@ -313,7 +314,7 @@ def _collect_warnings(profile: TierProfile, shares: tuple[float, ...], placed_me
     return warnings
 
 
-def shape_reference_tiers(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def shape_reference_tiers(context: AgentContext, arguments: ShapeReferenceTiersArguments) -> ToolResult:
     """Replace (or raise on) the relief of the whole map or a polygon with new seeded tiers; plates, district
     pavement and stored corridors are held; objects are reseated; one undo entry."""
     document: MapDocument = require_land(context)
@@ -400,6 +401,16 @@ def shape_reference_tiers(context: AgentContext, arguments: dict[str, Any]) -> T
     if warnings:
         data["warnings"] = warnings
     return ToolResult(summary, data)
+
+
+class ShapeReferenceTiersArguments(TypedDict, total=False):
+    """The shape_reference_tiers tool's arguments (schema in register_tier_tools): all optional."""
+    reference_map: str
+    family: Family
+    polygon: list[list[float]]
+    falloff: float
+    seed: int
+    mode: Literal["replace", "add"]
 
 
 def register_tier_tools() -> None:

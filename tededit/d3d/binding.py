@@ -25,12 +25,18 @@ passes, the sky's per-item worlds and constants) off for the equivalence
 tests, which compare the device state the draws see with and without them.
 """
 
+from __future__ import annotations
+
+from typing import Any
+from collections.abc import Callable
+
 import numpy as np
 
 FRAME_CACHE = True
 
 
-def float_token(value, shape=None, ndim=None):
+def float_token(value: list[float | list[float]] | np.ndarray | tuple[float, float, float, float],
+                shape: tuple[int, ...] | None = None, ndim: int | None = None) -> tuple[str, bytes] | None:
     """("f", bytes) when ``value`` is a contiguous float32 array of ``shape``
     (or of ``ndim`` dimensions), ("d", bytes) for a float64 one, else None.
     A value equal to one the device holds (or to the input that produced
@@ -51,39 +57,39 @@ class ParameterShadow:
 
     __slots__ = ("_values", "_inputs")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._values = {}
         self._inputs = {}
 
-    def holds(self, effect, key, token):
+    def holds(self, effect: int, key: str, token: bytes | int) -> bool:
         return self._values.get((effect, key)) == token
 
-    def holds_input(self, effect, key, token):
+    def holds_input(self, effect: int, key: str, token: bytes) -> bool:
         return self._inputs.get((effect, key)) == token
 
-    def set(self, effect, key, token, source=None):
+    def set(self, effect: int, key: str, token: bytes | int, source: bytes | None = None) -> None:
         self._values[effect, key] = token
         if source is None:
             self._inputs.pop((effect, key), None)
         else:
             self._inputs[effect, key] = source
 
-    def forget_effect(self, effect):
+    def forget_effect(self, effect: int) -> None:
         for values in (self._values, self._inputs):
             for entry in [entry for entry in values if entry[0] == effect]:
                 del values[entry]
 
-    def forget_keys(self, effect, keys):
+    def forget_keys(self, effect: int, keys: list[str] | tuple[str, ...]) -> None:
         for values in (self._values, self._inputs):
             for key in keys:
                 values.pop((effect, key), None)
 
-    def forget_texture(self, texture):
+    def forget_texture(self, texture: int) -> None:
         values = self._values
         for entry in [entry for entry, value in values.items() if value == texture and type(value) is int]:
             del values[entry]
 
-    def clear(self):
+    def clear(self) -> None:
         self._values.clear()
         self._inputs.clear()
 
@@ -94,16 +100,16 @@ class TableShadow:
 
     __slots__ = ("_values",)
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._values = {}
 
-    def holds(self, table, index, token):
+    def holds(self, table: str, index: int, token: bytes | tuple[int, bytes]) -> bool:
         return self._values.get((table, index)) == token
 
-    def set(self, table, index, token):
+    def set(self, table: str, index: int, token: bytes | tuple[int, bytes]) -> None:
         self._values[table, index] = token
 
-    def clear(self):
+    def clear(self) -> None:
         self._values.clear()
 
 
@@ -115,11 +121,11 @@ class DrawListCache:
 
     __slots__ = ("_entries", "size")
 
-    def __init__(self, size=12):
+    def __init__(self, size: int = 12) -> None:
         self._entries = []
         self.size = int(size)
 
-    def packed(self, draw_list, pack):
+    def packed(self, draw_list: list | np.ndarray, pack: Callable[..., Any]):
         if type(draw_list) is not list:
             return pack(draw_list)
         entries = self._entries
@@ -137,5 +143,5 @@ class DrawListCache:
         del entries[self.size:]
         return packed
 
-    def clear(self):
+    def clear(self) -> None:
         self._entries.clear()

@@ -18,6 +18,9 @@ their own small meshes; the terrain overlay re-uploads only chunks whose
 vertices (heights, normals or colours) changed.
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -83,6 +86,12 @@ from .terrain_passes import editor_normals
 if TYPE_CHECKING:
     from ..terrain import HeightfieldGeometry
     from ..ui.viewport_input import FeatureOverlays, ObjectOverlays
+    from ..footprints import FootprintMap
+    from ..generators import ErosionPreview
+    from ..model import MapModel, ObjectInfo
+    from ..slope_map import SlopeMap
+    from .objects import ObjectType
+    from .terrain_lighting import TerrainLighting
 
 # Phase 8 X6, X8 and X10 (the auto-paint preview), drawn after the slope and the footprints.
 TINT_KEYS = ("openness", "symmetry", "checkpoint", "autopaint")
@@ -111,11 +120,11 @@ OUTSIDE_DIM_CLEAR_TEXEL = 1
 RGBA_CHANNELS = 4
 
 
-def _recoverable(exc):
+def _recoverable(exc) -> bool:
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
-def object_rings(objects, types):
+def object_rings(objects: tuple, types: dict) -> tuple[tuple[tuple, float], ...]:
     """(position, radius) per View > Show Object Ranges ring, in the editor's
     draw order: its object list holds the map's objects last first (OBSERVED
     trace_c_ranges2). ``types``: type CRC -> ObjectType or None."""
@@ -123,7 +132,8 @@ def object_rings(objects, types):
     return rings(objects, {crc: otype.range_radius for crc, otype in types.items() if otype is not None})
 
 
-def select_boxes(objects, types, ids):
+def select_boxes(objects: Sequence[ObjectInfo] | None, types: dict[int, ObjectType | None],
+                 ids: Iterable[int]) -> dict[int, float]:
     """{objectid: the type's Scale_Factor x Select_Box_Scale} for ``ids``."""
     wanted = set(ids)
     out = {}
@@ -134,15 +144,15 @@ def select_boxes(objects, types, ids):
     return out
 
 
-def is_overlay_texture_key(key):
+def is_overlay_texture_key(key: int | str) -> bool:
     return key in _TEXTURES
 
 
-def overlay_texture_names():
+def overlay_texture_names() -> dict[str, str]:
     return dict(_TEXTURES)
 
 
-def _bounds_revision(document):
+def _bounds_revision(document) -> tuple[tuple[tuple, tuple] | None, bytes] | None:
     """The parts of the document's settings revision that the bounds and the
     water level follow: its settings signature and opened bytes. A live
     colour preview's overrides (a new tuple on every access) are left out."""
@@ -150,7 +160,7 @@ def _bounds_revision(document):
     return None if revision is None else tuple(revision[:2])
 
 
-def _same_revision(built, document):
+def _same_revision(built: tuple[tuple[tuple, tuple] | None, bytes] | None, document) -> bool:
     """Whether the document's bounds revision is the one ``built`` holds
     (its parts compared by identity, as MapDocument._cached_read does)."""
     current = _bounds_revision(document)
@@ -168,7 +178,7 @@ class _ScreenPart:
 
 
 class OverlayScene:
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self._model = self._document = None
         self.lighting = terrain_lighting(None)
@@ -302,47 +312,47 @@ class OverlayScene:
     def set_cinematic_overlays(self, state: CinematicOverlays) -> None:
         self._cinematic_state = state
 
-    def set_zones(self, zones, selected=None, visible=False):
+    def set_zones(self, zones: tuple, selected: int | None = None, visible: bool = False) -> None:
         """The map's AI zones, the selected zone index and whether the tint,
         centres and connections show (the zones layer or the AI Zones tool)."""
         self._zones = tuple(zones or ())
         self._zone_selected = selected if selected is not None and selected >= 0 else None
         self._zones_visible = bool(visible)
 
-    def _heights(self):
+    def _heights(self) -> np.ndarray | None:
         return None if self._model is None else self._model.heights
 
-    def set_slope(self, overlay):
+    def set_slope(self, overlay: SlopeMap | None) -> None:
         """The slope heat map (X2): a ``slope_map.SlopeMap`` or None."""
         self._slope_source = overlay
 
-    def set_footprints(self, overlay):
+    def set_footprints(self, overlay: FootprintMap | None) -> None:
         """The footprints (X3): a ``footprints.FootprintMap`` or None."""
         self._footprints_source = overlay
 
-    def set_tint(self, key, overlay):
+    def set_tint(self, key: str, overlay) -> None:
         """A tint of TINT_KEYS: its result (its ``tint``) or None."""
         self._tint_sources[key] = overlay
 
-    def set_generator_surface(self, preview):
+    def set_generator_surface(self, preview: ErosionPreview | None) -> None:
         """The erosion preview (X10): a ``generators.ErosionPreview`` whose
         vertices and indices were built on the worker, or None."""
         self._generator_source = preview
 
-    def set_grid_lines(self, segments):
+    def set_grid_lines(self, segments: np.ndarray | None) -> None:
         """View > Grid (X8): float32 (n, 2, 3) world segments, or None."""
         self._grid_source = segments
 
-    def set_compass(self, visible):
+    def set_compass(self, visible: bool) -> None:
         """View > Compass (X8): the +x and +y arrows in the bottom-left corner."""
         self._compass_visible = bool(visible)
 
-    def set_reference(self, source):
+    def set_reference(self, source: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None) -> None:
         """The reference image (X8): (rgba, vertices, quads, opacity) as
         reference_image.drape gives them, or None."""
         self._reference_source = source
 
-    def _release_reference(self, *, texture=True):
+    def _release_reference(self, *, texture: bool = True) -> None:
         """Release the drape's prim, and the uploaded picture unless
         ``texture`` is False (a new drape of the same RGBA keeps it)."""
         if self._reference is not None:
@@ -352,7 +362,7 @@ class OverlayScene:
             self.renderer.release_texture(self._reference_texture[1])
             self._reference_texture = None
 
-    def _sync_reference(self):
+    def _sync_reference(self) -> None:
         """The RGBA uploaded once per picture, on a clear power-of-two canvas
         as top-origin BGRA TGA bytes (CLAMP then samples clear texels
         outside the image); the drape rebuilt as an alpha prim per source,
@@ -391,7 +401,7 @@ class OverlayScene:
             self._reference_failures = [f"Reference image not drawn: {exc}"]
 
     @property
-    def reference_draws(self):
+    def reference_draws(self) -> list:
         """The reference image after the terrain and its prims, depth-tested."""
         effect = self._effects.get((ALPHA_EFFECT, -1))
         if effect is None or self._reference is None:
@@ -400,13 +410,13 @@ class OverlayScene:
         return [(effect, mesh, 0, count, -1, PRESET_REFERENCE, PRESET_BLOB_AFTER, texture, TOPOLOGY_TRIANGLES, -1)]
 
     @staticmethod
-    def _line_vertices(segments, colours):
+    def _line_vertices(segments: np.ndarray, colours: np.ndarray) -> np.ndarray:
         vertices = np.zeros(len(segments) * 2, LINE_VERTEX)
         vertices["position"] = np.asarray(segments, np.float32).reshape(-1, 3)
         vertices["colour"] = np.repeat(np.asarray(colours, np.uint32), 2)
         return vertices
 
-    def _sync_grid(self):
+    def _sync_grid(self) -> None:
         source = self._grid_source
         if source is self._grid_for:
             return
@@ -422,7 +432,7 @@ class OverlayScene:
             if not _recoverable(exc): raise
             self._grid_failures = [f"Grid not drawn: {exc}"]
 
-    def _sync_compass(self, camera, width, height):
+    def _sync_compass(self, camera: EditorCamera, width: int, height: int) -> None:
         """The compass for this frame's matrices; the mesh built for the same
         matrices and size is kept, so a still camera builds nothing."""
         key = None
@@ -446,7 +456,7 @@ class OverlayScene:
             if not _recoverable(exc): raise
 
     @property
-    def grid_draws(self):
+    def grid_draws(self) -> list:
         """The grid lines, depth-tested, after the terrain tints."""
         effect = self._effects.get((ALPHA_EFFECT, -1))
         if effect is None or self._object_white is None or self._grid is None:
@@ -456,7 +466,7 @@ class OverlayScene:
                  TOPOLOGY_LINES, -1)]
 
     @property
-    def compass_draws(self):
+    def compass_draws(self) -> list:
         """The compass, last, with no depth test (the shape x-ray's states)."""
         effect = self._effects.get((ALPHA_EFFECT, -1))
         if effect is None or self._object_white is None or self._compass is None:
@@ -465,29 +475,29 @@ class OverlayScene:
         return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_SHAPE_XRAY_AFTER, self._object_white,
                  TOPOLOGY_LINES, -1)]
 
-    def _sync_tints(self):
+    def _sync_tints(self) -> None:
         for key in TINT_KEYS:
             part, built_for, failures = self._sync_block_tint(
                 self._tint_sources.get(key), self._tints.get(key), self._tints_for.get(key),
                 self._tint_failures.get(key, []), TINT_LABELS[key])
             self._tints[key], self._tints_for[key], self._tint_failures[key] = part, built_for, failures
 
-    def _sync_generator_surface(self):
+    def _sync_generator_surface(self) -> None:
         # Uploaded once per preview (identity), never rebuilt here: the
         # worker built the mesh with overlays.shape_surface_mesh.
         self._generator, self._generator_for, self._generator_failures = self._sync_tint(
             self._generator_source, self._generator, self._generator_for, self._generator_failures,
             "Erosion preview")
 
-    def _sync_slope(self):
+    def _sync_slope(self) -> None:
         self._slope, self._slope_for, self._slope_failures = self._sync_block_tint(
             self._slope_source, self._slope, self._slope_for, self._slope_failures, "Slope heat map")
 
-    def _sync_footprints(self):
+    def _sync_footprints(self) -> None:
         self._footprints, self._footprints_for, self._footprint_failures = self._sync_block_tint(
             self._footprints_source, self._footprints, self._footprints_for, self._footprint_failures, "Footprints")
 
-    def _sync_block_tint(self, overlay, part, built_for, failures, label):
+    def _sync_block_tint(self, overlay, part: tuple[int, int, int] | None, built_for, failures: list, label: str):
         """An analysis tint (tint_drape): its block colours uploaded as a
         texture once per overlay (identity), never per frame, and the cell
         rows of the drape it covers. Returns the (texture, first, stop) part,
@@ -507,7 +517,7 @@ class OverlayScene:
             return None, overlay, [f"{label} not drawn: {exc}"]
         return (texture, *span), overlay, []
 
-    def _sync_drape(self):
+    def _sync_drape(self) -> None:
         """The tints' drape on the heights the terrain chunks draw, split along
         their diagonal, in bands of tint_drape.BAND cell rows: built when a
         tint is shown; new heights rebuild only the bands whose rows changed
@@ -554,7 +564,8 @@ class OverlayScene:
             return
         self._drape, self._drape_failed_for = (key, np.array(heights, copy=True), built), None
 
-    def _sync_tint(self, overlay, part, built_for, failures, label):
+    def _sync_tint(self, overlay: ErosionPreview | None, part: tuple[int, int] | None, built_for: ErosionPreview | None,
+                   failures: list, label: str) -> tuple[tuple[int, int] | None, ErosionPreview | None, list]:
         """A translucent mesh built on the worker (the erosion preview's
         surface): rebuilt only for a new overlay (identity), never per frame.
         Returns the (mesh, triangles) part, the overlay it was built for and
@@ -574,7 +585,7 @@ class OverlayScene:
             if not _recoverable(exc): raise
             return None, overlay, [f"{label} not drawn: {exc}"]
 
-    def _sync_zone_tint(self):
+    def _sync_zone_tint(self) -> None:
         # Rebuilt on zone edits, a selection change or new heights, never per frame.
         key = (tuple(id(z) for z in self._zones), self._zone_selected, self._heights_key) if (
             self._zones_visible and self._zones) else None
@@ -596,7 +607,7 @@ class OverlayScene:
             if not _recoverable(exc): raise
             self._zone_failures = [f"AI zones not drawn: {exc}"]
 
-    def _sync_shape_surface(self):
+    def _sync_shape_surface(self) -> None:
         # The pending Ramp or Plateau's predicted terrain: rebuilt only for a
         # new PredictedSurface (identity), never per frame or hover.
         shape = getattr(self._feature_state, "shape", None)
@@ -617,7 +628,7 @@ class OverlayScene:
             if not _recoverable(exc): raise
             self._line_failures = [f"Shape preview not drawn: {exc}"]
 
-    def _sync_feature_lines(self):
+    def _sync_feature_lines(self) -> None:
         state = self._feature_line_state
         cinematic: CinematicOverlays | None = self._cinematic_state if self._overlay_style == "legacy" else None
         zones = tuple(id(z) for z in self._zones) if self._zones_visible else ()
@@ -642,7 +653,7 @@ class OverlayScene:
             if cinematic is not None:
                 self._add_line_mesh(overlays.cinematic_marker_lines(cinematic, self._object_geometry), self._marker_meshes)
 
-    def _add_line_mesh(self, lines, meshes):
+    def _add_line_mesh(self, lines: np.ndarray, meshes: list) -> None:
         if not len(lines):
             return
         try:
@@ -653,7 +664,7 @@ class OverlayScene:
             self._line_failures = [f"Feature overlays not drawn: {exc}"]
 
     @property
-    def zone_draws(self):
+    def zone_draws(self) -> list:
         """The terrain tints, the AI zone tint, the pending shape's predicted
         surface and the erosion preview's, after the terrain and prims and
         before the objects."""
@@ -689,7 +700,7 @@ class OverlayScene:
             for mesh, count in (part,)]
 
     @property
-    def feature_draws(self):
+    def feature_draws(self) -> list:
         effect = self._effects.get((ALPHA_EFFECT, -1))
         if effect is None or self._object_white is None:
             return []
@@ -860,7 +871,7 @@ class OverlayScene:
         return []
 
     @property
-    def object_draws(self):
+    def object_draws(self) -> list:
         effect = self._effects.get((ALPHA_EFFECT, -1))
         texture = self._object_white
         if effect is None or texture is None:
@@ -873,7 +884,7 @@ class OverlayScene:
                                               *self._cinematic_paths.meshes, *self._cinematic_lines.meshes,
                                               *self._cinematic_keys.meshes, *self._cinematic_markers.meshes)]
 
-    def set_model(self, model):
+    def set_model(self, model: MapModel | None) -> None:
         heights = None if model is None else model.heights
         key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
         if heights is None:
@@ -891,24 +902,24 @@ class OverlayScene:
             self._model = model
             self._terrain_dirty = self._boundary_dirty = True
 
-    def set_document(self, document):
+    def set_document(self, document) -> None:
         if document is not self._document:
             self._document = document
             self._boundary_dirty = True
 
-    def set_lighting(self, lighting):
+    def set_lighting(self, lighting: TerrainLighting | None) -> None:
         if lighting is not None and lighting is not self.lighting:
             self.lighting = lighting
             self._presets_for = None
 
-    def set_terrain_overlay(self, passability=False, wireframe=False):
+    def set_terrain_overlay(self, passability: bool = False, wireframe: bool = False) -> None:
         state = bool(passability), bool(wireframe)
         if state != (self._passability, self._wireframe):
             self._passability, self._wireframe = state
             self._terrain_dirty = True
             self._presets_for = None  # fog follows the mode
 
-    def set_obstacles(self, cells, shields=None):
+    def set_obstacles(self, cells: frozenset | set[tuple[int, int]] | tuple, shields: dict | None = None) -> None:
         """Object-occupied cells (x, y) and base-shield ring cells {(x, y): bits}."""
         cells = frozenset(cells or ())
         shields = dict(shields or {})
@@ -916,14 +927,14 @@ class OverlayScene:
             self._obstacles, self._shields = cells, shields
             self._terrain_dirty = True
 
-    def set_boundary_visible(self, visible):
+    def set_boundary_visible(self, visible: bool) -> None:
         self._boundary_visible = bool(visible)
 
-    def set_brush(self, centre=None, radius=None):
+    def set_brush(self, centre: tuple[float, ...] | None = None, radius: float | None = None) -> None:
         """The blob at the cursor's terrain point, or None to hide it."""
         self._brush = None if centre is None or not radius else (float(centre[0]), float(centre[1]), float(radius))
 
-    def set_brush_outline(self, paths):
+    def set_brush_outline(self, paths: list[np.ndarray] | tuple) -> None:
         self._outline = tuple(paths)
         self._brush = ("outline", tuple(path.tobytes() for path in paths)) if paths else None
 
@@ -935,14 +946,14 @@ class OverlayScene:
     ) -> None:
         self._modern_brush = centre, brush, mirror
 
-    def set_selection(self, boxes):
+    def set_selection(self, boxes: list | tuple) -> None:
         """(centre, extents[, select box]) per selected object, in selection
         order; the select box is the type's Scale_Factor x Select_Box_Scale
         (0 when the type has none, see overlays.selection_size)."""
         self._selection = tuple((tuple(map(float, b[0])), tuple(map(float, b[1])), float(b[2]) if len(b) > 2 else 0.)
                                 for b in boxes or ())
 
-    def set_ranges(self, rings):
+    def set_ranges(self, rings: list[tuple[tuple, float]] | tuple) -> None:
         """View > Show Object Ranges: (object position, radius) per ring in
         the editor's draw order, or () with the toggle off. The view passes
         the same tuple every frame until the model changes."""
@@ -951,18 +962,18 @@ class OverlayScene:
         self._ranges_source = rings
         self._ranges = tuple((tuple(map(float, c)), float(r)) for c, r in rings or ())
 
-    def set_texture_bytes(self, textures):
+    def set_texture_bytes(self, textures: dict) -> None:
         data = {key: value for key, value in dict(textures).items() if key in _TEXTURES}
         if data.keys() != self._texture_bytes.keys() or any(data[k] is not self._texture_bytes[k] for k in data):
             self._texture_bytes = data
             self._texture_dirty = True
 
     @property
-    def effect_names(self):
+    def effect_names(self) -> tuple[str, str, str]:
         return (overlays.PASSABILITY_EFFECT, OPAQUE_EFFECT, ALPHA_EFFECT)
 
     @property
-    def failures(self):
+    def failures(self) -> list:
         """Every current failure, reported on each sync until it clears."""
         out = list(self._terrain_failures) + list(self._boundary_failures)
         if self._ranges:
@@ -989,7 +1000,7 @@ class OverlayScene:
 
     # --- effects ------------------------------------------------------------
 
-    def _effect(self, key):
+    def _effect(self, key: tuple[str, int]) -> int | None:
         """Overlay effect instances: (name, pass) -> renderer id, or None."""
         if key in self._effects:
             return self._effects[key]
@@ -1018,29 +1029,29 @@ class OverlayScene:
         self._effects[key] = effect
         return effect
 
-    def reload_effect(self, name):
+    def reload_effect(self, name: str) -> None:
         """Drop every instance of the effect; the next sync loads the new file."""
         for key in [k for k in self._effects if k[0] == name]:
             self.renderer.release_effect(self._effects.pop(key))
         for key in [k for k in self._failed_effects if k[0] == name]:
             del self._failed_effects[key]
 
-    def _effect_failures(self, keys):
+    def _effect_failures(self, keys: list) -> list:
         return [f"Overlay effect unavailable: {self._failed_effects[k]}" for k in keys if k in self._failed_effects]
 
     # --- building -----------------------------------------------------------
 
-    def _release_chunks(self):
+    def _release_chunks(self) -> None:
         for mesh, _ in self._chunks.values():
             self.renderer.release_mesh(mesh)
         self._chunks = {}
 
-    def _terrain_on(self):
+    def _terrain_on(self) -> bool:
         model = self._model
         return ((self._passability or self._wireframe) and model is not None and model.heights is not None
                 and min(model.heights.shape) >= 2)
 
-    def _colours(self):
+    def _colours(self) -> np.ndarray:
         model = self._model
         mask = overlays.obstacle_mask(model.heights.shape, self._obstacles)
         if self._passability and model.passability is not None:
@@ -1048,7 +1059,7 @@ class OverlayScene:
                 model.passability, mask, overlays.shield_mask(model.heights.shape, self._shields)))
         return overlays.wireframe_colours(mask)
 
-    def _build_terrain(self):
+    def _build_terrain(self) -> None:
         if not self._terrain_on():
             self._release_chunks()
             self._terrain_failures, self._terrain_dirty = [], False
@@ -1089,11 +1100,11 @@ class OverlayScene:
         self._chunks = chunks
         self._terrain_failures, self._terrain_dirty = failures, False
 
-    def _water(self):
+    def _water(self) -> float:
         from .terrain_lighting import _read
         return float(_read(self._document, "terrain.water_table_height", None, 0.)) if self._document else 0.
 
-    def _boundary_changed(self):
+    def _boundary_changed(self) -> bool:
         """After a settings change (a bounds or water edit, its Undo or Redo,
         Save, or another setting): whether the outline's inputs moved. Only
         real changes release and recreate its meshes."""
@@ -1226,12 +1237,12 @@ class OverlayScene:
             for mesh, count in self._outside_dim_meshes
         ]
 
-    def _release_textures(self):
+    def _release_textures(self) -> None:
         for texture in self._textures.values():
             self.renderer.release_texture(texture)
         self._textures, self._texture_failures = {}, {}
 
-    def _sync_texture(self):
+    def _sync_texture(self) -> None:
         has_overlays: bool = self._brush is not None or bool(
             self._selection or self._object_meshes or self._selection_gesture_meshes
         )
@@ -1251,7 +1262,7 @@ class OverlayScene:
                 self._textures[key] = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._texture_dirty = False
 
-    def _sync_blob(self):
+    def _sync_blob(self) -> None:
         model = self._model
         key = None
         has_terrain_brush: bool = (
@@ -1291,7 +1302,7 @@ class OverlayScene:
                     self._blob_failures = [f"Brush outline not drawn: {exc}"]
         self._blob_key, self._blob_heights_changed = key, False
 
-    def _sync_selection(self):
+    def _sync_selection(self) -> None:
         selection = self._selection if self._overlay_style == "legacy" else ()
         if selection == self._selection_key:
             return
@@ -1416,7 +1427,7 @@ class OverlayScene:
             )
         ]
 
-    def _sync_presets(self):
+    def _sync_presets(self) -> None:
         if self._presets_for is self.lighting:
             return
         lighting = self.lighting
@@ -1440,7 +1451,7 @@ class OverlayScene:
         self.renderer.set_state_preset(PRESET_TINT_AFTER, after)
         self._presets_for = lighting
 
-    def _sync_rings(self):
+    def _sync_rings(self) -> None:
         model = self._model
         heights = None if model is None else model.heights
         key = self._ranges if self._overlay_style == "legacy" and self._ranges and model is not None else None
@@ -1469,7 +1480,7 @@ class OverlayScene:
         self._rings_key = key
         self._rings_for = (model, self._document) if key is not None else None
 
-    def sync(self, camera, width, height):
+    def sync(self, camera: EditorCamera, width: int, height: int) -> None:
         self._sync_presets()
         if self._terrain_dirty:
             self._build_terrain()
@@ -1534,11 +1545,11 @@ class OverlayScene:
     # --- draws --------------------------------------------------------------
 
     @property
-    def replaces_terrain(self):
+    def replaces_terrain(self) -> bool:
         return bool(self.terrain_draws)
 
     @property
-    def terrain_draws(self):
+    def terrain_draws(self) -> list:
         if not self._chunks or not self._terrain_on():
             return []
         solid = self._effects.get((overlays.PASSABILITY_EFFECT, 0))
@@ -1551,7 +1562,7 @@ class OverlayScene:
                 + [(wire, mesh, 0, count, -1, PRESET_PASS_WIRE, -1, -1, TOPOLOGY_TRIANGLES, -1) for mesh in chunks])
 
     @property
-    def brush_draws(self):
+    def brush_draws(self) -> list:
         # The key the blob was built for, not the brush set since: its mesh is lines or triangles.
         if self._blob_key is not None and self._blob_key[0] == "outline":
             effect = self._effects.get((OPAQUE_EFFECT, -1)) if self._blob is not None else None
@@ -1567,7 +1578,7 @@ class OverlayScene:
         return [(effect, mesh, 0, count, -1, PRESET_BLOB, PRESET_BLOB_AFTER, texture, TOPOLOGY_TRIANGLES, -1)]
 
     @property
-    def selection_draws(self):
+    def selection_draws(self) -> list:
         """Each highlight twice in a row (OBSERVED trace_o_select4)."""
         effect = self._effects.get((ALPHA_EFFECT, -1)) if self._selection_mesh is not None else None
         texture = self._textures.get(HIGHLIGHT_TEXTURE_KEY)
@@ -1578,7 +1589,7 @@ class OverlayScene:
         return [d for d in draw for _ in range(2)]
 
     @property
-    def boundary_draws(self):
+    def boundary_draws(self) -> list:
         """The boundary lines, then the range rings in one draw with the same
         states (OBSERVED trace_c_ranges2); FUN_140074b00 skips both, with the
         ruler, in the Tracks tool (doc+0x180 == 10, DECOMPILED)."""
@@ -1591,7 +1602,7 @@ class OverlayScene:
         return [(effect, mesh, 0, count // 2, -1, PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER, -1, TOPOLOGY_LINES, -1)
                 for mesh, count in meshes]
 
-    def clear(self):
+    def clear(self) -> None:
         self._release_outside_dim()
         self._release_ground_screen()
         self._static_ground_screen = None

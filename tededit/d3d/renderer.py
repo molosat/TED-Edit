@@ -1,10 +1,13 @@
 """ctypes owner of the single-device tedrender C ABI. Use on the GUI thread."""
 
+from __future__ import annotations
+
 import ctypes as ct
 import os
 from pathlib import Path
 import threading
-from typing import NamedTuple
+from typing import Any, NamedTuple
+from collections.abc import Callable
 
 import numpy as np
 
@@ -65,12 +68,12 @@ CLEAR_DEPTH_DRAW = (0, 0, 0, -1, -1, -1, -1, -1, TOPOLOGY_CLEAR_DEPTH, -1)
 COPY_FRAME_DRAW = (0, 0, 0, -1, -1, -1, -1, -1, TOPOLOGY_COPY_FRAME, -1)
 
 
-def copy_target_draw(target):
+def copy_target_draw(target: float) -> tuple[int, ...]:
     """A record that copies the render target into the 2D target ``target``."""
     return (0, 0, 0, -1, -1, -1, -1, int(target), TOPOLOGY_COPY_TARGET, -1)
 
 
-def clear_colour_draw(argb):
+def clear_colour_draw(argb: int) -> tuple[int, ...]:
     """A record that clears the render target's colour (not depth) to ``argb``."""
     argb = int(argb)
     if not 0 <= argb <= 0xFFFFFFFF:
@@ -78,7 +81,7 @@ def clear_colour_draw(argb):
     return (0, 0, argb, -1, -1, -1, -1, -1, TOPOLOGY_CLEAR_COLOUR, -1)
 
 
-def set_target_draw(target=-1):
+def set_target_draw(target: float = -1) -> tuple[int, ...]:
     """A record that draws the following records into the 2D target
     ``target`` (no depth surface, its own viewport), or back into the frame
     with -1."""
@@ -93,7 +96,7 @@ class BlockLayout:
     """Keys and float counts of a parameter block, validated once; ``names``
     are the keys as given (the shadow forgets them when a block is recorded)."""
 
-    def __init__(self, keys, count, sizes, total, names=()):
+    def __init__(self, keys, count: int, sizes: list[int] | np.ndarray, total: int, names: tuple = ()) -> None:
         self.keys, self.count, self.sizes, self.total = keys, count, sizes, total
         self.names = tuple(names)
 
@@ -106,7 +109,7 @@ class QualityLevels(NamedTuple):
 
 
 class RendererError(RuntimeError):
-    def __init__(self, message, status=-1):
+    def __init__(self, message: str, status: int = -1) -> None:
         super().__init__(message)
         self.status = status
 
@@ -120,7 +123,8 @@ class UnknownParameterError(RendererError, KeyError):
     """The effect has neither a matching semantic nor a matching name."""
 
 
-def _floats(value, shape=None):
+def _floats(value: list[float | list[float]] | np.ndarray | tuple[float, ...],
+            shape: tuple[int, ...] | None = None) -> np.ndarray:
     array = np.ascontiguousarray(value, dtype=np.float32)
     if shape is not None and array.shape != shape:
         raise ValueError(f"Expected shape {shape}, got {array.shape}")
@@ -131,7 +135,7 @@ def _floats(value, shape=None):
     return array
 
 
-def _uints(value, shape=None):
+def _uints(value: list[int | tuple[int, ...]] | tuple[tuple[int, ...], ...], shape=None) -> np.ndarray:
     array = np.asarray(value)
     if not np.issubdtype(array.dtype, np.integer) or np.any(array < 0) or np.any(array > 0xFFFFFFFF):
         raise ValueError("Expected unsigned 32-bit integers")
@@ -162,7 +166,7 @@ class _Library:
     """The DLL's entry points, each bound from the handle that fits its GIL
     policy, with its signature set."""
 
-    def __init__(self, releasing, held, signatures):
+    def __init__(self, releasing, held, signatures) -> None:
         for name, args in signatures.items():
             function = getattr(releasing if name in RELEASING_CALLS else held, name)
             function.argtypes, function.restype = args, ct.c_int
@@ -213,7 +217,7 @@ class Renderer:
     render and resize return False for transient lost/occluded frames.
     """
 
-    def __new__(cls, *args, **kwargs):
+    def __new__(cls, *args, **kwargs) -> Renderer:
         # Shadows of the device state (binding.py), so uploads of values the
         # device holds are skipped; set here so a DLL-less instance has them.
         self = super().__new__(cls)
@@ -222,7 +226,7 @@ class Renderer:
         self.graphics_quality = GraphicsQuality()
         return self
 
-    def __init__(self, hwnd: int, width: int, height: int):
+    def __init__(self, hwnd: int, width: int, height: int) -> None:
         self._closed = True
         self._thread = threading.get_ident()
         try:
@@ -237,7 +241,7 @@ class Renderer:
         self._closed = False
         self.set_graphics_quality(self.graphics_quality)
 
-    def _bind(self):
+    def _bind(self) -> None:
         signatures = {
             "tr_create": [ct.c_void_p, ct.c_int, ct.c_int],
             "tr_resize": [ct.c_int, ct.c_int], "tr_destroy": [],
@@ -287,62 +291,62 @@ class Renderer:
         self._dll = _Library(self._dll, held_handle(self._dll._name), signatures)
 
     @staticmethod
-    def _dimension(value):
+    def _dimension(value: int) -> int:
         value = int(value)
         if not 1 <= value <= _INT_MAX:
             raise ValueError("Window dimensions must be positive C integers")
         return value
 
     @staticmethod
-    def _key(key):
+    def _key(key: str) -> bytes:
         encoded = key.encode("ascii")
         if not encoded or b"\0" in encoded:
             raise ValueError("Parameter key must be nonempty ASCII without NUL")
         return encoded
 
-    def _guard(self):
+    def _guard(self) -> None:
         if threading.get_ident() != self._thread:
             raise RendererError("Use the renderer on its creating GUI thread")
         if self._closed:
             raise RendererError("Renderer is closed")
 
-    def _check(self, status, message=None):
+    def _check(self, status: int, message: str | None = None) -> int:
         if status < 0:
             error = {UNKNOWN_KEY: UnknownParameterError, WINDOW_LOST: WindowLostError}.get(status, RendererError)
             raise error(message or self.last_error() or f"Native renderer status {status}", status)
         return status
 
-    def last_error(self):
+    def last_error(self) -> str:
         buffer = ct.create_string_buffer(4096)
         self._dll.tr_last_error(buffer, len(buffer))
         return buffer.value.decode("utf-8", errors="replace")
 
-    def resize(self, width, height):
+    def resize(self, width, height) -> bool:
         self._guard()
         return self._check(self._dll.tr_resize(self._dimension(width), self._dimension(height))) == 0
 
-    def reset_count(self):
+    def reset_count(self) -> int:
         """Actual successful ResetEx calls (ordinary within-buffer resizes do none)."""
         self._guard()
         return self._check(self._dll.tr_reset_count())
 
-    def _sizes(self):
+    def _sizes(self) -> tuple[int, int, int, int]:
         self._guard()
         sizes = [ct.c_int() for _ in range(4)]
         self._check(self._dll.tr_get_sizes(*(ct.byref(value) for value in sizes)))
         return tuple(value.value for value in sizes)
 
     @property
-    def view_size(self):
+    def view_size(self) -> tuple[int, int]:
         """Current native view size in pixels, independent of allocation size."""
         return self._sizes()[:2]
 
     @property
-    def back_buffer_size(self):
+    def back_buffer_size(self) -> tuple[int, int]:
         """Allocated swap-chain size in pixels, for lifecycle diagnostics."""
         return self._sizes()[2:]
 
-    def close(self):
+    def close(self) -> None:
         if not self._closed:
             self._guard()
             self._check(self._dll.tr_destroy())
@@ -357,17 +361,17 @@ class Renderer:
         self._guard()
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_) -> None:
         self.close()
 
     @staticmethod
-    def _bytes(data):
+    def _bytes(data: bytes):
         data = bytes(data)
         if not data or len(data) > _INT_MAX:
             raise ValueError("Binary data must be nonempty and fit a C integer")
         return ct.create_string_buffer(data, len(data))
 
-    def load_effect(self, data):
+    def load_effect(self, data: bytes) -> int:
         self._guard()
         data = self._bytes(data)
         error = ct.create_string_buffer(4096)
@@ -382,7 +386,7 @@ class Renderer:
         self._check(self._dll.tr_effect_technique(effect, name, len(name)))
         return name.value.decode("utf-8", errors="replace")
 
-    def effect_string(self, effect, key):
+    def effect_string(self, effect: int, key: str) -> str:
         """A global string parameter such as _ALAMO_RENDER_PHASE; raises
         UnknownParameterError when the effect does not declare it."""
         self._guard()
@@ -390,7 +394,7 @@ class Renderer:
         self._check(self._dll.tr_effect_string(effect, self._key(key), value, len(value)))
         return value.value.decode("utf-8", errors="replace")
 
-    def effect_fixed_function(self, effect):
+    def effect_fixed_function(self, effect) -> bool:
         """True when the effect's technique draws through the fixed-function
         vertex pipeline (its first pass has no vertex shader)."""
         self._guard()
@@ -409,7 +413,7 @@ class Renderer:
         self._check(self._dll.tr_get_quality(levels))
         return QualityLevels(*levels)
 
-    def select_engine_technique(self, effect, max_lod=SHADER_LOD_DX9):
+    def select_engine_technique(self, effect: int, max_lod: int = SHADER_LOD_DX9) -> None:
         """Select the technique the engine would (skip max_viewport and LOD
         annotations above max_lod; first that validates)."""
         self._guard()
@@ -436,7 +440,7 @@ class Renderer:
             normals.ctypes.data_as(_FLOAT), colors.ctypes.data_as(_UINT), len(positions),
             indices.ctypes.data_as(_UINT), indices.size))
 
-    def create_alpha_texture(self, alpha):
+    def create_alpha_texture(self, alpha: np.ndarray) -> int:
         self._guard()
         array = np.asarray(alpha)
         if array.ndim != 2 or not array.size or array.dtype != np.uint8:
@@ -446,20 +450,20 @@ class Renderer:
         return self._check(self._dll.tr_create_alpha_texture(self._dimension(w), self._dimension(h),
             array.ctypes.data_as(ct.POINTER(ct.c_ubyte))))
 
-    def begin_param_block(self, effect):
+    def begin_param_block(self, effect: int) -> None:
         self._guard()
         self._check(self._dll.tr_begin_param_block(effect))
         # Nothing is skipped while recording: the block must hold every value.
         self._recording = effect
 
-    def end_param_block(self, effect):
+    def end_param_block(self, effect: int) -> int:
         self._guard()
         try:
             return self._check(self._dll.tr_end_param_block(effect))
         finally:
             self._recording = None
 
-    def record_block(self, effect, values):
+    def record_block(self, effect: int, values: list[tuple[str, np.ndarray] | tuple[str, tuple]]) -> int:
         """Record a parameter block from (key, floats) pairs in one native call:
         16 floats set a matrix, a multiple of 16 a matrix array, 4 a vector,
         any other count a float array; keys the effect lacks are skipped.
@@ -468,7 +472,7 @@ class Renderer:
         layout = self.block_layout([(key, value.size) for key, value in values])
         return self.record_block_row(effect, layout, np.concatenate([value for _, value in values]))
 
-    def block_layout(self, keys):
+    def block_layout(self, keys: list[tuple[str, int]]) -> BlockLayout:
         """Validate (key, float count) pairs once for many record_block_row calls."""
         names, sizes = [], []
         for key, size in keys:
@@ -484,7 +488,7 @@ class Renderer:
         layout.names = tuple(key for key, _ in keys)
         return layout
 
-    def record_block_row(self, effect, layout, row):
+    def record_block_row(self, effect: int, layout: BlockLayout, row: np.ndarray) -> int:
         """Record one block from a float row laid out as ``layout``."""
         self._guard()
         row = _floats(row)
@@ -494,7 +498,7 @@ class Renderer:
         return self._check(self._dll.tr_record_block(effect, layout.count, layout.keys,
                                                      layout.sizes.ctypes.data_as(_INT), row.ctypes.data_as(_FLOAT)))
 
-    def set_values(self, effect, layout, row):
+    def set_values(self, effect: int, layout: BlockLayout, row: np.ndarray) -> None:
         """Set a float row laid out as ``layout`` on the effect itself (no
         block); keys the effect lacks are skipped."""
         self._guard()
@@ -505,7 +509,8 @@ class Renderer:
         self._check(self._dll.tr_set_values(effect, layout.count, layout.keys, layout.sizes.ctypes.data_as(_INT),
                                             row.ctypes.data_as(_FLOAT)))
 
-    def record_block_rows(self, effects, layout, table, ids=None):
+    def record_block_rows(self, effects: list[int], layout: BlockLayout, table: np.ndarray,
+                          ids: list[int] | None = None) -> tuple[np.ndarray, int, RendererError | None]:
         """Record one block per row of ``table`` (rows x layout.total floats)
         in one native call; row i belongs to ``effects[i]``. ``ids[i]`` is -1
         for a new block or a block of the same effect to replace in place
@@ -544,7 +549,7 @@ class Renderer:
         return self._check(self._dll.tr_reset_generation())
 
     @property
-    def back_buffer_alpha(self):
+    def back_buffer_alpha(self) -> bool:
         """True when the window back buffer keeps destination alpha (A8R8G8B8),
         which soft shadows need; captures and targets always do."""
         self._guard()
@@ -556,21 +561,22 @@ class Renderer:
         self._guard()
         return self._check(self._dll.tr_adapter_vendor())
 
-    def set_effect_pass(self, effect, pass_index=-1):
+    def set_effect_pass(self, effect, pass_index: int = -1) -> None:
         """Draw only pass ``pass_index`` of the effect's technique (-1: every
         pass but a trailing AlamoCleanup pass)."""
         self._guard()
         self._check(self._dll.tr_set_effect_pass(int(effect), int(pass_index)))
 
-    def delete_param_block(self, block):
+    def delete_param_block(self, block) -> None:
         self._guard()
         self._check(self._dll.tr_delete_param_block(block))
 
-    def set_technique(self, effect, name):
+    def set_technique(self, effect, name: str) -> None:
         self._guard()
         self._check(self._dll.tr_set_technique(effect, self._key(name)))
 
-    def set_render_state_preset(self, preset, pairs):
+    def set_render_state_preset(self, preset: int,
+                                pairs: list[tuple[int, int]] | tuple[tuple[int, int], tuple[int, int]]) -> None:
         self._guard()
         pairs = _uints(pairs)
         if pairs.ndim != 2 or pairs.shape[1] != 2 or not 0 <= preset <= _INT_MAX:
@@ -581,7 +587,8 @@ class Renderer:
         self._check(self._dll.tr_set_render_state_preset(preset, pairs.ctypes.data_as(_UINT), len(pairs)))
         self._tables.set("preset", preset, token)
 
-    def set_state_preset(self, preset, quads):
+    def set_state_preset(self, preset: int,
+                         quads: list[tuple[int, int, int, int]] | tuple[tuple[int, int, int, int]]) -> None:
         """quads: (kind, stage, state, value) rows; kind STATE_RENDER,
         STATE_STAGE (texture stage state), STATE_SAMPLER, STATE_MATERIAL
         (value indexes set_fixed_function's materials) or STATE_TRANSFORM
@@ -602,7 +609,7 @@ class Renderer:
         self._check(self._dll.tr_set_state_preset(preset, quads.ctypes.data_as(_UINT), len(quads)))
         self._tables.set("preset", preset, token)
 
-    def set_prim_mesh(self, vertices, fvf, indices=None):
+    def set_prim_mesh(self, vertices: np.ndarray, fvf: int, indices: np.ndarray | None = None) -> int:
         """vertices: a structured array whose itemsize is the FVF stride.
         indices: uint16 or uint32 triangle-list indices, or None for line lists."""
         self._guard()
@@ -623,7 +630,8 @@ class Renderer:
         return self._check(self._dll.tr_set_prim_mesh(vertices.ctypes.data_as(ct.c_void_p),
             len(vertices), stride, int(fvf), pointer, count, size))
 
-    def set_decl_mesh(self, vertices, elements, indices):
+    def set_decl_mesh(self, vertices: np.ndarray, elements: list[tuple[int, int, int, int]],
+                      indices: np.ndarray) -> int:
         """vertices: a structured array whose itemsize is the stride.
         elements: (offset, D3DDECLTYPE, D3DDECLUSAGE, usage_index) rows on
         stream 0. indices: a flat uint16/uint32 triangle list."""
@@ -648,7 +656,8 @@ class Renderer:
             len(vertices), vertices.dtype.itemsize, quads.ctypes.data_as(_INT), len(quads),
             indices.ctypes.data_as(ct.c_void_p), indices.size, indices.itemsize))
 
-    def set_fixed_function(self, world, view, projection, lights, materials):
+    def set_fixed_function(self, world: np.ndarray, view: np.ndarray, projection: np.ndarray, lights: list,
+                           materials: bytes | list) -> None:
         """Per-frame D3D transforms (row-vector 4x4), raw D3DLIGHT9 byte
         records (enabled as lights 0..n-1) and raw D3DMATERIAL9 records (one
         bytes object or a list). Draws start with material 0; a STATE_MATERIAL
@@ -671,7 +680,7 @@ class Renderer:
             light_bytes, len(lights) // D3DLIGHT9_SIZE, material_bytes, len(materials) // D3DMATERIAL9_SIZE))
         self._tables.set("fixed", 0, token)
 
-    def set_texture_transform(self, transform, matrix):
+    def set_texture_transform(self, transform: int, matrix: np.ndarray) -> None:
         self._guard()
         array = _floats(matrix, (4, 4))
         if not 0 <= transform <= 65535:
@@ -682,14 +691,16 @@ class Renderer:
         self._check(self._dll.tr_set_texture_transform(transform, array.ctypes.data_as(_FLOAT)))
         self._tables.set("transform", transform, token)
 
-    def _set_array(self, function, effect, key, array, count=None):
+    def _set_array(self, function: str, effect: int, key: str, array: np.ndarray, count: int | None = None) -> None:
         self._guard()
         args = [effect, self._key(key), array.ctypes.data_as(_FLOAT)]
         if count is not None:
             args.append(count)
         self._check(getattr(self._dll, function)(*args))
 
-    def _upload(self, function, effect, key, value, shape, ndim, convert, counted=False):
+    def _upload(self, function: str, effect: int, key: str,
+                value: list[float | list[float]] | np.ndarray | tuple[float, float, float, float],
+                shape: tuple[int, ...] | None, ndim: int, convert: Callable[..., Any], counted: bool = False) -> None:
         """Set a float parameter unless the effect already holds the value
         (binding.py); a value recorded into a block is always set."""
         shadow = self._shadow
@@ -711,40 +722,40 @@ class Renderer:
         shadow.set(effect, key, held, source)
 
     @staticmethod
-    def _matrix(value):
+    def _matrix(value: list[list[float]] | np.ndarray) -> np.ndarray:
         return _floats(value, (4, 4))
 
     @staticmethod
-    def _matrices(value):
+    def _matrices(value: np.ndarray) -> np.ndarray:
         array = _floats(value)
         if array.ndim != 3 or array.shape[1:] != (4, 4) or not len(array):
             raise ValueError("Expected nonempty (n, 4, 4) matrices")
         return array
 
     @staticmethod
-    def _vector(value):
+    def _vector(value: np.ndarray | tuple[float, float, float, float]) -> np.ndarray:
         return _floats(value, (4,))
 
     @staticmethod
-    def _vector_n(value):
+    def _vector_n(value: list[float] | np.ndarray) -> np.ndarray:
         array = _floats(value)
         if array.ndim != 1 or not array.size:
             raise ValueError("Expected a nonempty float vector")
         return array
 
-    def set_matrix(self, effect, key, matrix):
+    def set_matrix(self, effect: int, key: str, matrix: list[list[float]] | np.ndarray) -> None:
         self._upload("tr_set_matrix", effect, key, matrix, (4, 4), 2, self._matrix)
 
-    def set_matrix_array(self, effect, key, matrices):
+    def set_matrix_array(self, effect: int, key: str, matrices: np.ndarray) -> None:
         self._upload("tr_set_matrix_array", effect, key, matrices, None, 3, self._matrices, counted=True)
 
-    def set_vector(self, effect, key, vector):
+    def set_vector(self, effect: int, key: str, vector: np.ndarray | tuple[float, float, float, float]) -> None:
         self._upload("tr_set_vector", effect, key, vector, (4,), 1, self._vector)
 
-    def set_float_array(self, effect, key, values):
+    def set_float_array(self, effect: int, key: str, values: list[float] | np.ndarray) -> None:
         self._upload("tr_set_float_array", effect, key, values, None, 1, self._vector_n, counted=True)
 
-    def set_texture(self, effect, key, texture):
+    def set_texture(self, effect: int, key: str, texture: int) -> None:
         self._guard()
         texture = int(texture)
         if self._recording != effect and self._shadow.holds(effect, key, texture):
@@ -755,22 +766,22 @@ class Renderer:
         else:
             self._shadow.set(effect, key, texture)
 
-    def release_effect(self, effect):
+    def release_effect(self, effect: int) -> None:
         self._guard()
         self._check(self._dll.tr_release_effect(effect))
         self._shadow.forget_effect(effect)
 
-    def release_mesh(self, mesh):
+    def release_mesh(self, mesh) -> None:
         self._guard()
         self._check(self._dll.tr_release_mesh(mesh))
 
-    def release_texture(self, texture):
+    def release_texture(self, texture: int) -> None:
         self._guard()
         self._check(self._dll.tr_release_texture(texture))
         self._shadow.forget_texture(int(texture))
 
     @staticmethod
-    def _draws(draw_list):
+    def _draws(draw_list: list | np.ndarray):
         """Accept (effect, mesh), the six-field terrain records or full
         ten-field Draw records; shorter rows get the no-op defaults."""
         defaults = (0, -1, -1, -1, -1, -1, TOPOLOGY_TRIANGLES, -1)
@@ -795,7 +806,7 @@ class Renderer:
         return Renderer._draw_array(draws)
 
     @staticmethod
-    def _draw_array(draws):
+    def _draw_array(draws: np.ndarray):
         draws = np.array(draws, dtype=np.int64).reshape(-1, 10)
         # A colour clear's start_index is a D3DCOLOR (uint32), passed as int32.
         clears = draws[:, 8] == TOPOLOGY_CLEAR_COLOUR
@@ -813,14 +824,15 @@ class Renderer:
         packed = np.ascontiguousarray(draws, dtype=np.int32)
         return (Draw * len(packed)).from_buffer_copy(packed.tobytes())
 
-    def render(self, r, g, b, draw_list):
+    def render(self, r: int, g: int, b: int, draw_list: list[tuple[int, ...]]) -> bool:
         self._guard()
         colour = _floats((r, g, b), (3,))
         draws = self._draw_cache.packed(draw_list, self._draws)
         status = self._dll.tr_render(*map(float, colour), draws, len(draws))
         return self._check(status) == 0
 
-    def capture(self, width, height, draw_list, clear=(0.12, 0.16, 0.20)):
+    def capture(self, width: int, height: int, draw_list: list,
+                clear: tuple[float, float, float] = (0.12, 0.16, 0.20)) -> np.ndarray:
         """Render without Present; return tightly packed, top-down uint8 RGBA."""
         self._guard()
         width, height = self._dimension(width), self._dimension(height)
@@ -836,7 +848,7 @@ class Renderer:
 
     # --- render targets (Phase 3) -------------------------------------------
 
-    def create_target(self, width, height, cube=False):
+    def create_target(self, width, height, cube: bool = False):
         """A8R8G8B8 render target (cube: six width x width faces) with its own
         D24S8 depth; its id binds like any texture id. Contents are lost on a
         device reset, so callers re-render targets every frame."""
@@ -844,7 +856,7 @@ class Renderer:
         width, height = self._dimension(width), self._dimension(height)
         return self._check(self._dll.tr_create_target(width, height, int(bool(cube))))
 
-    def render_target(self, target, draw_list, argb=0xFF000000, face=0):
+    def render_target(self, target: float, draw_list: list, argb: int = 0xFF000000, face: int = 0) -> bool:
         """Clear a target (or cube face 0..5) to the D3DCOLOR argb, depth 1,
         then draw into it; returns False for a skipped (lost/occluded) frame."""
         self._guard()
@@ -859,7 +871,7 @@ class Renderer:
         self._guard()
         return self._check(self._dll.tr_bake_texture(int(target)))
 
-    def read_texture(self, texture, width, height, face=0, level=0):
+    def read_texture(self, texture, width, height, face: int = 0, level: int = 0):
         """Read a target face or a baked mip level (its size given) as RGBA."""
         self._guard()
         width, height = self._dimension(width), self._dimension(height)

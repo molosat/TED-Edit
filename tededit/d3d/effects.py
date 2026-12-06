@@ -1,9 +1,14 @@
 """Resolve compiled game effects and watch winning loose files for reload."""
 
+from __future__ import annotations
+
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
+
+if TYPE_CHECKING:
+    from ..gamedata import GameData
 
 
 class EffectFile(NamedTuple):
@@ -15,7 +20,7 @@ class EffectFile(NamedTuple):
 class EffectLibrary(QObject):
     changed = Signal(str)
 
-    def __init__(self, gamedata, parent=None):
+    def __init__(self, gamedata: GameData, parent=None) -> None:
         super().__init__(parent)
         self.gamedata = gamedata
         self._files = {}
@@ -48,7 +53,7 @@ class EffectLibrary(QObject):
                 return EffectFile(data, path, loose is not None)
         raise FileNotFoundError(f"Cannot resolve compiled game effect: {name}")
 
-    def _sync_watches(self):
+    def _sync_watches(self) -> None:
         files = {path for path in self._files.values() if Path(path).is_file()}
         directories = {str(Path(path).parent) for path in self._files.values()
                        if Path(path).parent.is_dir()}
@@ -63,18 +68,18 @@ class EffectLibrary(QObject):
         else:
             self._retry.stop()
 
-    def _file_changed(self, path):
+    def _file_changed(self, path: str) -> None:
         self._pending.update(name for name, file in self._files.items() if file == path)
         self._timer.start()
 
-    def _directory_changed(self, directory):
+    def _directory_changed(self, directory: str) -> None:
         # QFileSystemWatcher drops a replaced file; directory watches catch its
         # reappearance, including saves that rename a temporary file over it.
         self._pending.update(name for name, file in self._files.items()
                              if str(Path(file).parent) == directory)
         self._timer.start()
 
-    def _reattach(self):
+    def _reattach(self) -> None:
         current = set(self._watcher.files())
         self._pending.update(name for name, file in self._files.items()
                              if file not in current and Path(file).is_file())
@@ -82,7 +87,7 @@ class EffectLibrary(QObject):
         if self._pending:
             self._timer.start()
 
-    def _notify(self):
+    def _notify(self) -> None:
         self._sync_watches()
         pending, self._pending = self._pending, set()
         for name in sorted(pending):

@@ -35,9 +35,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import xml.etree.ElementTree as ET
 import zlib
+from collections.abc import Callable
 
 import numpy as np
 
@@ -50,6 +51,13 @@ from .prims import FVF_LINE, MODE_EFFECTS, RS, STATE_RENDER, STATE_SAMPLER
 from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_TRANSFORM, TOPOLOGY_TRIANGLES,
                        RendererError, UnknownParameterError)
 from .scene import solid_texture
+
+if TYPE_CHECKING:
+    from ..gamedata import GameData
+    from ..model import MapModel
+    from .objects import ObjectAssets
+    from .sky import SkyAssets, SkySettings
+    from .terrain_lighting import TerrainLighting
 
 # Presets, after the tracks' (32 + 4096) and before the sky's fixed-function
 # ones (8192): per phase (transparent, background, heat), with depth testing
@@ -81,13 +89,13 @@ _NOT_READY = -4
 KNOWN_OPTIONAL_PROXY_FILES = frozenset({"LENSFLARE0.ALO"})
 
 
-def _recoverable(exc):
+def _recoverable(exc: RendererError) -> bool:
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
 # --- sources --------------------------------------------------------------
 
-def particle_file(name):
+def particle_file(name: str) -> str:
     """The engine's file for a proxy name: the name up to "_ALT" or "_LOD"
     (FUN_1400c0d80 strips the suffix), upper case, with .ALO."""
     stem = Path(str(name).replace("\\", "/")).name
@@ -115,7 +123,7 @@ class ParticleSource:
     weather: bool = False
 
 
-def model_proxies(model, alt=0):
+def model_proxies(model, alt: int = 0) -> list[tuple[int, str, np.ndarray]]:
     """(proxy index, file, bone world) of the proxies a model attaches for a
     damage variant: not hidden, on a visible bone, of that variant or of
     every variant."""
@@ -140,7 +148,8 @@ def model_proxies(model, alt=0):
     return out
 
 
-def object_sources(model, assets, hidden_objects=frozenset()):
+def object_sources(model: MapModel | None, assets: ObjectAssets | None,
+                   hidden_objects: frozenset | frozenset[int] = frozenset()) -> list:
     """The placed objects' proxies (sources, in object order)."""
     from .objects import colorization, damage_alt, model_key, object_matrix
     out = []
@@ -164,7 +173,7 @@ def object_sources(model, assets, hidden_objects=frozenset()):
     return out
 
 
-def sky_sources(sky_assets, settings, heights):
+def sky_sources(sky_assets: SkyAssets | None, settings: SkySettings | None, heights: np.ndarray | None) -> list:
     """The sky domes' proxies, placed with their dome."""
     from .sky import dome_object, dome_position
     out = []
@@ -194,7 +203,7 @@ class WeatherScenario:
     phases: tuple             # (intensity, duration, ease out) per phase
 
 
-def parse_weather_scenarios(data):
+def parse_weather_scenarios(data: bytes) -> dict[str, WeatherScenario]:
     """WeatherScenarios.xml -> {NAME: WeatherScenario}; the editor upper-cases
     the names (FUN_1402e4230)."""
     root = ET.fromstring(data)
@@ -205,7 +214,7 @@ def parse_weather_scenarios(data):
             continue
         phases = []
         for phase in node.iter("Phase"):
-            def number(tag, default=0.):
+            def number(tag: str, default: float = 0.) -> float:
                 child = phase.find(tag)
                 try:
                     return float(child.text) if child is not None and child.text else default
@@ -229,27 +238,27 @@ class WeatherTimeline:
     seconds, so its weather follows the same shape at other moments
     (deviation, pass53)."""
 
-    def __init__(self, scenario, rng=None):
+    def __init__(self, scenario: WeatherScenario, rng: Random | None = None) -> None:
         self.phases = tuple(scenario.phases) or ((1., 0., 0.),)
         self.rng = rng or Random(_seed(("weather", scenario.name)))
         self.index = 0
         self.easing = False
         self._start_phase()
 
-    def _length(self, top):
+    def _length(self, top: float) -> float:
         """FUN_140172d60(rng, 0.3 x top, top)."""
         top = np.float32(top)
         low = np.float32(top * np.float32(.3))
         lo, hi = min(low, top), max(low, top)
         return float(np.float32((hi - lo) * np.float32(self.rng.unit(1)[0]) + lo))
 
-    def _start_phase(self):
+    def _start_phase(self) -> None:
         phase = self.phases[self.index]
         self.length = self._length(phase[1])
         self.elapsed = 0.
         self.intensity = float(phase[0])
 
-    def advance(self, dt):
+    def advance(self, dt: float) -> float:
         """Run ``dt`` seconds; returns the spawn factor."""
         self.elapsed += max(float(dt), 0.)
         if self.easing:
@@ -315,17 +324,18 @@ class ParticleAssetCache:
     shared by background loads (thread safe). Failures are cached and
     re-reported by every load that hits them."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self.systems, self.textures, self.failures = {}, {}, {}
         self.scenarios = None
 
 
-def particle_request(sources, scenario=None):
+def particle_request(sources: list, scenario=None) -> ParticleRequest:
     return ParticleRequest(tuple(sorted({s.file for s in sources})), scenario)
 
 
-def load_particle_assets(gamedata, request, cache=None, xml_gamedata=None):
+def load_particle_assets(gamedata: GameData, request: ParticleRequest | None, cache: ParticleAssetCache | None = None,
+                         xml_gamedata: GameData | None = None) -> ParticleAssets:
     """Resolve the request's particle systems, textures and weather scenario
     (background thread). ``xml_gamedata`` reads WeatherScenarios.xml (the
     editor's unpatched view, as the types)."""
@@ -338,7 +348,7 @@ def load_particle_assets(gamedata, request, cache=None, xml_gamedata=None):
     if request is None:
         return ParticleAssets(ParticleRequest(()), {}, {})
     with cache._lock:
-        def failed(key):
+        def failed(key: tuple[str, str]) -> None:
             if key in cache.failures:
                 failures[key] = cache.failures[key]
 
@@ -405,7 +415,7 @@ def load_particle_assets(gamedata, request, cache=None, xml_gamedata=None):
 
 # --- frame lists --------------------------------------------------------------
 
-def merge_far_first(first, first_distances, second, second_distances):
+def merge_far_first(first: list, first_distances: list, second: list, second_distances: list) -> list:
     """Merge two far-to-near lists into one (stable; ``first`` wins ties)."""
     if not second:
         return list(first)
@@ -428,7 +438,7 @@ class _Group:
     intensity: float | None = None   # the last spawn factor passed to the batch
 
 
-def _seed(key):
+def _seed(key: tuple[int | str | tuple[int | str, ...], ...]) -> int:
     """A stable per-batch seed (the editor shares one global stream, which
     no tool can reproduce; pass53)."""
     return zlib.crc32(repr(key).encode("utf-8")) & 0xFFFFFFFF
@@ -440,7 +450,7 @@ class ParticleSystems:
     one file that start together run as one SystemBatch. ``seed`` varies
     every batch's random stream (the verifier's repeated runs)."""
 
-    def __init__(self, seed=0):
+    def __init__(self, seed: int = 0) -> None:
         self.seed = int(seed)
         self.groups = []
         self.assets = None
@@ -464,10 +474,10 @@ class ParticleSystems:
         self.error = None
 
     @property
-    def keys(self):
+    def keys(self) -> list[tuple[str | int, ...]]:
         return [s.key for g in self.groups for s in g.sources]
 
-    def set_sources(self, sources, assets):
+    def set_sources(self, sources: list, assets: ParticleAssets | None) -> ParticleSystems:
         """Keep the placements whose key and file are unchanged (their
         particles live on, moved ones re-placed), drop the others and start
         the new ones in a new batch per file."""
@@ -515,7 +525,7 @@ class ParticleSystems:
                 self.failures.append(f"Particle system {file} not loaded ({count} placements)")
         return self
 
-    def set_ground(self, collider):
+    def set_ground(self, collider) -> None:
         """The ground the systems' emitters collide with (particles.ground_collider).
         A system with queued work takes it after that work, which belongs
         to the old ground, so the frame waits for none of it (a flush)."""
@@ -530,7 +540,7 @@ class ParticleSystems:
                     batch.ground = collider
             self._lock.notify_all()
 
-    def set_wind(self, wind):
+    def set_wind(self, wind: np.ndarray) -> None:
         """The scene wind (wind_speed x (cos, sin)(heading), as the objects'),
         which wind-affected emitters take. DECOMPILED and OBSERVED (Q15): each
         update copies the scene's +0x1ac (FUN_1401e94f0 sets it from the
@@ -542,14 +552,14 @@ class ParticleSystems:
             group.batch.wind = self._wind.copy()
         self.version += 1
 
-    def set_timeline(self, scenario):
+    def set_timeline(self, scenario) -> None:
         """Run ``scenario``'s phases (None: no weather) on the weather sources."""
         self.flush()
         self.scenario = scenario
         self.timeline = None if scenario is None else WeatherTimeline(
             scenario, Random(_seed(("weather", scenario.name) + ((self.seed,) if self.seed else ()))))
 
-    def advance(self, dt, budget=None):
+    def advance(self, dt: float, budget: float | None = None) -> None:
         """Advance every system by a frame of ``dt`` seconds (capped at 1 s).
 
         Each system's clock and throttle run here, frame by frame, as the
@@ -599,11 +609,11 @@ class ParticleSystems:
             self.flush()
 
     @property
-    def pending(self):
+    def pending(self) -> int:
         """Queued work (steps, spawn factors, snapshots) not yet run."""
         return len(self._queue)
 
-    def flush(self):
+    def flush(self) -> None:
         """Run every queued step, spawn factor and snapshot now (wait for
         the worker to run them)."""
         if self._worker is None:
@@ -621,11 +631,11 @@ class ParticleSystems:
                 self._flushing -= 1
         self._raise_error()
 
-    def _raise_error(self):
+    def _raise_error(self) -> None:
         if self.error is not None:
             raise RuntimeError(f"Particle step failed: {self.error}") from self.error
 
-    def start_worker(self):
+    def start_worker(self) -> None:
         """Run the queued work on a background thread from now on (the
         view): the frame keeps only the vertex build. numpy releases the
         GIL in its loops and the renderer's ctypes calls release it too, so
@@ -635,7 +645,7 @@ class ParticleSystems:
             self._worker = threading.Thread(target=self._work, name="particle steps", daemon=True)
             self._worker.start()
 
-    def stop_worker(self):
+    def stop_worker(self) -> None:
         """Stop the worker after the work it is running; the rest of the
         queue stays (flush or advance runs it here)."""
         worker = self._worker
@@ -647,14 +657,14 @@ class ParticleSystems:
         worker.join()
         self._worker = None
 
-    def frame_begin(self):
+    def frame_begin(self) -> None:
         """The frame's own Python work starts: the worker starts no more
         work until frame_end (the two would take turns on the GIL, and the
         frame would wait for each turn)."""
         with self._lock:
             self._in_frame = True
 
-    def frame_end(self, next_frame):
+    def frame_end(self, next_frame: float) -> None:
         """The frame's Python work is done (the device draws and presents,
         then the event loop waits): the worker may run work it expects to
         finish before ``next_frame`` (perf_counter seconds), and work of any
@@ -664,7 +674,7 @@ class ParticleSystems:
             self._window = (perf_counter(), float(next_frame))
             self._lock.notify_all()
 
-    def _may_start(self, frame, batch, kind):
+    def _may_start(self, frame: int, batch: SystemBatch, kind: str) -> bool:
         """Whether the worker may start this work now (under the lock):
         not during the frame's Python work, and only if it should end before
         the next frame, unless it waited a tick's worth of frames (a slow
@@ -679,7 +689,7 @@ class ParticleSystems:
         now = perf_counter()
         return now + self._cost.get((id(batch), kind), 0.) <= closes or now - opened <= WORKER_WINDOW_START
 
-    def _work(self):
+    def _work(self) -> None:
         while True:
             with self._lock:
                 while not self._stopping and not (self._queue and self._may_start(*self._queue[0][:3])):
@@ -702,13 +712,13 @@ class ParticleSystems:
                 self._running = False
                 self._lock.notify_all()
 
-    def check(self):
+    def check(self) -> None:
         """Raise the worker's failure, if any (the frame reports it). The
         failure stays: these systems stop, and the scene keeps reporting it
         until it replaces them (another map, the Particles layer)."""
         self._raise_error()
 
-    def _run_op(self, batch, kind, value):
+    def _run_op(self, batch: SystemBatch, kind: str, value) -> bool:
         """Run one piece of queued work; whether it changed what the frame
         shows (a snapshot) or would (a step or spawn factor)."""
         if kind == "ground":
@@ -734,7 +744,7 @@ class ParticleSystems:
         self._cost[key] = .5 * (self._cost.get(key, 0.) + perf_counter() - began)
         return changed
 
-    def _finish(self, batch, changed):
+    def _finish(self, batch: SystemBatch, changed: bool) -> None:
         """Count one piece of a batch's work done (under the lock). A held
         system's changes show when its last queued work is done."""
         batch.unshown |= changed
@@ -745,7 +755,7 @@ class ParticleSystems:
                 batch.unshown = False
                 self.version += 1
 
-    def _run_queue(self, budget):
+    def _run_queue(self, budget: float | None) -> None:
         """Run the queue's oldest work here: all of it without a budget;
         else the overdue work, then more while this frame's share stays
         within the budget, or within the queue's estimated cost spread over
@@ -770,7 +780,7 @@ class ParticleSystems:
             queue.popleft()
             self._finish(batch, changed)
 
-    def warm(self, seconds, frame=1. / 60.):
+    def warm(self, seconds: float, frame: float = 1. / 60.) -> None:
         """Run ``seconds`` of frames from the current state (capture)."""
         for _ in range(int(round(float(seconds) / frame))):
             self.advance(frame)
@@ -790,7 +800,7 @@ class ParticleSystems:
                 retained.extend((group.sources[batch.instance], batch) for batch in batches)
         return retained
 
-    def batches(self, camera, view_projection=None):
+    def batches(self, camera: Camera, view_projection: np.ndarray | None = None) -> list:
         """[(source, EmitterBatch)] of the emitters in view, per placement.
         Each emitter's batches are kept until its system changes or the
         camera moves, so a frame only rebuilds the systems that stepped."""
@@ -822,7 +832,7 @@ class ParticleSystems:
 class ParticleScene:
     """Uploads the frame's particles and records their draws."""
 
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self._worker = False
         self.sim = ParticleSystems()
@@ -858,7 +868,7 @@ class ParticleScene:
 
     # --- inputs -----------------------------------------------------------
 
-    def set_model(self, model):
+    def set_model(self, model: MapModel | None) -> None:
         """A new model of the same map re-places the sources only when its
         objects or heights changed, and moves the ground only with the
         heights, so its systems wait for no step (flush) otherwise."""
@@ -877,7 +887,7 @@ class ParticleScene:
             self._changes.add("objects")
         self._changes.add("model")
 
-    def set_document(self, document):
+    def set_document(self, document) -> None:
         if document is not self._document:
             if self._document is not None:
                 # Another map: its systems start afresh with its clock.
@@ -886,27 +896,27 @@ class ParticleScene:
             self._document = document
             self._dirty = True
 
-    def set_object_assets(self, assets):
+    def set_object_assets(self, assets: ObjectAssets) -> None:
         if assets is not self._objects:
             self._objects = assets
             self._dirty = True
 
-    def set_sky_assets(self, assets, settings=None):
+    def set_sky_assets(self, assets: SkyAssets, settings: SkySettings | None = None) -> None:
         if assets is not self._sky or settings != self._sky_settings:
             self._sky, self._sky_settings = assets, settings
             self._dirty = True
 
-    def set_assets(self, assets):
+    def set_assets(self, assets: ParticleAssets) -> None:
         if assets is not self._assets:
             self._assets = assets
             self._dirty = True
 
-    def set_lighting(self, lighting):
+    def set_lighting(self, lighting: TerrainLighting) -> None:
         if lighting is not self.lighting:
             self.lighting = lighting
             self._dirty = True
 
-    def set_worker(self, on):
+    def set_worker(self, on: bool) -> None:
         """Step the systems on a background thread (the view); off, sync
         runs the steps within ``step_budget``."""
         self._worker = bool(on)
@@ -915,7 +925,7 @@ class ParticleScene:
         else:
             self._replace_sim(self.sim, worker=False)
 
-    def _replace_sim(self, sim, worker=None):
+    def _replace_sim(self, sim: ParticleSystems, worker: bool | None = None) -> None:
         old, self.sim = self.sim, sim
         if old is not sim:
             old.stop_worker()
@@ -927,19 +937,19 @@ class ParticleScene:
             # The steps run here from now on (the rest of the queue too).
             sim.stop_worker()
 
-    def close(self):
+    def close(self) -> None:
         """Stop the worker thread (the view is going away)."""
         self.sim.stop_worker()
 
-    def frame_begin(self):
+    def frame_begin(self) -> None:
         """The view's frame starts its Python work (ParticleSystems.frame_begin)."""
         self.sim.frame_begin()
 
-    def frame_end(self, next_frame):
+    def frame_end(self, next_frame: float) -> None:
         """The view's frame hands over to the device (ParticleSystems.frame_end)."""
         self.sim.frame_end(next_frame)
 
-    def set_visible(self, visible):
+    def set_visible(self, visible: bool) -> None:
         """The Particles layer (on, as the editor, which has no switch)."""
         visible = bool(visible)
         if visible != self._visible:
@@ -950,7 +960,7 @@ class ParticleScene:
                 self._replace_sim(ParticleSystems())
                 self._dirty = True
 
-    def set_objects_visible(self, visible):
+    def set_objects_visible(self, visible: bool) -> None:
         """Hide Objects hides every owner, which stops its emitters
         (DECOMPILED FUN_14014a2a0); weather and sky systems keep running."""
         visible = bool(visible)
@@ -958,7 +968,7 @@ class ParticleScene:
             self._objects_visible = visible
             self._dirty = True
 
-    def set_water_visible(self, visible):
+    def set_water_visible(self, visible: bool) -> None:
         """The Water layer: the editor's water flag (DAT_140f08d21, on at
         start) also gates the water plane in the particles' ground test
         (DECOMPILED, pass53 section 14), so hiding the water lets particles
@@ -969,18 +979,18 @@ class ParticleScene:
             self._water_visible = visible
             self._changes.add("water")
 
-    def water_level(self):
+    def water_level(self) -> float | None:
         """The water table particles collide with: ``water_table`` while
         the Water layer shows, else None."""
         return water_table(self._document) if self._water_visible else None
 
-    def set_hidden_objects(self, ids):
+    def set_hidden_objects(self, ids: frozenset | frozenset[int]) -> None:
         ids = frozenset(ids)
         if ids != getattr(self, "_hidden_objects", frozenset()):
             self._hidden_objects = ids
             self._dirty = True
 
-    def wind(self):
+    def wind(self) -> np.ndarray:
         from .objects import wind_vector
         from .terrain_lighting import _read, current_environment
         if self._document is None:
@@ -990,11 +1000,11 @@ class ParticleScene:
         speed = float(_read(self._document, "env.wind_speed", env, 0.) or 0.)
         return wind_vector(speed, heading)
 
-    def ground(self):
+    def ground(self) -> Callable[..., Any] | tuple[str, float | None] | None:
         """The collider of the current terrain and the shown water table."""
         return ground_collider(getattr(self._model, "heights", None), self.water_level())
 
-    def sources(self):
+    def sources(self) -> list:
         """Every source of the current inputs (objects, sky, weather)."""
         heights = getattr(self._model, "heights", None)
         out = []
@@ -1014,12 +1024,12 @@ class ParticleScene:
 
     # --- device -------------------------------------------------------------
 
-    def _release_mesh(self):
+    def _release_mesh(self) -> None:
         if self._mesh is not None:
             self.renderer.release_mesh(self._mesh)
             self._mesh = None
 
-    def clear(self):
+    def clear(self) -> None:
         self._release_mesh()
         for texture in self._textures.values():
             if texture is not None:
@@ -1034,10 +1044,10 @@ class ParticleScene:
         self._lists = ([], [], [], [], [])
 
     @property
-    def effect_names(self):
+    def effect_names(self) -> tuple[str, ...]:
         return tuple(self._effects) + tuple(self._failed_effects)
 
-    def reload_effect(self, name):
+    def reload_effect(self, name: str) -> bool:
         if name not in self._effects and name not in self._failed_effects:
             return False
         candidate = self.renderer.load_effect(self.effects.resolve(name).data)
@@ -1050,7 +1060,7 @@ class ParticleScene:
         self._frame_key = None      # the recorded draws name the old effect
         return True
 
-    def _effect(self, name):
+    def _effect(self, name: str) -> int | None:
         if name in self._effects:
             return self._effects[name]
         if name in self._failed_effects:
@@ -1064,7 +1074,7 @@ class ParticleScene:
             return None
         return self._effects[name]
 
-    def _texture(self, name):
+    def _texture(self, name: str) -> int:
         key = name.lower()
         if key in self._textures:
             return self._textures[key] if self._textures[key] is not None else self._white_texture()
@@ -1082,12 +1092,12 @@ class ParticleScene:
         self._textures[key] = resource
         return resource if resource is not None else self._white_texture()
 
-    def _white_texture(self):
+    def _white_texture(self) -> int:
         if self._white is None:
             self._white = self.renderer.load_texture(solid_texture(255, 255, 255))
         return self._white
 
-    def _bind(self, effect, method, key, value):
+    def _bind(self, effect: int, method: str, key: str, value: np.ndarray | tuple[float, float, float, float]) -> None:
         if (effect, key) in self._missing:
             return
         try:
@@ -1095,7 +1105,8 @@ class ParticleScene:
         except UnknownParameterError:
             self._missing.add((effect, key))
 
-    def _bind_globals(self, effect, view, projection, eye, width, height):
+    def _bind_globals(self, effect: int, view: np.ndarray, projection: np.ndarray, eye: np.ndarray, width: int,
+                      height: int) -> None:
         """The engine globals a prim effect's shader technique reads (as
         PrimScene's, with the plain projection and an identity world)."""
         if self.lighting is not None:
@@ -1113,7 +1124,7 @@ class ParticleScene:
             self._bind(effect, "set_vector", key, (*eye, 1))
         self._bind(effect, "set_vector", "RESOLUTION_CONSTANTS", (width, height, .5 / width, .5 / height))
 
-    def _presets(self):
+    def _presets(self) -> None:
         """OBSERVED (pass53, every fixed-function particle draw): identity
         world, the frame's view and plain projection, CULLMODE NONE, no depth
         writes, no alpha test, LESSEQUAL (ALWAYS with noDepthTest), colour
@@ -1136,7 +1147,7 @@ class ParticleScene:
 
     # --- frame ---------------------------------------------------------------
 
-    def sync(self, camera, width, height, dt=0.):
+    def sync(self, camera: EditorCamera, width: int, height: int, dt: float = 0.) -> None:
         """Advance the systems by ``dt`` and record this frame's draws (the
         steps queued: set_worker, step_budget)."""
         failures = []
@@ -1171,11 +1182,11 @@ class ParticleScene:
             return
         self.draw_frame(camera, width, height, retained=True, hidden_objects=hidden_objects)
 
-    def _keep_heights(self):
+    def _keep_heights(self) -> None:
         heights = getattr(self._model, "heights", None)
         self._heights = None if heights is None else np.array(heights, copy=True)
 
-    def _update_model(self):
+    def _update_model(self) -> None:
         """A new model of the same map: the sources follow its objects and
         heights (the sky domes stand on the terrain), the ground its
         heights, and the wind and water table its settings and the Water
@@ -1192,7 +1203,7 @@ class ParticleScene:
             self._table = table
             self.sim.set_ground(self.ground())
 
-    def _set_sources(self, force=False):
+    def _set_sources(self, force: bool = False) -> None:
         """Give the systems the current sources. Unless ``force``, systems
         that already have them wait for no step (set_sources flushes)."""
         sources = self.sources()
@@ -1202,7 +1213,7 @@ class ParticleScene:
             self.sim.set_sources(sources, self._assets)
             self._signature = signature
 
-    def warm(self, camera, width, height, seconds, frame=1. / 60.):
+    def warm(self, camera: EditorCamera, width: int, height: int, seconds: float, frame: float = 1. / 60.) -> None:
         """Capture: run ``seconds`` of frames from a fresh start (the editor's
         systems start when the map opens) and record the last frame. The new
         systems step at once, worker or not."""
@@ -1224,7 +1235,7 @@ class ParticleScene:
         self.seconds = float(seconds)
         self.draw_frame(camera, width, height)
 
-    def _status(self, failures):
+    def _status(self, failures: list) -> list:
         assets = self._assets
         notes = list(assets.failures) if assets is not None else []
         missing: tuple[str, ...] = tuple(
@@ -1359,23 +1370,23 @@ class ParticleScene:
         self.failures = self._status(failures)
 
     @property
-    def background_draws(self):
+    def background_draws(self) -> list:
         return list(self._lists[0])
 
     @property
-    def transparent_draws(self):
+    def transparent_draws(self) -> list:
         """Transparent-phase particle draws, far to near."""
         return list(self._lists[1])
 
     @property
-    def transparent_distances(self):
+    def transparent_distances(self) -> list:
         return list(self._lists[2])
 
     @property
-    def heat_draws(self):
+    def heat_draws(self) -> list:
         """Heat-phase particle draws (heat emitters), far to near."""
         return list(self._lists[3])
 
     @property
-    def heat_distances(self):
+    def heat_distances(self) -> list:
         return list(self._lists[4])

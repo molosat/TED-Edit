@@ -1,4 +1,6 @@
 """Editable orbit state and transient camera modes shared by both shells."""
+
+from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from PySide6.QtCore import Signal
@@ -11,12 +13,15 @@ from .schema import Applicability, Command, Parameter, Setting, StateSource
 
 if TYPE_CHECKING:
     from ..ui.viewport_input import ViewportSurface
+    from . import Controllers
+    from ..document import MapDocument
+    from .tactical import TacticalController
 
 
 _EDITOR = EditorCamera((0, 0, 0), 55, -90, 500)    # the editor projection's defaults
 
 
-def _ready(controller):
+def _ready(controller: CameraController) -> Applicability:
     return Applicability.when(controller.map_document is not None, "Open a map")
 
 
@@ -41,7 +46,7 @@ class CameraController(ToolController):
                 availability=_ready),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._pose = EditorCamera((0, 0, 0), 55, -90, 500)
         self._surface = None
@@ -50,16 +55,16 @@ class CameraController(ToolController):
         self._held = False
         self._prior_mode = "Perspective"
 
-    def attached(self):
+    def attached(self) -> None:
         settings = getattr(self.host, "settings", None)
         mode = settings.value("view/camera_mode", "Perspective") if settings else "Perspective"
         if mode in ("Perspective", "Overhead"):
             self._values["mode"] = mode
 
-    def current(self):
+    def current(self) -> EditorCamera:
         return replace(self._pose)
 
-    def configure(self, document):
+    def configure(self, document: MapDocument | None) -> None:
         self.leaving()
         super().configure(document)
         self._perspective_pose = None
@@ -78,11 +83,11 @@ class CameraController(ToolController):
             self._perspective_pose = replace(pose)
             self.set_pose(overhead(document) if self.get("mode") == "Overhead" else pose)
 
-    def _tactical(self):
+    def _tactical(self) -> TacticalController:
         """The tactical preview (Decision 8), or None on hubs without it."""
         return getattr(self.hub, "tactical", None)
 
-    def set_pose(self, pose):
+    def set_pose(self, pose: EditorCamera) -> None:
         if not isinstance(pose, EditorCamera):
             raise TypeError("Editable camera must be an EditorCamera")
         tactical = self._tactical()
@@ -95,13 +100,13 @@ class CameraController(ToolController):
             self._pose = replace(pose)
             self.pose_requested.emit(self.current())
 
-    def _adopt(self, pose):
+    def _adopt(self, pose: EditorCamera) -> None:
         kept = self._admit(pose)
         self._pose = replace(kept)
         if kept is not pose:
             self.pose_requested.emit(self.current())   # the surface shows the kept pose too
 
-    def _admit(self, pose):
+    def _admit(self, pose: EditorCamera) -> EditorCamera:
         """The pose to keep (set_pose and _adopt): the tactical (Hor+) camera
         is the preview's alone (M11). Another command's move ends the
         preview; a Hor+ pose the preview does not own is kept in the
@@ -114,7 +119,7 @@ class CameraController(ToolController):
                                         hor_plus=False), self.map_document)
         return pose
 
-    def attach_surface(self, surface: "ViewportSurface | None"):
+    def attach_surface(self, surface: "ViewportSurface | None") -> None:
         old = self._surface
         if old is surface:
             return
@@ -127,30 +132,30 @@ class CameraController(ToolController):
             surface.orbit_changed.connect(self._adopt)
             self.pose_requested.connect(self._apply)
 
-    def _apply(self, pose):
+    def _apply(self, pose: EditorCamera) -> None:
         if self._surface is not None:
             self._surface.camera = pose
             self._surface.request_frame()
 
-    def navigable(self):
+    def navigable(self) -> bool:
         if self._surface is not None and isinstance(self._surface.effective_camera, LookThroughCamera):
             self.report("warning", "Leave cinematic look-through to move the camera")
             return False
         return True
 
-    def _mode(self, mode):
+    def _mode(self, mode: str) -> None:
         ToolController.set(self, "mode", mode)
         settings = getattr(self.host, "settings", None)
         if settings is not None:
             settings.setValue("view/camera_mode", mode)
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: str, *, force: bool = False) -> bool:
         if name == "mode":
             method = {"Perspective": self.perspective, "Overhead": self.overhead, "Game camera": self.game}.get(value)
             return bool(method and method())
         return super().set(name, value, force=force)
 
-    def overhead(self):
+    def overhead(self) -> bool:
         if self.map_document is None or not self.navigable():
             return False
         self.leaving()
@@ -160,7 +165,7 @@ class CameraController(ToolController):
         self._mode("Overhead")
         return True
 
-    def home(self):
+    def home(self) -> bool:
         if not self.navigable():
             return False
         self.leaving()
@@ -169,7 +174,7 @@ class CameraController(ToolController):
         self._mode("Perspective")
         return True
 
-    def perspective(self):
+    def perspective(self) -> bool:
         if not self.navigable():
             return False
         self.leaving()
@@ -178,7 +183,7 @@ class CameraController(ToolController):
         self._mode("Perspective")
         return True
 
-    def _enter_game(self):
+    def _enter_game(self) -> None:
         self._saved = self.current()
         self._prior_mode = self.get("mode")
         table = game_table(getattr(self.host, "game_data", None),
@@ -200,7 +205,7 @@ class CameraController(ToolController):
         ToolController.set(self, "mode", "Game camera")
         return True
 
-    def hold_game(self, pressed):
+    def hold_game(self, pressed: bool) -> None:
         tactical = self._tactical()
         if tactical is not None and tactical.active():
             return      # Space is inert while the tactical preview is shown
@@ -216,7 +221,7 @@ class CameraController(ToolController):
         elif self._held:
             self.leaving()
 
-    def leaving(self):
+    def leaving(self) -> None:
         tactical = self._tactical()
         if tactical is not None:
             tactical.end(True)
@@ -226,14 +231,14 @@ class CameraController(ToolController):
             self.set_pose(saved)
             ToolController.set(self, "mode", self._prior_mode)
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         tactical = self._tactical()
         if tactical is not None:
             tactical.end(True, "interface switch")
         self.leaving()
         super().close_transients()
 
-    def centre_on(self, x, y):
+    def centre_on(self, x: float, y: float) -> bool:
         doc = self.map_document
         if doc is None or not self.navigable():
             return False

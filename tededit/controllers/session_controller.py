@@ -4,7 +4,10 @@ Commands that need a dialog (Open, Save As, Shift Map...) ask the host to run
 the dialog; the map edits themselves run here and report through status.
 """
 
-from typing import TYPE_CHECKING
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 from PySide6.QtCore import Signal
 
@@ -16,6 +19,11 @@ from .schema import Applicability, Command, Setting, StateSource
 if TYPE_CHECKING:
     from ..document import MapDocument
     from ..model import MapModel
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument, MirrorResult
+    from ..protection import ProtectionConfirm
+    from ..replay import ReplayDocument
+    from ..symmetry import MirrorOverlay
 
 NO_UNSAVED_MAP_CHANGES_REASON = "No unsaved map changes"
 EXPORT_LOBBY_PREVIEW_REASON = "Open a land or space map saved on disk"
@@ -25,20 +33,20 @@ RENDERERS = (("OpenGL", "OpenGL (approximate)"),
              ("Direct3D9", "Direct3D 9 (game shaders, experimental)"))
 
 
-def _doc(controller):
+def _doc(controller: SessionController) -> MapDocument | None:
     return controller.session.map_document
 
 
-def _can_save_now(controller):
+def _can_save_now(controller: SessionController) -> bool:
     doc = _doc(controller)
     return doc is not None and (doc.editable or getattr(doc, "objects_editable", False))
 
 
-def _can_save(controller):
+def _can_save(controller: SessionController) -> Applicability:
     return Applicability.when(_can_save_now(controller), "Open an editable map")
 
 
-def _test_game(controller):
+def _test_game(controller: SessionController) -> Applicability:
     doc = _doc(controller)
     return Applicability.when(_can_save_now(controller) or (doc is not None and not doc.dirty and doc.path is not None),
                               "Open a map saved on disk")
@@ -54,7 +62,7 @@ def _revert(controller: "SessionController") -> Applicability:
     return Applicability.when(True, "")
 
 
-def _export(controller):
+def _export(controller: SessionController) -> Applicability:
     doc, model = _doc(controller), getattr(controller.host, "model", None)
     return Applicability.when(model is not None and model.heights is not None
                               and (doc is None or doc.path is not None), "Open a land map saved on disk")
@@ -72,11 +80,11 @@ def _export_lobby_preview(controller: "SessionController") -> Applicability:
                               EXPORT_LOBBY_PREVIEW_REASON)
 
 
-def _count(n, one, many):
+def _count(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def _land_transform(controller):
+def _land_transform(controller: SessionController) -> Applicability:
     doc = _doc(controller)
     return Applicability.when(doc is not None and doc.editable and doc.kind == "land",
                               "Open an editable land map")
@@ -87,11 +95,11 @@ def _resize_available(controller: "SessionController") -> Applicability:
     return Applicability.when(document is not None and document.settings_editable, "Open an editable map")
 
 
-def _has_map(controller):
+def _has_map(controller: SessionController) -> Applicability:
     return Applicability.when(_doc(controller) is not None, "Open a map")
 
 
-def _shadows(controller):
+def _shadows(controller: SessionController) -> Applicability:
     """The lighting gate's reason (Decision 9): land maps with terrain only."""
     doc = _doc(controller)
     kind = getattr(doc, "kind", None)    # partial viewer documents carry no kind
@@ -101,18 +109,18 @@ def _shadows(controller):
                               and getattr(doc, "light", None) is not None, "Open an editable land map")
 
 
-def _target(controller):
+def _target(controller: SessionController) -> tuple[str, CinematicDocument | MapDocument | ReplayDocument | None]:
     """The document Undo and Redo act on: the last edited one (Session.target)."""
     kind = controller.session.target
     return kind, (_doc(controller) if kind == "map" else controller.session.document(kind))
 
 
-def _undo(controller):
+def _undo(controller: SessionController) -> Applicability:
     _kind, doc = _target(controller)
     return Applicability.when(doc is not None and doc.can_undo, "Nothing to undo")
 
 
-def _redo(controller):
+def _redo(controller: SessionController) -> Applicability:
     _kind, doc = _target(controller)
     return Applicability.when(doc is not None and doc.can_redo, "Nothing to redo")
 
@@ -137,7 +145,7 @@ SHAPE_TOOL_TIPS = {"Ramp": "Ramp: click the start and the end, then Enter (Esc c
 SHAPE_UNAVAILABLE = "Ramp, Plateau, Protect and Path need an editable land map (space maps have no heights)"
 
 
-def _tool_available(controller, tool, place):
+def _tool_available(controller: SessionController, tool: str, place: bool) -> bool:
     doc = controller.map_document
     editable = doc is not None and doc.editable
     from ..features import TOOLS
@@ -174,13 +182,13 @@ def _tool_available(controller, tool, place):
     return editable
 
 
-def _tool_choices(controller):
+def _tool_choices(controller: SessionController) -> tuple[Choice, ...]:
     place = controller.hub.objects.can_place()
     return tuple(Choice(tool, tool, _tool_available(controller, tool, place), controller.tool_tooltip(tool) or "")
                  for tool in SESSION_TOOLS)
 
 
-def _mirror_choices(controller):
+def _mirror_choices(controller: SessionController) -> tuple[Choice, ...]:
     """The live mirror modes (W4); Diagonal only on square maps, every mode
     only on maps with a terrain grid, each refusal with its reason."""
     doc = controller.map_document
@@ -194,14 +202,14 @@ def _mirror_choices(controller):
     return tuple(result)
 
 
-def _mirror_valid(controller, value):
+def _mirror_valid(controller: SessionController, value: str) -> str:
     choice = next((c for c in _mirror_choices(controller) if c.value == value), None)
     if choice is None:
         return f"Unknown mirror mode {value}"
     return "" if choice.enabled else choice.reason
 
 
-def _lighting(controller):
+def _lighting(controller: SessionController) -> Applicability:
     doc = controller.map_document
     return Applicability.when(doc is not None and doc.editable, "Open an editable map",
                               "Height edits make baked lighting stale.")
@@ -216,7 +224,7 @@ class SessionController(ToolController):
     # while the session announced the replacement.
     map_configured = Signal()
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: int | str, *, force: bool = False) -> bool:
         if name == "tool" and value != self.get("tool"):
             choice = next((c for c in self.choices("tool") if c.value == value), None)
             if choice is None or not choice.enabled:
@@ -349,29 +357,29 @@ class SessionController(ToolController):
               ("9", "Cinematics", "choose_cinematics"), ("0", "Environment", "choose_environment"))),
     )
 
-    def open_thumbnail_settings(self):
+    def open_thumbnail_settings(self) -> bool:
         return self._host_call("open_thumbnail_settings")
 
-    def rebuild_thumbnails(self):
+    def rebuild_thumbnails(self) -> bool:
         return self._host_call("rebuild_thumbnails")
 
-    def retry_failed_thumbnails(self):
+    def retry_failed_thumbnails(self) -> bool:
         manager = getattr(self.host, "thumbnail_manager", None)
         if manager is None:
             return False
         manager.retry(list(manager.cache.failures()))
         return True
 
-    def open_palette(self):
+    def open_palette(self) -> bool:
         return self._host_call("open_palette")
 
-    def reset_hints(self):
+    def reset_hints(self) -> bool:
         return self._host_call("reset_hints")
 
-    def choose_height(self):
+    def choose_height(self) -> bool:
         return self.set("tool", self.hub.height.get("operation"))
 
-    def choose_texture(self):
+    def choose_texture(self) -> bool:
         return self.set("tool", "Paint texture")
 
     def choose_passability(self):
@@ -380,7 +388,7 @@ class SessionController(ToolController):
     def choose_water(self):
         return self.set("tool", "Water")
 
-    def choose_objects(self):
+    def choose_objects(self) -> bool:
         return self.hub.objects.set("mode", self.hub.objects.get("mode"), force=True)
 
     def choose_decals(self):
@@ -395,7 +403,7 @@ class SessionController(ToolController):
     def choose_cinematics(self):
         return self.set("tool", "Cinematics")
 
-    def show_events(self):
+    def show_events(self) -> bool:
         """The Cinematics tool with the replay events page shown."""
         if self.get("tool") != "Cinematics" and not self.set("tool", "Cinematics"):
             return False
@@ -454,20 +462,20 @@ class SessionController(ToolController):
         return self.host.show_about()
 
     # Edits that run here.
-    def undo(self):
+    def undo(self) -> bool:
         self.hub.end_stroke()
         _kind, doc = _target(self)
         return bool(doc is not None and doc.can_undo and doc.undo())
 
-    def redo(self):
+    def redo(self) -> bool:
         self.hub.end_stroke()
         _kind, doc = _target(self)
         return bool(doc is not None and doc.can_redo and doc.redo())
 
-    def _history_text(self, verb, label):
+    def _history_text(self, verb: str, label: str | None) -> str:
         return f"{verb} {label}" if label else verb
 
-    def _label(self, side):
+    def _label(self, side: str) -> str | None:
         kind, doc = _target(self)
         if doc is None:
             return None
@@ -475,13 +483,13 @@ class SessionController(ToolController):
             return getattr(doc.history, f"{side}_label")
         return SEQUENCE_EDITS[kind] if getattr(doc, f"can_{side}") else None
 
-    def undo_text(self):
+    def undo_text(self) -> str:
         return self._history_text("Undo", self._label("undo"))
 
-    def redo_text(self):
+    def redo_text(self) -> str:
         return self._history_text("Redo", self._label("redo"))
 
-    def shift_map(self, **parameters):
+    def shift_map(self, **parameters) -> bool:
         return self.shift(**parameters) if parameters else self.host.shift_map()
 
     def rotate_map(self, **parameters):
@@ -490,14 +498,14 @@ class SessionController(ToolController):
     def resize_map(self, **parameters):
         return self.resize(**parameters) if parameters else self.host.resize_map()
 
-    def mirror_map_half(self, **parameters):
+    def mirror_map_half(self, **parameters) -> MirrorResult:
         return self.mirror_half(**parameters) if parameters else self.host.mirror_map_half()
 
-    def map_properties(self):
+    def map_properties(self) -> bool:
         """J1: the Map group of the settings, in whichever shell is up."""
         return self._host_call("show_map_properties")
 
-    def compute_shadows(self):
+    def compute_shadows(self) -> bool:
         """J7 (Decision 9): bake the lighting into the preview as one undo
         entry, and let the next save bake through the kernel."""
         doc = _doc(self)
@@ -508,7 +516,8 @@ class SessionController(ToolController):
         self.report("info", "Lighting recomputed; it is written at the next save")
         return True
 
-    def _transform(self, operation, message, confirm=None, *, moves=False):
+    def _transform(self, operation: Callable[..., Any], message: Callable[..., Any],
+                   confirm: ProtectionConfirm | None = None, *, moves: bool = False) -> bool | list:
         doc = self.session.map_document
         revision = getattr(doc, "revision", None)
         try:
@@ -527,7 +536,7 @@ class SessionController(ToolController):
             self._drop_mask_polygons()
         return result
 
-    def _drop_mask_polygons(self):
+    def _drop_mask_polygons(self) -> None:
         """Shift and Rotate move the ground under the families' mask polygons
         (row 1.7). The polygons are session settings outside the undo
         history, so they cannot follow an undo of the move: they are cleared.
@@ -543,29 +552,30 @@ class SessionController(ToolController):
             self.report("warning", f"{_count(cleared, 'mask polygon', 'mask polygons')} cleared: the map moved "
                                    "under it")
 
-    def shift(self, dx, dy, move_tracks=False, move_decals=False):
+    def shift(self, dx: float, dy: float, move_tracks: bool = False, move_decals: bool = False) -> bool:
         doc = _doc(self)
         confirm = protection_confirm(self.prompts, "Shift map", True)
         return self._transform(lambda: doc.shift_map(dx, dy, move_tracks=move_tracks, move_decals=move_decals,
                                                      confirm=confirm),
                                lambda changed: "Map shifted" if changed else "Map unchanged", confirm, moves=True)
 
-    def resize(self, width_patches, height_patches):
+    def resize(self, width_patches: int, height_patches: int) -> bool:
         doc = _doc(self)
         confirm = protection_confirm(self.prompts, "Resize map", True)
         return self._transform(lambda: doc.resize_map(width_patches, height_patches, confirm=confirm),
                                lambda changed: "Map resized" if changed else "Map unchanged", confirm)
 
-    def rotate(self, angle):
+    def rotate(self, angle: float) -> list:
         doc = _doc(self)
 
-        def message(deleted):
+        def message(deleted: list) -> str:
             noun = "object" if len(deleted) == 1 else "objects"
             return f"Map rotated; {len(deleted)} {noun} deleted"
         confirm = protection_confirm(self.prompts, "Rotate map", True)
         return self._transform(lambda: doc.rotate_map(angle, confirm=confirm), message, confirm, moves=True)
 
-    def mirror_half(self, mode, source, seam, renumber, progress=None):
+    def mirror_half(self, mode: str, source: str, seam: int, renumber: bool,
+                    progress: Callable[..., Any] | None = None) -> MirrorResult | None:
         """Mirror map half (W4) with the window's template provider; reports
         the counts, why Team_NN types were kept and any warning."""
         doc = _doc(self)
@@ -586,7 +596,7 @@ class SessionController(ToolController):
         self.report("warning" if notes else "info", self.mirror_message)
         return result
 
-    def tool_tooltip(self, tool):
+    def tool_tooltip(self, tool: str) -> str | None:
         from ..features import TOOLS, capability
         from ..templates import IN_MAP_NOTICE
         if tool in TOOLS:
@@ -610,7 +620,7 @@ class SessionController(ToolController):
             return FAMILY_ALT_TIP          # the Alt keys (X8, P8-D10)
         return None
 
-    def mirror_mode(self):
+    def mirror_mode(self) -> str:
         """The live mirror mode the edits apply: the setting when it is usable
         on the current map, else "Off"."""
         mode = self.get("mirror")
@@ -619,7 +629,7 @@ class SessionController(ToolController):
             return "Off"
         return mode if symmetry.available(mode, doc.width, doc.height)[0] else "Off"
 
-    def mirror_overlay(self):
+    def mirror_overlay(self) -> MirrorOverlay | None:
         """The views' MirrorOverlay (axes, and the playable bounds' own centre
         when they are not symmetric), kept while its inputs are unchanged."""
         doc = self.map_document
@@ -643,7 +653,7 @@ class SessionController(ToolController):
         self._mirror_overlay = (key, value)
         return value
 
-    def configure(self, document):
+    def configure(self, document: MapDocument | None) -> None:
         super().configure(document)
         if self.get("mirror") != "Off" and _mirror_valid(self, self.get("mirror")):
             # A mode the new map cannot use (Diagonal on a rectangular map,
@@ -657,18 +667,18 @@ class SessionController(ToolController):
             self.set("tool", "Select", force=True)
         self.map_configured.emit()
 
-    def interface(self):
+    def interface(self) -> str:
         shell = getattr(self.host, "shell", None)
         return getattr(shell, "name", "legacy")
 
-    def _host_call(self, name, *args):
+    def _host_call(self, name: str, *args) -> bool | None:
         call = getattr(self.host, name, None)
         if call is None:
             self.report("error", "Interface switching is not available here")
             return False
         return call(*args)
 
-    def toggle_interface(self):
+    def toggle_interface(self) -> bool:
         return self._host_call("request_interface", "modern" if self.interface() == "legacy" else "legacy")
 
     def toggle_agent_bridge(self) -> None:
@@ -677,16 +687,16 @@ class SessionController(ToolController):
     def set_up_agent(self) -> None:
         self._host_call("set_up_agent")
 
-    def use_legacy(self):
+    def use_legacy(self) -> bool:
         return self._host_call("request_interface", "legacy")
 
-    def use_modern(self):
+    def use_modern(self) -> bool:
         return self._host_call("request_interface", "modern")
 
-    def use_dark_theme(self):
+    def use_dark_theme(self) -> bool:
         return self.set("theme", "dark")
 
-    def use_light_theme(self):
+    def use_light_theme(self) -> bool:
         return self.set("theme", "light")
 
     def retry_3d(self):

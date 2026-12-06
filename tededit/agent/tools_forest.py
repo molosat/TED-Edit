@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, replace
-from typing import Any
+from typing import TypedDict
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -20,6 +20,7 @@ from tededit import (balance, fields, forest_ground, gameplay, headless, landmar
 from tededit.document import MapDocument
 from tededit.forest_ground import ForestProfile, KeepOpenDisc
 from tededit.templates import TemplateProvider
+from tededit.landmarks import Family
 
 from . import base_backing, bridge_decks, census, layer_profiles, playability, reference, regularity, tools_layout
 from .registry import AgentContext, AgentToolError, ToolSpec, register
@@ -109,7 +110,7 @@ class ForestPlaces:
     wedge_barred: np.ndarray                      # roads with the learned p10 shoulder, and every disc
 
 
-def read_learned_forest(context: AgentContext, arguments: dict[str, Any]) -> LearnedForest:
+def read_learned_forest(context: AgentContext, arguments: CloseForestGroundArguments) -> LearnedForest:
     """The planet reference's forest profile, else the family (or cohort) pool's; see read_layer_targets."""
     targets: layer_profiles.LayerTargets
     source: str
@@ -220,7 +221,7 @@ def measure_ring_separators(document: MapDocument, provider: TemplateProvider,
                              source)
 
 
-def _prepare_close_forest_ground(context: AgentContext, arguments: dict[str, Any]) -> None:
+def _prepare_close_forest_ground(context: AgentContext, arguments: CloseForestGroundArguments) -> None:
     if context.document.kind == "land":
         _PREPARED_FOREST[context.document] = read_learned_forest(context, arguments)
 
@@ -824,7 +825,7 @@ def describe_approaches(bases: list[playability.BaseApproach]) -> list[dict[str,
              "open_share": round(base.approach_ring_open_share, ROUND_DIGITS)} for base in bases]
 
 
-def close_forest_ground(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def close_forest_ground(context: AgentContext, arguments: CloseForestGroundArguments) -> ToolResult:
     """Close the learned woods to vehicles, or on a map that already holds forest ground, reopen what new roads and
     markers need; one undo step."""
     document: MapDocument = require_land(context)
@@ -913,6 +914,18 @@ def describe_result(context: AgentContext, learned: LearnedForest, lanes: forest
                     f"{call_data['vehicle_share_before']} -> {data['vehicle_share_after']}, "
                     f"{len(lanes.opened)} approach lanes")
     return ToolResult(summary, data, warning="; ".join(warnings) or None)
+
+
+class _CloseForestGroundArgumentsRequired(TypedDict):
+    """The keys close_forest_ground's schema requires."""
+    seed: int
+
+
+class CloseForestGroundArguments(_CloseForestGroundArgumentsRequired, total=False):
+    """The close_forest_ground tool's optional arguments, over the required base (schema in register_forest_tools)."""
+    home: list[float]
+    reference_map: str
+    family: Family
 
 
 def register_forest_tools() -> None:

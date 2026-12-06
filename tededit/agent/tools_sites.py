@@ -23,12 +23,13 @@ from tededit.scatter import name_crc
 from tededit.structure_facing import CANONICAL_TEAM_PREFIX, read_front_profile, resolve_placement_heading
 from tededit.templates import TemplateChoice, TemplateProvider
 from tededit.terrain import sample_heights
+from tededit.landmarks import Family
 
 from . import census, compositions, layer_profiles, playability, reference, regularity
 from .registry import AgentContext, AgentToolError, ToolSpec, register
 from .results import ToolResult
 from .tools_objects import find_forest_ground, resolve_type
-from .tools_district import DISTRICT_MIN_BLOCK_SIZE_DETAIL, is_paving_texture
+from .tools_district import DISTRICT_MIN_BLOCK_SIZE_DETAIL, WeightedType, is_paving_texture
 from .tools_paint import BASE_PLATE_AREAS_KEY, POINT_SCHEMA, paint_texture, protected_road_mask, record_base_plate_area
 from .tools_shelves import select_planet_types
 from .tools_terrain import (_apply_window, hold_kept_ground, open_planet_reference, plateau,
@@ -191,7 +192,7 @@ def _district_pavement_slot(document: MapDocument) -> int | None:
     return max((slot for slot in candidates if counts[slot]), key=lambda slot: counts[slot], default=None)
 
 
-def _plan_plate_materials(context: AgentContext, arguments: dict[str, Any],
+def _plan_plate_materials(context: AgentContext, arguments: BuildBaseSiteArguments,
                            outline: district.Polygon, is_learned_pad: bool = False) -> PlateMaterials:
     """The pad and fringe slots. A pad slot learned from the reference's base ground is kept whatever its contrast:
     the mosaic it leads is the reference's own look."""
@@ -408,7 +409,7 @@ _BUILD_PAD_CACHE: dict[tuple[int, str, str, float], BuildPadProfile | None] = {}
 _SUPPORT_CACHE: dict[tuple[int, str, str, float], SupportProfile | None] = {}
 
 
-def _find_base_marker(context: AgentContext, arguments: dict[str, Any]) -> BaseMarker:
+def _find_base_marker(context: AgentContext, arguments: BuildBaseSiteArguments) -> BaseMarker:
     report: gameplay.MarkerReport = gameplay.marker_report(context.document, context.provider)
     starts: list[gameplay.Row] = [row for row in report.rows if row.kind is gameplay.Kind.START and row.team is not None]
     if "base_id" in arguments:
@@ -423,7 +424,9 @@ def _find_base_marker(context: AgentContext, arguments: dict[str, Any]) -> BaseM
     return BaseMarker(row.objectid, cast(int, row.team), (float(row.position[0]), float(row.position[1])))
 
 
-def _resolve_family(context: AgentContext, arguments: dict[str, Any]) -> tuple[str, str | None]:
+def _resolve_family(context: AgentContext,
+                    arguments: BuildBaseSiteArguments | ListLandmarkKindsArguments | PlaceLandmarkArguments,
+                    ) -> tuple[str, str | None]:
     planet: str | None = arguments.get("planet") or reference.read_reference_map(
         context.document, "<open document>", "document").planet
     family: str | None = arguments.get("family") or landmarks.family_for_planet(planet)
@@ -552,7 +555,7 @@ def _dressing_from_weights(context: AgentContext, weights: dict[str, float],
     return tuple(resolved)
 
 
-def _choose_base_dressing(context: AgentContext, arguments: dict[str, Any], family: str, planet: str | None,
+def _choose_base_dressing(context: AgentContext, arguments: BuildBaseSiteArguments, family: str, planet: str | None,
                           choices: dict[str, TemplateChoice]) -> tuple[tuple[sites.DressingType, ...], str, float | None]:
     """The dressing palette, where it came from and the shipped mean props per base (when measured)."""
     if "dressing_types" in arguments:
@@ -583,7 +586,8 @@ def _choose_base_dressing(context: AgentContext, arguments: dict[str, Any], fami
     return _dressing_from_weights(context, names, choices), f"{family} family name parts", None
 
 
-def _choose_dressing_count(arguments: dict[str, Any], mean_per_base: float | None, outline: district.Polygon) -> int:
+def _choose_dressing_count(arguments: BuildBaseSiteArguments, mean_per_base: float | None,
+                           outline: district.Polygon) -> int:
     if "dressing_count" in arguments:
         return int(arguments["dressing_count"])
     perimeter_count: int = round(DEFAULT_BASE_DRESSING_COUNT * district.area(outline) / REFERENCE_DRESSING_PLATE_AREA_WORLD2)
@@ -1090,8 +1094,8 @@ def _read_build_pads(context: AgentContext, base: BaseMarker) -> tuple[district.
     return tuple(footprint for footprint in with_pads if footprint not in structures)
 
 
-def _choose_plate_radius(context: AgentContext, arguments: dict[str, Any], base: BaseMarker, layout: BaseLayoutProfile,
-                         seed: int) -> PlateRadius:
+def _choose_plate_radius(context: AgentContext, arguments: BuildBaseSiteArguments, base: BaseMarker,
+                         layout: BaseLayoutProfile, seed: int) -> PlateRadius:
     """Without a radius argument the plate is sized to hold the structures within the learned core radius; a radius
     that does not fit is cut to the largest that does, and only a fit below the minimum is refused. The fit is
     judged on the bare plate (a fallback footprint at the marker)."""
@@ -1269,7 +1273,7 @@ def _build_siting_ground(context: AgentContext, base: BaseMarker, outline: distr
         yard_reach_world=measure_yard_reach_world(layout, radius_world), is_walled_yard=is_walled_yard)
 
 
-def _plan_structures_to_place(context: AgentContext, arguments: dict[str, Any], base: BaseMarker,
+def _plan_structures_to_place(context: AgentContext, arguments: BuildBaseSiteArguments, base: BaseMarker,
                               layout: BaseLayoutProfile, radius_world: float, exits: tuple[float, ...],
                               split: PlateStructures, learned_relief_world: float,
                               is_walled_yard: bool) -> PlannedStructures:
@@ -1333,7 +1337,7 @@ def _plan_outbuilding_pads(document: MapDocument, outbuildings: tuple[TeamStruct
                  for structure in outbuildings)
 
 
-def _plan_base_site(context: AgentContext, arguments: dict[str, Any], layout: BaseLayoutProfile,
+def _plan_base_site(context: AgentContext, arguments: BuildBaseSiteArguments, layout: BaseLayoutProfile,
                     ground_profile: BaseGroundProfile | None, is_walled_yard: bool) -> BaseSitePlan:
     document: MapDocument = require_land(context)
     base: BaseMarker = _find_base_marker(context, arguments)
@@ -1414,7 +1418,7 @@ def _plan_base_site(context: AgentContext, arguments: dict[str, Any], layout: Ba
                         bool(arguments.get("structures", False)), is_walled_yard=is_walled_yard)
 
 
-def _read_requested_pad_slot(document: MapDocument, arguments: dict[str, Any]) -> int | None:
+def _read_requested_pad_slot(document: MapDocument, arguments: BuildBaseSiteArguments) -> int | None:
     if "pad_slot" not in arguments:
         return None
     pad_slot: int = int(arguments["pad_slot"])
@@ -1570,7 +1574,7 @@ def _record_structure_sets(context: AgentContext, plan: BaseSitePlan, structure_
     _write_structure_sets(context.document, structure_sets)
 
 
-def _paint_outbuilding_pads(context: AgentContext, plan: BaseSitePlan, arguments: dict[str, Any]) -> None:
+def _paint_outbuilding_pads(context: AgentContext, plan: BaseSitePlan, arguments: BuildBaseSiteArguments) -> None:
     track_slot: int = int(arguments.get("road_slot", plan.materials.fringe_slot))
     for index, pad in enumerate(plan.outbuilding_pads):
         if pad.track is not None:
@@ -1587,7 +1591,7 @@ def _paint_outbuilding_pads(context: AgentContext, plan: BaseSitePlan, arguments
 
 
 def _apply_base_site(context: AgentContext, plan: BaseSitePlan,
-                     arguments: dict[str, Any]) -> tuple[list[int], list[int], BaseSitePlan]:
+                     arguments: BuildBaseSiteArguments) -> tuple[list[int], list[int], BaseSitePlan]:
     """Edits the map; returns the dressing ids (the base composition), the structure ids it placed (kept on a
     rebuild, like structures the agent placed) and the plan with the dressing actually placed."""
     road_paint: np.ndarray = protected_road_mask(context.document)
@@ -1936,7 +1940,7 @@ def _report_base_layout(plan: BaseSitePlan) -> dict[str, object]:
                                                      "type": removal.type_suffix} for removal in plan.structure_removals]}
 
 
-def _prepare_build_base_site(context: AgentContext, arguments: dict[str, Any]) -> None:
+def _prepare_build_base_site(context: AgentContext, arguments: BuildBaseSiteArguments) -> None:
     """build_base_site's prepare hook: read the planet reference's base dressing, approach range, layout and base
     ground into their caches before any undo step opens (reference maps cannot load inside one)."""
     _, planet = _resolve_family(context, arguments)
@@ -2095,7 +2099,7 @@ def _place_team_build_pads(context: AgentContext, base: BaseMarker,
                                source=profile.source)
 
 
-def build_base_site(context: AgentContext, arguments: dict[str, Any], *,
+def build_base_site(context: AgentContext, arguments: BuildBaseSiteArguments, *,
                     approach_range: tuple[int, int] | None = None, layout: BaseLayoutProfile | None = None,
                     ground: BaseGroundProfile | None = None, build_pads: BuildPadProfile | None = None,
                     supports: SupportProfile | None = None, yard: ReferenceYard | None = None) -> ToolResult:
@@ -2283,7 +2287,7 @@ def _available_recipes(context: AgentContext, family: str, planet: str | None) -
     return available
 
 
-def list_landmark_kinds(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def list_landmark_kinds(context: AgentContext, arguments: ListLandmarkKindsArguments) -> ToolResult:
     family: str
     planet: str | None
     family, planet = _resolve_family(context, arguments)
@@ -2405,7 +2409,7 @@ def _plan_landmark_props(context: AgentContext, recipe: landmarks.LandmarkRecipe
                  if all(xmin <= x <= xmax and ymin <= y <= ymax for x, y in prop.footprint))
 
 
-def place_landmark(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def place_landmark(context: AgentContext, arguments: PlaceLandmarkArguments) -> ToolResult:
     require_land(context)
     family: str
     planet: str | None
@@ -2449,6 +2453,45 @@ def place_landmark(context: AgentContext, arguments: dict[str, Any]) -> ToolResu
          "centrepiece": props[0].type_name if props else None,
          "per_type_counts": dict(sorted(Counter(prop.type_name for prop in props).items())),
          "terrain": recipe.terrain, "warnings": warnings})
+
+
+class BuildBaseSiteArguments(TypedDict, total=False):
+    """The build_base_site tool's arguments (schema in register_site_tools): all optional."""
+    team: int
+    base_id: int
+    radius: float
+    pad_slot: int
+    preserve_pad_slot: bool
+    fringe_slot: int
+    road_slot: int
+    structures: bool
+    dressing_types: list[WeightedType]
+    dressing_count: int
+    seed: int
+    planet: str
+    family: Family
+
+
+class ListLandmarkKindsArguments(TypedDict, total=False):
+    """The list_landmark_kinds tool's arguments (schema in register_site_tools): all optional."""
+    planet: str
+    family: Family
+
+
+class _PlaceLandmarkArgumentsRequired(TypedDict):
+    """The keys place_landmark's schema requires."""
+    kind: str
+    position: list[float]
+
+
+class PlaceLandmarkArguments(_PlaceLandmarkArgumentsRequired, total=False):
+    """The place_landmark tool's optional arguments, over the required base (schema in register_site_tools)."""
+    scale: float
+    heading: float
+    texture_slot: int
+    seed: int
+    planet: str
+    family: Family
 
 
 def register_site_tools() -> None:

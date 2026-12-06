@@ -1,12 +1,21 @@
 """Renderer-independent section 3.1 inventory; routers consume operation_id."""
+
+from __future__ import annotations
+from typing import TYPE_CHECKING
+
 from .schema import GestureEntry
 from .terrain import GESTURE_SHAPE_TOOLS, HEIGHT_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS
 
+if TYPE_CHECKING:
+    from .schema import Registry
 
-def register_gestures(registry):
+
+def register_gestures(registry: Registry) -> None:
     all_mods = ("Ctrl", "Shift", "Alt")
-    def row(id, tools=None, buttons=(), mods=(), ignored=all_mods, priority=20,
-            trigger="pointer", key=None, operation=None, enabled=True, reason="", modes=None):
+    def row(id: str, tools: tuple[str, ...] | None = None, buttons: tuple = (), mods: tuple = (),
+            ignored: tuple = all_mods, priority: int = 20, trigger: str = "pointer", key: str | None = None,
+            operation: str | None = None, enabled: bool = True, reason: str = "",
+            modes: tuple[str, ...] | None = None) -> None:
         registry.add_gesture(GestureEntry(id, operation or id, None,
             frozenset(tools) if tools is not None else None, trigger, frozenset(buttons), key,
             frozenset(mods), frozenset(ignored), "viewport", priority, enabled, reason, frozenset(modes) if modes is not None else None))

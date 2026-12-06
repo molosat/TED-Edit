@@ -12,11 +12,20 @@ it to every view.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 from .. import object_layers
 from ..object_layers import AUTOMATIC, AutoLayer, UserLayer
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
+    from ..sidecar import Sidecar
 
 NO_XML = "Automatic layers need the game XML"
 SHRANK = " (the selection keeps only visible, unlocked objects)"
@@ -33,12 +42,12 @@ class LayerRow:
     reason: str
 
 
-def _available(c):
+def _available(c: ObjectLayersController) -> Applicability:
     return Applicability.when(*c.document_state())
 
 
-def _row_needed(automatic_ok):
-    def availability(c):
+def _row_needed(automatic_ok: bool) -> Callable[..., Any]:
+    def availability(c: ObjectLayersController) -> Applicability:
         ok, reason = c.document_state()
         if not ok:
             return Applicability.when(False, reason)
@@ -51,7 +60,7 @@ def _row_needed(automatic_ok):
     return availability
 
 
-def _assign(c):
+def _assign(c: ObjectLayersController) -> Applicability:
     state = _row_needed(False)(c)
     if not state.enabled:
         return state
@@ -89,7 +98,7 @@ class ObjectLayersController(ToolController):
                 tooltip="Lock or unlock the selected layer: locked objects cannot be picked or edited"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._selected = None       # the list's row: view state, not a setting
         self._rows = ()
@@ -97,17 +106,17 @@ class ObjectLayersController(ToolController):
         self._labels = (None, {})
         self._label_inputs = None     # what each object's Layer label and filter match read (_refresh)
 
-    def attached(self):
+    def attached(self) -> None:
         self.session.document_edited.connect(self._edited)
         self.session.document_replaced.connect(self._replaced)
 
     # -- state ---------------------------------------------------------------
 
-    def _document(self):
+    def _document(self) -> MapDocument | None:
         doc = self.session.map_document
         return doc if doc is not None and hasattr(doc, "sidecar") else None
 
-    def document_state(self):
+    def document_state(self) -> tuple[bool, str]:
         doc = self._document()
         if doc is None:
             return False, "Open a map"
@@ -115,12 +124,12 @@ class ObjectLayersController(ToolController):
             return False, object_layers.LAYERS_UNREADABLE
         return True, ""
 
-    def record_value(self, name):
+    def record_value(self, name: str) -> tuple:
         if name == "rows":
             return self.rows()
         return self._values[name]
 
-    def rows(self):
+    def rows(self) -> tuple:
         doc = self._document()
         if doc is None:
             self._rows, self._key = (), None
@@ -134,7 +143,7 @@ class ObjectLayersController(ToolController):
         self._rows = self._compute_rows(doc)
         return self._rows
 
-    def _compute_rows(self, doc):
+    def _compute_rows(self, doc: MapDocument) -> tuple[LayerRow, ...]:
         ok, reason = self.document_state()
         automatic = doc.automatic_layers
         counts = dict.fromkeys(AUTOMATIC, 0)
@@ -153,7 +162,7 @@ class ObjectLayersController(ToolController):
                                    reason if not ok else "" if enabled else NO_XML))
         return tuple(result)
 
-    def _label_key(self):
+    def _label_key(self) -> tuple | None:
         """What the views' Layer labels and layer filters read besides the
         rows: the document, its objects, the user layers (their members),
         the automatic layers' states and the automatic map."""
@@ -163,7 +172,7 @@ class ObjectLayersController(ToolController):
         return doc, doc.objects, doc.sidecar.layers, doc.sidecar.auto_layers, doc.automatic_layers
 
     @staticmethod
-    def _same_categories(before, now):
+    def _same_categories(before: dict | None, now: dict | None) -> bool:
         """Whether two automatic maps give every type the same layer: a type
         mapped to None (in no automatic layer) labels and filters like an
         unmapped one. No map at all (no game XML) is not an empty one."""
@@ -172,12 +181,12 @@ class ObjectLayersController(ToolController):
         if before is None or now is None:
             return False
 
-        def named(mapping):
+        def named(mapping: dict) -> dict:
             return {crc: name for crc, name in mapping.items() if name is not None}
         return named(before) == named(now)
 
     @staticmethod
-    def _labels_moved(before, now):
+    def _labels_moved(before: tuple, now: tuple) -> bool:
         """Whether an object present before and now changed user layer. A
         bulk command that renumbers objects carries their memberships to
         the new ids: new rows read their labels afresh, so that is no
@@ -185,7 +194,7 @@ class ObjectLayersController(ToolController):
         if before[2] == now[2]:
             return False
 
-        def owners(layers):
+        def owners(layers: tuple) -> dict:
             return {oid: n for n, layer in enumerate(layers) for oid in layer.members}
         old, new = owners(before[2]), owners(now[2])
         moved = {oid for oid in old.keys() | new.keys() if old.get(oid) != new.get(oid)}
@@ -194,7 +203,7 @@ class ObjectLayersController(ToolController):
         kept = {obj.objectid for obj in before[1]} & {obj.objectid for obj in now[1]}
         return not moved.isdisjoint(kept)
 
-    def _refresh(self):
+    def _refresh(self) -> None:
         """Emit "rows" when the rows changed, or what the object labels and
         filters read did (equal counts can hide a membership or category
         change); a recomputed equal value is no change, so a bulk command
@@ -210,7 +219,7 @@ class ObjectLayersController(ToolController):
             self._selected = None
         self.request_refresh()
 
-    def _edited(self, kind, document):
+    def _edited(self, kind: str, document) -> None:
         if kind != "map":
             return
         change = getattr(document, "change", None)
@@ -219,31 +228,31 @@ class ObjectLayersController(ToolController):
             return          # a move or a field edit: no row changes
         self._refresh()
 
-    def _replaced(self, kind, _document):
+    def _replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self._selected = None
             self._refresh()
 
-    def layers_resolved(self):
+    def layers_resolved(self) -> None:
         """The window set the document's automatic-layer map."""
         self._refresh()
 
-    def select(self, index):
+    def select(self, index: int | None) -> None:
         """The layers list's current row (None for no row)."""
         index = index if isinstance(index, int) and index >= 0 else None
         if index != self._selected:
             self._selected = index
             self.request_refresh()
 
-    def selected_index(self):
+    def selected_index(self) -> int | None:
         index = self._selected
         return index if index is not None and index < len(self.rows()) else None
 
-    def selected_row(self):
+    def selected_row(self) -> LayerRow | None:
         index = self.selected_index()
         return None if index is None else self.rows()[index]
 
-    def layer_text(self, oid, type_crc):
+    def layer_text(self, oid: int, type_crc: int) -> str:
         """The Layer cell of an object: its user layer, else its automatic
         layer in brackets, else empty; " (locked)" when it is locked."""
         doc = self._document()
@@ -261,7 +270,7 @@ class ObjectLayersController(ToolController):
             text = f"{text} (locked)" if text else "(locked)"
         return text
 
-    def filter_names(self):
+    def filter_names(self) -> list[str]:
         """The layer filter's entries: All layers, each user layer, each
         automatic layer (with the game XML), No layer."""
         doc = self._document()
@@ -272,7 +281,7 @@ class ObjectLayersController(ToolController):
                 names += [f"({name})" for name in AUTOMATIC]
         return [*names, "No layer"]
 
-    def matches(self, name, oid, type_crc):
+    def matches(self, name: str, oid: int, type_crc: int) -> bool:
         """Whether an object passes the layer filter ``name``."""
         if name in (None, "", "All layers"):
             return True
@@ -289,7 +298,7 @@ class ObjectLayersController(ToolController):
 
     # -- commands ------------------------------------------------------------
 
-    def _set(self, value, label):
+    def _set(self, value: Sidecar, label: str) -> bool:
         doc = self._document()
         try:
             return doc.set_sidecar(value, label=label)
@@ -298,7 +307,7 @@ class ObjectLayersController(ToolController):
             self.report("warning", f"Layer edit refused: {kernel.error_message(exc)}")
             return False
 
-    def _name(self, title, default, *, current=None):
+    def _name(self, title: str, default: str, *, current: str | None = None) -> str | None:
         name = self.prompts.text(title, "Name", default)
         if name is None or not name.strip():
             return None
@@ -310,7 +319,7 @@ class ObjectLayersController(ToolController):
             return None
         return name
 
-    def new(self):
+    def new(self) -> bool:
         ok, reason = self.document_state()
         if not ok:
             self.report("warning", reason)
@@ -328,14 +337,14 @@ class ObjectLayersController(ToolController):
         self.report("info", f"Added layer {name}")
         return True
 
-    def _user_index(self):
+    def _user_index(self) -> int | None:
         row = self.selected_row()
         if row is None or row.automatic or not row.enabled:
             self.report("warning", "Select a user layer in the list")
             return None
         return self.selected_index()
 
-    def rename(self):
+    def rename(self) -> bool:
         index = self._user_index()
         if index is None:
             return False
@@ -351,7 +360,7 @@ class ObjectLayersController(ToolController):
             self.report("info", f"Renamed layer {layer.name} to {name}")
         return changed
 
-    def delete(self):
+    def delete(self) -> bool:
         index = self._user_index()
         if index is None:
             return False
@@ -382,7 +391,7 @@ class ObjectLayersController(ToolController):
             self.report("info", f"Assigned {len(ids)} objects to {name}")
         return changed
 
-    def unassign(self):
+    def unassign(self) -> bool:
         index = self._user_index()
         ids = set(self.hub.objects.selected_ids())
         if index is None or not ids:
@@ -400,7 +409,7 @@ class ObjectLayersController(ToolController):
             self.report("info", f"Removed {len(layer.members) - len(members)} objects from {layer.name}")
         return changed
 
-    def _toggle(self, flag):
+    def _toggle(self, flag: str) -> bool:
         ok, reason = self.document_state()
         row = self.selected_row()
         if not ok or row is None or not row.enabled:
@@ -431,8 +440,8 @@ class ObjectLayersController(ToolController):
         self.report("info", f"Layer {row.name}: {row.count} objects {word}{shrank}")
         return True
 
-    def toggle_hidden(self):
+    def toggle_hidden(self) -> bool:
         return self._toggle("hidden")
 
-    def toggle_locked(self):
+    def toggle_locked(self) -> bool:
         return self._toggle("locked")

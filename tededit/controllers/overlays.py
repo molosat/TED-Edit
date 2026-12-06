@@ -16,12 +16,29 @@ The footprints read each type's obstacle dims only from the host's cache
 worker and calls ``footprints_arrived`` when they land: the GUI thread never
 resolves a footprint. A selection change rebuilds only the highlight."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+
 import numpy as np
 from PySide6.QtCore import QTimer, Signal
 
 from .. import kernel, lint
 from .base import ToolController
 from .requests import Request as _Request
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..footprints import FootprintMap
+    from ..gameplay import TypeTable
+    from ..openness import OpennessMap
+    from ..replay import ReplayDocument
+    from ..symmetry_check import SymmetryReport
+    from PySide6.QtCore import SignalInstance
+    from PySide6.QtGui import QImage
 
 DEBOUNCE_MS = 300
 SLOPE_PLANES = frozenset({"heights", "passability"})
@@ -37,7 +54,7 @@ class _Tint:
     request, the debounce timer, the result shown and its 2D image, and
     whether the next delivery reports its summary."""
 
-    def __init__(self, owner, key, label, debounced):
+    def __init__(self, owner: OverlayController, key: str, label: str, debounced: Callable[..., Any]) -> None:
         self.key, self.label = key, label
         self.serial = 0
         self.result = self.image = None
@@ -62,7 +79,7 @@ class OverlayController(ToolController):
     symmetry_changed = Signal()
     checkpoint_changed = Signal()
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._serial = 0
         self._slope = None
@@ -91,7 +108,7 @@ class OverlayController(ToolController):
         self._watched_map = None
         self._map_listener = self._map_notified
 
-    def attached(self):
+    def attached(self) -> None:
         self.hub.view.changed.connect(self._view_changed)
         self.hub.session_controller.changed.connect(self._session_changed)
         self.hub.gameplay.changed.connect(self._gameplay_changed)
@@ -109,12 +126,12 @@ class OverlayController(ToolController):
     def slope_image(self):
         return self._image
 
-    def slope_visible(self):
+    def slope_visible(self) -> bool:
         doc = self.session.map_document
         return (bool(self.hub.view.get("slope_visible")) and doc is not None and doc.kind == "land"
                 and doc.heights is not None)
 
-    def clear_slope(self):
+    def clear_slope(self) -> None:
         """Drop the shown result and any computation in flight."""
         self._serial += 1
         self._timer.stop()
@@ -125,7 +142,7 @@ class OverlayController(ToolController):
 
     # -- triggers ------------------------------------------------------------
 
-    def _view_changed(self, name):
+    def _view_changed(self, name: str) -> None:
         if name in ("openness_visible", "symmetry_visible"):
             key = name[:-len("_visible")]
             if self.hub.view.get(name):
@@ -153,7 +170,7 @@ class OverlayController(ToolController):
         else:
             self.clear_slope()
 
-    def _replaced(self, kind, _document):
+    def _replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         self._watch_map(self.session.map_document)
@@ -168,7 +185,7 @@ class OverlayController(ToolController):
             if self._visible(key):
                 self._request(key)
 
-    def _edited(self, kind, document):
+    def _edited(self, kind: str, document) -> None:
         if kind != "map":
             return
         self._footprints_edited(document)
@@ -183,7 +200,7 @@ class OverlayController(ToolController):
             return              # the stroke's closing change schedules the recompute
         self._timer.start()
 
-    def _debounced(self):
+    def _debounced(self) -> None:
         doc = self.session.map_document
         if doc is not None and doc.history.stroke is not None:
             self._timer.start()      # a stroke is open: wait for its end
@@ -214,7 +231,7 @@ class OverlayController(ToolController):
                 return exc
         return self._launch("slope", _Request(self._slope_delivered, serial, doc), operation)
 
-    def _launch(self, name, request, operation):
+    def _launch(self, name: str, request: _Request, operation: Callable[..., Any]) -> bool:
         """Run ``operation`` for ``request`` on the host's background pool
         (at once without a host); its result or failure reaches the layer's
         handler with the request's identity."""
@@ -230,7 +247,7 @@ class OverlayController(ToolController):
             request.deliver(result)
         return True
 
-    def _slope_delivered(self, result, request):
+    def _slope_delivered(self, result, request) -> bool:
         document = request.document
         if request.serial != self._serial or document is not self.session.map_document or not self.slope_visible():
             return False
@@ -254,22 +271,22 @@ class OverlayController(ToolController):
 
     # -- footprints (X3) -----------------------------------------------------
 
-    def footprints(self):
+    def footprints(self) -> FootprintMap | None:
         return self._footprints
 
-    def footprint_image(self):
+    def footprint_image(self) -> QImage | None:
         return self._footprint_image
 
-    def footprint_selection(self):
+    def footprint_selection(self) -> tuple:
         """The selected objects' footprint cell centres in world units (at
         most footprints.SELECTION_CELLS); empty while the layer is off."""
         return self._footprint_selection
 
-    def footprints_visible(self):
+    def footprints_visible(self) -> bool:
         doc = self.session.map_document
         return bool(self.hub.view.get("footprints_visible")) and doc is not None and doc.kind == "land"
 
-    def clear_footprints(self):
+    def clear_footprints(self) -> None:
         """Drop the shown footprints, their highlight and any computation in flight."""
         self._footprint_serial += 1
         self._footprint_timer.stop()
@@ -279,7 +296,7 @@ class OverlayController(ToolController):
             self.footprints_changed.emit()
         self._set_footprint_selection(())
 
-    def footprints_arrived(self):
+    def footprints_arrived(self) -> None:
         """The host resolved more types' footprints: recompute when shown
         (the footprints and Openness, whose obstacles they are)."""
         if self.footprints_visible():
@@ -287,7 +304,7 @@ class OverlayController(ToolController):
         if self.openness_visible():
             self.request_openness()
 
-    def _footprints_edited(self, document):
+    def _footprints_edited(self, document) -> None:
         if not self.footprints_visible():
             return
         change = getattr(document, "change", None)
@@ -298,7 +315,7 @@ class OverlayController(ToolController):
             return                    # the stroke's closing change schedules the recompute
         self._footprint_timer.start()
 
-    def _footprints_debounced(self):
+    def _footprints_debounced(self) -> None:
         doc = self.session.map_document
         if doc is not None and doc.history.stroke is not None:
             self._footprint_timer.start()     # a stroke or drag is open: wait for its end
@@ -306,20 +323,20 @@ class OverlayController(ToolController):
         if self.footprints_visible():
             self.request_footprints()
 
-    def _selection_changed(self, *_):
+    def _selection_changed(self, *_) -> None:
         if self._footprints is not None:
             self._set_footprint_selection(self._selection_cells(self._footprints))
 
-    def _selection_cells(self, shown):
+    def _selection_cells(self, shown: FootprintMap) -> tuple:
         cells = shown.cells_of(tuple(self.session.selection))
         return tuple((float(x) * 20.0, float(y) * 20.0) for x, y in cells.tolist())
 
-    def _set_footprint_selection(self, cells):
+    def _set_footprint_selection(self, cells: tuple) -> None:
         if cells != self._footprint_selection:
             self._footprint_selection = cells
             self.footprint_selection_changed.emit()
 
-    def _footprint_dims(self, types):
+    def _footprint_dims(self, types: set) -> tuple[dict, int]:
         """(dims, missing count): the host's cache only, or the document's
         lookup without a host."""
         cached = getattr(self.host, "cached_footprints", None)
@@ -328,7 +345,7 @@ class OverlayController(ToolController):
         doc = self.session.map_document
         return {t: doc.footprint_state(t) for t in types}, 0
 
-    def request_footprints(self):
+    def request_footprints(self) -> bool:
         """Start a computation for the current map (on the host's background
         pool, or at once without a host); False when there is nothing to do."""
         if not self.footprints_visible():
@@ -343,7 +360,7 @@ class OverlayController(ToolController):
         identity = self._game_identity()     # the obstacle dims are the game catalogue's
         shape = (doc.height, doc.width) if doc.heights is None else doc.heights.shape
 
-        def operation():
+        def operation() -> tuple[FootprintMap, QImage]:
             from .. import footprints
             try:
                 result = footprints.compute(rows, dims, shape)
@@ -352,7 +369,7 @@ class OverlayController(ToolController):
                 return exc
         return self._launch("footprints", _Request(self._footprints_delivered, serial, doc, identity), operation)
 
-    def _footprints_delivered(self, result, request):
+    def _footprints_delivered(self, result: RuntimeError | tuple[FootprintMap, QImage], request: _Request) -> bool:
         document = request.document
         if (request.serial != self._footprint_serial or document is not self.session.map_document
                 or not self.footprints_visible() or request.inputs != self._game_identity()):
@@ -378,37 +395,37 @@ class OverlayController(ToolController):
 
     # -- Openness and Symmetry differences (X6) -------------------------------
 
-    def openness(self):
+    def openness(self) -> OpennessMap | None:
         return self._tints["openness"].result
 
-    def openness_image(self):
+    def openness_image(self) -> QImage | None:
         return self._tints["openness"].image
 
-    def symmetry(self):
+    def symmetry(self) -> SymmetryReport | None:
         return self._tints["symmetry"].result
 
-    def symmetry_image(self):
+    def symmetry_image(self) -> QImage | None:
         return self._tints["symmetry"].image
 
-    def openness_visible(self):
+    def openness_visible(self) -> bool:
         doc = self.session.map_document
         return (bool(self.hub.view.get("openness_visible")) and doc is not None and doc.kind == "land"
                 and doc.heights is not None and doc.passability is not None)
 
-    def symmetry_visible(self):
+    def symmetry_visible(self) -> bool:
         doc = self.session.map_document
         return (bool(self.hub.view.get("symmetry_visible")) and doc is not None and doc.kind == "land"
                 and doc.heights is not None and self.hub.session_controller.mirror_mode() != "Off")
 
-    def _visible(self, key):
+    def _visible(self, key: str) -> bool:
         return {"openness": self.openness_visible, "symmetry": self.symmetry_visible,
                 "checkpoint": self.checkpoint_visible}[key]()
 
-    def _request(self, key):
+    def _request(self, key: str) -> bool:
         return {"openness": self.request_openness, "symmetry": self.request_symmetry,
                 "checkpoint": self.request_checkpoint}[key]()
 
-    def _clear(self, key):
+    def _clear(self, key: str) -> None:
         """Drop the shown result and any computation in flight."""
         tint = self._tints[key]
         tint.serial += 1
@@ -418,7 +435,7 @@ class OverlayController(ToolController):
         if had:
             self._tint_signal(key).emit()
 
-    def _tint_failed(self, key, exc):
+    def _tint_failed(self, key: str, exc: RuntimeError) -> bool:
         """The latest request's replacement failed: a map
         edit keeps the shown result until its replacement arrives, so a
         failed replacement clears it (2D and 3D) rather than leave a tint
@@ -431,11 +448,11 @@ class OverlayController(ToolController):
         self.report("error", f"{tint.label} failed: {kernel.error_message(exc)}")
         return False
 
-    def _tint_signal(self, key):
+    def _tint_signal(self, key: str) -> SignalInstance:
         return {"openness": self.openness_changed, "symmetry": self.symmetry_changed,
                 "checkpoint": self.checkpoint_changed}[key]
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name != "mirror":
             return
         if self.symmetry_visible():
@@ -443,11 +460,11 @@ class OverlayController(ToolController):
         else:
             self._clear("symmetry")
 
-    def _gameplay_changed(self, name):
+    def _gameplay_changed(self, name: str) -> None:
         if name in SYMMETRY_SETTINGS and self.symmetry_visible():
             self.request_symmetry()
 
-    def _tints_edited(self, document):
+    def _tints_edited(self, document) -> None:
         change = getattr(document, "change", None)
         # The checkpoint diff is not here: _map_notified sees every change.
         for key, planes in (("openness", OPENNESS_PLANES), ("symmetry", SYMMETRY_PLANES)):
@@ -462,13 +479,13 @@ class OverlayController(ToolController):
                 continue          # the stroke's closing change schedules the recompute
             tint.timer.start()
 
-    def _openness_debounced(self):
+    def _openness_debounced(self) -> None:
         self._tint_debounced("openness")
 
-    def _symmetry_debounced(self):
+    def _symmetry_debounced(self) -> None:
         self._tint_debounced("symmetry")
 
-    def _tint_debounced(self, key):
+    def _tint_debounced(self, key: str) -> None:
         doc = self.session.map_document
         if doc is not None and doc.history.stroke is not None:
             self._tints[key].timer.start()     # a stroke or drag is open: wait for its end
@@ -476,15 +493,16 @@ class OverlayController(ToolController):
         if self._visible(key):
             self._request(key)
 
-    def _checkpoint_debounced(self):
+    def _checkpoint_debounced(self) -> None:
         self._tint_debounced("checkpoint")
 
-    def _start(self, key, serial, document, inputs, operation):
+    def _start(self, key: str, serial: int, document: MapDocument, inputs: tuple[float | str | TypeTable, ...],
+               operation: Callable[..., Any]) -> bool:
         delivered = {"openness": self._openness_delivered, "symmetry": self._symmetry_delivered,
                      "checkpoint": self._checkpoint_delivered}[key]
         return self._launch(key, _Request(delivered, serial, document, inputs), operation)
 
-    def tint_unknown(self, key):
+    def tint_unknown(self, key: str) -> str:
         """Why the ``key`` layer's result would be unknown on this map (""
         when its inputs read): an unreadable frame or object list (C11's guard) and,
         for Openness while it is on, unreadable playable bounds (read once
@@ -501,7 +519,7 @@ class OverlayController(ToolController):
             return f"the playable bounds are unreadable ({kernel.error_message(exc)})"
         return ""
 
-    def _unknown(self, key, reason):
+    def _unknown(self, key: str, reason: str) -> bool:
         """Unreadable inputs: drop the shown result and anything in flight,
         and say why (once per reason)."""
         tint = self._tints[key]
@@ -511,7 +529,7 @@ class OverlayController(ToolController):
             self.report("warning", f"{tint.label} unavailable: {reason}")
         return False
 
-    def _game_identity(self):
+    def _game_identity(self) -> tuple[int | None, TypeTable]:
         """(game generation, type table): the game and catalogue a request
         reads (the type table is renewed on every catalogue change, the
         generation on every game switch). A delivery read under another is
@@ -519,7 +537,7 @@ class OverlayController(ToolController):
         return (getattr(self.host, "game_generation", None),
                 self.hub.gameplay.type_table(self.session.map_document))
 
-    def game_changed(self):
+    def game_changed(self) -> None:
         """The window switched games: every layer read from the previous
         game's catalogue is stale (Footprints: the obstacle dims; Openness:
         those and the classes; Symmetry: the match keys). Drop each now;
@@ -533,7 +551,7 @@ class OverlayController(ToolController):
             if self._visible(key):
                 self._tints[key].timer.start()
 
-    def _next_serial(self, key, inputs):
+    def _next_serial(self, key: str, inputs: tuple[float | str | TypeTable, ...]) -> int:
         """A new request for ``inputs``: anything in flight is stale, and a
         displayed result computed for other inputs goes at once (it would
         otherwise show the old class, mirror or tolerance until the
@@ -546,7 +564,7 @@ class OverlayController(ToolController):
             self._tint_signal(key).emit()
         return tint.serial
 
-    def request_openness(self):
+    def request_openness(self) -> bool:
         """Start an Openness computation for the current map and class (on
         the host's background pool, or at once without a host); False when
         there is nothing to do. Footprints come from the host's cache only."""
@@ -568,7 +586,7 @@ class OverlayController(ToolController):
         dims, _missing = self._footprint_dims({row[1] for row in rows})
         bounds = doc.playable_bounds()       # read by tint_unknown: None only when the map stores none
 
-        def operation():
+        def operation() -> RuntimeError | tuple[OpennessMap, QImage]:
             from .. import openness
             try:
                 result = openness.compute(passability, cls, rows, dims, bounds)
@@ -577,17 +595,17 @@ class OverlayController(ToolController):
                 return exc
         return self._start("openness", serial, doc, inputs, operation)
 
-    def _openness_inputs(self):
+    def _openness_inputs(self) -> tuple[str, int, TypeTable]:
         return (self.hub.view.get("openness_class"), *self._game_identity())
 
-    def _symmetry_inputs(self):
+    def _symmetry_inputs(self) -> tuple[float | str | TypeTable, ...]:
         """The mirror mode, the two tolerances, and the game generation and
         type table the match keys were read from."""
         gameplay = self.hub.gameplay
         return (self.hub.session_controller.mirror_mode(), gameplay.get("symmetry_tolerance"),
                 gameplay.get("symmetry_height_tolerance"), *self._game_identity())
 
-    def catalogue_changed(self):
+    def catalogue_changed(self) -> None:
         """Names or the XML catalogue arrived or changed: the Symmetry
         layer's match keys and Openness's obstacle footprints come from
         them. Recomputes a shown layer (after the debounce) only when the game identity differs
@@ -603,7 +621,7 @@ class OverlayController(ToolController):
                 tint.serial += 1          # in flight under the old catalogue
                 tint.timer.start()        # recompute at idle, never inside the catalogue's arrival
 
-    def request_symmetry(self):
+    def request_symmetry(self) -> bool:
         """Start a Symmetry differences computation under the live mirror
         mode; every object counts, hidden ones too (P8-D11)."""
         if not self.symmetry_visible():
@@ -628,7 +646,7 @@ class OverlayController(ToolController):
         heights = doc.heights.copy()
         layers = None if doc.layers is None else doc.layers.copy()
 
-        def operation():
+        def operation() -> RuntimeError | tuple[SymmetryReport, QImage]:
             try:
                 names = {crc: types.lookup(crc)[0] for crc in {row[1] for row in placed}}
                 rows = [(oid, symmetry_check.match_key(names[crc], crc), x, y) for oid, crc, x, y in placed]
@@ -639,13 +657,14 @@ class OverlayController(ToolController):
                 return exc
         return self._start("symmetry", serial, doc, inputs, operation)
 
-    def _openness_delivered(self, result, request):
+    def _openness_delivered(self, result: RuntimeError | tuple[OpennessMap, QImage], request: _Request) -> bool:
         return self._tint_delivered("openness", result, request, self._openness_inputs())
 
-    def _symmetry_delivered(self, result, request):
+    def _symmetry_delivered(self, result: RuntimeError | tuple[SymmetryReport, QImage], request: _Request) -> bool:
         return self._tint_delivered("symmetry", result, request, self._symmetry_inputs())
 
-    def _tint_delivered(self, key, result, request, current):
+    def _tint_delivered(self, key: str, result: RuntimeError | tuple[OpennessMap | SymmetryReport, QImage],
+                        request: _Request, current: tuple[float | str | TypeTable, ...]) -> bool:
         """Keep a result only when ``request`` is the latest, for the
         session's map and the ``current`` inputs, the layer on and no stroke
         open (M3's rule). A failure (the computation's or the worker's own)
@@ -684,17 +703,17 @@ class OverlayController(ToolController):
     def checkpoint_image(self):
         return self._tints["checkpoint"].image
 
-    def checkpoint_visible(self):
+    def checkpoint_visible(self) -> bool:
         return self.session.map_document is not None and self.hub.checkpoints.diff_target is not None
 
-    def _checkpoint_target_changed(self):
+    def _checkpoint_target_changed(self) -> None:
         if self.checkpoint_visible():
             self._clear("checkpoint")
             self.request_checkpoint()
         else:
             self._clear("checkpoint")
 
-    def _watch_map(self, document):
+    def _watch_map(self, document: MapDocument | None) -> None:
         """Listen to ``document``'s own notifications (and stop listening to
         the previous map's): the session holds a stroke's stamps back until
         release, but a shown diff must go at the first one."""
@@ -710,7 +729,7 @@ class OverlayController(ToolController):
             callbacks.append(self._map_listener)
             self._watched_map = document
 
-    def _map_notified(self, document):
+    def _map_notified(self, document: MapDocument) -> None:
         """Every notification moves the revision, so the diff's inputs: the
         shown diff is cleared in both views and anything in flight is stale;
         the recompute is debounced, and the debounce waits for a stroke's end."""
@@ -753,7 +772,7 @@ class OverlayController(ToolController):
         return self._tint_delivered("checkpoint", result, request, self._checkpoint_inputs())
 
 
-def _image(rgba):
+def _image(rgba: np.ndarray) -> QImage:
     """The 2D map's QImage of ``rgba``, rows flipped to the raster's order;
     built off the GUI thread."""
     from PySide6.QtGui import QImage

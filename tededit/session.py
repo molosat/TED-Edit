@@ -49,12 +49,34 @@ class SessionSnapshot:
 
 
 class Session(QObject):
+    # set_document (MainWindow opening or closing the map, the cinematic and replay editors, the sequences
+    # controller); heard by every tool controller, MainWindow's budget readout, the minimap, the prefab panel,
+    # the viewport mirror, the asset browser, slot usage, both editor docks, the settings and object editors,
+    # and the shells (classic pane, toolbars and page editors; modern shell, context bar, history, outliner,
+    # selection, right panel).
     document_replaced = Signal(str, object)
+    # a document's own edit callback, installed by set_document; heard by the controllers first, then
+    # MainWindow (budget readout, Undo/Redo actions), the minimap, the viewport mirror, the controls, docks,
+    # slot usage, the classic pane, the history tab, the right panel and the shells' revision counter.
     document_edited = Signal(str, object)
+    # a document history's callback (undo, redo, a dropped entry); heard by the checkpoints and
+    # generators controllers, MainWindow's Undo/Redo actions, the history tab and the right panel.
     history_changed = Signal(str, object)
+    # set_selection (ObjectsController picks, the sequences controller, MainWindow, the classic lazy dock
+    # restoring a layout, set_document clearing it when the map is replaced); heard by MainWindow (views,
+    # object status), the overlays controller, the object and page editors, the classic pane and status bar,
+    # the context bar, the modern shell, the outliner and selection tabs, and the shells' revision counter.
     selection_changed = Signal(tuple)
+    # set_record (the cinematic and replay editors, the sequences controller, bindings), and the classic
+    # lazy dock re-emits it directly when it restores a layout; heard by the sequences controller, both
+    # editor docks, the classic cinematic page and the shells' revision counter.
     record_changed = Signal(str, object)
+    # set_playback (the cinematic and replay editors, the sequences controller, the interface switch, the
+    # classic lazy dock); heard by the sequences controller, both editor docks, the classic pane and the
+    # shells' revision counter.
     playback_changed = Signal(str, int)
+    # set_target (after an edit, when the target document closes, a controller applying a pending edit, the history
+    # tab picking a document, the classic lazy dock); heard by MainWindow's Undo/Redo actions and the history tab.
     target_changed = Signal(str)
 
     def __init__(self, parent=None):

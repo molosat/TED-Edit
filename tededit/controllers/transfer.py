@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 import numpy as np
 
@@ -27,6 +29,16 @@ from ..document import IMPORT_REGION
 from .base import ToolController
 from .requests import Request
 from .schema import Applicability, Command
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..grey_images import GreyImage, ImageRefused
+    from ..object_table import ObjectRow, TableRefused
+    from ..raster_import import HeightImportOptions, MaskImportOptions
+    from ..region_import import RegionOptions, RegionRefused, SourceMap
+    from ..replay import ReplayDocument
 
 CHANGED = "The map changed while the import was prepared; import again"
 STROKE = "Finish the stroke first, then import again"
@@ -40,44 +52,44 @@ OBJECT_FILTER = "Object tables (*.csv *.json)"
 REGION_LABEL = IMPORT_REGION
 
 
-def editable_land(document):
+def editable_land(document: MapDocument | None) -> bool:
     return (document is not None and document.editable and document.kind == "land"
             and document.heights is not None)
 
 
-def _editable_land(c):
+def _editable_land(c: TransferController) -> Applicability:
     return Applicability.when(editable_land(c.map_document), EDITABLE_LAND)
 
 
-def _readable_heights(document):
+def _readable_heights(document: MapDocument | None) -> bool:
     return (document is not None and getattr(document, "kind", None) == "land"
             and getattr(document, "heights", None) is not None
             and not (getattr(document, "errors", None) or {}).get("height"))
 
 
-def _heights_readable(c):
+def _heights_readable(c: TransferController) -> Applicability:
     return Applicability.when(_readable_heights(c.map_document), "Open a land map with readable heights")
 
 
-def _objects_editable(c):
+def _objects_editable(c: TransferController) -> Applicability:
     document = c.map_document
     return Applicability.when(document is not None and getattr(document, "objects_editable", False),
                               "Open a map whose objects can be edited")
 
 
-def _objects_exportable(c):
+def _objects_exportable(c: TransferController) -> Applicability:
     document = c.map_document
     return Applicability.when(document is not None and bool(getattr(document, "objects", ())), "Open a map with objects")
 
 
-def _selection_exportable(c):
+def _selection_exportable(c: TransferController) -> Applicability:
     state = _objects_exportable(c)
     if not state.enabled:
         return state
     return Applicability.when(bool(c.hub.objects.selected_ids()), "Select the objects to export first")
 
 
-def _crc_name(name):
+def _crc_name(name: str):
     """The CRC a ``0x%08X`` type name stands for, else None."""
     if len(name) == 10 and name[:2] in ("0x", "0X"):
         try:
@@ -87,7 +99,7 @@ def _crc_name(name):
     return None
 
 
-def _same_file(a, b) -> bool:
+def _same_file(a: Path, b: Path) -> bool:
     try:
         return Path(a).resolve() == Path(b).resolve()
     except OSError:
@@ -109,7 +121,7 @@ def suffix_refusal(path, suffixes) -> str:
 class _Import:
     """One import's state across its steps (captured before any dialog)."""
 
-    def __init__(self, path, options=None, polygon=None):
+    def __init__(self, path: str, options=None, polygon=None) -> None:
         self.path, self.options, self.polygon = Path(path), options, polygon
 
 
@@ -152,7 +164,7 @@ class TransferController(ToolController):
                 tooltip="Write every object, hidden and locked ones included, as a CSV or JSON object table"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self._serial = 0
         self._latest = {}            # import kind -> its latest Request
@@ -162,34 +174,35 @@ class TransferController(ToolController):
         self._running = set()
         self.remembered = {}         # dialog name -> its last values, for the session (never QSettings)
 
-    def attached(self):
+    def attached(self) -> None:
         self.session.document_replaced.connect(self._document_replaced)
 
-    def _document_replaced(self, kind, _document):
+    def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self._forget_documents()
 
-    def game_changed(self):
+    def game_changed(self) -> None:
         """A game or profile switch: every request read under the old game is stale."""
         self._forget_documents()
 
-    def _forget_documents(self):
+    def _forget_documents(self) -> None:
         """Every request that read a document is stale; the brush image and
         the exports (no document) are not."""
         self._latest = {kind: request for kind, request in self._latest.items() if request.document is None}
 
     # -- requests ----------------------------------------------------------
 
-    def _generation(self):
+    def _generation(self) -> int:
         return getattr(self.host, "game_generation", 0)
 
-    def _inputs(self, document):
+    def _inputs(self, document: MapDocument) -> tuple[int, int, int]:
         """A step's inputs: the document, the game and the revision it reads.
         Every step of an import is judged against them, so an edit at any
         point (during a read, a dialog, a plan) refuses with CHANGED."""
         return (id(document), self._generation(), document.revision)
 
-    def _start(self, kind, step, operation, *, handler, document, inputs) -> Request:
+    def _start(self, kind: str, step: str, operation: Callable[..., Any], *, handler: Callable[..., Any],
+               document: MapDocument, inputs: tuple[int, int, int]) -> Request:
         """Run ``operation`` on the host's pool (at once without a host) as
         the latest request of import ``kind``: a new step or a new import of
         the same kind supersedes every earlier one."""
@@ -208,11 +221,11 @@ class TransferController(ToolController):
             request.deliver(result)
         return request
 
-    def _delivered(self, handler, result, request):
+    def _delivered(self, handler: Callable[..., Any], result, request: Request) -> bool:
         self._running.discard(request)
         return handler(result, request)
 
-    def _judge(self, request, kind):
+    def _judge(self, request: Request, kind: str) -> str | None:
         """None when ``request`` may apply now; "" when it is stale (dropped
         silently); otherwise the reason it is refused."""
         if self._latest.get(kind) is not request:
@@ -231,7 +244,7 @@ class TransferController(ToolController):
     def _fresh(self, request, kind) -> bool:
         return self._judge(request, kind) is None
 
-    def _admit(self, request, kind, result, label):
+    def _admit(self, request: Request, kind: str, result, label: str) -> bool:
         """True when a delivered ``result`` may be used. A result and a
         failure follow one rule: a stale request is dropped silently, a
         refused one (stroke, map changed) reports the refusal, and only a
@@ -247,10 +260,10 @@ class TransferController(ToolController):
             return False
         return True
 
-    def _refused(self, label, reason):
+    def _refused(self, label: str, reason: str) -> None:
         self.report("warning", reason if reason == CHANGED else f"{label}: {reason}")
 
-    def _recheck(self, request, kind, label):
+    def _recheck(self, request: Request, kind: str, label: str) -> bool:
         """After a modal step: still the latest, the same document and game,
         no stroke, and the map at the revision the request read."""
         reason = self._judge(request, kind)
@@ -258,11 +271,11 @@ class TransferController(ToolController):
             self._refused(label, reason)
         return reason is None
 
-    def _dialog(self, name, *args):
+    def _dialog(self, name: str, *args: object) -> HeightImportOptions | MaskImportOptions | RegionOptions | None:
         method = getattr(self.host, name, None)
         return method(*args) if callable(method) else None
 
-    def _import_target(self, label):
+    def _import_target(self, label: str) -> MapDocument | None:
         """The session map when it can take an import, else None (reported)."""
         document = self.session.map_document
         if not editable_land(document):
@@ -273,7 +286,7 @@ class TransferController(ToolController):
             return None
         return document
 
-    def _choose(self, document, path, title, pattern, *, save=False):
+    def _choose(self, document: MapDocument, path, title: str, pattern: str, *, save: bool = False) -> str:
         """The path from the argument or the file dialog; "" when cancelled or
         when the map was replaced while the dialog was open."""
         if not path:
@@ -285,7 +298,7 @@ class TransferController(ToolController):
 
     # -- height maps -------------------------------------------------------
 
-    def import_heights(self, path=None, options=None):
+    def import_heights(self, path=None, options=None) -> bool:
         label = raster_import.HEIGHT_LABEL
         document = self._import_target(label)
         if document is None:
@@ -301,7 +314,7 @@ class TransferController(ToolController):
                     inputs=inputs)
         return True
 
-    def _heights_read(self, job, result, request):
+    def _heights_read(self, job: _Import, result: GreyImage | ImageRefused, request: Request) -> bool:
         label = raster_import.HEIGHT_LABEL
         if not self._admit(request, "heights", result, label):
             return False
@@ -341,7 +354,7 @@ class TransferController(ToolController):
                     inputs=self._inputs(document))
         return True
 
-    def _heights_planned(self, job, plan, request):
+    def _heights_planned(self, job, plan, request) -> bool:
         label = raster_import.HEIGHT_LABEL
         if not self._admit(request, "heights", plan, label):
             return False
@@ -367,7 +380,7 @@ class TransferController(ToolController):
     def export_heights_r16(self, path=None):
         return self.export_heights("r16", path)
 
-    def export_heights(self, fmt, path=None):
+    def export_heights(self, fmt, path=None) -> bool:
         title = HEIGHT_TITLES[fmt]
         document = self.session.map_document
         if not _readable_heights(document):
@@ -398,7 +411,7 @@ class TransferController(ToolController):
                     document=None, inputs=None)
         return True
 
-    def _heights_exported(self, target, title, result, _request):
+    def _heights_exported(self, target, title: str, result, _request) -> bool:
         # The file was written (or not) in the worker: always say which.
         if isinstance(result, Exception):
             self.report("error", f"{title}: {kernel.error_message(result)}; nothing was written")
@@ -411,7 +424,7 @@ class TransferController(ToolController):
 
     # -- masks -------------------------------------------------------------
 
-    def import_mask(self, path=None, options=None):
+    def import_mask(self, path=None, options=None) -> bool:
         label = "Import mask"
         document = self._import_target(label)
         if document is None:
@@ -425,7 +438,7 @@ class TransferController(ToolController):
                     handler=partial(self._mask_read, job), document=document, inputs=inputs)
         return True
 
-    def _mask_read(self, job, image, request):
+    def _mask_read(self, job: _Import, image: GreyImage | ImageRefused, request: Request) -> bool:
         label = "Import mask"
         if not self._admit(request, "mask", image, label):
             return False
@@ -442,7 +455,7 @@ class TransferController(ToolController):
                     inputs=self._inputs(document))
         return True
 
-    def _mask_planned(self, job, options, inside, request):
+    def _mask_planned(self, job: _Import, options: MaskImportOptions, inside: np.ndarray, request: Request) -> bool:
         plane, label = raster_import.MASK_PLANES[options.plane]
         if not self._admit(request, "mask", inside, label):
             return False
@@ -491,7 +504,8 @@ class TransferController(ToolController):
                     inputs=inputs)
         return placed[0] if placed else None
 
-    def _objects_read(self, job, placed, result, request):
+    def _objects_read(self, job: _Import, placed: list, result: TableRefused | tuple[tuple[ObjectRow, ...], tuple],
+                      request: Request) -> bool:
         label = OBJECTS_LABEL
         if not self._admit(request, "objects", result, label):
             return False
@@ -546,7 +560,7 @@ class TransferController(ToolController):
         crcs = {obj.type_crc for obj in document.objects}
         resolved = {}
 
-        def resolve(name):
+        def resolve(name: str):
             if name not in resolved:
                 crc = _crc_name(name)
                 if crc is not None:
@@ -586,7 +600,7 @@ class TransferController(ToolController):
     def export_all_objects(self, path=None):
         return self.export_objects("all", path)
 
-    def export_objects(self, scope, path=None):
+    def export_objects(self, scope, path=None) -> bool:
         """Write the selected (or every) object as a CSV or JSON table: the
         objects and the values read from the map's parse are taken on the
         GUI thread at the command (before the save dialog); the records are
@@ -634,7 +648,7 @@ class TransferController(ToolController):
                     document=None, inputs=None)
         return True
 
-    def _objects_exported(self, target, title, result, _request):
+    def _objects_exported(self, target, title: str, result, _request) -> bool:
         # The file was written (or not) in the worker: always say which.
         if isinstance(result, Exception):
             self.report("error", f"{title}: {kernel.error_message(result)}; nothing was written")
@@ -644,7 +658,7 @@ class TransferController(ToolController):
 
     # -- a region of another map -------------------------------------------
 
-    def import_region(self, path=None, options=None):
+    def import_region(self, path=None, options=None) -> bool:
         """Copy a rectangle of another land map into this one (P8 X7): the
         source read in the background, the options dialog, the plan in the
         background, the Skip-or-Cancel prompt for objects that cannot be
@@ -665,7 +679,7 @@ class TransferController(ToolController):
                     inputs=inputs)
         return True
 
-    def _region_read(self, job, own, source, request):
+    def _region_read(self, job: _Import, own: bool, source: RegionRefused | SourceMap, request: Request) -> bool:
         label = REGION_LABEL
         if not self._admit(request, "region", source, label):
             return False
@@ -681,7 +695,7 @@ class TransferController(ToolController):
                     inputs=self._inputs(document))
         return True
 
-    def _region_planned(self, job, own, plan, request):
+    def _region_planned(self, job, own, plan, request) -> bool:
         label = REGION_LABEL
         if not self._admit(request, "region", plan, label):
             return False
@@ -723,7 +737,7 @@ class TransferController(ToolController):
         return True
 
 
-def _listed(problems, limit=10):
+def _listed(problems, limit: int = 10):
     """The first ``limit`` problems, then how many more."""
     text = "; ".join(problem.text for problem in problems[:limit])
     if len(problems) > limit:

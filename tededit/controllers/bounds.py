@@ -10,6 +10,8 @@ edit (an Undo) cancel the drag without a write. The corner fields are read
 at idle (``prepare``) so a press reads no field; they are read again only
 after a settings change that idle has not caught up with."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -22,6 +24,11 @@ from .schema import Applicability, Command, Setting, StateSource
 
 if TYPE_CHECKING:
     from ..overlay_shapes import PointXY, WorldBounds
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
+    from .schema import GestureEntry
 
 TOOLTIP = ("In the Select tool, drag an edge of the playable bounds in 2D or 3D (one undo entry per drag); "
            "objects outside the bounds are ringed while this is on")
@@ -42,7 +49,7 @@ class BoundsOverlay:
     drag_edge: str | None = None
 
 
-def _bounds_editable(controller):
+def _bounds_editable(controller: BoundsController) -> Applicability:
     reason = controller.refusal()
     return Applicability.when(not reason, reason)
 
@@ -64,7 +71,7 @@ class BoundsController(ToolController):
                 tooltip=TOOLTIP),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.hover_edge = None
         self.edge = None          # the dragged edge while a drag is open
@@ -76,7 +83,7 @@ class BoundsController(ToolController):
         self._overlay = None
         self._committing = False
 
-    def attached(self):
+    def attached(self) -> None:
         self.changed.connect(self._setting_changed)
         self.session.document_edited.connect(self._edited)
         self.session.document_replaced.connect(self._replaced)
@@ -85,14 +92,16 @@ class BoundsController(ToolController):
 
     # -- state ---------------------------------------------------------------
 
-    def _key(self, doc):
+    def _key(self, doc: MapDocument) -> tuple[MapDocument, object, object]:
         revision = doc.settings_revision
         return doc, revision[0], revision[1]
 
-    def _same_key(self, a, b):
+    def _same_key(self, a: tuple[MapDocument, object, object] | None,
+                  b: tuple[MapDocument, object, object] | None) -> bool:
         return a is not None and b is not None and len(a) == len(b) and all(x is y for x, y in zip(a, b))
 
-    def corners(self, *, read=True):
+    def corners(self, *, read: bool = True,
+                ) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None] | None:
         """(old_min, old_max) of the corner fields (each None in an unknown
         form), or None without a map. The idle read is reused while the
         settings are unchanged; a stale one is read again only if ``read``."""
@@ -115,12 +124,12 @@ class BoundsController(ToolController):
         self._corners = (key, values)
         return values
 
-    def frame(self):
+    def frame(self) -> WorldBounds | None:
         """((x lo, y lo), (x hi, y hi)) the handles work in, read with the
         corners; None when the map's frame is unreadable."""
         return self._frame[0] if self.corners() is not None else None
 
-    def prepare(self):
+    def prepare(self) -> None:
         """Read the corner fields and the object positions at idle, so a
         press, a move or a release reads neither."""
         doc = self.session.map_document
@@ -131,11 +140,11 @@ class BoundsController(ToolController):
         self.request_refresh()
         self._push()
 
-    def _schedule_prepare(self):
+    def _schedule_prepare(self) -> None:
         from ..ui.timers import call_later
         call_later(0, self, self.prepare)
 
-    def refusal(self):
+    def refusal(self) -> str:
         doc = self.session.map_document
         if doc is None:
             return NO_MAP
@@ -154,20 +163,20 @@ class BoundsController(ToolController):
             return OUTSIDE
         return ""
 
-    def active(self):
+    def active(self) -> bool:
         return bool(self.get("handles")) and not self.refusal()
 
-    def rect(self):
+    def rect(self) -> WorldBounds | None:
         """The committed rectangle, or None when it cannot be dragged."""
         corners = self.corners()
         if corners is None or corners[0] is None or corners[1] is None:
             return None
         return bounds_edit.rect_of(*corners)
 
-    def dragging(self):
+    def dragging(self) -> bool:
         return self.edge is not None
 
-    def _limits(self, doc):
+    def _limits(self, doc: MapDocument) -> tuple[tuple[float, float, float, float], float]:
         """(x lo, x hi, y lo, y hi) from the frame read with the corners
         (the handles are unavailable without one), and the snap."""
         (x0, y0), (x1, y1) = self.frame()
@@ -175,7 +184,7 @@ class BoundsController(ToolController):
 
     # -- triggers ------------------------------------------------------------
 
-    def _setting_changed(self, name):
+    def _setting_changed(self, name: str) -> None:
         if name != "handles":
             return
         if self.get("handles"):
@@ -185,17 +194,17 @@ class BoundsController(ToolController):
             self.hover_edge = None
         self._push()
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name == "tool":
             self.cancel()
             self.set_hover(None)
 
-    def _objects_changed(self, name):
+    def _objects_changed(self, name: str) -> None:
         if name == "mode":
             self.cancel()
             self.set_hover(None)
 
-    def _edited(self, kind, document):
+    def _edited(self, kind: str, document) -> None:
         if kind != "map" or getattr(document, "saving", False):
             return
         if not self._committing:
@@ -208,7 +217,7 @@ class BoundsController(ToolController):
             self._outside = None
         self._push()
 
-    def _replaced(self, kind, _document):
+    def _replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         self.cancel()
@@ -219,7 +228,7 @@ class BoundsController(ToolController):
         self._push()
         self.request_refresh()
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.cancel()
 
@@ -228,17 +237,17 @@ class BoundsController(ToolController):
     def toggle(self):
         return self.set("handles", not self.get("handles"))
 
-    def gesture_available(self, entry):
+    def gesture_available(self, entry: GestureEntry) -> bool:
         if entry.operation_id == "bounds.edge":
             return self.hover_edge is not None and self.active()
         return True
 
-    def set_hover(self, edge):
+    def set_hover(self, edge: str | None) -> None:
         if edge != self.hover_edge:
             self.hover_edge = edge
             self._push()
 
-    def begin(self, edge, origin=None):
+    def begin(self, edge: str, origin: tuple[float, float] | None = None) -> bool:
         """Start dragging ``edge``. With ``origin`` (the press's world x, y)
         the edge moves by the pointer's travel from it, so a release where
         the press was writes nothing; without it the edge follows the
@@ -251,7 +260,7 @@ class BoundsController(ToolController):
         self._push()
         return True
 
-    def drag(self, x, y):
+    def drag(self, x: float, y: float) -> bool:
         doc = self.session.map_document
         rect = self.rect()
         if self.edge is None or doc is None or rect is None:
@@ -270,7 +279,7 @@ class BoundsController(ToolController):
         self._push()
         return True
 
-    def end(self):
+    def end(self) -> bool:
         """Commit the draft: one "Playable bounds" entry; False with no entry
         when it equals the committed rectangle or the write is refused."""
         edge, draft = self.edge, self.draft
@@ -294,7 +303,7 @@ class BoundsController(ToolController):
             self.hub.notify_actions()
         return changed
 
-    def cancel(self):
+    def cancel(self) -> bool:
         """Drop an open drag without a write."""
         if self.edge is None:
             return False
@@ -305,7 +314,7 @@ class BoundsController(ToolController):
 
     # -- overlay -------------------------------------------------------------
 
-    def _object_positions(self, doc):
+    def _object_positions(self, doc: MapDocument) -> np.ndarray:
         objects = doc.objects
         cached = self._positions
         if cached is None or cached[0] is not objects:
@@ -313,7 +322,7 @@ class BoundsController(ToolController):
             cached = self._positions = (objects, array)
         return cached[1]
 
-    def outside_positions(self, rect):
+    def outside_positions(self, rect: WorldBounds | None) -> tuple[PointXY, ...]:
         """World (x, y) of every object outside ``rect`` (hidden ones too,
         P8-D11), at most OUTSIDE_LIMIT."""
         doc = self.session.map_document
@@ -328,7 +337,7 @@ class BoundsController(ToolController):
         self._outside = (doc.objects, rect, result)
         return result
 
-    def overlay(self):
+    def overlay(self) -> BoundsOverlay | None:
         """The handles' BoundsOverlay, None while the mode is off and no drag
         is open."""
         if not (self.get("handles") or self.edge is not None):
@@ -339,11 +348,11 @@ class BoundsController(ToolController):
         shown = self.draft if self.draft is not None else rect
         return BoundsOverlay(rect, self.draft, self.hover_edge, self.outside_positions(shown), self.edge)
 
-    def _push(self):
+    def _push(self) -> None:
         overlay = self.overlay()
         if overlay != self._overlay:
             self._overlay = overlay
             self.overlay_changed.emit()
 
-    def current_overlay(self):
+    def current_overlay(self) -> BoundsOverlay | None:
         return self._overlay

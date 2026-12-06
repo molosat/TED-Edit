@@ -26,11 +26,18 @@ identity transforms (topology 3), where the engine draws a four-vertex strip
 with float2 positions at +-1.005: the same pixels.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
 
 from .prims import FVF_LINE, LINE_VERTEX
 from .renderer import (CLEAR_DEPTH_DRAW, STATE_SAMPLER, TOPOLOGY_SCREEN, RendererError, UnknownParameterError,
                        clear_colour_draw, copy_target_draw, set_target_draw)
+
+if TYPE_CHECKING:
+    from .terrain_lighting import TerrainLighting
 
 HEAT, BLOOM = "SceneHeat", "SceneBloom"
 # Bloom roles: one SceneBloom instance per pass (tr_set_effect_pass).
@@ -57,29 +64,29 @@ _CORNERS = ((-_EDGE, -_EDGE), (_EDGE, -_EDGE), (-_EDGE, _EDGE),
             (-_EDGE, _EDGE), (_EDGE, -_EDGE), (_EDGE, _EDGE))
 
 
-def bloom_size(width, height):
+def bloom_size(width: int, height: int) -> tuple[int, int]:
     """The bloom targets' size: the frame's scaled by 0.25, truncated
     (DECOMPILED FUN_1400ea210; OBSERVED 567 x 312 for 2271 x 1250)."""
     return max(1, int(width * BLOOM_SCALE)), max(1, int(height * BLOOM_SCALE))
 
 
-def resolution_constants(width, height):
+def resolution_constants(width: int, height: int) -> np.ndarray:
     """m_resolutionConstants for a target: (w, h, 0.5 / w, 0.5 / h)."""
     return np.array((width, height, .5 / width, .5 / height), dtype=np.float32)
 
 
-def quad_vertices():
+def quad_vertices() -> np.ndarray:
     vertices = np.zeros(6, dtype=LINE_VERTEX)
     vertices["position"][:, :2] = _CORNERS
     return vertices
 
 
-def _recoverable(exc):
+def _recoverable(exc: RendererError) -> bool:
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
 class PostScene:
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self.heat, self.bloom = True, False     # the editor's View defaults
         self.heat_debug = False
@@ -96,32 +103,32 @@ class PostScene:
 
     # --- inputs -----------------------------------------------------------
 
-    def set_heat(self, on):
+    def set_heat(self, on: bool) -> None:
         """View > Heat (on by default)."""
         self.heat = bool(on)
 
-    def set_heat_debug(self, on):
+    def set_heat_debug(self, on: bool) -> None:
         """View > Heat Distortions > Heat Debug (off by default)."""
         self.heat_debug = bool(on)
 
-    def set_bloom(self, on):
+    def set_bloom(self, on: bool) -> None:
         """View > Bloom (off by default)."""
         self.bloom = bool(on)
 
-    def set_lighting(self, lighting):
+    def set_lighting(self, lighting: TerrainLighting) -> None:
         self.lighting = lighting
 
     @property
-    def effect_names(self):
+    def effect_names(self) -> tuple[str, ...]:
         return tuple(name for name in (HEAT, BLOOM)
                      if name in self._failed or any(self._name(role) == name for role in self._effects))
 
     @staticmethod
-    def _name(role):
+    def _name(role: str) -> str:
         return HEAT if role == HEAT else BLOOM
 
     @property
-    def failures(self):
+    def failures(self) -> list:
         out = []
         if self.heat and HEAT in self._failed:
             out.append(f"Heat distortion unavailable ({HEAT}: {self._failed[HEAT]})")
@@ -131,10 +138,10 @@ class PostScene:
 
     # --- device resources ---------------------------------------------------
 
-    def _roles(self):
+    def _roles(self) -> tuple[str, ...]:
         return ((HEAT,) if self.heat else ()) + ((BRIGHT, BLUR, COMBINE) if self.bloom else ())
 
-    def _load(self, role):
+    def _load(self, role: str) -> None:
         name = self._name(role)
         if role in self._effects or name in self._failed:
             return
@@ -156,12 +163,12 @@ class PostScene:
         self._effects[role] = effect
         self._bound = self._block_key = None
 
-    def _release_role(self, role):
+    def _release_role(self, role: str) -> None:
         self._drop_blocks()
         self.renderer.release_effect(self._effects.pop(role))
         self._bound = None
 
-    def reload_effect(self, name):
+    def reload_effect(self, name: str) -> bool:
         if name not in self.effect_names:
             return False
         for role in [r for r in self._effects if self._name(r) == name]:
@@ -171,17 +178,17 @@ class PostScene:
             self._load(role)
         return True
 
-    def _drop_blocks(self):
+    def _drop_blocks(self) -> None:
         for block in self._blocks.values():
             self.renderer.delete_param_block(block)
         self._blocks, self._block_key = {}, None
 
-    def _drop_targets(self):
+    def _drop_targets(self) -> None:
         for target in self._targets.values():
             self.renderer.release_texture(target)
         self._targets, self._size, self._bound = {}, None, None
 
-    def clear(self):
+    def clear(self) -> None:
         """Release every device resource (the renderer is being replaced)."""
         self._drop_blocks()
         for effect in self._effects.values():
@@ -193,7 +200,7 @@ class PostScene:
         self._mesh = None
         self._preset = False
 
-    def _ensure_targets(self, width, height):
+    def _ensure_targets(self, width: int, height: int) -> None:
         if self._size == (width, height) and self._targets:
             return
         small = bloom_size(width, height)
@@ -210,7 +217,7 @@ class PostScene:
         self._drop_targets()
         self._targets, self._size = created, (width, height)
 
-    def _bind(self):
+    def _bind(self) -> None:
         """Each instance samples fixed targets: the heat quad the scene and
         distortion copies, the bright pass the scene copy, the combine the
         last blur target; the blur's source alternates, so it is a block
@@ -227,7 +234,7 @@ class PostScene:
                     self.renderer.set_texture(self._effects[role], name, target)
         self._bound = key
 
-    def _record(self, effect, values, textures=()):
+    def _record(self, effect: int, values: tuple[tuple[str, float | np.ndarray], ...], textures: tuple = ()) -> int:
         """A D3DX parameter block (textures need one) of float values and
         texture ids; keys the effect lacks are skipped."""
         self.renderer.begin_param_block(effect)
@@ -246,7 +253,7 @@ class PostScene:
             block = self.renderer.end_param_block(effect)
         return block
 
-    def _record_blocks(self):
+    def _record_blocks(self) -> None:
         cutoff, strength, size = self.lighting.bloom if self.lighting is not None else (1., .1, .25)
         key = (self._size, (cutoff, strength, size), tuple(sorted(self._effects.items())),
                tuple(sorted(self._targets.items())))
@@ -276,7 +283,7 @@ class PostScene:
             raise
         self._blocks, self._block_key = blocks, key
 
-    def sync(self, width, height):
+    def sync(self, width: int, height: int) -> None:
         """Load the effects in use, size the targets to the frame and record
         the blocks. A pending device reset (-4) raises and is retried; other
         failures are reported by ``failures`` and leave that pass out.
@@ -294,10 +301,10 @@ class PostScene:
         self._bind()
         self._record_blocks()
 
-    def _quad(self, role, block, preset=-1):
+    def _quad(self, role: str, block: int, preset: int = -1) -> tuple[int, ...]:
         return (self._effects[role], self._mesh, 0, 2, block, preset, -1, -1, TOPOLOGY_SCREEN, -1)
 
-    def draws(self, heat_draws=()):
+    def draws(self, heat_draws: list | tuple = ()) -> list:
         """The frame's tail after the transparent phase: ``heat_draws`` are
         the heat phase's (drawn only while Heat is on and Heat Debug off)."""
         heat = self.heat and HEAT in self._blocks and not self.heat_debug

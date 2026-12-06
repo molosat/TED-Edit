@@ -6,10 +6,13 @@ availability, the sidecar map and the actor-animation preview. Failures report
 at the "notice" level: Legacy shows them in the dock's notice label, as before.
 """
 
+from __future__ import annotations
+
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from pathlib import Path
 from time import perf_counter
+from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
@@ -22,6 +25,10 @@ from .base import ToolController
 from .cinematic_tools import CinematicOverlays, DestinationDrag, Marker, MarkerDrag
 from .schema import Applicability, Command, CommitPolicy, Parameter, Setting, StateSource
 
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..document import MapDocument
+
 LOOK_THROUGH_EDIT = "Leave look-through to edit markers"
 PATH_EXISTS = "A path exists: drag its markers"
 MAX_TOTAL_FRAMES = 3600
@@ -30,7 +37,7 @@ SEED_MARKER_OFFSET_WORLD_UNITS = 50.
 FRAME_SPAN = 100   # Start and End frames keep at least this span (inventory §16.1)
 
 
-def _when(condition, reason):
+def _when(condition: bool, reason: str) -> Applicability:
     return Applicability.when(condition, reason)
 
 
@@ -50,7 +57,7 @@ class PlaybackClock(QObject):
     the 33 ms precise timer feeds it wall-clock time."""
     state_changed = Signal(str)
 
-    def __init__(self, controller):
+    def __init__(self, controller: CinematicsController | EventsController) -> None:
         super().__init__(controller)
         self.controller = controller
         self.state = "stopped"
@@ -61,19 +68,19 @@ class PlaybackClock(QObject):
         self._timer.setInterval(TICK_MS)
         self._timer.timeout.connect(self._timeout)
 
-    def first_frame(self):
+    def first_frame(self) -> int:
         return int(self.controller.first_frame())
 
-    def last_frame(self):
+    def last_frame(self) -> int:
         return int(self.controller.last_frame())
 
-    def _set_state(self, state):
+    def _set_state(self, state: str) -> None:
         if state != self.state:
             self.state = state
             self.state_changed.emit(state)
             self.controller.request_refresh()   # Play/Pause/Stop availability
 
-    def play(self):
+    def play(self) -> bool:
         if self.state == "playing" or self.controller.document is None:
             return False
         if self.state == "stopped":
@@ -84,14 +91,14 @@ class PlaybackClock(QObject):
         self._set_state("playing")
         return True
 
-    def pause(self):
+    def pause(self) -> bool:
         if self.state != "playing":
             return False
         self._timer.stop()
         self._set_state("paused")
         return True
 
-    def stop(self):
+    def stop(self) -> bool:
         if self.state == "stopped":
             return False
         self._timer.stop()
@@ -100,7 +107,7 @@ class PlaybackClock(QObject):
             self.controller.set("frame", self.first_frame())
         return True
 
-    def tick(self, elapsed_s):
+    def tick(self, elapsed_s: float) -> bool:
         """Advance by ``elapsed_s`` of playback; False once the clock is not
         playing (it pauses itself at the last frame)."""
         if self.state != "playing":
@@ -120,22 +127,22 @@ class PlaybackClock(QObject):
         self.controller.set("frame", frame)
         return True
 
-    def _timeout(self):
+    def _timeout(self) -> None:
         now = perf_counter()
         elapsed, self._last = now - (self._last if self._last is not None else now), now
         self.tick(elapsed)
 
 
-def _playable(c):
+def _playable(c: CinematicsController | EventsController) -> Applicability:
     return _when(c.document is not None and c.clock.state != "playing",
                  "Already playing" if c.document is not None else f"Open or create a {c.title.lower()} file")
 
 
-def _pausable(c):
+def _pausable(c: CinematicsController | EventsController) -> Applicability:
     return _when(c.clock.state == "playing", "Not playing")
 
 
-def _stoppable(c):
+def _stoppable(c: CinematicsController) -> Applicability:
     # A capture starts from a stopped clock as a rule, and Stop cancels it (Decision 8).
     return _when(c.clock.state != "stopped" or getattr(c, "capture_job", None) is not None, "Already stopped")
 
@@ -149,14 +156,14 @@ class SequenceController(ToolController):
     unsaved_title = unsaved_text = ""
     open_title = save_title = open_pattern = save_pattern = suffix = ""
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.sidecar = None
         self.store = None
         self._folder = None
         self.clock = PlaybackClock(self)
 
-    def attached(self):
+    def attached(self) -> None:
         if self.store is None:
             self.store = getattr(self.host, "settings", None)
         self.session.document_replaced.connect(self._replaced)
@@ -164,7 +171,7 @@ class SequenceController(ToolController):
         self.session.playback_changed.connect(self._played)
 
     @property
-    def document(self):
+    def document(self) -> CinematicDocument | ReplayDocument | None:
         return self.session.document(self.kind)
 
     def first_frame(self):
@@ -174,62 +181,62 @@ class SequenceController(ToolController):
         return 0
 
     # Playback (Decision 7): the clock's own transitions, as commands.
-    def play(self):
+    def play(self) -> bool:
         return self.clock.play()
 
-    def pause(self):
+    def pause(self) -> bool:
         return self.clock.pause()
 
-    def stop(self):
+    def stop(self) -> bool:
         return self.clock.stop()
 
-    def _replaced(self, kind, document):
+    def _replaced(self, kind: str, document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == self.kind:
             self.clock.stop()   # a replaced document starts over
             self.document_replaced(document)
             self.request_refresh()
             self.updated.emit()
 
-    def _edited(self, kind, document):
+    def _edited(self, kind: str, document) -> None:
         if kind == self.kind:
             self.document_edited()
             self.request_refresh()
             self.updated.emit()
 
-    def _played(self, kind, frame):
+    def _played(self, kind: str, frame: int) -> None:
         if kind == self.kind:
             self.frame_moved()
             self.changed.emit("frame")
             self.updated.emit()
 
-    def document_replaced(self, document):
+    def document_replaced(self, document) -> None:
         pass
 
-    def document_edited(self):
+    def document_edited(self) -> None:
         pass
 
-    def frame_moved(self):
+    def frame_moved(self) -> None:
         pass
 
-    def get(self, name):
+    def get(self, name: str) -> int | str | None:
         if name == "frame":
             return self.session.playback[self.kind]
         return super().get(name)
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: int | str, *, force: bool = False) -> bool:
         if name == "frame":
             self.session.set_playback(self.kind, int(value))
             return True
         return super().set(name, value, force=force)
 
-    def set_sidecar(self, document):
+    def set_sidecar(self, document) -> None:
         self.sidecar = document
         self.hub.request_refresh(self)
 
-    def set_document(self, document):
+    def set_document(self, document: CinematicDocument | ReplayDocument | None) -> None:
         self.session.set_document(self.kind, document)
 
-    def folder(self):
+    def folder(self) -> str:
         if self.store is not None and (last := self.store.value(self.folder_key)):
             return str(last)
         if self._folder:
@@ -238,12 +245,12 @@ class SequenceController(ToolController):
             return str(self.sidecar.path.parent)
         return ""
 
-    def _remember(self, path):
+    def _remember(self, path: Path | str) -> None:
         self._folder = Path(path).parent
         if self.store is not None:
             self.store.setValue(self.folder_key, str(self._folder))
 
-    def _operate(self, operation):
+    def _operate(self, operation: Callable[..., Any]):
         try:
             result = operation()
         except Exception as exc:
@@ -252,14 +259,14 @@ class SequenceController(ToolController):
         self.report("ok", "")
         return result
 
-    def confirm_unsaved(self):
+    def confirm_unsaved(self) -> bool:
         document = self.document
         if document is None or not document.dirty:
             return True
         answer = self.prompts.ask(self.unsaved_title, self.unsaved_text)
         return self.save() if answer == "Save" else answer == "Discard"
 
-    def open(self, path=None):
+    def open(self, path: str | None = None) -> bool:
         if path is None:
             path = self.prompts.choose_open(self.open_title, self.folder(), self.open_pattern)
             if not path:
@@ -275,13 +282,13 @@ class SequenceController(ToolController):
         self.set_document(document)
         return True
 
-    def save(self):
+    def save(self) -> bool:
         document = self.document
         if document is None:
             return False
         return self.save_as() if document.path is None else self.save_path(document.path)
 
-    def save_as(self, path=None):
+    def save_as(self, path: Path | None = None) -> bool:
         if self.document is None:
             return False
         if path is None:
@@ -292,7 +299,7 @@ class SequenceController(ToolController):
             path = str(path) + self.suffix
         return self.save_path(path)
 
-    def save_path(self, path):
+    def save_path(self, path: Path | str) -> bool:
         try:
             self.before_save()
             self.document.save(path)
@@ -303,32 +310,32 @@ class SequenceController(ToolController):
         self.after_save()
         return True
 
-    def before_save(self):
+    def before_save(self) -> None:
         pass
 
-    def after_save(self):
+    def after_save(self) -> None:
         pass
 
-    def undo(self):
+    def undo(self) -> bool:
         return bool(self.document is not None and self.document.undo())
 
-    def redo(self):
+    def redo(self) -> bool:
         return bool(self.document is not None and self.document.redo())
 
 
-def _open(c):
+def _open(c: CinematicsController | EventsController) -> Applicability:
     return _when(c.document is not None, f"Open or create a {c.title.lower()} file")
 
 
-def _undo(c):
+def _undo(c: CinematicsController | EventsController) -> Applicability:
     return _when(c.document is not None and c.document.can_undo, "Nothing to undo")
 
 
-def _redo(c):
+def _redo(c: CinematicsController | EventsController) -> Applicability:
     return _when(c.document is not None and c.document.can_redo, "Nothing to redo")
 
 
-def _file_commands(prefix, label):
+def _file_commands(prefix: str, label: str) -> tuple[Command, Command, Command, Command]:
     path = (Parameter("path", str, label),)
     return (
         Command(f"{prefix}.new", "New", "new", target_document=prefix),
@@ -338,11 +345,11 @@ def _file_commands(prefix, label):
     )
 
 
-def _key_command(test, reason):
+def _key_command(test: Callable[..., Any], reason: str) -> Callable[..., Any]:
     return lambda c: _when(test(c), reason)
 
 
-def _position_key(c):
+def _position_key(c: CinematicsController) -> bool:
     return c.current_key() is not None and c.get("slot") in (0, 1)
 
 
@@ -432,13 +439,13 @@ class CinematicsController(SequenceController):
                 availability=lambda c: c.capture_availability()),
     )
 
-    def first_frame(self):
+    def first_frame(self) -> int | None:
         return self.get("start_frame")
 
-    def last_frame(self):
+    def last_frame(self) -> int | None:
         return self.get("end_frame")
 
-    def neighbour_key(self, direction):
+    def neighbour_key(self, direction: float) -> int | None:
         """The frame of the nearest typed key on the current track before
         (direction -1) or after (+1) the current frame; None without one."""
         document, slot = self.document, self.get("slot")
@@ -449,13 +456,13 @@ class CinematicsController(SequenceController):
         candidates = [f for f in frames if (f < frame if direction < 0 else f > frame)]
         return (max(candidates) if direction < 0 else min(candidates)) if candidates else None
 
-    def previous_key(self):
+    def previous_key(self) -> bool:
         return self._step_key(-1)
 
-    def next_key(self):
+    def next_key(self) -> bool:
         return self._step_key(1)
 
-    def _step_key(self, direction):
+    def _step_key(self, direction: float) -> bool:
         frame = self.neighbour_key(direction)
         if frame is None:
             return False
@@ -471,7 +478,7 @@ class CinematicsController(SequenceController):
         view = getattr(self.host, "terrain_view", None)
         return view if view is not None and callable(getattr(view, "capture_frame", None)) else None
 
-    def capture_availability(self):
+    def capture_availability(self) -> Applicability:
         if self.document is None:
             return _when(False, f"Open or create a {self.title.lower()} file")
         if self.capture_job is not None:
@@ -480,13 +487,13 @@ class CinematicsController(SequenceController):
             return _when(False, "Choose a capture folder")
         return _when(self.capture_view() is not None, "Capture needs the 3D view")
 
-    def choose_capture_folder(self):
+    def choose_capture_folder(self) -> bool:
         folder = self.prompts.choose_folder("Capture folder", self.get("capture_folder") or self.folder())
         if not folder:
             return False
         return self.set("capture_folder", str(folder))
 
-    def capture(self):
+    def capture(self) -> bool:
         state = self.capture_availability()
         if not state.enabled:
             self.report("notice", state.reason)
@@ -505,21 +512,21 @@ class CinematicsController(SequenceController):
         self.capture_progress.emit(0, job.total)
         return True
 
-    def cancel_capture(self):
+    def cancel_capture(self) -> bool:
         job = self.capture_job
         if job is None:
             return False
         job.cancel()
         return True
 
-    def stop(self):
+    def stop(self) -> bool:
         cancelled = self.cancel_capture()    # Decision 8: Stop cancels a running capture
         return super().stop() or cancelled
 
-    def _capture_progress(self, done, total):
+    def _capture_progress(self, done: int, total: int) -> None:
         self.capture_progress.emit(done, total)
 
-    def _capture_finished(self, message):
+    def _capture_finished(self, message: str) -> None:
         job, self.capture_job = self.capture_job, None
         if job is not None:
             job.deleteLater()
@@ -528,7 +535,7 @@ class CinematicsController(SequenceController):
         self.capture_progress.emit(0, 0)
         self.request_refresh()
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.actor_provider = self.replay_document = self._actor_game_data = None
         self._actor_type_name = None
@@ -540,7 +547,7 @@ class CinematicsController(SequenceController):
         self._markers = None   # (key, markers): the last markers() result, keyed on what moves them
         self.capture_job = None   # the running CaptureJob (Decision 8)
 
-    def attached(self):
+    def attached(self) -> None:
         # Any document edit or replacement can move a path: a map edit moves a
         # linked object, a replay edit changes an actor attachment. Connected
         # first, so the updated signal an edit sends (_edited) draws new paths.
@@ -550,11 +557,11 @@ class CinematicsController(SequenceController):
         self.session.record_changed.connect(self._record_changed)
         self.changed.connect(self._setting_changed)
 
-    def _invalidate_paths(self, *_):
+    def _invalidate_paths(self, *_) -> None:
         self._paths = {}
         self._markers = None   # the resolver's inputs (objects, actors, attachments) may have moved
 
-    def _record_changed(self, key, value):
+    def _record_changed(self, key: str, value: int | None) -> None:
         if key == "cinematic.slot":
             self.changed.emit("slot")
         elif key == "cinematic.row":
@@ -563,19 +570,19 @@ class CinematicsController(SequenceController):
         elif key == "replay.row":
             self.updated.emit()   # the selected Move destination marker
 
-    def _setting_changed(self, name):
+    def _setting_changed(self, name: str) -> None:
         if name == "preview_actor_animations":
             self._invalidate_paths()
             self.begin_actor_preview()
         if name in ("look_through", "preview_actor_animations"):
             self.updated.emit()
 
-    def get(self, name):
+    def get(self, name: str) -> int | str | None:
         if name == "slot":
             return self.session.record("cinematic.slot")
         return super().get(name)
 
-    def set(self, name, value, *, force=False):
+    def set(self, name: str, value: int | str, *, force: bool = False) -> bool:
         if name == "slot":
             self.session.set_record("cinematic.slot", value)
             return True
@@ -617,36 +624,36 @@ class CinematicsController(SequenceController):
             self.document.numeric_frame_limit = total
         return True
 
-    def record_value(self, name):
+    def record_value(self, name: str):
         document, slot = self.document, self.get("slot")
         return document.slot(slot).records if document is not None and slot is not None else None
 
-    def commit_record(self, name, value):
+    def commit_record(self, name: str, value) -> bool:
         return False  # key edits go through edit_field
 
-    def document_replaced(self, document):
+    def document_replaced(self, document: CinematicDocument | None) -> None:
         self.cancel_capture()     # a run renders the document it started with; a new one or none ends it
         self.cancel_marker_drag()
         self.begin_actor_preview()
         if document is None:
             self.set("look_through", False)
 
-    def document_edited(self):
+    def document_edited(self) -> None:
         self.begin_actor_preview()
 
-    def frame_moved(self):
+    def frame_moved(self) -> None:
         self.cancel_marker_drag()   # a frame change cancels a drag in progress (§2.4)
         self.begin_actor_preview()
 
-    def before_save(self):
+    def before_save(self) -> None:
         self.cancel_marker_drag()
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.cancel_marker_drag()
 
     # Marker editing (Phase 5 M1: I3, I8, I17). Markers are world positions.
-    def key_row_at(self, slot, frame):
+    def key_row_at(self, slot: int, frame: int) -> int | None:
         """The index of the typed key at ``frame`` on ``slot``, else None."""
         document = self.document
         if document is None or slot not in TRACK_NAMES:
@@ -660,12 +667,12 @@ class CinematicsController(SequenceController):
                 return row
         return None
 
-    def has_path(self):
+    def has_path(self) -> bool:
         """Whether either position track holds a typed key (seeding needs none)."""
         document = self.document
         return document is not None and any(m.kind == "key" for m in self.markers())
 
-    def markers(self):
+    def markers(self) -> tuple:
         """Pickable markers at the current frame: the evaluated camera and
         target, every typed Camera/Target key and the selected Move event's
         destination."""
@@ -699,7 +706,7 @@ class CinematicsController(SequenceController):
         self._markers = (memo_key, tuple(found))
         return self._markers[1]
 
-    def paths(self):
+    def paths(self) -> tuple[tuple, tuple]:
         """The sampled camera and target paths, rebuilt only when a document
         changes (Decision 5), so playback never resamples them."""
         document = self.document
@@ -709,7 +716,7 @@ class CinematicsController(SequenceController):
             self._paths = {slot: path_polylines(document, slot, resolver=self.resolver) for slot in (0, 1)}
         return self._paths[0], self._paths[1]
 
-    def overlay_state(self):
+    def overlay_state(self) -> CinematicOverlays:
         document = self.document
         if document is None:
             return CinematicOverlays()
@@ -726,7 +733,7 @@ class CinematicsController(SequenceController):
                                  tuple((m.slot, m.row, m.position) for m in markers if m.kind == "key"),
                                  selected, drag, next((m.position for m in markers if m.kind == "event"), None))
 
-    def _marker_edits_allowed(self):
+    def _marker_edits_allowed(self) -> bool:
         if self.document is None:
             self.report("notice", f"Open or create a {self.title.lower()} file")
             return False
@@ -752,7 +759,7 @@ class CinematicsController(SequenceController):
         self._select_row(row)
         return True
 
-    def begin_marker_drag(self, marker):
+    def begin_marker_drag(self, marker: Marker) -> bool:
         if not self._marker_edits_allowed():
             return False
         self.clock.pause()   # Decision 3: a press during playback pauses at this frame and drags; never refused
@@ -781,7 +788,7 @@ class CinematicsController(SequenceController):
         self.report("ok", "")
         return True
 
-    def drag_marker_to(self, x, y, ground_z, *, dz=None):
+    def drag_marker_to(self, x: float, y: float, ground_z: float | None, *, dz: float | None = None) -> None:
         """Move the dragged marker: x, y from the ground hit with z kept at or
         above the terrain; Preserve Z keeps the key's z (Decision 3: max(key z,
         ground z), so a hill crossed on the way never ratchets z up); ``dz``
@@ -801,19 +808,19 @@ class CinematicsController(SequenceController):
         z = max(drag.base_z, ground) if self.get("preserve_z") else ground
         drag.position = (float(x), float(y), z)
 
-    def cancel_marker_drag(self):
+    def cancel_marker_drag(self) -> None:
         if self.drag is not None:
             self.drag = None
             self.gesture_cancelled.emit()
 
-    def end_marker_drag(self):
+    def end_marker_drag(self) -> bool:
         drag, self.drag = self.drag, None
         document = self.document
         if drag is None or document is None or drag.position == drag.origin:
             return False
         frame = self.get("frame")
 
-        def operation():
+        def operation() -> int:
             with document.transaction():
                 row = drag.row if drag.row is not None else document.add_key(drag.slot, frame)
                 key = document.key(drag.slot, row)
@@ -827,7 +834,7 @@ class CinematicsController(SequenceController):
         self._select_row(row)
         return row is not None
 
-    def _linked_offset(self, key, drop):
+    def _linked_offset(self, key, drop: tuple[float, float, float]) -> tuple[float, float, float] | None:
         """For a linked key, the vector3 whose resolved position is ``drop``
         (the inverse of resolve_position); None for an unlinked key or when
         the linked object cannot be resolved."""
@@ -844,7 +851,7 @@ class CinematicsController(SequenceController):
             return tuple(a - b for a, b in zip(drop, result[2]))
         return rotate_z(tuple(a - b for a, b in zip(drop, position)), -heading)
 
-    def link_object(self, objectid):
+    def link_object(self, objectid: int) -> bool:
         """Ctrl+LMB on an object (I8): link the selected Camera/Target key to it."""
         if not self._marker_edits_allowed():
             return False
@@ -858,7 +865,7 @@ class CinematicsController(SequenceController):
             return False
         document, slot, row = self.document, self.get("slot"), self.session.record("cinematic.row", -1)
 
-        def operation():
+        def operation() -> int:
             with document.transaction():
                 if document.key(slot, row).index != -1:
                     document.unlink_key(slot, row)
@@ -866,13 +873,13 @@ class CinematicsController(SequenceController):
                 return row
         return self._operate(operation) is not None
 
-    def set_sidecar(self, document):
+    def set_sidecar(self, document: MapDocument | None) -> None:
         self.sidecar = document
         self._invalidate_paths()
         self.begin_actor_preview()
         self.hub.request_refresh(self)
 
-    def new(self):
+    def new(self) -> None:
         if self.confirm_unsaved():
             self.set_document(CinematicDocument.new())
 
@@ -886,7 +893,7 @@ class CinematicsController(SequenceController):
         except (IndexError, ValueError):
             return None
 
-    def _select_row(self, index):
+    def _select_row(self, index: int | None) -> None:
         if index is not None:
             self.session.set_record("cinematic.row", index)
 
@@ -913,8 +920,9 @@ class CinematicsController(SequenceController):
         row = self.session.record("cinematic.row", -1)
         return self._operate(lambda: self.document.delete_key(self.get("slot"), row))
 
-    def edit_field(self, row, field, value, axis=None):
-        def operation():
+    def edit_field(self, row: int, field: str, value: float | tuple[float, float, float],
+                   axis: int | None = None) -> int | None:
+        def operation() -> int | None:
             if axis is not None:
                 vector = list(getattr(self.document.key(self.get("slot"), row), field))
                 vector[axis] = value
@@ -942,8 +950,9 @@ class CinematicsController(SequenceController):
         return self._operate(lambda: self.document.unlink_key(self.get("slot"), row))
 
     # Actor-animation preview (formerly in the dock).
-    def set_actor_context(self, game_data=None, replay_document=None, type_name=None, names=None,
-                          actor_provider=None):
+    def set_actor_context(self, game_data=None, replay_document: ReplayDocument | None = None,
+                          type_name: Callable[..., Any] | None = None, names: dict | None = None,
+                          actor_provider=None) -> None:
         if game_data is not self._actor_game_data or actor_provider is not None:
             self._actor_game_data = game_data
             self.actor_provider = actor_provider or (CinematicActors(game_data) if game_data is not None else None)
@@ -959,17 +968,17 @@ class CinematicsController(SequenceController):
         self._actor_names = names
         self.begin_actor_preview()
 
-    def begin_actor_preview(self):
+    def begin_actor_preview(self) -> None:
         self._actor_results.clear()
         self.actor_notes.clear()
         self.notes_changed.emit()
 
-    def _actor_note(self, text):
+    def _actor_note(self, text: str) -> None:
         if text and text not in self.actor_notes:
             self.actor_notes.append(text)
         self.notes_changed.emit()
 
-    def resolver(self, objectid):
+    def resolver(self, objectid: int) -> tuple[float | tuple[float, float, float], ...] | None:
         if self.sidecar is None:
             return None
         try:
@@ -1023,13 +1032,13 @@ class CinematicsController(SequenceController):
         return sample
 
     # Decision 6: V, C and T. Plain setting writes; the registry gates them on an open cinematic.
-    def toggle_look_through(self):
+    def toggle_look_through(self) -> bool:
         return self.set("look_through", not self.get("look_through"))
 
-    def camera_track(self):
+    def camera_track(self) -> bool:
         return self.set("slot", 0)
 
-    def target_track(self):
+    def target_track(self) -> bool:
         return self.set("slot", 1)
 
     @property
@@ -1040,7 +1049,7 @@ class CinematicsController(SequenceController):
         return self._actor_names.get(type_crc, "")
 
 
-def _entry_selected(c):
+def _entry_selected(c: EventsController) -> bool:
     return c.selected_entry() is not None
 
 
@@ -1105,7 +1114,7 @@ class EventsController(SequenceController):
 
     gesture_cancelled = Signal()
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.destination_drag = None
         # Set while Total Frames writes the replay header, so the cinematic frame-range echo of that write is ignored.
@@ -1156,24 +1165,24 @@ class EventsController(SequenceController):
             return
         self.hub.objects.select([object_id], mode="add" if additive else "replace")
 
-    def first_frame(self):
+    def first_frame(self) -> int:
         return 0
 
-    def last_frame(self):
+    def last_frame(self) -> int:
         return self.get("total_frames")
 
-    def record_value(self, name):
+    def record_value(self, name: str) -> int | None:
         document = self.document
         if name == "total_frames":
             return document.frame_count if document is not None and document.frame_count is not None else 600
         return document.entries if document is not None else None
 
-    def commit_record(self, name, value):
+    def commit_record(self, name: str, value: int) -> bool:
         if name != "total_frames" or self.document is None:
             return False
         return self._operate(lambda: self.document.set_frame_count(value) or True) is not None
 
-    def document_replaced(self, document):
+    def document_replaced(self, document: ReplayDocument | None) -> None:
         self.cancel_destination_drag()
         if document is not None and self.sidecar is not None:
             document.set_is_space(self.sidecar.kind == "space")
@@ -1189,12 +1198,12 @@ class EventsController(SequenceController):
                     self._syncing_total = False
         self.changed.emit("total_frames")
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         super().close_transients()
         self.cancel_destination_drag()
 
     # The selected Move event's destination marker drag (I5).
-    def begin_destination_drag(self, row):
+    def begin_destination_drag(self, row: int) -> bool:
         self.cancel_destination_drag()
         document = self.document
         if document is None:
@@ -1214,16 +1223,16 @@ class EventsController(SequenceController):
         self.report("ok", "")
         return True
 
-    def drag_destination_to(self, x, y, z):
+    def drag_destination_to(self, x: float, y: float, z: float) -> None:
         if self.destination_drag is not None:
             self.destination_drag.position = (float(x), float(y), float(z))
 
-    def cancel_destination_drag(self):
+    def cancel_destination_drag(self) -> None:
         if self.destination_drag is not None:
             self.destination_drag = None
             self.gesture_cancelled.emit()
 
-    def end_destination_drag(self):
+    def end_destination_drag(self) -> bool:
         drag, self.destination_drag = self.destination_drag, None
         if drag is None or self.document is None or drag.position == drag.origin:
             return False
@@ -1241,31 +1250,31 @@ class EventsController(SequenceController):
                 self._syncing_total = False
         self.changed.emit("total_frames")
 
-    def set_sidecar(self, document):
+    def set_sidecar(self, document) -> None:
         self.sidecar = document
         if self.document is not None:
             self.document.set_is_space(document is not None and document.kind == "space")
         self.request_refresh()
 
-    def before_save(self):
+    def before_save(self) -> None:
         if self.sidecar is not None:
             self.document.set_map_path(self.sidecar.path.resolve())
 
-    def after_save(self):
+    def after_save(self) -> None:
         self.report("ok", "")
 
-    def new(self):
+    def new(self) -> None:
         if self.confirm_unsaved():
             path = str(self.sidecar.path.resolve()) if self.sidecar else ""
             self._operate(lambda: self.set_document(ReplayDocument.new(
                 path, frame_count=self.hub.cinematics.get("total_frames"),
                 is_space=self.sidecar is not None and self.sidecar.kind == "space")))
 
-    def selected_row(self):
+    def selected_row(self) -> int:
         row = self.session.record("replay.row", -1)
         return -1 if row is None else row
 
-    def selected_entry(self):
+    def selected_entry(self) -> ReplayEntry | None:
         if self.document is not None:
             try:
                 return self.document.entry(self.selected_row())
@@ -1273,14 +1282,14 @@ class EventsController(SequenceController):
                 pass
         return None
 
-    def entry_type(self):
+    def entry_type(self) -> str | None:
         entry = self.selected_entry()
         return entry.type if entry is not None else None
 
-    def selected_ids(self):
+    def selected_ids(self) -> list:
         return sorted(getattr(self.sidecar, "selection", ()))
 
-    def _select_row(self, index):
+    def _select_row(self, index: int | None) -> None:
         if index is not None:
             self.session.set_record("replay.row", index)
             # Explicit edits select and seek their result, including when the
@@ -1306,12 +1315,12 @@ class EventsController(SequenceController):
     def delete_event(self):
         return self._operate(lambda: self.document.delete_entry(self.selected_row()))
 
-    def edit_field(self, row, field, value):
+    def edit_field(self, row: int, field: str, value: int | str) -> int:
         index = self._operate(lambda: self.document.set_entry_field(row, field, value))
         self._select_row(index)
         return index
 
-    def set_hard_point_name(self, row, name):
+    def set_hard_point_name(self, row, name: str):
         return self._operate(lambda: self.document.set_entry_field(row, "hard_point", hard_point_crc(name)))
 
     def objects_from_selection(self):
@@ -1320,7 +1329,7 @@ class EventsController(SequenceController):
     def target_from_selection(self):
         return self.edit_field(self.selected_row(), "target", self.selected_ids()[0])
 
-    def position_from_selection(self):
+    def position_from_selection(self) -> int:
         row = self.selected_row()
         position = self.sidecar.object(self.selected_ids()[0]).position
         return self._operate(lambda: self.document.set_entry_field(row, "position", position))

@@ -7,11 +7,11 @@ name = "tededit"
 version = "0.1.0"
 description = "Map editor for Star Wars: Empire at War and Forces of Corruption"
 license = "MIT"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = ["numpy", "PySide6", "PyOpenGL", "mcp>=2.3,<3"]
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest", "pytest-xdist", "Pillow"]
 
 [project.gui-scripts]
 tededit = "tededit.__main__:main"

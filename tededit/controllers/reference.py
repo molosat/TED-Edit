@@ -17,6 +17,8 @@ import os
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 import numpy as np
 from PySide6.QtCore import Signal
@@ -26,6 +28,14 @@ from ..sidecar import section_unreadable
 from .base import ToolController
 from .requests import Request
 from .schema import Applicability, Command
+
+if TYPE_CHECKING:
+    from . import Controllers
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..reference_image import Placement
+    from ..replay import ReplayDocument
+    from PySide6.QtGui import QImage
 
 LABEL = "Reference image"
 REMOVE_LABEL = "Remove reference image"
@@ -46,7 +56,7 @@ class DecodedImage:
     rgba_3d: np.ndarray       # (h, w, 4) uint8, at most TEXTURE_MAX_SIDE - 2 a side
 
 
-def _rgba(image) -> np.ndarray:
+def _rgba(image: QImage) -> np.ndarray:
     """A copy of a Format_RGBA8888 QImage as (h, w, 4) uint8. Always a copy:
     the buffer is the QImage's (a scaled one is freed when decode returns),
     and ascontiguousarray of an already contiguous slice is a view of it."""
@@ -55,7 +65,7 @@ def _rgba(image) -> np.ndarray:
     return data[:, :width * 4].reshape(height, width, 4).copy()
 
 
-def decode(path) -> DecodedImage:
+def decode(path: Path | str) -> DecodedImage:
     """The worker: a PNG's header checked before it is decoded, then the 2D
     and 3D copies. Raises with the reason a user reads."""
     from PySide6.QtCore import Qt
@@ -78,7 +88,7 @@ def decode(path) -> DecodedImage:
         raise ValueError(f"{name} could not be decoded ({reader.errorString()})")
     image = image.convertToFormat(QImage.Format.Format_RGBA8888)
 
-    def fitted(side):
+    def fitted(side: int) -> QImage:
         if max(image.width(), image.height()) <= side:
             return image
         return image.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio,
@@ -109,7 +119,7 @@ class ReferenceController(ToolController):
                 tooltip="Remove the reference image from the map's sidecar"),
     )
 
-    def __init__(self, hub):
+    def __init__(self, hub: Controllers) -> None:
         super().__init__(hub)
         self.decoded: DecodedImage | None = None
         self._serial = 0
@@ -120,11 +130,11 @@ class ReferenceController(ToolController):
         self._noted = set()          # paths whose stretch was said
         self._seen = None            # the placement image_changed last announced
 
-    def attached(self):
+    def attached(self) -> None:
         self.session.document_replaced.connect(self._document_replaced)
         self.session.document_edited.connect(self._document_edited)
 
-    def _document_replaced(self, kind, _document):
+    def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self._latest.clear()     # every request read the old document
             self._showing = None
@@ -134,42 +144,42 @@ class ReferenceController(ToolController):
             self._announce()
             self.availability_changed.emit()
 
-    def _document_edited(self, kind, _document):
+    def _document_edited(self, kind: str, _document) -> None:
         if kind == "map":
             self._sync_shown()
             self._announce()
             self.availability_changed.emit()
 
-    def _announce(self):
+    def _announce(self) -> None:
         placement = self.placement()
         if placement != self._seen:
             self._seen = placement
             self.image_changed.emit()
 
-    def game_changed(self):
+    def game_changed(self) -> None:
         """A game switch reads nothing here: the requests stand."""
 
     # -- state ---------------------------------------------------------------
 
-    def placement(self):
+    def placement(self) -> Placement | None:
         doc = self.session.map_document
         sidecar = getattr(doc, "sidecar", None)
         return None if sidecar is None else sidecar.reference
 
-    def shown(self):
+    def shown(self) -> tuple[DecodedImage, Placement] | None:
         """(decoded image, placement) to draw, or None."""
         placement, decoded = self.placement(), self.decoded
         if placement is None or decoded is None or decoded.path != placement.path or not self._land():
             return None
         return decoded, placement
 
-    def _land(self):
+    def _land(self) -> bool:
         doc = self.session.map_document
         # getattr: a model-only window's document has neither (the other controllers' rule).
         return (doc is not None and getattr(doc, "kind", None) == "land"
                 and getattr(doc, "heights", None) is not None)
 
-    def _refusal(self, *, placed=False, unlocked=False):
+    def _refusal(self, *, placed: bool = False, unlocked: bool = False) -> str | None:
         """The reason a reference command is refused now, or None."""
         doc = self.session.map_document
         if doc is None:
@@ -187,26 +197,26 @@ class ReferenceController(ToolController):
             return LOCKED
         return None
 
-    def _state(self, **kwargs):
+    def _state(self, **kwargs) -> Applicability:
         reason = self._refusal(**kwargs)
         return Applicability.when(reason is None, reason or "", reason)
 
-    def _loadable(self):
+    def _loadable(self) -> Applicability:
         return self._state(unlocked=True)
 
-    def _editable(self):
+    def _editable(self) -> Applicability:
         return self._state(placed=True, unlocked=True)
 
-    def _lockable(self):
+    def _lockable(self) -> Applicability:
         return self._state(placed=True)
 
-    def _refused(self, **kwargs):
+    def _refused(self, **kwargs) -> bool:
         reason = self._refusal(**kwargs)
         if reason:
             self.report("warning", reason)
         return reason is not None
 
-    def _write(self, placement, label, **kwargs):
+    def _write(self, placement: Placement, label: str, **kwargs) -> bool:
         """Record ``placement`` as one entry, reading the state again first."""
         reason = self._refusal(**kwargs)
         if reason:
@@ -220,7 +230,8 @@ class ReferenceController(ToolController):
 
     # -- requests ------------------------------------------------------------
 
-    def _start(self, kind, operation, handler, document, inputs):
+    def _start(self, kind: str, operation: Callable[..., Any], handler: Callable[..., Any], document: MapDocument,
+               inputs: str) -> Request:
         self._serial += 1
         request = Request(handler, self._serial, document, inputs)
         self._latest[kind] = request
@@ -235,7 +246,7 @@ class ReferenceController(ToolController):
             request.deliver(result)
         return request
 
-    def _fresh(self, kind, request):
+    def _fresh(self, kind: str, request: Request) -> bool:
         """Only the latest request of its kind applies; replacing the map
         forgets every request (_document_replaced), so it read this map."""
         if self._latest.get(kind) is not request:
@@ -245,7 +256,7 @@ class ReferenceController(ToolController):
 
     # -- commands ------------------------------------------------------------
 
-    def load(self, path=None):
+    def load(self, path=None) -> bool:
         if self._refused(unlocked=True):
             return False
         doc = self.session.map_document
@@ -257,7 +268,7 @@ class ReferenceController(ToolController):
         self._start("load", partial(decode, path), self._loaded, doc, path)
         return True
 
-    def _loaded(self, result, request):
+    def _loaded(self, result: ValueError | DecodedImage, request: Request) -> bool:
         if not self._fresh("load", request):
             return False
         if isinstance(result, Exception):
@@ -278,7 +289,7 @@ class ReferenceController(ToolController):
         self.image_changed.emit()
         return True
 
-    def place(self):
+    def place(self) -> bool:
         if self._refused(placed=True, unlocked=True):
             return False
         placement = self.placement()
@@ -301,7 +312,7 @@ class ReferenceController(ToolController):
         x, y, scale = ri.fit(placement.width, placement.height, self.session.map_document.heights.shape)
         return self._write(replace(placement, x=x, y=y, scale=scale), LABEL, placed=True, unlocked=True)
 
-    def lock(self):
+    def lock(self) -> bool:
         if self._refused(placed=True):
             return False
         placement = self.placement()
@@ -312,7 +323,7 @@ class ReferenceController(ToolController):
 
     # -- showing -------------------------------------------------------------
 
-    def _sync_shown(self):
+    def _sync_shown(self) -> None:
         """Decode the recorded file when it is not the one held: at open, at
         undo or redo, after a map switch. A file that failed is not read
         again for the same map and path."""
@@ -337,7 +348,7 @@ class ReferenceController(ToolController):
         self._showing = key
         self._start("show", partial(decode, placement.path), self._shown, doc, placement.path)
 
-    def _shown(self, result, request):
+    def _shown(self, result: FileNotFoundError | DecodedImage, request: Request) -> bool:
         if not self._fresh("show", request):
             return False
         self._showing = None
@@ -357,7 +368,7 @@ class ReferenceController(ToolController):
         self.image_changed.emit()
         return True
 
-    def _note_size(self, doc, placement):
+    def _note_size(self, doc: MapDocument, placement: Placement) -> None:
         decoded = self.decoded
         if (decoded.width, decoded.height) != (placement.width, placement.height) and placement.path not in self._noted:
             self._noted.add(placement.path)

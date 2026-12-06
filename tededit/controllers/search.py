@@ -1,5 +1,11 @@
 """Small metadata-only matcher shared by the palette and registry."""
+
+from __future__ import annotations
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .schema import Registry
 
 
 @dataclass(frozen=True)
@@ -41,13 +47,13 @@ def fuzzy_score(query: str, text: str) -> float | None:
     return max(previous.values()) - len(text) * .01
 
 
-def search_registry(registry, text: str, limit: int = 50) -> list[SearchEntry]:
+def search_registry(registry: Registry, text: str, limit: int = 50) -> list[SearchEntry]:
     """Only labels/aliases and already-held slot names; never evaluate commands.
 
     Availability belongs to execution. In particular, opening or filtering a
     palette must not ask a document to serialize, stage, or read environment.
     """
-    def entry(kind, identity, label, alias=None):
+    def entry(kind: str, identity: str, label: str, alias: str | None = None) -> SearchEntry | None:
         label = label.replace("&", "")
         primary = fuzzy_score(text, label)
         secondary = fuzzy_score(text, alias) if alias else None

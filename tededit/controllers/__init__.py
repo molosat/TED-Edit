@@ -6,6 +6,10 @@ holds what they share: the raster window a running edit touches (read by the
 main window's document callback) and, from verification criteria, the brush stroke engine.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from .base import Prompts, ToolController  # noqa: F401  (re-exported)
 from .schema import Registry
 from .. import kernel
@@ -14,7 +18,7 @@ CONTROLLER_CLASSES = []
 
 
 class Controllers:
-    def __init__(self, session, host=None, prompts=None):
+    def __init__(self, session: Session, host=None, prompts: Prompts | QtPrompts | None = None) -> None:
         self.session = session
         self.host = host
         self.prompts = prompts if prompts is not None else Prompts()
@@ -38,13 +42,13 @@ class Controllers:
         if hasattr(self, "objects") and hasattr(self, "view"):
             self.view.visibility_changed.connect(self.objects.reconcile_visibility)
 
-    def _document_replaced(self, kind, document):
+    def _document_replaced(self, kind: str, document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map" and hasattr(self, "objects"):
             self.objects.document_changed(replaced=True)
         if kind == "map" and hasattr(self, "decals"):
             self.decals.document_changed(document, replaced=True)
 
-    def _document_edited(self, kind, document):
+    def _document_edited(self, kind: str, document) -> None:
         change = getattr(document, "change", None) if kind == "map" else None
         if kind == "map" and hasattr(self, "objects"):
             self.objects.document_changed(change=change)
@@ -52,7 +56,7 @@ class Controllers:
             self._sync_feature_records(document)
             self.decals.document_changed(document)
 
-    def _sync_feature_records(self, document):
+    def _sync_feature_records(self, document: MapDocument | None) -> None:
         """Feature controllers read the edited records at once; the window's full
         reconfigure follows with the rebuilt model."""
         from dataclasses import replace
@@ -62,29 +66,29 @@ class Controllers:
                 controller.model = replace(model, decals=document.decals, tracks=document.tracks,
                                            zones=document.zones)
 
-    def all(self):
+    def all(self) -> tuple:
         return tuple(self._items)
 
-    def by_id(self, controller_id):
+    def by_id(self, controller_id: str):
         return self.registry.controller(controller_id)
 
 
-    def for_tool(self, tool):
+    def for_tool(self, tool: str):
         return next((c for c in self._items if tool in (*c.legacy_tools, *c.session_tools)), None)
 
-    def brush_for(self, tool):
+    def brush_for(self, tool: str | None) -> Brush | None:
         from .terrain import family_of
         family = family_of(tool)
         return self.by_id(family).brush() if family else None
 
-    def notify_actions(self):
+    def notify_actions(self) -> None:
         update = getattr(self.host, "_request_actions", None)
         if update is None:
             update = getattr(self.host, "_update_actions", None)
         if callable(update):
             update()
 
-    def end_stroke(self):
+    def end_stroke(self) -> bool:
         """Prepare the captured document before its single commit, then clear gestures."""
         if self._ending_stroke:
             return False
@@ -122,39 +126,39 @@ class Controllers:
             self._ending_stroke = False
 
 
-    def close_transients(self):
+    def close_transients(self) -> None:
         self.close_strokes()
         for controller in self._items:
             controller.close_transients()
 
-    def refresh(self):
+    def refresh(self) -> None:
         if self.defer_refresh:
             return
         for controller in self._items:
             controller.refresh()
 
-    def request_refresh(self, controller):
+    def request_refresh(self, controller) -> None:
         if not self.defer_refresh:
             controller.refresh()
 
-    def view_moved(self):
+    def view_moved(self) -> None:
         """The view's camera or centre moved: the controllers with a command
         whose availability reads the view (Command.reads_view) re-check it."""
         for controller in self._items:
             if any(command.reads_view for command in controller.COMMANDS):
                 controller.view_availability_changed.emit()
 
-    def close_strokes(self):
+    def close_strokes(self) -> bool:
         return self.end_stroke()
 
-    def configure_tools(self, document, codes):
+    def configure_tools(self, document: MapDocument | None, codes: dict | tuple) -> None:
         """What ToolsDock.configure(document, codes) configured before controllers."""
         self.end_stroke()
         self.passability.set_codes(codes)
         for controller in (self.height, self.texture, self.passability, self.water, self.session_controller):
             controller.configure(document)
 
-    def tool(self):
+    def tool(self) -> str | None:
         """The active tool name (the session controller's tool setting)."""
         return self.session_controller.get("tool")
 
@@ -228,4 +232,12 @@ CONTROLLER_CLASSES.append(GeneratorController)
 from .scripting import ScriptController  # noqa: E402
 CONTROLLER_CLASSES.append(ScriptController)
 from .tactical import TacticalController  # noqa: E402
+
+if TYPE_CHECKING:
+    from ..brushes import Brush
+    from ..cinematic import CinematicDocument
+    from ..document import MapDocument
+    from ..replay import ReplayDocument
+    from ..session import Session
+    from ..ui.prompts import QtPrompts
 CONTROLLER_CLASSES.append(TacticalController)

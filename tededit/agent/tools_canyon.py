@@ -9,7 +9,7 @@ import math
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from functools import partial
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -355,7 +355,7 @@ def _open_canyon_paint_reference(context: AgentContext) -> MapDocument | None:
     return found[1] if found is not None else None
 
 
-def _prepare_generate_canyon(context: AgentContext, arguments: dict[str, Any]) -> None:
+def _prepare_generate_canyon(context: AgentContext, arguments: GenerateCanyonArguments) -> None:
     """generate_canyon's prepare hook: open the planet reference and measure its playable relief once."""
     reference_document: MapDocument | None = _open_canyon_paint_reference(context)
     height_range_world: float | None = None
@@ -827,7 +827,7 @@ class SealedPocket:
 
 def _cut_canyon(
     context: AgentContext,
-    arguments: dict[str, Any],
+    arguments: GenerateCanyonArguments,
     parameters: CanyonParameters,
     held: np.ndarray,
     crossing_count: int,
@@ -1048,7 +1048,7 @@ def _list_sealed_ground_warnings(
     return warnings
 
 
-def generate_canyon(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def generate_canyon(context: AgentContext, arguments: GenerateCanyonArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     landform_class: str = arguments["landform_class"]
     prepared: CanyonReference = _PREPARED_CANYON_REFERENCES.pop(document)
@@ -1282,6 +1282,24 @@ def generate_canyon(context: AgentContext, arguments: dict[str, Any]) -> ToolRes
             "ford_fill_vertices": 0,
         },
     )
+
+
+class _GenerateCanyonArgumentsRequired(TypedDict):
+    """The keys generate_canyon's schema requires."""
+    landform_class: Literal["broad_desert_valley", "narrow_bedrock_gorge", "stepped_canyon"]
+    points: list[list[float]]
+    seed: int
+
+
+class GenerateCanyonArguments(_GenerateCanyonArgumentsRequired, total=False):
+    """The generate_canyon tool's optional arguments, over the required base (schema in register_canyon_tools)."""
+    depth_world: float
+    floor_width_world: float
+    layer_thickness_world: float
+    bench_width_world: float
+    crossing_count: int
+    crossing_points: list[list[float]]
+    tributary_count: int
 
 
 def register_canyon_tools() -> None:

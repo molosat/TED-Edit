@@ -29,11 +29,14 @@ loader (``ObjectAssets``); this module uploads them and binds constants.
   (shadows.py) adds the darken pass after them.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, replace
 from itertools import compress
 import math
 from pathlib import Path
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -53,6 +56,13 @@ from .renderer import (COPY_FRAME_DRAW, D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORL
 from .scene import solid_texture
 from .terrain_lighting import _read, cloud_planes, terrain_lighting
 from .water import CUBE_SIZE, d3dcolor, fow_texgen
+
+if TYPE_CHECKING:
+    from ..alo import SubMesh
+    from .camera import EditorCamera
+    from .members import MemberInstance
+    from .objects import ObjectDraw, ObjectType
+    from .terrain_lighting import TerrainLighting
 
 # Render state presets (sky 10..13 and 16, water 6/8/9, shadow darken 15, tracks from 32). OBSERVED on
 # every object draw: CULL CW, the environment's fog, colour writes RGB for
@@ -157,11 +167,11 @@ GHOST_FADE_STATES = (
 MEMBER_REACH = 120.
 
 
-def _float_bits(value):
+def _float_bits(value: float) -> int:
     return int(np.array(value, dtype=np.float32).view(np.uint32))
 
 
-def _recoverable(exc):
+def _recoverable(exc: RendererError) -> bool:
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
@@ -198,7 +208,7 @@ class _Flat:
     """The draws whose materials are ready, as arrays (rebuilt when objects
     or materials change)."""
 
-    def __init__(self, entries):
+    def __init__(self, entries: list) -> None:
         n = len(entries)
         self.entries = entries            # [(key, draw, material)]
         self.keys = [e[0] for e in entries]
@@ -287,7 +297,7 @@ class _Flat:
         self.selected = np.zeros(n, dtype=bool)
         self.distance = np.zeros(n)
 
-    def _number_fixed(self):
+    def _number_fixed(self) -> None:
         self.fixed_slots = np.full(len(self.fixed), -1, dtype=np.int64)
         fixed = np.flatnonzero(self.fixed)
         self.fixed_slots[fixed[:OBJECT_FF_LIMIT]] = np.arange(min(len(fixed), OBJECT_FF_LIMIT))
@@ -300,7 +310,7 @@ class _Flat:
     _OBJECT_ARRAYS = ("boxes", "max_lods", "lod_biases", "anchors", "collisions", "object_ids", "last_factors",
                       "last_lods")
 
-    def patched(self, changed, extra):
+    def patched(self, changed: set[int], extra: _Flat) -> _Flat:
         """These arrays without the draws of the ``changed`` objectids, then
         ``extra`` (a _Flat of those objects' new draws): what a rebuild gives
         when the changed objects were placed last, keeping the other draws'
@@ -347,7 +357,7 @@ class _Flat:
 
 
 class ObjectScene:
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         self.renderer, self.effects = renderer, effects
         self._model = self._document = None
         self._assets = None
@@ -417,7 +427,7 @@ class ObjectScene:
 
     # --- inputs -----------------------------------------------------------
 
-    def set_model(self, model):
+    def set_model(self, model) -> None:
         self._model = model
         if model is not None and model.heights is not None:
             fow = fow_texgen(*model.heights.shape)
@@ -432,7 +442,7 @@ class ObjectScene:
         if reach is not None:
             self._rebuild_members(self._companies_within(reach))
 
-    def _terrain_change(self, model):
+    def _terrain_change(self, model) -> tuple[np.ndarray, np.ndarray] | None:
         """None when the terrain the members stand on is unchanged, else the
         (low, high) world x, y box the changed heights or passability cells
         cover (the whole map when the arrays were replaced by a different
@@ -455,16 +465,16 @@ class ObjectScene:
             box = (low, high) if box is None else (np.minimum(box[0], low), np.maximum(box[1], high))
         return box
 
-    def _companies_within(self, box):
+    def _companies_within(self, box: tuple[np.ndarray, np.ndarray]) -> set:
         low, high = box
         return {oid for oid, obj in self._objects.items() if oid >= 0 and self._is_company(obj)
                 and bool(np.all(low <= np.asarray(obj.position[:2])) and np.all(np.asarray(obj.position[:2]) <= high))}
 
-    def _is_company(self, obj):
+    def _is_company(self, obj: ObjectInfo) -> bool:
         otype = self._assets.types.get(int(obj.type_crc)) if self._assets is not None else None
         return bool(otype is not None and otype.company_units)
 
-    def set_document(self, document):
+    def set_document(self, document) -> None:
         if document is not self._document:
             # Another map: its objects start their LOD choice afresh, as the
             # engine's new instances do (pass50 §3).
@@ -473,17 +483,17 @@ class ObjectScene:
         self._document = document
         self._settings_stale = True
 
-    def set_lighting(self, lighting):
+    def set_lighting(self, lighting: TerrainLighting) -> None:
         if lighting is not self._external_lighting:
             self._external_lighting = lighting
             self._settings_stale = True
 
-    def set_assets(self, assets):
+    def set_assets(self, assets: ObjectAssets) -> None:
         if assets is not self._assets:
             self._assets = assets
             self._dirty = True
 
-    def set_visible(self, visible):
+    def set_visible(self, visible: bool) -> None:
         self._visible = bool(visible)
 
     @property
@@ -510,41 +520,41 @@ class ObjectScene:
         # Hidden objects neither spawn members nor block them (pass54 §1.2 (5)).
         self._rebuild_members()
 
-    def set_members(self, on):
+    def set_members(self, on: bool) -> None:
         """Draw the companies' members (render_capture --no-members off)."""
         if bool(on) != self._members_on:
             self._members_on = bool(on)
             self._rebuild_members()
 
-    def set_position_preview(self, positions):
+    def set_position_preview(self, positions: dict) -> None:
         if positions != self._position_preview:
             self._position_preview = dict(positions)
             self._place()
 
-    def set_heat_debug(self, on):
+    def set_heat_debug(self, on: bool) -> None:
         """View > Heat Distortions > Heat Debug (off): heat-phase items draw
         in the transparent phase, sorted with it (DECOMPILED: the item phase
         11 becomes 8 while DAT_140f61d83 is set, whatever View Heat says;
         OBSERVED trace_c_heatdebug)."""
         self._heat_debug = bool(on)
 
-    def set_shadows(self, shadows):
+    def set_shadows(self, shadows: bool) -> None:
         """Draw the shadow volumes (the Shadows layer)."""
         if bool(shadows) != self._shadows:
             self._shadows = bool(shadows)
             if self._flat is not None:
                 self._flat.selected_serial = None
 
-    def set_sky(self, sky):
+    def set_sky(self, sky) -> None:
         """The sky scene whose cube faces feed SKY_CUBE_TEXTURE (reflective effects)."""
         self._sky = sky
 
     @property
-    def effect_names(self):
+    def effect_names(self) -> tuple[str, ...]:
         names = {Path(m.shader).name for m in self._materials.values() if m is not None}
         return tuple(sorted(names | set(self._failed_effects)))
 
-    def reload_effect(self, name):
+    def reload_effect(self, name: str) -> bool:
         if name not in self.effect_names:
             return False
         self._effect_bytes.pop(name.upper(), None)
@@ -562,7 +572,7 @@ class ObjectScene:
 
     # --- helpers ----------------------------------------------------------
 
-    def _refresh_settings(self):
+    def _refresh_settings(self) -> None:
         if not self._settings_stale:
             return
         self._settings_stale = False
@@ -597,7 +607,7 @@ class ObjectScene:
         if lighting is not previous[0] or not np.array_equal(self._wind_vector, previous[1]):
             self._frame_key = None
 
-    def _place(self, force=False):
+    def _place(self, force: bool | set[int] = False) -> None:
         """Re-place changed objects only: ``force`` True re-places all of them
         (new assets or wind), a set those objects too (the sun moved)."""
         objects = {} if self._model is None else {o.objectid: o for o in self._model.objects}
@@ -633,7 +643,7 @@ class ObjectScene:
         elif gone or changed:
             self._rebuild_members(gone | changed)
 
-    def _rebuild_members(self, company_ids=None):
+    def _rebuild_members(self, company_ids: set | None = None) -> None:
         """Re-spawn the members of the given companies (all of them when
         None) from the placed objects, the terrain and the hidden set, and
         place their draws (members.company_members, objects.member_draws)."""
@@ -685,7 +695,7 @@ class ObjectScene:
         self._placed_boxes_memo = PlacedBoxesMemo(tuple(objects), self._assets, hidden, boxes)
         return boxes
 
-    def _pose(self, member_type, member):
+    def _pose(self, member_type: ObjectType, member: MemberInstance) -> dict[int, np.ndarray]:
         """The member's idle pose (objects.idle_pose), cached per model,
         animation and frame; {} (the rest pose) without the animation."""
         from .objects import model_key
@@ -701,7 +711,7 @@ class ObjectScene:
             pose = self._pose_cache[key] = idle_pose(model, animation, member.frame)
         return pose
 
-    def _drop_object(self, oid):
+    def _drop_object(self, oid: int) -> None:
         blocks = self._object_blocks.pop(oid, ())
         for key in list(blocks):
             self._delete_block(key)
@@ -712,7 +722,7 @@ class ObjectScene:
         self._skipped.pop(oid, None)
         self._lod_state.pop(oid, None)
 
-    def _delete_block(self, key):
+    def _delete_block(self, key: tuple[int, int]) -> None:
         entry = self._blocks.pop(key, None)
         if entry is None:
             return
@@ -724,7 +734,7 @@ class ObjectScene:
         except RendererError:
             pass  # the block went with its effect
 
-    def _queue_missing(self, oids=None):
+    def _queue_missing(self, oids: list | None = None) -> None:
         """Queue the materials the draws (of ``oids``, or all) need."""
         queued = set(self._pending)
         for draws in (self._draws.values() if oids is None else (self._draws[oid] for oid in oids)):
@@ -734,13 +744,13 @@ class ObjectScene:
                     self._pending.append(key)
                     queued.add(key)
 
-    def _effect_data(self, shader):
+    def _effect_data(self, shader: str) -> bytes:
         key = Path(shader).name.upper()
         if key not in self._effect_bytes:
             self._effect_bytes[key] = self.effects.resolve(shader).data
         return self._effect_bytes[key]
 
-    def _texture(self, name):
+    def _texture(self, name: str) -> int:
         key = name.lower()
         if key in self._textures:
             return self._textures[key]
@@ -761,7 +771,7 @@ class ObjectScene:
         self._texture_sources[key] = data
         return resource
 
-    def set_cloud_texture(self, data):
+    def set_cloud_texture(self, data: bytes | None) -> None:
         """The terrain's cloud texture bytes (the terrain texture load's
         "cloud" entry), which TerrainMesh-phase materials sample; None for
         white. Bound materials take the new texture at once."""
@@ -777,14 +787,14 @@ class ObjectScene:
         # clears only once every material has the new texture.
         self._cloud_stale = bool(self._cloud_users)
 
-    def _rebind_clouds(self):
+    def _rebind_clouds(self) -> None:
         if self._cloud_stale:
             texture = self._cloud_texture()
             for effect in list(self._cloud_users):
                 self.renderer.set_texture(effect, "m_cloudTexture", texture)
             self._cloud_stale = False
 
-    def _cloud_texture(self):
+    def _cloud_texture(self) -> int:
         if self._cloud is None and self._cloud_data is not None and not self._failed_cloud:
             try:
                 self._cloud = self.renderer.load_texture(self._cloud_data)
@@ -795,17 +805,17 @@ class ObjectScene:
                 self._material_failures["texture cloud"] = f"Cloud texture failed to load ({exc}); using white"
         return self._white_texture() if self._cloud is None else self._cloud
 
-    def _white_texture(self):
+    def _white_texture(self) -> int:
         if self._white is None:
             self._white = self.renderer.load_texture(solid_texture(255, 255, 255))
         return self._white
 
-    def _cube_texture(self):
+    def _cube_texture(self) -> int:
         if self._cube is None:
             self._cube = self.renderer.create_target(CUBE_SIZE, CUBE_SIZE, True)
         return self._cube
 
-    def _release_material(self, key):
+    def _release_material(self, key: tuple[int | str, ...]) -> None:
         material = self._materials.pop(key, None)
         self._material_models.pop(key, None)
         self._invalidate()
@@ -820,12 +830,12 @@ class ObjectScene:
         self.renderer.release_effect(material.effect)
         self.renderer.release_mesh(material.mesh)
 
-    def clear(self):
+    def clear(self) -> None:
         """Release every device resource (the renderer is being replaced)."""
         self._drop_all()
         self._dirty = True
 
-    def _drop_all(self):
+    def _drop_all(self) -> None:
         for key in list(self._blocks):
             self._delete_block(key)
         for key in list(self._materials):
@@ -845,7 +855,7 @@ class ObjectScene:
 
     # --- building ---------------------------------------------------------
 
-    def _rebuild(self):
+    def _rebuild(self) -> None:
         """New assets: keep the materials whose ALO and textures are the same
         objects (the loader's cache shares them), drop the rest, and re-place
         every object."""
@@ -871,13 +881,14 @@ class ObjectScene:
         # Cleared only after a complete rebuild, so a pending reset (-4) retries it.
         self._dirty = False
 
-    def _preset_states(self, colour_writes):
+    def _preset_states(self, colour_writes: int,
+                       ) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]:
         r, g, b = (int(np.clip(c, 0, 1) * 255) for c in self.lighting.fog_colour)
         fog_colour = 0xFF000000 | (r << 16) | (g << 8) | b
         # D3DRS_CULLMODE CW, FOGENABLE, FOGCOLOR, COLORWRITEENABLE.
         return ((22, 2), (28, int(self.lighting.fog_enabled)), (34, fog_colour), (168, colour_writes))
 
-    def _upload(self, budget=BUDGET):
+    def _upload(self, budget: float = BUDGET) -> None:
         start = time.perf_counter()
         while self._pending and time.perf_counter() - start < budget:
             key = self._pending.pop(0)
@@ -886,7 +897,7 @@ class ObjectScene:
             self._materials[key] = self._load_material(key)
             self._invalidate()
 
-    def _load_material(self, key):
+    def _load_material(self, key: tuple[int | str, ...]) -> Material | None:
         model_key, mesh_index, sub_index, background, silhouette = key
         model = self._assets.models.get(model_key) if self._assets is not None else None
         if model is None:
@@ -947,13 +958,13 @@ class ObjectScene:
             self._material_failures[label] = f"Object {label} ({name}) not drawn: {exc}"
             return None
 
-    def _string(self, effect, key, default):
+    def _string(self, effect: int, key: str, default: str) -> str:
         try:
             return self.renderer.effect_string(effect, key) or default
         except UnknownParameterError:
             return default
 
-    def _bind_material(self, effect, sub, phase="OPAQUE"):
+    def _bind_material(self, effect: int, sub: SubMesh, phase: str = "OPAQUE") -> None:
         from .sky import material_values
         for name, kind, value in material_values(sub.params):
             try:
@@ -994,7 +1005,7 @@ class ObjectScene:
 
     # --- per frame --------------------------------------------------------
 
-    def _invalidate(self, oid=None):
+    def _invalidate(self, oid: int | None = None) -> None:
         """Drop the flat arrays: all of them, or (an ``oid`` re-placed or
         dropped) only that object's draws, which _flatten then patches."""
         self.boxes_version += 1
@@ -1008,7 +1019,7 @@ class ObjectScene:
         if self._patch_base is not None:
             self._patch_oids.add(oid)
 
-    def _flatten(self):
+    def _flatten(self) -> _Flat:
         base, changed = self._patch_base, self._patch_oids
         self._patch_base, self._patch_oids = None, set()
         if base is None:
@@ -1017,7 +1028,7 @@ class ObjectScene:
         # keep the others' order and take the changed ones after them.
         return base.patched(changed, self._flat_of([oid for oid in self._draws if oid in changed]))
 
-    def _flat_of(self, oids):
+    def _flat_of(self, oids) -> _Flat:
         entries = []
         for oid in oids:
             for index, draw in enumerate(self._draws[oid]):
@@ -1036,7 +1047,8 @@ class ObjectScene:
                 flat.blocks[i], flat.serials[i], flat.times[i] = entry[0], entry[1], entry[3]
         return flat
 
-    def sync(self, camera, width, height, seconds=0., budget=BUDGET):
+    def sync(self, camera: EditorCamera, width: int, height: int, seconds: float = 0.,
+             budget: float | None = BUDGET) -> None:
         """Upload pending materials within the budget (None: all of them), then
         record the visible draws' parameter blocks when the camera, lighting
         or (trees) the scene clock changed."""
@@ -1115,7 +1127,7 @@ class ObjectScene:
         self._distances = tuple(distances)
         self._render_cube()
 
-    def _select(self, flat, view, projection, eye):
+    def _select(self, flat: _Flat, view: np.ndarray, projection: np.ndarray, eye: np.ndarray) -> None:
         """The frame's visible draws at their object's LOD (pass45) and the
         transparent sort distances."""
         centres, radii = flat.centres, flat.radii
@@ -1168,7 +1180,7 @@ class ObjectScene:
         flat.distance = np.linalg.norm(flat.centres - eye, axis=1) if len(flat.centres) else np.zeros(0)
         flat.selected_serial = self._serial
 
-    def _frame_values(self, flat, view, projection, eye):
+    def _frame_values(self, flat: _Flat, view: np.ndarray, projection: np.ndarray, eye: np.ndarray) -> bool:
         """Set the frame constants on every effect a selected draw uses whose
         values are older than this frame. Returns False when a failure
         dropped a material (the caller rebuilds and retries)."""
@@ -1197,7 +1209,7 @@ class ObjectScene:
             self._effect_frames[effect] = self._serial
         return True
 
-    def _fail_material(self, entry, error):
+    def _fail_material(self, entry: tuple[tuple[int, int], ObjectDraw, Material], error: RendererError) -> None:
         """Drop an entry's material (its other draws too) and report it."""
         _, draw, material = entry
         material_key = (*draw.material, draw.background, draw.silhouette)
@@ -1206,7 +1218,7 @@ class ObjectScene:
         label = f"{material_key[0]}/{material_key[1]}.{material_key[2]}"
         self._material_failures[label] = f"Object {label} ({Path(material.shader).name}) not drawn: {error}"
 
-    def _set_time(self, clock, effects, seconds=0.):
+    def _set_time(self, clock: float, effects: np.ndarray, seconds: float = 0.) -> None:
         effects = set(int(e) for e in effects)
         for effect in effects - self._time_missing:
             try:
@@ -1228,7 +1240,8 @@ class ObjectScene:
                     self.renderer.set_vector(effect, name, value)
                 self._cloud_users[effect] = key
 
-    def _record(self, flat, indices, view, projection, eye, clock):
+    def _record(self, flat: _Flat, indices: np.ndarray, view: np.ndarray, projection: np.ndarray, eye: np.ndarray,
+                clock: float) -> bool:
         """Record the blocks of the given flat draws: the per-object
         constants, computed for all of them at once and passed to the device
         in one native call per layout. Returns False when a failed block
@@ -1266,7 +1279,8 @@ class ObjectScene:
             intact &= self._record_rows(flat, group, layout, table, clock, released)
         return intact
 
-    def _record_rows(self, flat, group, layout, table, clock, released):
+    def _record_rows(self, flat: _Flat, group: np.ndarray, layout, table: np.ndarray, clock: float,
+                     released: set) -> bool:
         start = 0
         intact = True
         while start < len(group):
@@ -1302,7 +1316,7 @@ class ObjectScene:
             start += done + 1
         return intact
 
-    def _fixed_presets(self, flat, view, projection):
+    def _fixed_presets(self, flat: _Flat, view: np.ndarray, projection: np.ndarray) -> None:
         """Per frame: the frame's view, projection and lights for the
         fixed-function draws; their presets (world matrix, frame states) are
         set for new or renumbered draws, and for all of them when the lighting
@@ -1338,7 +1352,7 @@ class ObjectScene:
         flat.fixed_done[slots] = True
         flat.fixed_key = key
 
-    def _render_cube(self):
+    def _render_cube(self) -> None:
         """THEORY: reflective effects sample the water's sky cube (cleared to
         the water sky colour, then the domes), rendered here when used. The
         faces do not depend on the camera (time 0, at the origin), so they
@@ -1360,7 +1374,7 @@ class ObjectScene:
             self.renderer.render_target(self._cube, draws, d3dcolor(colour), face)
         self._cube_key = key
 
-    def object_boxes(self, ids=None, select=False):
+    def object_boxes(self, ids=None, select: bool = False) -> dict[int, np.ndarray]:
         """{objectid: (centre, half extents)} of the objects with draws: the
         placed model box, or a point box at the position (extents 0) for a
         model without bounds. ``select`` gives the collision box the
@@ -1371,7 +1385,7 @@ class ObjectScene:
         return {oid: np.asarray(getattr(draws[0], key), dtype=np.float64) for oid, draws in wanted.items()
                   if oid >= 0 and oid not in hidden and draws and getattr(draws[0], key) is not None}
 
-    def _drawn_members(self):
+    def _drawn_members(self) -> list:
         """(company objectid, first draw) per drawn member of a visible company."""
         if not self._visible:
             return []
@@ -1379,7 +1393,8 @@ class ObjectScene:
         return [(member_company(oid), draws[0]) for oid, draws in self._draws.items()
                 if oid < 0 and draws and member_company(oid) not in hidden]
 
-    def member_hit(self, origin, direction, *, within=None):
+    def member_hit(self, origin: np.ndarray, direction: np.ndarray | tuple[float, float, float], *,
+                   within: float | None = None) -> int | None:
         """The company objectid of the nearest drawn member whose placed model
         box the ray enters, or None (G19: a member pick selects its company;
         members are never picked on their own). ``within`` is the entry
@@ -1393,73 +1408,73 @@ class ObjectScene:
             return None
         return drawn[hit[0]][0]
 
-    def member_anchors(self):
+    def member_anchors(self) -> list:
         """(company objectid, member position) per drawn member of a visible
         company, in spawn order (G19: a marquee over a member takes its company)."""
         return [(company, tuple(float(v) for v in draw.anchor)) for company, draw in self._drawn_members()
                 if draw.anchor is not None]
 
     @property
-    def pending(self):
+    def pending(self) -> int:
         return len(self._pending)
 
     @property
-    def uploads_pending(self):
+    def uploads_pending(self) -> bool:
         """Materials of the current assets still to place or upload."""
         return self._dirty or bool(self._pending)
 
     @property
-    def background_draws(self):
+    def background_draws(self) -> list:
         """In_Background objects (space), before the depth-only clear."""
         return list(self._lists[0])
 
     @property
-    def opaque_draws(self):
+    def opaque_draws(self) -> list:
         return list(self._lists[1])
 
     @property
-    def transparent_draws(self):
+    def transparent_draws(self) -> list:
         """Transparent-phase objects, trees and grass, farthest first."""
         return list(self._lists[2])
 
     @property
-    def transparent_distances(self):
+    def transparent_distances(self) -> list:
         """The eye distances of transparent_draws (the sort key), for merging
         other far-to-near lists (particles, pass53)."""
         return list(self._distances[2])
 
     @property
-    def heat_distances(self):
+    def heat_distances(self) -> list:
         return list(self._distances[4])
 
     @property
-    def shadow_draws(self):
+    def shadow_draws(self) -> list:
         """Shadow volumes (stencil only), drawn after the opaque sky (pass46);
         empty while the Shadows layer is off."""
         return list(self._lists[3])
 
     @property
-    def heat_draws(self):
+    def heat_draws(self) -> list:
         """Heat-phase objects (MeshHeat, RSkinHeat), farthest first: drawn into
         the cleared distortion frame by the post scene (pass47); empty under
         Heat Debug, which draws them with the transparent phase."""
         return list(self._lists[4])
 
     @property
-    def silhouette_draws(self):
+    def silhouette_draws(self) -> list:
         """The Occluded-phase silhouettes of the occluded members and
         Occlusion_Silhouette_Enabled units (pass52, pass54 §2), drawn after
         the opaque objects and before the shadow volumes."""
         return list(self._lists[5])
 
     @property
-    def draws(self):
+    def draws(self) -> list:
         """The scene-phase draws; heat_draws belong to the post scene."""
         return (self.background_draws + self.opaque_draws + self.silhouette_draws + self.shadow_draws
                 + self.transparent_draws)
 
     @property
-    def status(self):
+    def status(self) -> list[str]:
         """Failures and the objects left out, for the status line. Kept
         while its inputs stand: every placement (the skipped reasons, the
         members and their reports) drops the flat arrays, so the flat object,
@@ -1474,7 +1489,7 @@ class ObjectScene:
         self._status_cache = None if flat is None else (key, flat, status)
         return list(status)
 
-    def _status(self):
+    def _status(self) -> list[str]:
         skipped = {}
         for reasons in self._skipped.values():
             for key, value in reasons.items():
@@ -1495,7 +1510,7 @@ class GhostScene(ObjectScene):
     Material uploads and parameter recording reuse ObjectScene, while the only
     input is a synthetic ObjectInfo. Neither map boxes nor map draws see it.
     """
-    def __init__(self, renderer, effects):
+    def __init__(self, renderer, effects) -> None:
         super().__init__(renderer, effects)
         self._ghosts = ()
         self._opacity_ratio = 1.0
@@ -1506,7 +1521,7 @@ class GhostScene(ObjectScene):
         # all 16,000 retained map slots.
         self._ff_preset_base, self._ff_matrix_base = 50000, 50002
 
-    def set_ghosts(self, ghosts):
+    def set_ghosts(self, ghosts: tuple) -> None:
         if ghosts != self._ghosts:
             self._ghosts = tuple(ghosts)
             self._place()
@@ -1580,7 +1595,7 @@ class GhostScene(ObjectScene):
         self._fade_mesh = self._fade_effect = self._fade_key = None
         super().clear()
 
-    def _place(self, force=False):
+    def _place(self, force: bool = False) -> None:
         from ..model import ObjectInfo
         objects = {-(n+1): ObjectInfo(-(n+1), crc, tuple(point), (0., 0., heading), False)
                    for n, (crc, point, heading) in enumerate(self._ghosts)}
@@ -1600,7 +1615,7 @@ class GhostScene(ObjectScene):
             placed.append(oid)
         self._queue_missing(placed)
 
-    def object_boxes(self, ids=None, select=False):
+    def object_boxes(self, ids=None, select: bool = False) -> dict:
         return {}
 
 

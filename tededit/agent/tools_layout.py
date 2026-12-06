@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
-from typing import Any, cast
+from typing import Any, Literal, TypedDict, cast
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -24,6 +24,7 @@ from tededit.document import MapDocument
 from tededit.gamedata import GameData
 from tededit.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
 from tededit.terrain import sample_heights
+from tededit.landmarks import Family
 
 from . import (base_separators, census, layer_profiles, novelty_calibration, playability, reference, river_crossings,
                route_regrade, tools_paint, tools_water)
@@ -235,7 +236,8 @@ def read_learned_trail_share(context: AgentContext) -> TrailShareTarget | None:
     return learned[key]
 
 
-def choose_trail_share(context: AgentContext, arguments: dict[str, Any], is_trail_mesh: bool) -> TrailShareTarget:
+def choose_trail_share(context: AgentContext, arguments: PlanLayoutArguments | ApplyLayoutArguments,
+                       is_trail_mesh: bool) -> TrailShareTarget:
     """trail_share_ratio if passed; else, for a trail mesh, the learned reference share; else the fallback."""
     if "trail_share_ratio" in arguments:
         return TrailShareTarget(float(arguments["trail_share_ratio"]), TRAIL_SHARE_SOURCE_ARGUMENT)
@@ -277,7 +279,8 @@ def pool_purpose_profile(pool: layer_profiles.FamilyLayerTargets) -> PurposeProf
     return nearest.route_purpose if nearest is not None else None
 
 
-def read_learned_routes(context: AgentContext, arguments: dict[str, Any]) -> LearnedRoutes:
+def read_learned_routes(context: AgentContext,
+                        arguments: PlanLayoutArguments | PlanMarkersArguments | ApplyLayoutArguments) -> LearnedRoutes:
     """The planet reference's route and purpose profiles, else the family (or cohort) pool's; see
     read_layer_targets."""
     targets: layer_profiles.LayerTargets
@@ -355,8 +358,8 @@ def _require_route_markers(captures: list[tuple[float, float]], reinforcements: 
                              "reinforcements")
 
 
-def read_bases(arguments: dict[str, Any], report: gameplay.MarkerReport | None,
-               tool_name: str) -> list[tuple[float, float]]:
+def read_bases(arguments: PlanLayoutArguments | PlanMarkersArguments | ApplyLayoutArguments,
+               report: gameplay.MarkerReport | None, tool_name: str) -> list[tuple[float, float]]:
     """The bases argument, else each team's placed base marker; refuses without exactly TEAM_COUNT."""
     bases: list[tuple[float, float]] = [tuple(point) for point in arguments.get("bases", ())]
     if report is not None and not bases:
@@ -377,7 +380,7 @@ def read_placed_bases(report: gameplay.MarkerReport) -> list[tuple[float, float]
     return [team_bases[team] for team in sorted(team_bases)]
 
 
-def describe_what_if_bases(context: AgentContext, arguments: dict[str, Any]) -> str | None:
+def describe_what_if_bases(context: AgentContext, arguments: PlanMarkersArguments) -> str | None:
     """A warning when plan_markers' bases argument stands apart from the placed base markers (the
     agent moved bases through it after relief): its markers are a what-if, and the bases stay where the relief backed
     them. None without the argument or without both bases placed, when there is nothing to differ from."""
@@ -449,7 +452,7 @@ def measure_reference_open_cell_share(document: MapDocument) -> float:
                                                   shaping.CELL)
 
 
-def prepare_layout_reference(context: AgentContext, arguments: dict[str, Any]) -> None:
+def prepare_layout_reference(context: AgentContext, arguments: ApplyLayoutArguments) -> None:
     """Measure the reference's base approaches, ring widths and open-cell share before apply_layout's undo step
     opens."""
     source: str = read_learned_routes(context, arguments).source
@@ -458,7 +461,8 @@ def prepare_layout_reference(context: AgentContext, arguments: dict[str, Any]) -
     read_learned_open_cell_share(context, source)
 
 
-def read_layout_request(context: AgentContext, arguments: dict[str, Any]) -> layout_planner.LayoutRequest:
+def read_layout_request(context: AgentContext,
+                        arguments: PlanLayoutArguments | ApplyLayoutArguments) -> layout_planner.LayoutRequest:
     report: gameplay.MarkerReport | None = None
     learned_routes: LearnedRoutes = read_learned_routes(context, arguments)
     learned: RouteProfile = learned_routes.profile
@@ -543,7 +547,7 @@ def read_choke_held_ground(document: MapDocument) -> np.ndarray:
     return read_kept_ground(document) | river_crossings.rasterize_route_holds(document).held_ground
 
 
-def with_planned_woods(context: AgentContext, arguments: dict[str, Any],
+def with_planned_woods(context: AgentContext, arguments: PlanLayoutArguments,
                       terrain: layout_planner.Terrain) -> layout_planner.Terrain:
     """terrain with the ground close_forest_ground will close (forest-eligible ground off the markers' keep-open
     discs) and the learned road shoulder, while the map holds no forest yet and the reference closes some (a review
@@ -851,7 +855,7 @@ def read_stored_plan(document: MapDocument, request: layout_planner.LayoutReques
     return stored
 
 
-def plan_layout(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def plan_layout(context: AgentContext, arguments: PlanLayoutArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     request: layout_planner.LayoutRequest = read_layout_request(context, arguments)
     terrain: layout_planner.Terrain = read_terrain(document, request)
@@ -917,7 +921,7 @@ def _round_ratio(ratio: float) -> float | None:
     return None if math.isinf(ratio) else round(ratio, 3)
 
 
-def read_marker_request(context: AgentContext, arguments: dict[str, Any]) -> layout_planner.LayoutRequest:
+def read_marker_request(context: AgentContext, arguments: PlanMarkersArguments) -> layout_planner.LayoutRequest:
     """plan_markers' view of the session: the bases, the learned route and purpose profiles (only with a trail
     network) and the session's own places, as a layout request without markers."""
     report: gameplay.MarkerReport | None = (None if "bases" in arguments
@@ -938,7 +942,7 @@ def read_marker_request(context: AgentContext, arguments: dict[str, Any]) -> lay
         reinforcement_spacing_world=purpose.capture_reinforcement_spacing_world if purpose is not None else None)
 
 
-def count_marker_pairs(arguments: dict[str, Any], name: str, purpose: PurposeProfile | None, place_kind: str,
+def count_marker_pairs(arguments: PlanMarkersArguments, name: str, purpose: PurposeProfile | None, place_kind: str,
                        fallback_count: int, *, is_required: bool = False) -> int:
     """Pairs of a marker kind, one marker per team in each pair, so an odd count rounds up: the argument; else the
     reference's count; else fallback_count when there is no learned profile, or when is_required and the reference
@@ -949,7 +953,7 @@ def count_marker_pairs(arguments: dict[str, Any], name: str, purpose: PurposePro
     return math.ceil(int(arguments.get(name, learned_count)) / TEAM_COUNT)
 
 
-def plan_markers(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def plan_markers(context: AgentContext, arguments: PlanMarkersArguments) -> ToolResult:
     """Captures and reinforcement points at the session's clearings and pockets, in fair pairs
     (layout_planner.place_fair_markers); no edits."""
     document: MapDocument = require_land(context)
@@ -1094,7 +1098,7 @@ def measure_web_novelty(context: AgentContext, document: MapDocument, request: l
     return novelty_calibration.describe_novelty(correlation, null_correlation)
 
 
-def choose_road_recipe(context: AgentContext, arguments: dict[str, Any]) -> str:
+def choose_road_recipe(context: AgentContext, arguments: ApplyLayoutArguments) -> str:
     """recipe if passed; else Dirt road where the learned routes paint trails, and Grade only where they paint none."""
     if "recipe" in arguments:
         return arguments["recipe"]
@@ -1102,7 +1106,7 @@ def choose_road_recipe(context: AgentContext, arguments: dict[str, Any]) -> str:
     return TRAIL_RECIPE if learned.trail_share > 0 else GRADE_ONLY_RECIPE
 
 
-def build_road_recipe(document: MapDocument, arguments: dict[str, Any]) -> paths.OrganicRecipe:
+def build_road_recipe(document: MapDocument, arguments: ApplyLayoutArguments) -> paths.OrganicRecipe:
     name: str = arguments["recipe"]
     preset: paths.Recipe = ROAD_RECIPE_PRESETS[name]
     if preset.texture and "texture_slot" not in arguments:
@@ -1299,7 +1303,7 @@ def store_layout_paths(document: MapDocument, curves: list[np.ndarray], recipe: 
                          label="Apply layout")
 
 
-def build_web_road_recipe(document: MapDocument, arguments: dict[str, Any],
+def build_web_road_recipe(document: MapDocument, arguments: ApplyLayoutArguments,
                           request: layout_planner.LayoutRequest) -> paths.OrganicRecipe:
     """build_road_recipe, except a trail web defaults its width to the one plan_layout measured the share at and
     gets ragged rims (TRAIL_WEB_EDGE_ROUGHNESS_RATIO)."""
@@ -1311,7 +1315,7 @@ def build_web_road_recipe(document: MapDocument, arguments: dict[str, Any],
     return replace(recipe, edge_roughness=TRAIL_WEB_EDGE_ROUGHNESS_RATIO)
 
 
-def apply_layout(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def apply_layout(context: AgentContext, arguments: ApplyLayoutArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     request: layout_planner.LayoutRequest = read_layout_request(context, arguments)
     arguments = {**arguments, "recipe": choose_road_recipe(context, arguments)}
@@ -1773,7 +1777,7 @@ def judge_plan_purpose_gate(stored: StoredLayoutPlan, shape: tuple[int, int]) ->
     return gates
 
 
-def regrade_route(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def regrade_route(context: AgentContext, arguments: RegradeRouteArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     name: str = arguments["path"]
     route: paths.StoredPath | None = next((path for path in document.sidecar.paths if path.name == name), None)
@@ -1788,7 +1792,7 @@ def regrade_route(context: AgentContext, arguments: dict[str, Any]) -> ToolResul
                       warning="; ".join(notes) or None)
 
 
-def forget_path(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
+def forget_path(context: AgentContext, arguments: ForgetPathArguments) -> ToolResult:
     document: MapDocument = require_land(context)
     name: str = arguments["name"]
     stored_names: list[str] = [path.name for path in document.sidecar.paths]
@@ -1798,6 +1802,63 @@ def forget_path(context: AgentContext, arguments: dict[str, Any]) -> ToolResult:
     document.set_sidecar(replace(document.sidecar, paths=kept), label="Forget path")
     return ToolResult(f"Forgot stored path {name}; its carved terrain and texture stay",
                       {"forgotten": name, "stored_paths": [path.name for path in kept]})
+
+
+class ForgetPathArguments(TypedDict):
+    """The forget_path tool's arguments (schema in register_layout_tools): all required."""
+    name: str
+
+
+class RegradeRouteArguments(TypedDict):
+    """The regrade_route tool's arguments (schema in register_layout_tools): all required."""
+    path: str
+
+
+class PlanLayoutArguments(TypedDict, total=False):
+    """The plan_layout tool's arguments (schema in register_layout_tools): all optional."""
+    bases: list[list[float]]
+    captures: list[list[float]]
+    reinforcements: list[list[float]]
+    lane_count: int
+    choke_count: int
+    seed: int
+    avoid: list[list[list[float]]]
+    trail_mesh: bool
+    family: Family
+    reference_map: str
+    trail_share_ratio: float
+    trail_width: float
+
+
+class PlanMarkersArguments(TypedDict, total=False):
+    """The plan_markers tool's arguments (schema in register_layout_tools): all optional."""
+    bases: list[list[float]]
+    capture_count: int
+    reinforcement_count: int
+    seed: int
+    family: Family
+    reference_map: str
+
+
+class ApplyLayoutArguments(TypedDict, total=False):
+    """The apply_layout tool's arguments (schema in register_layout_tools): all optional."""
+    bases: list[list[float]]
+    captures: list[list[float]]
+    reinforcements: list[list[float]]
+    lane_count: int
+    choke_count: int
+    seed: int
+    avoid: list[list[list[float]]]
+    trail_mesh: bool
+    family: Family
+    reference_map: str
+    trail_share_ratio: float
+    trail_width: float
+    recipe: Literal["Dirt road", "Road", "Grade only"]
+    texture_slot: int
+    width: float
+    texture_width: float
+    core_slot: int
 
 
 def register_layout_tools() -> None:
