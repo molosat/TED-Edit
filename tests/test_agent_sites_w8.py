@@ -7,7 +7,7 @@ import random
 import numpy as np
 import pytest
 
-from tededit import district, sites
+from tededit.agent.authoring import district, sites
 from tededit.document import MapDocument
 from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.agent import census, tools_sites

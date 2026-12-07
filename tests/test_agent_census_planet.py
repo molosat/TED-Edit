@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tededit import paint_profile
+from tededit.agent.authoring import paint_profile
 from tededit.agent import census, layer_profiles
 from tededit.agent.layer_profiles import LayerProfiles, PaintProfile
 from test_agent_compare_census import make_row

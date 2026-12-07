@@ -5,7 +5,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from tededit import district, object_layers, placement_tools, prefabs, scatter
+from tededit import object_layers, placement_tools, prefabs, scatter
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, AgentToolError, TOOLS, ToolResult, run_tool
 from tededit.agent.tools_objects import (
     MAX_REPORTED_OVERLAP_PAIRS,

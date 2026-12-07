@@ -8,7 +8,8 @@ import math
 import numpy as np
 import pytest
 
-from tededit import headless, shaping, sites
+from tededit import headless, shaping
+from tededit.agent.authoring import sites
 from tededit.agent import base_backing, marker_inset, reference
 from tededit.agent.registry import AgentContext, AgentToolError, run_tool
 from tededit.agent.results import ToolResult

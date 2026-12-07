@@ -10,8 +10,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import (headless, kernel, masking, paths, relief_generator, relief_profile, relief_raster, shaping,
-                     slope_rule, water_profile)
+from tededit import headless, kernel, masking, paths, shaping, slope_rule
+from tededit.agent.authoring import relief_generator, relief_profile, relief_raster, water_profile
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, census, layer_profiles, reference, run_tool, tools_paint,
                            tools_paint_reference, tools_terrain, tools_water)
@@ -19,7 +19,7 @@ from tededit.agent.layer_profiles import LayerProfiles
 from tededit.agent.results import ToolResult
 from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
-from tededit.water_profile import WaterProfile
+from tededit.agent.authoring.water_profile import WaterProfile
 from test_agent_compare_census import make_row
 from test_agent_terrain_w7 import configured_game_root
 from test_agent_relief_massifs import FELUCIA_PATCHES, FELUCIA_PLAYABLE_BOUNDS, FELUCIA_PROFILE

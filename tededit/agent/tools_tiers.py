@@ -4,8 +4,8 @@ Owns choosing the tier profile (the planet's shipped skirmish map, else its fami
 default), refusing a reference of another relief class with the tool that suits it, the write through the agent
 terrain window with plates and corridors held, a learned sunk basin and its water table, the level-share gate, the
 edge-variation and surface reports, the connecting-ramps report, the terraces report a district can be placed from,
-and the novelty check. Measuring lives in tededit.tier_profile, synthesis in tededit.tier_generator and
-tededit.tier_cliffs; shipped maps are measurement sources only. It does not
+and the novelty check. Measuring lives in tededit.agent.authoring.tier_profile, synthesis in tededit.agent.authoring.tier_generator and
+tededit.agent.authoring.tier_cliffs; shipped maps are measurement sources only. It does not
 carve canyons (carve_path River) or build a district's ramparts (build_district).
 """
 from __future__ import annotations
@@ -16,12 +16,13 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import landmarks, relief_profile, relief_raster, shaping, tier_generator, tier_profile
+from tededit import shaping
+from tededit.agent.authoring import landmarks, relief_profile, relief_raster, tier_generator, tier_profile
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
-from tededit.relief_profile import SQUARE_WORLD_PER_HECTARE, ReliefProfile
-from tededit.tier_profile import EdgeVariation, SunkBasin, TierProfile
-from tededit.landmarks import Family
+from tededit.agent.authoring.relief_profile import SQUARE_WORLD_PER_HECTARE, ReliefProfile
+from tededit.agent.authoring.tier_profile import EdgeVariation, SunkBasin, TierProfile
+from tededit.agent.authoring.landmarks import Family
 
 from . import base_backing, census, layer_profiles, playability, reference, tools_water
 from .layer_profiles import LayerProfiles, LayerTargets

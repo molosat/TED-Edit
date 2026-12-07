@@ -11,7 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tededit import forest_ground, relief_raster, shaping
+from tededit import shaping
+from . import forest_ground, relief_raster
 
 CANOPY_REACH_WORLD = 100.0
 CONNECTION_DISTANCES_WORLD = (100.0, 200.0)

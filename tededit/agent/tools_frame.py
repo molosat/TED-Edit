@@ -4,7 +4,7 @@ It owns the interior measurement that sizes mountain hills, the planet reference
 the shipped frame cohorts (the same bounds compare_to_census applies), the hold on stored routes and channels and the
 gaps at their edge ends, the regular-shape check on the rim, the uncovered-stretch report, the approach and climb
 warnings, the single undoable write and the sidecar record that lets a rebuild replace the previous frame. Frame
-geometry lives in tededit/frame_builder.py and the census itself stays the authority for final review.
+geometry lives in tededit/agent/authoring/frame_builder.py and the census itself stays the authority for final review.
 """
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ import zlib
 
 import numpy as np
 
-from tededit import (balance, brushes, fields, frame_builder, gameplay, paths, relief_profile, relief_raster, shaping,
-                     slope_rule, terrain_noise)
+from tededit import balance, brushes, fields, gameplay, paths, shaping, slope_rule, terrain_noise
+from tededit.agent.authoring import frame_builder, relief_profile, relief_raster
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 

@@ -16,9 +16,30 @@ from typing import Any, Literal, NotRequired, TypedDict, cast, get_args
 
 import numpy as np
 
-from tededit import (balance, district, forest_ground, game_templates, gamedata, gameplay, headless, kernel,
-                     landmarks, paint_profile, paths, relief_profile, route_profile, shaping, sites, slope_rule,
-                     terrain_noise, tier_profile, water_profile, woodland)
+from tededit import (
+    balance,
+    game_templates,
+    gamedata,
+    gameplay,
+    headless,
+    kernel,
+    paths,
+    shaping,
+    slope_rule,
+    terrain_noise,
+)
+from tededit.agent.authoring import (
+    district,
+    forest_ground,
+    landmarks,
+    paint_profile,
+    relief_profile,
+    route_profile,
+    sites,
+    tier_profile,
+    water_profile,
+    woodland,
+)
 from tededit.catalogue import build_xml_catalogue
 from tededit.document import MapDocument
 from tededit.gamedata import GameData

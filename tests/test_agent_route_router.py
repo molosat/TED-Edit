@@ -14,8 +14,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import (headless, layout_planner, relief_profile, relief_raster, route_profile, shaping, sites, slope_map,
-                     slope_rule)
+from tededit import headless, shaping, slope_map, slope_rule
+from tededit.agent.authoring import layout_planner, relief_profile, relief_raster, route_profile, sites
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, base_backing, census, layer_profiles, playability, reference, regularity, run_tool,
                            tools_layout, tools_water)
@@ -23,7 +23,7 @@ from tededit.agent.registry import AgentToolError
 from tededit.agent.results import ToolResult
 from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
-from tededit.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
+from tededit.agent.authoring.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
 from test_agent_routes_layer import (DAGOBAH_MAP, DIRT_SLOT, ENDOR_MAP, ENDOR_PURPOSE, ENDOR_ROUTES, SAND_SLOT,
                                      SAND_TEXTURE, SEEDS, SHIPPED_SIDE_WORLD, TATOOINE_MAP, layout_arguments,
                                      make_layer_row, make_session, plan_with_fair_markers)

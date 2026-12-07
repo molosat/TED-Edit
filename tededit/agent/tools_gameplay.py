@@ -22,7 +22,7 @@ from tededit import (
     symmetry,
 )
 from tededit.document import MapDocument, MirrorResult
-from tededit.structure_facing import is_structure_type, resolve_placement_heading
+from tededit.agent.authoring.structure_facing import is_structure_type, resolve_placement_heading
 from tededit.templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
 
 from .layer_profiles import read_document_role

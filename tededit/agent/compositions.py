@@ -8,7 +8,8 @@ from typing import NotRequired, TypedDict
 
 import numpy as np
 
-from tededit import district, object_layers
+from tededit import object_layers
+from tededit.agent.authoring import district
 from tededit.document import MapDocument
 from tededit.history import CHANGED
 from tededit.model import ObjectInfo

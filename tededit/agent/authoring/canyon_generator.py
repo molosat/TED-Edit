@@ -10,8 +10,9 @@ from itertools import pairwise
 
 import numpy as np
 
-from . import canyon_measurements, paths, relief_raster, shaping, terrain_noise, water_profile
-from .terrain import sample_heights
+from tededit import paths, shaping, terrain_noise
+from . import canyon_measurements, relief_raster, water_profile
+from tededit.terrain import sample_heights
 
 HALF_RATIO = 0.5
 MIN_CHANNEL_POINTS = 2

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from tededit import layout_planner
+from tededit.agent.authoring import layout_planner
 from test_agent_base_exits_r46 import make_exit_request, make_flat_terrain
 
 DEGREES_PER_TURN = 360.0

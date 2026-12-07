@@ -15,10 +15,10 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from tededit import (district, gameplay, headless, layout_planner, masking, paths, relief_profile, relief_raster,
-                     shaping, sites, slope_map, slope_rule, terrain_noise)
+from tededit import gameplay, headless, masking, paths, shaping, slope_map, slope_rule, terrain_noise
+from tededit.agent.authoring import district, layout_planner, relief_profile, relief_raster, sites
 from tededit.document import MapDocument
-from tededit.structure_facing import CANONICAL_TEAM_PREFIX, ExistingStructure, FacingContext, resolve_structure_heading
+from tededit.agent.authoring.structure_facing import CANONICAL_TEAM_PREFIX, ExistingStructure, FacingContext, resolve_structure_heading
 from tededit.templates import TemplateProvider
 from tededit.terrain import sample_heights
 

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from test_canyon_generator import SEED, SIDE_VERTICES, bent_main_points, make_context, make_parent
 
-from tededit import canyon_generator, canyon_measurements
+from tededit.agent.authoring import canyon_generator, canyon_measurements
 from tededit.agent import AgentContext, reference, run_tool, tools_canyon
 from tededit.document import MapDocument
 

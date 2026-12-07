@@ -8,9 +8,10 @@ version = "0.1.0"
 description = "Map editor for Star Wars: Empire at War and Forces of Corruption"
 license = "MIT"
 requires-python = ">=3.12"
-dependencies = ["numpy", "PySide6", "PyOpenGL", "mcp>=2.3,<3"]
+dependencies = ["numpy", "PySide6", "PyOpenGL"]
 
 [project.optional-dependencies]
+agent = ["mcp>=2.3,<3"]
 test = ["pytest", "pytest-xdist", "Pillow"]
 
 [project.gui-scripts]
@@ -31,5 +32,5 @@ markers = [
 ]
 
 [tool.setuptools.package-data]
-"tededit" = ["structure_fronts.json"]
+"tededit.agent.authoring" = ["structure_fronts.json"]
 "tededit.ui.classic" = ["icons/*.svg"]

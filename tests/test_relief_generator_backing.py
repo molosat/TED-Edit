@@ -9,7 +9,8 @@ from typing import Callable
 import numpy as np
 import pytest
 
-from tededit import relief_generator, relief_profile, relief_raster, shaping, slope_map, slope_rule
+from tededit import shaping, slope_map, slope_rule
+from tededit.agent.authoring import relief_generator, relief_profile, relief_raster
 from tededit.agent import base_separators, layer_profiles, playability
 from tededit.agent import tools_relief
 from tededit.document import MapDocument

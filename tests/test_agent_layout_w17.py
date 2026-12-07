@@ -19,11 +19,12 @@ import pytest
 
 from editing_helpers import make_editable_map
 from gameplay_helpers import gameplay_map, provider_for, record
-from tededit import headless, layout_planner, paths, relief_raster, route_profile, shaping, slope_map
+from tededit import headless, paths, shaping, slope_map
+from tededit.agent.authoring import layout_planner, relief_raster, route_profile
 from tededit.agent import (TOOLS, AgentContext, ToolResult, census, guidance, layer_profiles, playability, reference,
                            run_tool, tools_layout)
 from tededit.document import MapDocument
-from tededit.route_profile import NO_ROUTE_PROFILE
+from tededit.agent.authoring.route_profile import NO_ROUTE_PROFILE
 from test_agent_base_exits_r46 import make_exit_request, make_flat_terrain
 from test_agent_routes_layer import ENDOR_PURPOSE, ENDOR_ROUTES, plan_with_fair_markers
 from test_agent_sites import stock_game as stock_game

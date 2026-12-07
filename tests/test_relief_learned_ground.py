@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tededit import headless, relief_generator, relief_profile, relief_raster, shaping, slope_rule
+from tededit import headless, shaping, slope_rule
+from tededit.agent.authoring import relief_generator, relief_profile, relief_raster
 from tededit.agent import census, reference, tools_relief
 from tededit.document import MapDocument
 # Analytic reference: six kilometres of broad 2 km undulations with 120-unit rock knobs.

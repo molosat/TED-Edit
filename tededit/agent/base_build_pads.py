@@ -12,9 +12,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tededit import district, gameplay, shaping, sites, slope_rule
+from tededit import gameplay, shaping, slope_rule
+from tededit.agent.authoring import district, sites
 from tededit.document import MapDocument
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 from tededit.templates import TemplateProvider
 
 from . import reference

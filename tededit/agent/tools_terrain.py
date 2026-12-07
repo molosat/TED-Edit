@@ -16,7 +16,34 @@ from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
 
-from tededit import brushes, erosion, fields, gameplay, generators, grey_images, headless, kernel, landmarks, layout_planner, masking, object_ops, paths, placement_tools, protection, raster_import, relief_generator, relief_profile, relief_raster, shaping, slope_map, slope_rule, terrain_noise, water_profile
+from tededit import (
+    brushes,
+    erosion,
+    fields,
+    gameplay,
+    generators,
+    grey_images,
+    headless,
+    kernel,
+    masking,
+    object_ops,
+    paths,
+    placement_tools,
+    protection,
+    raster_import,
+    shaping,
+    slope_map,
+    slope_rule,
+    terrain_noise,
+)
+from tededit.agent.authoring import (
+    landmarks,
+    layout_planner,
+    relief_generator,
+    relief_profile,
+    relief_raster,
+    water_profile,
+)
 from tededit.document import AgentNotificationFailed, MapDocument, PathPlan
 from tededit.gamedata import GameData
 from tededit.progress import Progress

@@ -8,7 +8,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import relief_generator, relief_profile
+from tededit.agent.authoring import relief_generator, relief_profile
 from tededit.agent import census
 from test_relief_learned_ground import ENDOR_BROAD_GROUND_PROFILE
 

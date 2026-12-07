@@ -16,7 +16,7 @@ from statistics import median_low
 import numpy as np
 
 from tededit.gameplay import GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 
 from .census import CensusRow
 from .gc_skeleton import GcLayoutGeometry, measure_gc_geometry

@@ -12,7 +12,7 @@ from typing import Iterable, Literal
 
 import numpy as np
 
-from . import paths, shaping, terrain_noise
+from tededit import paths, shaping, terrain_noise
 
 BuiltFrameType = Literal["mountain", "plateau", "dunes"]
 DUNE_FRAME_MIN_AMPLITUDE_WORLD = 30.0

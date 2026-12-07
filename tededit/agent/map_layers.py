@@ -16,16 +16,15 @@ from typing import Any, Literal, cast
 
 import numpy as np
 
-from tededit import (
-    canyon_measurements, fields, forest_ground, headless, layout_planner, paint_profile, paths, scatter, shaping,
-)
-from tededit.canyon_generator import CLASS_DEFAULTS, DrainageReach
+from tededit import fields, headless, paths, scatter, shaping
+from tededit.agent.authoring import canyon_measurements, forest_ground, layout_planner, paint_profile
+from tededit.agent.authoring.canyon_generator import CLASS_DEFAULTS, DrainageReach
 from tededit.document import MapDocument
-from tededit.forest_ground import ForestProfile
+from tededit.agent.authoring.forest_ground import ForestProfile
 from tededit.gameplay import ENTRY_NAME, GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
-from tededit.layout_planner import Cell, Crossing
-from tededit.sites import Point
-from tededit.water_profile import WaterProfile
+from tededit.agent.authoring.layout_planner import Cell, Crossing
+from tededit.agent.authoring.sites import Point
+from tededit.agent.authoring.water_profile import WaterProfile
 
 from . import (census, layer_profiles, reference, registry, regularity, river_crossings, tools_canyon, tools_objects,
                tools_paint_reference, tools_reference, tools_review, tools_terrain, tools_water)

@@ -12,7 +12,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import massif_shape, relief_raster, shaping, slope_rule
+from tededit import shaping, slope_rule
+from . import massif_shape, relief_raster
 
 # A Steep body is Steep closed by one cell, so a one-cell notch does not split a band; under half a hectare it is a
 # fragment, not a ridge.

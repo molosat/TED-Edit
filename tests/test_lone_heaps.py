@@ -10,7 +10,7 @@ import math
 import numpy as np
 import pytest
 
-from tededit import relief_generator, relief_profile, relief_raster
+from tededit.agent.authoring import relief_generator, relief_profile, relief_raster
 from tededit.agent import AgentContext, AgentToolError, run_tool
 from tededit.document import MapDocument
 from test_agent_registry import land_context  # noqa: F401

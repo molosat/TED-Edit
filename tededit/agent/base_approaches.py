@@ -18,8 +18,8 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (balance, fields, forest_ground, relief_generator, relief_profile, relief_raster, shaping, sites,
-                     slope_rule)
+from tededit import balance, fields, shaping, slope_rule
+from tededit.agent.authoring import forest_ground, relief_generator, relief_profile, relief_raster, sites
 from tededit.document import MapDocument
 
 from . import base_backing, base_separators, playability, reference, river_crossings, tools_forest

@@ -15,7 +15,8 @@ from typing import Any, cast
 
 import numpy as np
 
-from tededit import balance, gameplay, sites, slope_rule
+from tededit import balance, gameplay, slope_rule
+from tededit.agent.authoring import sites
 
 from . import ai_opening, bridge_decks, deck_intrusions, tools_terrain
 from .registry import AgentContext, AgentToolError, EditGuard, register_edit_guard

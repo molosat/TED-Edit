@@ -10,7 +10,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from tededit import layout_planner, paths, placement_tools, scatter
+from tededit import paths, placement_tools, scatter
+from tededit.agent.authoring import layout_planner
 from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.agent import regularity, tools_objects
 from tededit.agent.tools_objects import ScatterPreview, compute_scatter

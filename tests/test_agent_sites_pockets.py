@@ -13,7 +13,8 @@ import pytest
 
 from editing_helpers import make_editable_map
 from gameplay_helpers import gameplay_map, provider_for, record
-from tededit import headless, masking, paths, relief_generator, shaping, sites
+from tededit import headless, masking, paths, shaping
+from tededit.agent.authoring import relief_generator, sites
 from tededit.agent import AgentContext, ToolResult, playability, run_tool, tools_terrain
 from tededit.agent.tools_sites_pockets import PocketReport, measure_base_pocket, read_base_exits
 from tededit.document import MapDocument

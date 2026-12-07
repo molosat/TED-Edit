@@ -10,10 +10,7 @@ from typing import NotRequired, TypedDict, cast
 import numpy as np
 
 from tededit import (
-    district,
     fields,
-    forest_ground,
-    landmarks,
     headless,
     lint,
     object_layers,
@@ -26,6 +23,7 @@ from tededit import (
     splines,
     terrain,
 )
+from tededit.agent.authoring import district, forest_ground, landmarks
 from tededit.document import (
     AgentNotificationFailed,
     Carried,
@@ -35,7 +33,7 @@ from tededit.document import (
 )
 from tededit.palette import WEIGHT_MAX, WEIGHT_MIN, Palette
 from tededit.sidecar import Sidecar
-from tededit.structure_facing import RENDER_ROTATION_DEGREES, read_front_profile, resolve_placement_heading
+from tededit.agent.authoring.structure_facing import RENDER_ROTATION_DEGREES, read_front_profile, resolve_placement_heading
 from tededit.templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice, TemplateProvider
 
 from . import bridge_decks, feature_bound_props, layer_profiles, reference

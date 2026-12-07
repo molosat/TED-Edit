@@ -15,7 +15,8 @@ from test_agent_blockers import add_index_types
 from test_agent_compare_census import make_row
 from test_agent_sites import BASE_0, BASE_1, PAD_SLOT, PLANET, site_context, stock_game  # noqa: F401
 
-from tededit import gameplay, lint, sites
+from tededit import gameplay, lint
+from tededit.agent.authoring import sites
 from tededit.agent import AgentContext, AgentToolError, ToolResult, blockers, census, reference, run_tool
 from tededit.agent import team_reinforcement
 from tededit.document import MapDocument

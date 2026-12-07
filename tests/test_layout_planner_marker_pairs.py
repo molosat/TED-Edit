@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from test_agent_routes_layer import ENDOR_PURPOSE, ENDOR_ROUTES
 
-from tededit import layout_planner as planner
+from tededit.agent.authoring import layout_planner as planner
 
 # A flat open square with the bases on its middle row, mirror images of each other, so every pair matches exactly.
 SIDE_CELLS = 241

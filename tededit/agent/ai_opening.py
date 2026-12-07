@@ -14,7 +14,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tededit import balance, district, gameplay, relief_raster, shaping, sites
+from tededit import balance, gameplay, shaping
+from tededit.agent.authoring import district, relief_raster, sites
 from tededit.document import MapDocument
 from tededit.raster import PASSABILITY_NAMES
 from tededit.templates import TemplateProvider

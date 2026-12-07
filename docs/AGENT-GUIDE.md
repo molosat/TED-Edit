@@ -6,8 +6,8 @@ finding controls in Modern or Legacy.
 ## Connect a client and choose a session
 
 Set the game and mod folders in TED-Edit. The standalone build includes `tededit-mcp.exe` beside
-`TED-Edit.exe`. A source install with `py -3.12 -m pip install -e .` provides `tededit-mcp` in that
-Python environment's Scripts folder.
+`TED-Edit.exe`. Install MCP from source with `py -3.12 -m pip install -e .[agent]`, then run
+`tededit-mcp` from that Python environment's Scripts folder.
 
 Choose **Tools > Set up agent...**, or **Tools > TED-Edit > Set up agent...** in Legacy. Select Claude
 Desktop or Claude Code, review the config path and `mcpServers.tededit` entry, then confirm and

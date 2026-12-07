@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tededit import balance, headless, kernel, relief_generator, relief_profile, relief_raster, shaping, slope_rule
+from tededit import balance, headless, kernel, shaping, slope_rule
+from tededit.agent.authoring import relief_generator, relief_profile, relief_raster
 from gameplay_helpers import catalogue
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, base_backing, census, layer_profiles, playability,
                            run_tool, tools_relief, tools_shelves, tools_terrain)

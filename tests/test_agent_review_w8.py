@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from tededit import sites
+from tededit.agent.authoring import sites
 from tededit.agent import AgentToolError, regularity, tools_review
 from tededit.agent.background import BackgroundSession
 from tededit.agent.registry import TOOLS

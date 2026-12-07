@@ -6,7 +6,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tededit import headless, lint, paths, relief_profile, shaping, slope_rule
+from tededit import headless, lint, paths, shaping, slope_rule
+from tededit.agent.authoring import relief_profile
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, bridge_decks, census, reference, run_tool,
                            tools_layout, tools_relief, tools_shelves, tools_terrain)
 from tededit.document import MapDocument

@@ -19,7 +19,8 @@ from editing_helpers import (
     selected_record,
 )
 
-from tededit import district, headless, kernel, masking, placement_tools, slope_rule
+from tededit import headless, kernel, masking, placement_tools, slope_rule
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, AgentToolError, ToolResult, reference, run_tool
 from tededit.agent.regularity import Finding, find_regular_shapes
 from tededit.agent.tools_district import (

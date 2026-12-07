@@ -12,8 +12,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import (frame_builder, headless, layout_planner, paths, relief_profile, relief_raster, shaping,
-                     slope_rule)
+from tededit import headless, paths, shaping, slope_rule
+from tededit.agent.authoring import frame_builder, layout_planner, relief_profile, relief_raster
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, playability, regularity, run_tool,
                            tools_frame, tools_layout)
 from tededit.document import MapDocument

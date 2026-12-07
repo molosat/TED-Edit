@@ -12,7 +12,6 @@ One line per system, grouped by layer. Each heading links to the area file with 
 
 - **MapDocument** (`tededit/document.py`) — one open map: every edit, change notification, undo entry and the guarded save. UI-free. Mixins split it by area: `document_script_runs.py` (script runs and agent steps), `document_save.py` (replay base, autosave and recovery, verification, save), `document_terrain.py` (terrain edits), `document_objects.py` (object edits).
 - **Loose-file walks** (`tededit/gamedata.py`) — one cached walk of each Data folder's loose files, shared by the terrain, sky, object, particle and footprint loading jobs.
-- **Structure facing** (`tededit/structure_facing.py`, `structure_fronts.json`) — model fronts, symmetry and wall axes that every planner uses to choose a structure's yaw.
 - **Cyclic collection policy** (`tededit/collector.py`) — when Python's cyclic collector runs: paused around heavy kernel calls, and only on the GUI thread while a window is open.
 - **AI preservation flags** (`tededit/document.py`, `controllers/features.py`) — session-only marks that keep AI hint zones through Reset and Generate; never written to the map.
 - **Animation / frame events** (`tededit/animation_events.py`, `ui/animation.py`) — the AnimationSFXMaps table: line records, conflict-checked saves and the frame-clock viewer.
@@ -59,6 +58,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 
 ## Agent ([platform](architecture/agent.md), [editing tools](architecture/agent-tools.md), [map generation](architecture/agent-map-generation.md))
 
+- **Agent authoring** (`tededit/agent/authoring/`) owns the MCP tools' map generators, planners and structure-facing catalogue. `tests/test_agent_authoring_boundary.py` checks that editor code never imports this package directly (agent modules the editor uses may).
 - **Agent tool layer** (`tededit/agent/registry.py`) — Qt-free tool registry and validation. An `agent_step` tool's edit is one labelled undo entry, rolled back if refused;
   an `own`-transaction tool commits its own entry: an edit-guard refusal undoes it, but a refused entry count keeps its edits. A no-op leaves none.
 - **MCP server** (`agent/server.py`, `tools_render.py`) — serves the registry over stdio; stores and pages large replies; encodes review images within one byte budget.
@@ -69,12 +69,12 @@ One line per system, grouped by layer. Each heading links to the area file with 
 - **Agent terrain tools** (`agent/tools_terrain.py`, `tools_paint.py`, `tools_write.py`, `tools_shelves.py`, `tools_canyon.py`) — brushes, noise landforms, raw writes, rock shelves, canyons.
 - **Agent layout, objects and space** (`agent/tools_frame.py`, `tools_layout.py`, `tools_objects.py`, `tools_space.py`) — frames, lane plans, scatter, feature-bound props, space belts.
 - **Route regrade** (`agent/route_regrade.py`, `tools_layout.regrade_route`) — ramps a stored land route's bed where its grade is over the climb limit.
-- **Agent sites and districts** (`tededit/sites.py`, `landmarks.py`, `district.py`, `agent/tools_sites.py`) — base plates, backing pockets, plate protection, landmarks, districts.
+- **Agent sites and districts** (`agent/tools_sites.py`, `tools_district.py`) handle base plates, backing pockets, plate protection, landmarks and districts.
 - **Agent measurements** (`agent/playability.py`, `tools_chokes.py`, `regularity.py`, `blockers.py`) — read-only base approaches, lane chokes, space arrivals, regular shapes, in-game blockers.
 - **Reference profiles** (`agent/reference.py`, `layer_profiles.py`, `novelty_calibration.py`) — measure shipped maps per layer, pool them per planet, calibrate novelty warnings.
 - **Relief and tiers** (`agent/tools_relief.py`, `tools_tiers.py`, `base_separators.py`, `base_approaches.py`, `marker_inset.py`) — learned relief, tiers, base rings and marker insets.
 - **Water, forest and paint** (`agent/tools_water.py`, `river_crossings.py`, `draped_streams.py`, `tools_forest.py`, `tools_woodland.py`, `tools_paint_reference.py`) — learned layers.
-- **Route layer** (`tededit/route_profile.py`, `layout_planner.py`) — learned trail webs and routes that lead to places (bases, captures, pads, ponds).
+- **Route layer** (`agent/tools_layout.py`) plans learned trail webs and routes to bases, captures, pads and ponds.
 - **GC map builder** (`agent/map_brief.py`, `map_builder.py`, `map_layers.py`, `gc_*.py`) — turns a described Galactic Conquest request into a built, checked and saved land map.
 
 ## Tooling and tests ([detail](architecture/tooling.md))

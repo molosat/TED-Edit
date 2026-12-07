@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map, retype_provider
 
-from tededit import district, headless, masking, placement_tools
+from tededit import headless, masking, placement_tools
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, ToolResult, run_tool
 from tededit.agent.tools_district import (
     FRINGE_WIDTH_WORLD,

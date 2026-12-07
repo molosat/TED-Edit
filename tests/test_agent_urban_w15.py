@@ -15,7 +15,8 @@ import pytest
 from editing_helpers import make_editable_map
 from test_agent_bridge import bridge_context, model_data  # noqa: F401
 
-from tededit import district, headless, masking, ramparts, shaping
+from tededit import headless, masking, shaping
+from tededit.agent.authoring import district, ramparts
 from tededit.agent import AgentContext, ToolResult, run_tool
 from tededit.agent import census, compositions, playability, reference, tools_district, tools_render, tools_shelves
 from tededit.agent.views import CameraSpec

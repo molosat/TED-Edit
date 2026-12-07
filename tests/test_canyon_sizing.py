@@ -7,8 +7,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tededit import canyon_generator, canyon_measurements, shaping
-from tededit.canyon_generator import CanyonParameters, CanyonResult
+from tededit import shaping
+from tededit.agent.authoring import canyon_generator, canyon_measurements
+from tededit.agent.authoring.canyon_generator import CanyonParameters, CanyonResult
 
 SIDE_VERTICES = 161
 SIDE_WORLD: float = (SIDE_VERTICES - 1) * shaping.CELL

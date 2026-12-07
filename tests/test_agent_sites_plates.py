@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tededit import district, gameplay, generators, headless, masking, sites
+from tededit import gameplay, generators, headless, masking
+from tededit.agent.authoring import district, sites
 from tededit.agent import AgentContext, ToolResult, run_tool
 from tededit.agent import census, playability, reference, regularity, tools_paint, tools_sites
 from tededit.document import MapDocument

@@ -9,7 +9,8 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from tededit import frame_builder, headless, layout_planner, shaping, terrain_noise
+from tededit import headless, shaping, terrain_noise
+from tededit.agent.authoring import frame_builder, layout_planner
 from tededit.agent import AgentContext, AgentToolError, ToolResult, census, reference, run_tool, tools_frame, tools_terrain
 from tededit.document import MapDocument
 from tededit.headless import Game

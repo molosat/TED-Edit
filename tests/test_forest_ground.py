@@ -8,8 +8,9 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import forest_ground, shaping
-from tededit.forest_ground import ForestPlanes, ForestProfile
+from tededit import shaping
+from tededit.agent.authoring import forest_ground
+from tededit.agent.authoring.forest_ground import ForestPlanes, ForestProfile
 
 SIDE_CELLS = 101
 PLAYABLE_INSET_CELLS = 5

@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from tededit import headless, kernel, landmarks, shaping
+from tededit import headless, kernel, shaping
+from tededit.agent.authoring import landmarks
 from tededit.agent import (AgentContext, ToolResult, census, layer_profiles, playability, reference, run_tool, tools_forest,
                            tools_layout, tools_reference, tools_review)
 from tededit.agent.gc_skeleton import GcSkeleton
@@ -17,8 +18,8 @@ from tededit.agent.map_brief import LAYER_NAMES, MapBrief, ResolvedBrief, parse_
 from tededit.agent.map_layers import (LayerAttempt, LayerBuilder, build_dressing, build_frame_canvas, build_look, build_paint,
                                       build_relief, build_rim, build_water)
 from tededit.document import MapDocument
-from tededit.paint_profile import PaintProfile
-from tededit.sites import Point
+from tededit.agent.authoring.paint_profile import PaintProfile
+from tededit.agent.authoring.sites import Point
 from test_agent_routes_layer import plan_with_fair_markers
 from test_agent_terrain_w7 import configured_game_root
 

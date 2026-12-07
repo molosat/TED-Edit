@@ -9,7 +9,8 @@ from typing import TypedDict
 
 import numpy as np
 
-from tededit import district, gameplay, relief_raster, route_profile, shaping, sites
+from tededit import gameplay, shaping
+from tededit.agent.authoring import district, relief_raster, route_profile, sites
 from tededit.document import MapDocument
 from tededit.templates import TemplateChoice
 

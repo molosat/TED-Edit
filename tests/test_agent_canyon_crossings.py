@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 from test_canyon_generator import SEED, main_points, make_context, make_parent
 
-from tededit import canyon_generator, canyon_measurements, paths, shaping
+from tededit import paths, shaping
+from tededit.agent.authoring import canyon_generator, canyon_measurements
 from tededit.agent import AgentContext, tools_canyon
-from tededit.canyon_generator import CanyonResult, DrainageReach
-from tededit.canyon_measurements import CrossingSuggestion
+from tededit.agent.authoring.canyon_generator import CanyonResult, DrainageReach
+from tededit.agent.authoring.canyon_measurements import CrossingSuggestion
 
 # A Water channel runs down x 1560-1640 of the 3200-unit square; a Steep box east of it closes a pocket.
 STEEP_CODE = 2

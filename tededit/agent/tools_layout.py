@@ -1,6 +1,6 @@
 """The plan_layout and apply_layout agent tools: a lane-graph plan with an overlay image, then its roads in one undo step.
 
-Planning lives in tededit/layout_planner.py; this module reads bases, captures, reinforcement points and the session's
+Planning lives in tededit/agent/authoring/layout_planner.py; this module reads bases, captures, reinforcement points and the session's
 own places from the document, draws the plan overlay, carves the planned roads with the stored-path corridor rules and
 judges the carved trails' purpose (judge_purpose_gate). It never raises landforms itself. apply_layout and the
 regrade_route tool regrade stored roads over the climb limit through route_regrade.
@@ -17,14 +17,21 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (brushes, fields, forest_ground, frame_builder, gameplay, headless, landmarks, layout_planner,
-                     paths, relief_profile, relief_raster,
-                     route_profile, shaping, slope_map, slope_rule, terrain_noise)
+from tededit import brushes, fields, gameplay, headless, paths, shaping, slope_map, slope_rule, terrain_noise
+from tededit.agent.authoring import (
+    forest_ground,
+    frame_builder,
+    landmarks,
+    layout_planner,
+    relief_profile,
+    relief_raster,
+    route_profile,
+)
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
-from tededit.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
+from tededit.agent.authoring.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
 from tededit.terrain import sample_heights
-from tededit.landmarks import Family
+from tededit.agent.authoring.landmarks import Family
 
 from . import (base_separators, census, layer_profiles, novelty_calibration, playability, reference, river_crossings,
                route_regrade, tools_paint, tools_water)

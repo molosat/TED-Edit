@@ -2,7 +2,7 @@
 
 Owns choosing the profile (measured from the planet's shipped skirmish map, or a family default), the default
 playable window, the novelty check against the reference and the before/after report; the profile lives in
-tededit.relief_profile, the synthesis in tededit.relief_generator, and the height write goes through the agent terrain
+tededit.agent.authoring.relief_profile, the synthesis in tededit.agent.authoring.relief_generator, and the height write goes through the agent terrain
 window code. Shipped maps are measurement sources only: no reference heights are ever written into the session. It
 does not place landforms (shape_landform, place_rock_shelves) or paint. It refuses calls past MAX_RELIEF_RERUNS per
 open document, and replace mode over plateau terraces or carved corridors. It records the massif cells it generates in
@@ -24,11 +24,12 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import fields, headless, landmarks, relief_generator, relief_profile, relief_raster, shaping, slope_rule
+from tededit import fields, headless, shaping, slope_rule
+from tededit.agent.authoring import landmarks, relief_generator, relief_profile, relief_raster
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
 from tededit.templates import TemplateProvider
-from tededit.landmarks import Family
+from tededit.agent.authoring.landmarks import Family
 
 from . import (base_backing, base_separators, census, layer_profiles, novelty_calibration, playability, reference,
                tools_reference)
@@ -377,7 +378,7 @@ class MassifReport:
     lump_band_rms_world: float
     massif_band_rms_world: float
     corner_ratio: float                       # massif share of the corner quarters over that of the whole region
-    # tededit.massif_shape's measures; reported, not gated: no Hoth seed reaches the learned bend
+    # tededit.agent.authoring.massif_shape's measures; reported, not gated: no Hoth seed reaches the learned bend
     # (r57_f probe: 30-57 against 123), so a reseed check would only spend the rerun allowance.
     net_bend_degrees: float                   # net spine bend averaged over the massifs by area
     slenderness_p50: float                    # median spine length over mean width

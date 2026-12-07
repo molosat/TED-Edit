@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from . import relief_raster, shaping, water_profile
-from .terrain import sample_heights
+from tededit import shaping
+from . import relief_raster, water_profile
+from tededit.terrain import sample_heights
 
 if TYPE_CHECKING:
     from .canyon_generator import CanyonResult, DrainageReach

@@ -4,7 +4,8 @@ by the map_design_notes prompt for land. Every number in the prose is interpolat
 """
 
 from mcp import types
-from tededit import district, gameplay
+from tededit import gameplay
+from tededit.agent.authoring import district
 
 from . import design_notes
 from .census import DRY_MAP_MAX_WATER_BED_SHARE, FAR_OUTSIDE_IQR_RATIO

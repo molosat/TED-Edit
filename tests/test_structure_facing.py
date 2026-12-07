@@ -14,11 +14,12 @@ import numpy as np
 import pytest
 from gameplay_helpers import catalogue, gameplay_map, record
 
-from tededit import district, kernel, landmarks, sites
+from tededit import kernel
+from tededit.agent.authoring import district, landmarks, sites
 from tededit.agent import AgentContext, ToolResult, base_layout, run_tool
 from tededit.document import MapDocument
 from tededit.model import ObjectInfo
-from tededit.structure_facing import (
+from tededit.agent.authoring.structure_facing import (
     BASE_PLATE_AREAS_KEY,
     ExistingStructure,
     FacingContext,

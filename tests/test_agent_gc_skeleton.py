@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 
 from gameplay_helpers import catalogue, gameplay_map, provider_for, record
-from tededit import headless, relief_generator, shaping
+from tededit import headless, shaping
+from tededit.agent.authoring import relief_generator
 from tededit.agent import AgentContext, base_backing, census, map_brief
 from tededit.agent.gc_skeleton import (
     GcLayoutProfile,
@@ -25,7 +26,7 @@ from tededit.agent.gc_skeleton import (
 from tededit.agent.layer_profiles import ROLE_CAMPAIGN, read_document_role
 from tededit.agent.tools_relief import shape_reference_relief
 from tededit.document import MapDocument
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 from tededit.templates import TemplateProvider, XmlCatalogue
 from test_agent_compare_census import make_row
 

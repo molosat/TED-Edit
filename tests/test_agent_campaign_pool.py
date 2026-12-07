@@ -9,7 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from tededit import headless, landmarks
+from tededit import headless
+from tededit.agent.authoring import landmarks
 from tededit.agent import census, layer_profiles
 from test_agent_compare_census import TEST_SIDE_WORLD_UNITS, make_row
 from test_agent_terrain_w7 import configured_game_root

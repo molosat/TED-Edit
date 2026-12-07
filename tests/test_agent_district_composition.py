@@ -14,7 +14,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map, retype_provider
 
-from tededit import district, masking
+from tededit import masking
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, ToolResult, run_tool
 from tededit.agent.tools_district import MAX_CENTRED_DISTRICT_OFFSET_SIDE_RATIO, choose_spine_axis_from_map_edges
 from tededit.document import MapDocument

@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map
 
-from tededit import (balance, district, gameplay, headless, landmarks, masking, placement_tools, relief_raster,
-                     sites)
+from tededit import balance, gameplay, headless, masking, placement_tools
+from tededit.agent.authoring import district, landmarks, relief_raster, sites
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.agent import tools_gameplay, tools_paint, tools_sites, tools_render, tools_terrain

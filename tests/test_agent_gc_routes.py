@@ -10,7 +10,8 @@ import pytest
 from gameplay_helpers import gameplay_map, provider_for, record
 from test_agent_terrain_w7 import configured_game_root
 
-from tededit import fields, gameplay, headless, paint_profile, paths, shaping
+from tededit import fields, gameplay, headless, paths, shaping
+from tededit.agent.authoring import paint_profile
 from tededit.agent import (census, gc_routes, layer_profiles, map_brief, map_layers, reference, registry,
                            tools_paint_reference)
 from tededit.agent.base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD
@@ -20,7 +21,7 @@ from tededit.agent.map_layers import LayerAttempt
 from tededit.agent.registry import AgentContext
 from tededit.agent.results import ToolResult
 from tededit.document import MapDocument
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 
 SEED = 104
 MAP_SIDE_VERTICES = 81

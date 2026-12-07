@@ -1,7 +1,7 @@
 """Composition tools for team base sites and landmarks: build_base_site, place_landmark and
-list_landmark_kinds. Geometry comes from tededit.sites and tededit.landmarks; this module resolves
-types against the configured game, edits the map inside the registry's single undo step and
-verifies reachability with the balance path search. register_site_tools owns registration."""
+list_landmark_kinds. Geometry comes from tededit.agent.authoring.sites and
+tededit.agent.authoring.landmarks; this module resolves types against the configured game, edits
+the map inside the registry's single undo step and verifies reachability with the balance path search. register_site_tools owns registration."""
 
 from __future__ import annotations
 
@@ -16,14 +16,28 @@ from typing import Any, NoReturn, TypedDict, cast
 
 import numpy as np
 
-from tededit import balance, brushes, district, fields, gameplay, headless, landmarks, masking, paths, placement_tools, relief_raster, shaping, sites, slope_map, slope_rule, terrain_noise, tier_profile
+from tededit import (
+    balance,
+    brushes,
+    fields,
+    gameplay,
+    headless,
+    masking,
+    paths,
+    placement_tools,
+    shaping,
+    slope_map,
+    slope_rule,
+    terrain_noise,
+)
+from tededit.agent.authoring import district, landmarks, relief_raster, sites, tier_profile
 from tededit.document import MapDocument
 from tededit.model import ObjectInfo
 from tededit.scatter import name_crc
-from tededit.structure_facing import CANONICAL_TEAM_PREFIX, read_front_profile, resolve_placement_heading
+from tededit.agent.authoring.structure_facing import CANONICAL_TEAM_PREFIX, read_front_profile, resolve_placement_heading
 from tededit.templates import TemplateChoice, TemplateProvider
 from tededit.terrain import sample_heights
-from tededit.landmarks import Family
+from tededit.agent.authoring.landmarks import Family
 
 from . import census, compositions, layer_profiles, playability, reference, regularity
 from .registry import AgentContext, AgentToolError, ToolSpec, register

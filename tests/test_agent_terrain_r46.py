@@ -6,7 +6,8 @@ import math
 
 import numpy as np
 
-from tededit import headless, paths, shaping, terrain_noise, water_profile
+from tededit import headless, paths, shaping, terrain_noise
+from tededit.agent.authoring import water_profile
 from tededit.agent import AgentContext, ToolResult, regularity, run_tool, tools_terrain
 from tededit.document import MapDocument
 from tededit.sidecar import Sidecar

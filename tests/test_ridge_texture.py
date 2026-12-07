@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from tededit import relief_raster, ridge_texture, shaping
+from tededit import shaping
+from tededit.agent.authoring import relief_raster, ridge_texture
 
 GRID_CELLS = 160
 RIDGE_ROW = 80

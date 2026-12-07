@@ -17,9 +17,10 @@ from pathlib import PurePath
 
 import numpy as np
 
-from . import fields, openness, relief_profile, relief_raster, shaping, sites, slope_rule, terrain_noise
-from .document import MapDocument
-from .gamedata import GameData
+from tededit import fields, openness, shaping, slope_rule, terrain_noise
+from . import relief_profile, relief_raster, sites
+from tededit.document import MapDocument
+from tededit.gamedata import GameData
 
 # Same weights as the census texture_edge_contrast (ITU-R BT.601 luma).
 LUMINANCE_WEIGHTS: tuple[float, float, float] = (0.299, 0.587, 0.114)

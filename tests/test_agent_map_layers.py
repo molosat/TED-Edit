@@ -12,7 +12,8 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from tededit import balance, canyon_generator, gameplay, headless, kernel, lint, paths, relief_raster, scatter, shaping, slope_rule
+from tededit import balance, gameplay, headless, kernel, lint, paths, scatter, shaping, slope_rule
+from tededit.agent.authoring import canyon_generator, relief_raster
 from tededit.agent import (AgentContext, ToolResult, census, layer_profiles, reference, registry, regularity, tools_objects,
                            tools_reference, tools_water)
 from tededit.agent import bridge_decks, draped_streams, map_brief, map_layers, tools_canyon, tools_relief, tools_terrain
@@ -20,9 +21,9 @@ from tededit.agent.gc_skeleton import GcSkeleton, place_skeleton_markers, plan_b
 from tededit.agent.map_brief import LAYER_NAMES, Feature, ResolvedBrief, derive_seed, parse_brief, resolve_brief
 from tededit.agent.tools_relief import MAX_RELIEF_RERUNS
 from tededit.document import MapDocument
-from tededit.forest_ground import ForestProfile, NO_FOREST_PROFILE
+from tededit.agent.authoring.forest_ground import ForestProfile, NO_FOREST_PROFILE
 from tededit.model import ObjectInfo
-from tededit.water_profile import DRY_WATER_PROFILE, WaterProfile
+from tededit.agent.authoring.water_profile import DRY_WATER_PROFILE, WaterProfile
 from editing_helpers import retype_provider
 from gameplay_helpers import gameplay_map, record
 from test_agent_map_builder import DESERT_BRIEF

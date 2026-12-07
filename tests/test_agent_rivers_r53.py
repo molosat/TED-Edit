@@ -14,7 +14,8 @@ from test_agent_water import (RIVER_WIDTH_WORLD, carve_wet_river, make_context, 
 from test_canyon_generator import SEED, main_points
 from test_canyon_generator import make_context as make_canyon_context
 
-from tededit import paths, shaping, water_profile
+from tededit import paths, shaping
+from tededit.agent.authoring import water_profile
 from tededit.agent import AgentContext, AgentToolError, census, regularity, run_tool, tools_terrain, tools_water
 from tededit.agent.results import ToolResult
 from tededit.document import MapDocument

@@ -10,7 +10,7 @@ import numpy as np
 from tededit import object_fields
 from tededit.model import ObjectInfo
 from tededit.scripting import ScriptError, _write_plane
-from tededit.structure_facing import replacement_heading_degrees
+from tededit.agent.authoring.structure_facing import replacement_heading_degrees
 from tededit.templates import TemplateChoice
 
 from . import bridge_decks, marker_inset

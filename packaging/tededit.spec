@@ -21,6 +21,8 @@ a = Analysis(
     binaries=[(str(root / "tededit" / "native" / "tedrender.dll"), "tededit/native")],
     datas=[(str(root / "packaging" / "staging" / "kernel"), "kernel"),
            (str(root / "tededit" / "ui" / "classic" / "icons"), "tededit/ui/classic/icons"),
+           # structure_facing reads its catalogue beside the module, at run time.
+           (str(root / "tededit" / "agent" / "authoring" / "structure_fronts.json"), "tededit/agent/authoring"),
            (app_icon, "tededit/ui")],
     hiddenimports=collect_submodules("OpenGL") + mcp_modules,
     excludes=["PySide6." + name for name in qt_excludes],

@@ -13,7 +13,7 @@ from typing import TypedDict
 
 import numpy as np
 
-from tededit.structure_facing import FrontRecord
+from tededit.agent.authoring.structure_facing import FrontRecord
 from tools.inspect_structure_models import (
     BoneEvidence,
     ModelEvidence,
@@ -318,7 +318,7 @@ def main() -> None:
         for name, definition in sorted(inspection["types"].items())
         if definition["model"]
     }
-    output: Path = Path("tededit/structure_fronts.json")
+    output: Path = Path("tededit/agent/authoring/structure_fronts.json")
     output.write_text(
         json.dumps(
             {

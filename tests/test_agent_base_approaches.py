@@ -18,7 +18,8 @@ import pytest
 
 from editing_helpers import path_map
 from gameplay_helpers import gameplay_map, provider_for, record
-from tededit import forest_ground, paths, relief_generator, shaping, sites, slope_rule
+from tededit import paths, shaping, slope_rule
+from tededit.agent.authoring import forest_ground, relief_generator, sites
 from tededit.agent import (AgentContext, ToolResult, base_approaches, base_backing, base_separators, playability,
                            run_tool, tools_forest, tools_layout, tools_sites_pockets, tools_terrain)
 from tededit.agent.base_separators import SEPARATOR_CLASS_STEEP

@@ -18,7 +18,7 @@ from tededit.agent.gc_layout import GcArrangementProfile, GcKindPlacement, measu
 from tededit.agent.tools_objects import resolve_type
 from tededit.document import MapDocument
 from tededit.gameplay import GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 from test_agent_compare_census import make_row
 
 ENTRY_RATIO: Point = (0.2, 0.5)

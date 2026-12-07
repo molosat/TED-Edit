@@ -9,7 +9,8 @@ from test_agent_crossings_r52 import COURSE_BEND_WORLD, OFF_COURSE_WORLD, TEST_B
 from test_agent_terrain import R47_RIVER_MEANDER_RATIO, R47_RIVER_POINTS, R47_RIVER_WIDTH_WORLD, RIVER_MAP_PATCHES
 from test_agent_terrain_r46 import make_context, side_world
 
-from tededit import paths, shaping, water_profile
+from tededit import paths, shaping
+from tededit.agent.authoring import water_profile
 from tededit.agent import AgentContext, AgentToolError, playability, tools_terrain, tools_water
 from tededit.agent.results import ToolResult
 from tededit.document import MapDocument

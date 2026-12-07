@@ -15,12 +15,12 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (balance, fields, forest_ground, gameplay, headless, landmarks, relief_generator, relief_raster,
-                     route_profile, shaping, sites, slope_rule)
+from tededit import balance, fields, gameplay, headless, shaping, slope_rule
+from tededit.agent.authoring import forest_ground, landmarks, relief_generator, relief_raster, route_profile, sites
 from tededit.document import MapDocument
-from tededit.forest_ground import ForestProfile, KeepOpenDisc
+from tededit.agent.authoring.forest_ground import ForestProfile, KeepOpenDisc
 from tededit.templates import TemplateProvider
-from tededit.landmarks import Family
+from tededit.agent.authoring.landmarks import Family
 
 from . import base_backing, bridge_decks, census, layer_profiles, playability, reference, regularity, tools_layout
 from .registry import AgentContext, AgentToolError, ToolSpec, register

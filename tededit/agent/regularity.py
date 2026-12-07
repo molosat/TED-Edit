@@ -15,8 +15,9 @@ import numpy as np
 from tededit.document import MapDocument
 from tededit.history import CHANGED
 from tededit.model import ObjectInfo
-from tededit import fields, landmarks, masking, paths, placement_tools, relief_raster, shaping, water_profile
-from tededit.relief_raster import trace_boundaries
+from tededit import fields, masking, paths, placement_tools, shaping
+from tededit.agent.authoring import landmarks, relief_raster, water_profile
+from tededit.agent.authoring.relief_raster import trace_boundaries
 from .census_symmetry import SymmetryResult, compute_symmetry
 from .reference import BASE_PLATE_AREAS_KEY, DISTRICT_ROUTE_AREAS_KEY, GRID_SPACING_WORLD_UNITS
 from .registry import AgentContext

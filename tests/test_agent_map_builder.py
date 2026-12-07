@@ -33,7 +33,7 @@ from tededit.agent.server import call_tool, tool_schema
 from tededit.agent.sessions import SessionTable
 from tededit.document import MapDocument
 from tededit.gameplay import GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES, REINFORCEMENT_PREFIX
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 from tededit.templates import TemplateProvider, XmlCatalogue
 from editing_helpers import object_map, retype_provider
 from test_agent_objects import SCATTER_ARGUMENTS

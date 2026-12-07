@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map, retype_provider
 
-from tededit import forest_ground, scatter, shaping, slope_rule, woodland
+from tededit import scatter, shaping, slope_rule
+from tededit.agent.authoring import forest_ground, woodland
 from tededit.agent import (
     AgentContext,
     AgentToolError,

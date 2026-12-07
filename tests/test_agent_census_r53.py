@@ -11,7 +11,7 @@ from test_agent_canyon_footprint import FLAT_TOLERANCE, canyon_context  # noqa: 
 from test_agent_census_frames import frame_row
 from test_canyon_generator import make_context
 
-from tededit import route_profile
+from tededit.agent.authoring import route_profile
 from tededit.agent import AgentContext, census
 
 # whole-map spread 40.8 against shipped Endor's 44.7 (allowed 34.4-58.1), while its mountain frame

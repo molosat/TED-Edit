@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map
 
-from tededit import balance, district, headless
+from tededit import balance, headless
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.gamedata import find_game_roots
 from tededit.document import MapDocument

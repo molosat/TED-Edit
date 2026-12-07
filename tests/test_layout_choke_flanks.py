@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from tededit import layout_planner as planner, shaping
+from tededit import shaping
+from tededit.agent.authoring import layout_planner as planner
 from test_layout_separate_crossings import BASES_WORLD as RIVER_BASES_WORLD, CAPTURES_WORLD as RIVER_CAPTURES_WORLD
 from test_layout_separate_crossings import make_river
 

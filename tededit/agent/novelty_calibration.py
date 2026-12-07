@@ -12,7 +12,8 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import headless, relief_profile
+from tededit import headless
+from tededit.agent.authoring import relief_profile
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
 

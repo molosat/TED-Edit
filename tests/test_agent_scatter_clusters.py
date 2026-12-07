@@ -8,7 +8,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from tededit import forest_ground, placement_tools, scatter, shaping
+from tededit import placement_tools, scatter, shaping
+from tededit.agent.authoring import forest_ground
 from tededit.agent.background import BackgroundSession
 from tededit.agent import AgentContext, AgentToolError, TOOLS, ToolResult, run_tool
 from tededit.agent import tools_objects

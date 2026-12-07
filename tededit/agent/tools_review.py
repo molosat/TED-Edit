@@ -17,7 +17,8 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, cast
 
-from tededit import fields, headless, lint, shaping, sites, tactical
+from tededit import fields, headless, lint, shaping, tactical
+from tededit.agent.authoring import sites
 from tededit.document import MapDocument, SaveResult
 from tededit.templates import TemplateProvider
 from .registry import TOOLS, AgentContext, AgentToolError, ToolSpec, register

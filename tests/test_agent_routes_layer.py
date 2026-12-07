@@ -11,7 +11,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import headless, kernel, layout_planner, relief_profile, route_profile, shaping
+from tededit import headless, kernel, shaping
+from tededit.agent.authoring import layout_planner, relief_profile, route_profile
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, census, layer_profiles, reference, regularity, run_tool, tools_layout,
                            tools_water)
@@ -19,7 +20,7 @@ from tededit.agent.results import ToolResult
 from tededit.agent.layer_profiles import LayerProfiles
 from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
-from tededit.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
+from tededit.agent.authoring.route_profile import NO_ROUTE_PROFILE, PurposeProfile, RouteProfile
 from gameplay_helpers import catalogue
 from test_agent_compare_census import make_row
 from test_agent_terrain_w7 import configured_game_root

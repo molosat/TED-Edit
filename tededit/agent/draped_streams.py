@@ -22,11 +22,12 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import fields, kernel, landmarks, paths, shaping, terrain_noise, water_profile
+from tededit import fields, kernel, paths, shaping, terrain_noise
+from tededit.agent.authoring import landmarks, water_profile
 from tededit.document import MapDocument, PathPlan
 from tededit.gamedata import GameData
 from tededit.terrain import sample_heights
-from tededit.tier_profile import TierProfile
+from tededit.agent.authoring.tier_profile import TierProfile
 
 from . import layer_profiles, reference
 from .registry import AgentContext, AgentToolError

@@ -19,7 +19,8 @@ from pathlib import PurePath
 
 import numpy as np
 
-from . import relief_raster, shaping, slope_map, slope_rule
+from tededit import shaping, slope_map, slope_rule
+from . import relief_raster
 
 HECTARE_SQUARE_WORLD = 10_000.0
 SQUARE_KILOMETRE_SQUARE_WORLD = 1_000_000.0
@@ -130,7 +131,7 @@ def _sample_ribbon_centreline(points_world: np.ndarray) -> tuple[np.ndarray, np.
 def measure_ribbon_profile(tracks: list[RibbonTrack], heights_world: np.ndarray,
                            passability: np.ndarray) -> RibbonProfile | None:
     """The ribbon profile of tracks laid over heights_world and passability; None without a track two samples long."""
-    from .terrain import sample_heights  # deferred: terrain imports the model stack this pure module avoids
+    from tededit.terrain import sample_heights  # deferred: terrain imports the model stack this pure module avoids
 
     widths_world: list[float] = []
     lifts_world: list[float] = []

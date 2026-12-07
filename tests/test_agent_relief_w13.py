@@ -8,7 +8,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import frame_builder, headless, kernel, relief_generator, relief_profile, relief_raster, shaping
+from tededit import headless, kernel, shaping
+from tededit.agent.authoring import frame_builder, relief_generator, relief_profile, relief_raster
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, layer_profiles, reference, run_tool,
                            tools_frame, tools_paint, tools_relief)
 from tededit.document import MapDocument

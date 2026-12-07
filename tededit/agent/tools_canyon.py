@@ -14,26 +14,19 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (
-    balance,
+from tededit import balance, fields, masking, paint_rules, paths, shaping, slope_rule, terrain_noise
+from tededit.agent.authoring import (
     canyon_generator,
     canyon_measurements,
-    fields,
     layout_planner,
-    masking,
     paint_profile,
-    paint_rules,
-    paths,
     relief_raster,
     route_profile,
-    shaping,
     sites,
-    slope_rule,
-    terrain_noise,
     water_profile,
 )
-from tededit.canyon_generator import CanyonParameters, CanyonResult, DrainageReach
-from tededit.canyon_measurements import CrossingSuggestion
+from tededit.agent.authoring.canyon_generator import CanyonParameters, CanyonResult, DrainageReach
+from tededit.agent.authoring.canyon_measurements import CrossingSuggestion
 from tededit.document import MapDocument
 from tededit.terrain import sample_heights
 

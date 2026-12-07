@@ -12,7 +12,8 @@ import pytest
 from gameplay_helpers import catalogue, gameplay_map, provider_for
 from test_agent_terrain_w7 import configured_game_root
 
-from tededit import gameplay, headless, shaping, sites, slope_rule
+from tededit import gameplay, headless, shaping, slope_rule
+from tededit.agent.authoring import sites
 from tededit.agent import census, layer_profiles, map_brief, reference
 from tededit.agent.base_build_pads import BUILD_PAD_STRUCTURE_CLEARANCE_WORLD, PadGround
 from tededit.agent import gc_gameplay
@@ -22,7 +23,7 @@ from tededit.agent.gc_skeleton import CAMPAIGN_MARKER_OWNER, GcSkeleton
 from tededit.agent.map_layers import LayerAttempt
 from tededit.agent.registry import AgentContext
 from tededit.document import MapDocument
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 from tededit.templates import TemplateProvider, XmlCatalogue
 
 SEED = 104

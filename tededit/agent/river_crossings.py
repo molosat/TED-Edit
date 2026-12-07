@@ -11,7 +11,8 @@ from typing import cast
 
 import numpy as np
 
-from tededit import layout_planner, paths, relief_raster, shaping, slope_map, slope_rule
+from tededit import paths, shaping, slope_map, slope_rule
+from tededit.agent.authoring import layout_planner, relief_raster
 from tededit.document import MapDocument
 from tededit.terrain import sample_height
 
@@ -21,7 +22,7 @@ from .tools_terrain import (BRIDGE_DECK_LIFT_WORLD, DEFAULT_BRIDGE_APPROACH_LENG
                             RIVER_TRACK_WIDTH_RATIO, BridgeMeasurement, measure_bridge_reach_world,
                             measure_channel_lip_distances_world, measure_lip_search_world)
 from . import tools_canyon
-from tededit import canyon_measurements
+from tededit.agent.authoring import canyon_measurements
 
 HALF_RATIO = 0.5
 RIVER_BED_GUARD_NAME = "river_bed_above_water_table"

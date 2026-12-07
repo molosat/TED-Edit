@@ -31,7 +31,8 @@ from test_ui_agent_bridge import (  # noqa: F401
     worker,
 )
 
-from tededit import fields, frame_builder, headless, water_profile
+from tededit import fields, headless
+from tededit.agent.authoring import frame_builder, water_profile
 from tededit.agent import (
     AgentContext,
     AgentToolError,

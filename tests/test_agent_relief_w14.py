@@ -10,7 +10,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import headless, kernel, relief_generator, relief_profile, relief_raster, shaping, slope_rule
+from tededit import headless, kernel, shaping, slope_rule
+from tededit.agent.authoring import relief_generator, relief_profile, relief_raster
 from tededit.agent import AgentContext, AgentToolError, ToolResult, census, run_tool, tools_relief
 from tededit.document import MapDocument
 from test_agent_relief_w13 import build_reference_document

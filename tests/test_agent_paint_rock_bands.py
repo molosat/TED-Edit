@@ -11,7 +11,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import openness, paint_profile, relief_raster, shaping
+from tededit import openness, shaping
+from tededit.agent.authoring import paint_profile, relief_raster
 from tededit.agent import tools_paint_reference
 from tededit.agent.layer_profiles import PaintProfile
 

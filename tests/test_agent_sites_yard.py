@@ -10,7 +10,8 @@ import random
 import numpy as np
 import pytest
 
-from tededit import district, headless, masking, shaping, sites, slope_map, slope_rule
+from tededit import headless, masking, shaping, slope_map, slope_rule
+from tededit.agent.authoring import district, sites
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import base_layout, playability, reference, tools_sites
 from tededit.agent.tools_terrain import open_planet_reference

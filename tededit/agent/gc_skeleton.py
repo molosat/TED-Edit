@@ -12,7 +12,7 @@ import numpy as np
 
 from tededit import gameplay
 from tededit.document import MapDocument
-from tededit.sites import BASE_STRUCTURE_TYPES, Point
+from tededit.agent.authoring.sites import BASE_STRUCTURE_TYPES, Point
 from tededit.templates import TemplateChoice
 
 from .census import CensusRow, LayoutPoint, PlayableInsetRow

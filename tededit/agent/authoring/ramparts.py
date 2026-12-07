@@ -13,8 +13,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tededit import district, shaping
-from tededit.structure_facing import (
+from tededit import shaping
+from . import district
+from tededit.agent.authoring.structure_facing import (
     FacingContext,
     read_front_profile,
     resolve_structure_heading,

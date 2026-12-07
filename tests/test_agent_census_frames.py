@@ -8,7 +8,8 @@ from typing import cast
 import numpy as np
 import pytest
 
-from tededit import headless, relief_profile, slope_rule
+from tededit import headless, slope_rule
+from tededit.agent.authoring import relief_profile
 from tededit.agent import AgentContext, census, run_tool, tools_review
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider

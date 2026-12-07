@@ -10,7 +10,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import district, headless, masking, relief_generator, relief_profile, shaping, sites
+from tededit import headless, masking, shaping
+from tededit.agent.authoring import district, relief_generator, relief_profile, sites
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import AgentContext, AgentToolError, ToolResult, base_backing, base_layout, reference, run_tool, tools_sites
 from tededit.agent.tools_paint import BASE_PLATE_AREAS_KEY

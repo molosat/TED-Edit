@@ -11,7 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import relief_raster, shaping
+from tededit import shaping
+from . import relief_raster
 
 # Spine: a minimum-cost path between the massif's two geodesically farthest cells, each step costing its length over
 # the inset (distance to the massif edge) squared, so the path keeps to the middle of the body instead of hugging the

@@ -18,7 +18,7 @@ from tededit.agent.base_build_pads import (
     plan_build_pads,
 )
 from tededit.document import MapDocument
-from tededit.sites import Point
+from tededit.agent.authoring.sites import Point
 from tededit.templates import TemplateProvider
 
 GRID_SIDE_VERTICES = 33

@@ -13,14 +13,15 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import balance, forest_ground, headless, relief_generator, shaping, sites
+from tededit import balance, headless, shaping
+from tededit.agent.authoring import forest_ground, relief_generator, sites
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, base_backing, census, layer_profiles, playability, reference,
                            run_tool, tools_forest)
 from tededit.agent.results import ToolResult
 from tededit.agent.tools_terrain import BRIDGE_BEARING_OVERLAP_WORLD, open_planet_reference
 from tededit.document import MapDocument
-from tededit.forest_ground import ForestProfile
+from tededit.agent.authoring.forest_ground import ForestProfile
 from test_agent_bridge import ARGUMENTS, DECK_CENTRE_ROW, bridge_context, model_data  # noqa: F401 (fixtures)
 from test_agent_route_router import ROUTER_ROWS, WEB_PLANETS, AppliedSession, apply_session
 from test_agent_routes_layer import SEEDS, make_session

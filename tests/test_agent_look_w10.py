@@ -10,7 +10,8 @@ from typing import cast
 import numpy as np
 import pytest
 
-from tededit import headless, kernel, paint_profile, sites
+from tededit import headless, kernel
+from tededit.agent.authoring import paint_profile, sites
 from tededit.gamedata import GameData
 from tededit.paint_rules import PaintRule
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, run_tool, tools_paint, tools_terrain,

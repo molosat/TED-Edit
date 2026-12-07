@@ -13,8 +13,8 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (district, fields, landmarks, paths, relief_profile, relief_raster, shaping, slope_rule,
-                     terrain_noise)
+from tededit import fields, paths, shaping, slope_rule, terrain_noise
+from tededit.agent.authoring import district, landmarks, relief_profile, relief_raster
 from tededit.document import MapDocument
 from tededit.templates import TemplateChoice
 

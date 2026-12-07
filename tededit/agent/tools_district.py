@@ -12,19 +12,8 @@ from typing import Any, Literal, Required, TypedDict
 
 import numpy as np
 
-from tededit import (
-    brushes,
-    district,
-    fields,
-    kernel,
-    masking,
-    placement_tools,
-    ramparts,
-    shaping,
-    sites,
-    slope_rule,
-    terrain_noise,
-)
+from tededit import brushes, fields, kernel, masking, placement_tools, shaping, slope_rule, terrain_noise
+from tededit.agent.authoring import district, ramparts, sites
 from tededit.document import MapDocument
 from tededit.scatter import name_crc
 from tededit.templates import TemplateChoice, XmlCatalogue

@@ -10,7 +10,8 @@ from unittest.mock import Mock
 import pytest
 from gameplay_helpers import SPACE_TYPES_XML, catalogue, provider_for
 
-from tededit import headless, shaping, water_profile
+from tededit import headless, shaping
+from tededit.agent.authoring import water_profile
 from tededit.agent import (AgentContext, census, layer_profiles, reference, tools_frame, tools_objects,
                            tools_paint_reference, tools_reference, tools_relief, tools_review, tools_terrain,
                            tools_woodland)

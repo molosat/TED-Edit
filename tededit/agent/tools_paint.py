@@ -9,7 +9,23 @@ from typing import Any, cast
 
 import numpy as np
 
-from tededit import balance, brushes, fields, generators, kernel, landmarks, masking, paint_profile, paint_rules, paths, raster, seeded, shaping, sites, slope_rule, symmetry_check, terrain_noise
+from tededit import (
+    balance,
+    brushes,
+    fields,
+    generators,
+    kernel,
+    masking,
+    paint_rules,
+    paths,
+    raster,
+    seeded,
+    shaping,
+    slope_rule,
+    symmetry_check,
+    terrain_noise,
+)
+from tededit.agent.authoring import landmarks, paint_profile, sites
 from tededit.document import MapDocument
 from tededit.paint_rules import PaintRule
 from tededit.progress import Cancelled, Progress

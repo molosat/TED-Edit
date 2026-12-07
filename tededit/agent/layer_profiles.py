@@ -18,15 +18,16 @@ from typing import Any
 
 import numpy as np
 
-from tededit import fields as map_fields, gameplay, headless, kernel, landmarks, relief_profile, relief_raster, shaping, tier_profile
+from tededit import fields as map_fields, gameplay, headless, kernel, shaping
+from tededit.agent.authoring import landmarks, relief_profile, relief_raster, tier_profile
 from tededit.document import MapDocument
-from tededit.forest_ground import NO_FOREST_PROFILE, ForestProfile
-from tededit.route_profile import PurposeProfile, RouteProfile
-from tededit.tier_profile import TierProfile
-from tededit.water_profile import WaterProfile
-from tededit.woodland import WoodlandProfile
+from tededit.agent.authoring.forest_ground import NO_FOREST_PROFILE, ForestProfile
+from tededit.agent.authoring.route_profile import PurposeProfile, RouteProfile
+from tededit.agent.authoring.tier_profile import TierProfile
+from tededit.agent.authoring.water_profile import WaterProfile
+from tededit.agent.authoring.woodland import WoodlandProfile
 # The paint layer's profile lives with its measurer; it is re-exported here with the other layers.
-from tededit.paint_profile import PaintProfile
+from tededit.agent.authoring.paint_profile import PaintProfile
 
 from .registry import AgentContext, AgentToolError
 

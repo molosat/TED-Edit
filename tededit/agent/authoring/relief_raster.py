@@ -12,8 +12,8 @@ from collections.abc import Iterator
 
 import numpy as np
 
-from . import shaping
-from .terrain_noise import low_pass_world
+from tededit import shaping
+from tededit.terrain_noise import low_pass_world
 
 # Relief scales are Gaussian scales with sigma = scale / 2 (the W13 design pass tuned them so); low_pass_world takes
 # a wavelength with sigma = wavelength / pi, so a relief scale is this much longer as a low_pass_world wavelength.

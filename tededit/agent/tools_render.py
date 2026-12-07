@@ -14,7 +14,8 @@ from typing import Literal, TypedDict, cast
 
 import numpy as np
 
-from tededit import gameplay, headless, preview, shaping, sites  # noqa: F401 - gameplay remains an overlay compatibility export.
+from tededit import gameplay, headless, preview, shaping  # noqa: F401 - gameplay remains an overlay compatibility export.
+from tededit.agent.authoring import sites
 from tededit.d3d.camera import EditorCamera
 from tededit.document import MapDocument
 from tededit.model import ObjectInfo

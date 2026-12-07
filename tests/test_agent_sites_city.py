@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map
 
-from tededit import district, gameplay, headless, masking, placement_tools, shaping, sites
+from tededit import gameplay, headless, masking, placement_tools, shaping
+from tededit.agent.authoring import district, sites
 from tededit.agent import AgentContext, ToolResult, run_tool
 from tededit.agent import tools_sites
 from tededit.document import MapDocument

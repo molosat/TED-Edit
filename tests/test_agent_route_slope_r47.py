@@ -15,7 +15,8 @@ import pytest
 
 from gameplay_helpers import gameplay_map, provider_for, record
 from generator_helpers import generator_map
-from tededit import headless, layout_planner, paths, shaping, slope_map, slope_rule
+from tededit import headless, paths, shaping, slope_map, slope_rule
+from tededit.agent.authoring import layout_planner
 from tededit.agent import AgentContext, ToolResult, playability, reference, river_crossings, run_tool, tools_layout
 from tededit.document import MapDocument
 from test_agent_frame_layout import FLAT_MAP_VERTICES, layout_arguments

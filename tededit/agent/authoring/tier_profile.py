@@ -16,7 +16,8 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from . import relief_raster, shaping
+from tededit import shaping
+from . import relief_raster
 from .relief_profile import FLAT_SLOPE_DEGREES, ROLLING_SLOPE_MIN_DEGREES, SQUARE_WORLD_PER_HECTARE
 
 # Tiers are flat levels: the heights of flat ground are binned, and a level is a bin whose neighbourhood of half a

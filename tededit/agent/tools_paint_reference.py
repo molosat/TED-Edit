@@ -6,7 +6,7 @@ the planet family's or the whole cohort's shipped maps), loading the reference's
 composing base ground, slope-band rock split among tilted copies by facing and soft second-ground patch fields,
 the single layer write, and the report against the reference (edge contrast, patch tone, carrier attribution, edge
 raggedness, round patches, novelty, cliff projection agreement).
-Measurement lives in tededit.paint_profile. It relies on census._build_rim_playable_mask, MapDocument._apply_plane,
+Measurement lives in tededit.agent.authoring.paint_profile. It relies on census._build_rim_playable_mask, MapDocument._apply_plane,
 tools_paint._land_document and tools_relief._open_named_reference, as the other agent tools do. Shipped maps are measurement sources only: no reference paint is copied.
 It never paints stored roads and trails, recorded plates and pavement, locked slots, editor-protected ground or
 standing water and its shore; trails come from apply_layout and shores from the water layer. A ground zone
@@ -24,12 +24,18 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (fields, headless, kernel, landmarks, openness, paint_profile, paint_rules, relief_generator,
-                     relief_profile,
-                     relief_raster, seeded, shaping, sites, slope_rule, terrain_noise)
+from tededit import fields, headless, kernel, openness, paint_rules, seeded, shaping, slope_rule, terrain_noise
+from tededit.agent.authoring import (
+    landmarks,
+    paint_profile,
+    relief_generator,
+    relief_profile,
+    relief_raster,
+    sites,
+)
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
-from tededit.landmarks import Family
+from tededit.agent.authoring.landmarks import Family
 
 from . import census, layer_profiles, novelty_calibration, reference
 from .layer_profiles import PaintProfile

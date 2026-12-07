@@ -8,7 +8,8 @@ import math
 
 import numpy as np
 
-from tededit import layout_planner, route_profile, shaping
+from tededit import shaping
+from tededit.agent.authoring import layout_planner, route_profile
 from tededit.agent import AgentContext, run_tool, tools_layout
 from test_agent_gameplay import marker_context as marker_context
 from test_agent_routes_layer import ENDOR_PURPOSE, ENDOR_ROUTES

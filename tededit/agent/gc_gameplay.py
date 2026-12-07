@@ -13,11 +13,12 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
-from tededit import balance, landmarks, relief_raster, shaping, slope_rule
+from tededit import balance, shaping, slope_rule
+from tededit.agent.authoring import landmarks, relief_raster
 from tededit.document import MapDocument
 from tededit.gameplay import GC_MARKER_TYPES
 from tededit.lint import CAMPAIGN_REACHABILITY_KINDS
-from tededit.sites import FULL_TURN_DEGREES, Point, bearing_degrees, point_at
+from tededit.agent.authoring.sites import FULL_TURN_DEGREES, Point, bearing_degrees, point_at
 from tededit.templates import TemplateChoice
 
 from . import layer_profiles, map_layers

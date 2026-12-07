@@ -21,7 +21,8 @@ from test_agent_bridge import (ARGUMENTS, CHANNEL_COLUMNS, RIVER_BASES_WORLD, RI
 from test_features import feature_map, helper, settings_map  # noqa: F401
 from test_river_passability import river_track
 
-from tededit import kernel, layout_planner, lint, paths, shaping
+from tededit import kernel, lint, paths, shaping
+from tededit.agent.authoring import layout_planner
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, bridge_decks, playability, reference, run_tool,
                            tools_layout, tools_terrain, tools_water)
 from tededit.document import MapDocument

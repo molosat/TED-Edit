@@ -10,7 +10,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tededit import relief_raster, route_profile, shaping
+from tededit import shaping
+from . import relief_raster, route_profile
 
 # The kernel's InfantryOnly passability code (ted_movement_evidence): blocked for ground-vehicle and hover, crossed
 # by ground-infantry. Shipped forest is mostly Steep, which stops infantry too; the rule is that infantry

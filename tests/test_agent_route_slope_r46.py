@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 
 from gameplay_helpers import gameplay_map, provider_for, record
-from tededit import layout_planner as planner, paths, shaping, slope_map
+from tededit import paths, shaping, slope_map
+from tededit.agent.authoring import layout_planner as planner
 from tededit.agent import AgentContext, ToolResult, playability, river_crossings, run_tool, tools_layout
 from tededit.document import MapDocument
-from tededit.route_profile import PLACE_POCKET, PLACE_RIM_EXIT
+from tededit.agent.authoring.route_profile import PLACE_POCKET, PLACE_RIM_EXIT
 from test_agent_routes_layer import ENDOR_PURPOSE
 from test_layout_separate_crossings import make_request, make_river
 

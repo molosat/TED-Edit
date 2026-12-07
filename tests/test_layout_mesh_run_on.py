@@ -10,8 +10,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import layout_planner, relief_raster
-from tededit.route_profile import NO_ROUTE_PROFILE, RouteProfile
+from tededit.agent.authoring import layout_planner, relief_raster
+from tededit.agent.authoring.route_profile import NO_ROUTE_PROFILE, RouteProfile
 from test_agent_base_exits_r46 import make_exit_request, make_flat_terrain
 
 # Planning-cell rows of the two roads and the columns they span; spurs rise from the first road and stop a few cells

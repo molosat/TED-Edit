@@ -8,9 +8,10 @@ import random
 import numpy as np
 import pytest
 
-from tededit import district, masking, sites
+from tededit import masking
+from tededit.agent.authoring import district, sites
 from tededit.agent import base_layout
-from tededit.structure_facing import FacingContext
+from tededit.agent.authoring.structure_facing import FacingContext
 
 BASE_POSITION_WORLD = (1000.0, 1000.0)
 MAP_EXTENT_WORLD = 2000.0

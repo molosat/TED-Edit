@@ -12,7 +12,8 @@ import math
 
 import numpy as np
 
-from tededit import layout_planner, paths, shaping, slope_map, slope_rule
+from tededit import paths, shaping, slope_map, slope_rule
+from tededit.agent.authoring import layout_planner
 from tededit.document import MapDocument
 from tededit.terrain import sample_heights
 

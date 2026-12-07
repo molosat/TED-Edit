@@ -5,7 +5,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import generators, grey_images, headless, paths, shaping, terrain_noise, water_profile
+from tededit import generators, grey_images, headless, paths, shaping, terrain_noise
+from tededit.agent.authoring import water_profile
 from tededit.agent import AgentContext, AgentToolError, ToolResult, TOOLS, run_tool
 from tededit.agent import census, regularity, tools_frame, tools_terrain, tools_water
 from tededit.agent.tools_terrain import commit_erode, compute_erode

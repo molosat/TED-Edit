@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from test_agent_terrain_w10 import make_context
 
-from tededit import landmarks, shaping
+from tededit import shaping
+from tededit.agent.authoring import landmarks
 from tededit.agent import AgentContext, AgentToolError, census, tools_check, tools_sites, tools_water
 from tededit.document import MapDocument
 

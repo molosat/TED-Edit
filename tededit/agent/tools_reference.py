@@ -9,7 +9,8 @@ from typing import Any, cast
 
 import numpy as np
 
-from tededit import gameplay, route_profile, tier_profile
+from tededit import gameplay
+from tededit.agent.authoring import route_profile, tier_profile
 from tededit.document import MapDocument
 from tededit.headless import Game, provider_for
 

@@ -12,15 +12,8 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (
-    fields,
-    forest_ground,
-    headless,
-    relief_raster,
-    shaping,
-    slope_rule,
-    woodland,
-)
+from tededit import fields, headless, shaping, slope_rule
+from tededit.agent.authoring import forest_ground, relief_raster, woodland
 from tededit.document import MapDocument
 from tededit.templates import TemplateChoice, TemplateProvider
 

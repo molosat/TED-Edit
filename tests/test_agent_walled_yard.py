@@ -8,7 +8,8 @@ import math
 import numpy as np
 import pytest
 
-from tededit import headless, relief_generator, relief_profile, shaping, sites, slope_rule
+from tededit import headless, shaping, slope_rule
+from tededit.agent.authoring import relief_generator, relief_profile, sites
 from tededit.agent import base_backing, base_support, census, playability, reference
 from tededit.document import MapDocument
 from test_agent_sites import stock_game as stock_game  # noqa: F401

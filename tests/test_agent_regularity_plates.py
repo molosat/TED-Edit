@@ -9,7 +9,8 @@ from typing import cast
 import numpy as np
 import pytest
 
-from tededit import placement_tools, shaping, sites
+from tededit import placement_tools, shaping
+from tededit.agent.authoring import sites
 from tededit.agent import regularity, tools_paint
 from tededit.document import MapDocument
 from tededit.model import ObjectInfo

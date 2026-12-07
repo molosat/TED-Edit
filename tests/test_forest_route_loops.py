@@ -4,7 +4,8 @@ from __future__ import annotations
 from dataclasses import replace
 import numpy as np
 
-from tededit import layout_planner, route_profile, shaping
+from tededit import shaping
+from tededit.agent.authoring import layout_planner, route_profile
 from tededit.agent import regularity, tools_layout
 from test_agent_frame_layout import MAP_SIZES, layout_arguments, shaped_land_context
 from tededit.agent.registry import AgentContext

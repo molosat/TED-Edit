@@ -5,7 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tededit import headless, kernel, relief_profile
+from tededit import headless, kernel
+from tededit.agent.authoring import relief_profile
 from tededit.agent import novelty_calibration, reference, tools_relief
 from tededit.document import MapDocument
 from test_agent_terrain_w7 import configured_game_root

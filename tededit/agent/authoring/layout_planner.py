@@ -17,7 +17,8 @@ import math
 
 import numpy as np
 
-from . import balance, relief_profile, relief_raster, shaping, slope_map, terrain_noise
+from tededit import balance, shaping, slope_map, terrain_noise
+from . import relief_profile, relief_raster
 from .route_profile import (BASE_APPROACH_RING_WORLD, BASE_EXIT_GROW_STEPS, BASE_EXIT_MERGE_DEGREES,
                             CLEARING_MIN_OPEN_RADIUS_WORLD, CLEARING_SEARCH_RADIUS_WORLD, DEGREES_PER_TURN,
                             HECTARE_SQUARE_WORLD, JUNCTION_MERGE_WORLD, MARKER_REACH_WORLD,
@@ -1171,7 +1172,7 @@ def plan_trails(grid: CoarseGrid, request: LayoutRequest, routes: list[tuple[Cel
 def find_route_loop_problems(grid: CoarseGrid, request: LayoutRequest,
                              routes: list[tuple[Cell, ...]]) -> tuple[str, ...]:
     # Deferred because the agent registers tools importing this planner. Both paths use the same array-only judge.
-    from .agent.regularity import Finding, find_closed_routes
+    from ..regularity import Finding, find_closed_routes
 
     painted: np.ndarray = rasterize_route_widths([(cells, 1.0) for cells in routes],
                                                  grid.play_mask.shape, request.trail_width_world)

@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from tededit import district, fields, gameplay, kernel, landmarks, masking, shaping, slope_rule, terrain_noise
+from tededit import fields, gameplay, kernel, masking, shaping, slope_rule, terrain_noise
+from . import district, landmarks
 
 if TYPE_CHECKING:
     from tededit.document import MapDocument

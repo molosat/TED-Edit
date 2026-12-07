@@ -11,7 +11,8 @@ from unittest.mock import Mock
 import pytest
 
 from test_agent_district import realistic_context  # noqa: F401
-from tededit import district, gamedata, headless, kernel, placement_tools
+from tededit import gamedata, headless, kernel, placement_tools
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, ToolResult, run_tool
 from tededit.agent.tools_district import MAX_REPORTED_FACADE_TYPES, _has_obstacle_cover
 from tededit.document import MapDocument

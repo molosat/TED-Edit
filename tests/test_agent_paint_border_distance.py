@@ -8,7 +8,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tededit import paint_profile, shaping, terrain_noise
+from tededit import shaping, terrain_noise
+from tededit.agent.authoring import paint_profile
 from tededit.agent import tools_paint_reference
 from tededit.agent.layer_profiles import PaintProfile
 

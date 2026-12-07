@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 from test_agent_terrain_r46 import make_context
 
-from tededit import paths, shaping, slope_rule, water_profile
+from tededit import paths, shaping, slope_rule
+from tededit.agent.authoring import water_profile
 from tededit.agent import AgentContext, AgentToolError, draped_streams, reference, river_crossings, tools_terrain
 from tededit.agent.results import ToolResult
 from tededit.document import MapDocument

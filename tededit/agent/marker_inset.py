@@ -11,7 +11,8 @@ import math
 from dataclasses import dataclass
 from typing import cast
 
-from tededit import fields, gameplay, headless, relief_generator, shaping, sites
+from tededit import fields, gameplay, headless, shaping
+from tededit.agent.authoring import relief_generator, sites
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 

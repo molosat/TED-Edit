@@ -13,7 +13,8 @@ import math
 
 import numpy as np
 
-from tededit import balance, headless, paths, relief_generator, shaping, slope_rule
+from tededit import balance, headless, paths, shaping, slope_rule
+from tededit.agent.authoring import relief_generator
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 

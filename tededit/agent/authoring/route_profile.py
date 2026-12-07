@@ -17,7 +17,8 @@ import math
 
 import numpy as np
 
-from . import relief_raster, shaping
+from tededit import shaping
+from . import relief_raster
 
 HECTARE_SQUARE_WORLD = 10_000.0
 SQUARE_KILOMETRE_SQUARE_WORLD = 1_000_000.0

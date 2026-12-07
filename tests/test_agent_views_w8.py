@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tededit import paint_profile, sites
+from tededit.agent.authoring import paint_profile, sites
 from tededit.agent import AgentContext, census, regularity, run_tool, tools_render, views
 from test_agent_sites import stock_game as stock_game
 from test_agent_sites_city import TEST_SEED, contrast_context as contrast_context

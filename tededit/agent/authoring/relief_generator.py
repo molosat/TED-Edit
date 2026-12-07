@@ -19,7 +19,8 @@ from statistics import NormalDist
 
 import numpy as np
 
-from . import relief_profile, relief_raster, shaping, slope_rule, terrain_noise
+from tededit import shaping, slope_rule, terrain_noise
+from . import relief_profile, relief_raster
 from .relief_profile import (EVENNESS_INNER_MAX_RADIUS_RATIO, EVENNESS_OUTER_MIN_RADIUS_RATIO, FINE_BAND_SCALE_WORLD,
                              FLOOR_LEVEL_TOLERANCE_WORLD, LUMP_BAND_SCALE_WORLD, MASSIF_MIN_HECTARES,
                              OPEN_GROUND_CLEARANCE_STEPS, RISE_P90_PERCENT, SQUARE_WORLD_PER_HECTARE, SQUARE_WORLD_PER_KM2, TREND_SCALE_WORLD,

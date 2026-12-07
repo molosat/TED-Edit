@@ -12,8 +12,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import massif_shape, relief_raster, ridge_texture, shaping, slope_rule
-from .terrain_noise import low_pass_world
+from tededit import shaping, slope_rule
+from . import massif_shape, relief_raster, ridge_texture
+from tededit.terrain_noise import low_pass_world
 
 # Outcrops are read by their knobbly texture: heights minus a 120-unit low-pass, its magnitude averaged over 80
 # units, at least 6 world units. Slope- or rise-based masks also caught smooth broad rises (Tatooine's crater ring).

@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map, retype_provider, selected_record
 
-from tededit import alo, kernel, layout_planner, shaping, slope_map, slope_rule
+from tededit import alo, kernel, shaping, slope_map, slope_rule
+from tededit.agent.authoring import layout_planner
 from tededit.agent import TOOLS, AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.agent import (blockers, bridge_decks, design_notes, guidance, reference, tools_canyon, tools_layout,
                            tools_terrain, tools_water)

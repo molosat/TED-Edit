@@ -80,9 +80,10 @@ py -3.12 -m tededit                          # open the editor
 py -3.12 -m tededit "C:\path\to\MAP.ted"     # open a map directly
 ```
 
-The editable install also adds the `tededit`, `tededit-cli` and `tededit-mcp` commands
-to that Python environment. Set your game and mod folders in the editor's settings the
-first time it runs. The Direct3D 9 renderer needs the DirectX End-User Runtime
+The editable install adds the `tededit`, `tededit-cli` and `tededit-mcp` commands
+to that Python environment. To run MCP from source, install the agent extra with
+`py -3.12 -m pip install -e .[agent]`. Set your game and mod folders in the editor's
+settings the first time it runs. The Direct3D 9 renderer needs the DirectX End-User Runtime
 (June 2010); without it, TED-Edit falls back to OpenGL and says so.
 
 `packaging/build.py` builds a standalone Windows folder (`dist\TED-Edit`) with
@@ -111,7 +112,7 @@ The main suite runs without a display or the game:
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
 $env:PYTHONPATH = "."
-py -3.12 -m pip install pytest pytest-xdist
+py -3.12 -m pip install -e ".[agent,test]"
 py -3.12 -m pytest -q -n 3 tests kernel/tests
 ```
 

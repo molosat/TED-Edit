@@ -13,7 +13,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tededit import relief_raster, shaping
+from tededit import shaping
+from tededit.agent.authoring import relief_raster
 from tededit.document import MapDocument
 
 from . import reference

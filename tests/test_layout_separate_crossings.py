@@ -6,7 +6,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import layout_planner as planner, route_profile, shaping
+from tededit import shaping
+from tededit.agent.authoring import layout_planner as planner, route_profile
 from tededit.agent import river_crossings, tools_layout
 from test_agent_routes_layer import ENDOR_PURPOSE, ENDOR_ROUTES
 

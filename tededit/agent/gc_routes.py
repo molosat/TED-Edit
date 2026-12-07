@@ -12,10 +12,11 @@ import random
 
 import numpy as np
 
-from tededit import balance, fields, paint_profile, paint_rules, paths, relief_raster, shaping, sites
+from tededit import balance, fields, paint_rules, paths, shaping
+from tededit.agent.authoring import paint_profile, relief_raster, sites
 from tededit.document import MapDocument
 from tededit.gameplay import GC_MARKER_TYPES, REINFORCEMENT_CAP_TYPES
-from tededit.sites import FULL_TURN_DEGREES, Point, bearing_degrees, point_at
+from tededit.agent.authoring.sites import FULL_TURN_DEGREES, Point, bearing_degrees, point_at
 
 from . import (census, layer_profiles, map_layers, reference, regularity, river_crossings, tools_paint_reference,
                tools_terrain)

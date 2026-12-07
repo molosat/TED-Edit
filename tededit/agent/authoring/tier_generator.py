@@ -15,7 +15,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import relief_generator, relief_raster, shaping, slope_rule
+from tededit import shaping, slope_rule
+from . import relief_generator, relief_raster
 from .relief_profile import SQUARE_WORLD_PER_HECTARE, ReliefProfile
 from .tier_cliffs import (RAMP_MEAN_SLOPE_DEGREES, RAMP_MIN_SPACING_WORLD, Ramp, StepRatios, blur_cliff,
                           build_ramp_wobble_world, build_ramped_step, find_outline_cells, lay_incline)

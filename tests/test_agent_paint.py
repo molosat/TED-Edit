@@ -8,7 +8,8 @@ import json
 import numpy as np
 import pytest
 
-from tededit import generators, headless, masking, paint_profile, paint_rules, shaping, terrain_noise
+from tededit import generators, headless, masking, paint_rules, shaping, terrain_noise
+from tededit.agent.authoring import paint_profile
 from tededit.progress import Progress
 from tededit.agent import census, reference, tools_paint
 from tededit.agent.tools_paint import DEFAULT_SEED, THIN_BAND_WIDTH_WORLD, compute_auto_paint

@@ -17,7 +17,8 @@ import math
 
 import numpy as np
 
-from tededit import balance, forest_ground, gameplay, paths, relief_profile, relief_raster, shaping, sites, slope_map, slope_rule
+from tededit import balance, gameplay, paths, shaping, slope_map, slope_rule
+from tededit.agent.authoring import forest_ground, relief_profile, relief_raster, sites
 from tededit.document import MapDocument
 from tededit.terrain import sample_height, sample_heights
 from tededit.templates import TemplateProvider

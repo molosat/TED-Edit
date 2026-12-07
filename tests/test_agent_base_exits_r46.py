@@ -8,7 +8,8 @@ import math
 import numpy as np
 import pytest
 
-from tededit import layout_planner, relief_raster, shaping, terrain_noise
+from tededit import shaping, terrain_noise
+from tededit.agent.authoring import layout_planner, relief_raster
 from tededit.agent import playability, tools_layout
 from test_agent_routes_layer import ENDOR_PURPOSE
 

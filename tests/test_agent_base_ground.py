@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map
 
-from tededit import headless, masking, shaping, sites, slope_map, slope_rule
+from tededit import headless, masking, shaping, slope_map, slope_rule
+from tededit.agent.authoring import sites
 from tededit.agent import AgentContext, AgentToolError, ToolResult, base_layout, run_tool, tools_sites
 from tededit.document import MapDocument
 from test_agent_sites import (BASE_0, BASE_1, MAP_SIDE_VERTICES, PLANET, _context, _hilly_heights,

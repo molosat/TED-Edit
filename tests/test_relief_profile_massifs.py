@@ -6,7 +6,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tededit import headless, kernel, relief_profile, shaping
+from tededit import headless, kernel, shaping
+from tededit.agent.authoring import relief_profile
 from tededit.agent import census, reference
 from tededit.document import MapDocument
 from test_agent_terrain_w7 import configured_game_root

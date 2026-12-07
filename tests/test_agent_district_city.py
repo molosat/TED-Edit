@@ -6,7 +6,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import district, masking
+from tededit import masking
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, ToolResult, run_tool
 from tededit.agent import tools_district
 from test_agent_district_calibration import paved_context as paved_context

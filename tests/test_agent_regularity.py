@@ -15,7 +15,8 @@ from tededit.agent import AgentContext, TOOLS, ToolResult, run_tool
 from tededit.agent.registry import ToolSpec
 from tededit.agent import census, regularity
 from tededit.document import MapDocument
-from tededit import paths, shaping, water_profile
+from tededit import paths, shaping
+from tededit.agent.authoring import water_profile
 from tededit.sidecar import Sidecar
 from test_agent_terrain import URBAN_BANDS_WORLD, URBAN_SIDE_WORLD_UNITS
 from tededit.progress import Cancelled

@@ -15,12 +15,12 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 import numpy as np
 
-from . import gameplay, paths, shaping, slope_rule
-from .object_categories import editor_category
+from tededit import gameplay, paths, shaping, slope_rule
+from tededit.object_categories import editor_category
 
 if TYPE_CHECKING:
-    from .document import MapDocument
-    from .templates import TemplateProvider
+    from tededit.document import MapDocument
+    from tededit.templates import TemplateProvider
 
 FULL_TURN_DEGREES = 360.0
 HALF_TURN_DEGREES = 180.0

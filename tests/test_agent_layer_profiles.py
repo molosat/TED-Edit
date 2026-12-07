@@ -8,8 +8,9 @@ from dataclasses import asdict, replace
 
 import pytest
 
-from tededit import forest_ground, headless, tier_profile, water_profile, woodland
-from tededit.route_profile import NO_ROUTE_PROFILE
+from tededit import headless
+from tededit.agent.authoring import forest_ground, tier_profile, water_profile, woodland
+from tededit.agent.authoring.route_profile import NO_ROUTE_PROFILE
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import AgentContext, census, layer_profiles, reference, tools_reference
 from tededit.agent.layer_profiles import LayerProfiles, LayerTargets

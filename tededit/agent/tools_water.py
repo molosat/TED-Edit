@@ -7,7 +7,7 @@ recording them for the route layer (read_recorded_ponds) and the novelty check, 
 shape_reference_tiers sets over a sunk basin (TIER_BASIN_KEY), which every water tool keeps. Also owns a
 wet River's water level (plan_river_water): carve_path recipe River cuts the channel, this module says where its table
 and bed stand, and which standing water no water tool recorded (find_unrecorded_water, for check_map and the census
-water gate). The profile is measured by tededit.water_profile. Shipped maps are measurement sources only: no
+water gate). The profile is measured by tededit.agent.authoring.water_profile. Shipped maps are measurement sources only: no
 reference heights or outlines are written into the session.
 """
 from __future__ import annotations
@@ -25,16 +25,16 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from tededit import (brushes, fields, landmarks, layout_planner, masking, paths, relief_profile, relief_raster,
-                     shaping, slope_map, slope_rule)
+from tededit import brushes, fields, masking, paths, shaping, slope_map, slope_rule
+from tededit.agent.authoring import landmarks, layout_planner, relief_profile, relief_raster
 from tededit.document import MapDocument
-from tededit.route_profile import BASE_APPROACH_RING_WORLD, PurposeProfile
+from tededit.agent.authoring.route_profile import BASE_APPROACH_RING_WORLD, PurposeProfile
 from tededit.terrain_noise import low_pass_world
-from tededit.water_profile import (DRY_WATER_PROFILE, HECTARE_SQUARE_WORLD, MIN_WET_COMPONENT_HECTARES,
+from tededit.agent.authoring.water_profile import (DRY_WATER_PROFILE, HECTARE_SQUARE_WORLD, MIN_WET_COMPONENT_HECTARES,
                                    POND_SHALLOW_DEPTH_WORLD, SHORE_COVER_BAND_WORLD, SHORE_RING_WORLD,
                                    SQUARE_KILOMETRE_SQUARE_WORLD, WET_BLOCKED_DEPTH_BANDS_WORLD, WaterProfile,
                                    build_inner_mask, measure_water_profile, split_wet_components)
-from tededit.landmarks import Family
+from tededit.agent.authoring.landmarks import Family
 
 from . import census, draped_streams, layer_profiles, playability, reference, river_crossings
 from .base_backing import read_start_marker_positions

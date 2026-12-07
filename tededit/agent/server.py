@@ -1,26 +1,25 @@
 """Official MCP stdio adapter; tool registration, request wiring and the reply budget live here. A result over the
-budget stays whole in the server's ResultStore, which the read_result tool pages."""
+budget stays whole in the server's ResultStore, which the read_result tool pages.
+mcp, anyio and guidance (which imports mcp) are imported inside functions: the MCP SDK is the optional agent extra,
+and main checks for it before anything needs it."""
 
 from __future__ import annotations
 
 import base64
 import argparse
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from functools import partial
-
-import anyio
-from mcp import types
-from mcp.server import Server, ServerRequestContext
-from mcp.server.stdio import stdio_server
+from importlib.util import find_spec
+from typing import TYPE_CHECKING
 
 from .registry import (RESULT_SUMMARIES, TOOLS, AgentContext, AgentToolError, ToolSpec, _validate, register,
                        run_tool)
 from .results import (REPLY_BUDGET_CHARACTERS, SUMMARY_TEXT_MAX_CHARACTERS, ResultStore, ResultSummarizer,
                       ToolResult, measure_key_characters, outline_result, read_result_page)
 from .sessions import SessionTable
-from . import guidance
 from .map_brief import BRIEF_INPUT_SCHEMA
 from .map_builder import build_map, read_build, refuse_build_session
 from .register_clients import (
@@ -30,6 +29,11 @@ from .register_clients import (
 from .tools_render import register_render_tools
 from .tools_sessions import SESSION_HANDLERS, register_session_tools
 
+if TYPE_CHECKING:
+    from mcp.server import Server
+
+MCP_EXTRA_REQUIRED_MESSAGE = "The MCP server needs the agent extra: pip install tededit[agent]."
+MCP_EXTRA_MISSING_EXIT_CODE = 1
 READ_RESULT_TOOL = "read_result"
 READ_BUILD_TOOL = "read_build"
 READ_BUILD_WAIT_SECONDS = 60
@@ -132,6 +136,8 @@ def call_tool(
 
 
 async def wait_for_build_progress(table: SessionTable, arguments: dict[str, object]) -> ToolResult:
+    import anyio
+
     result: ToolResult = call_tool(table, READ_BUILD_TOOL, arguments)
     initial_layer: object = result.data.get("layer")
     deadline_seconds: float = anyio.current_time() + READ_BUILD_WAIT_SECONDS
@@ -178,6 +184,11 @@ def build_reply_storing_overflow(stored_results: ResultStore, name: str,
 
 
 def create_server(table: SessionTable | None = None) -> Server:
+    import anyio
+    from mcp import types
+    from mcp.server import Server, ServerRequestContext
+    from . import guidance
+
     sessions: SessionTable = table if table is not None else SessionTable()
     stored_results: ResultStore = ResultStore()
     tool_call_lock: anyio.Lock = anyio.Lock()
@@ -258,12 +269,20 @@ def create_server(table: SessionTable | None = None) -> Server:
 
 
 async def serve_stdio() -> None:
+    from mcp.server.stdio import stdio_server
+
     server: Server = create_server()
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())
 
 
 def main(argv: list[str] | None = None) -> int:
+    if find_spec("mcp") is None:
+        print(MCP_EXTRA_REQUIRED_MESSAGE, file=sys.stderr)
+        return MCP_EXTRA_MISSING_EXIT_CODE
+
+    import anyio
+
     parser: argparse.ArgumentParser = argparse.ArgumentParser(description="TED-Edit local MCP server")
     parser.add_argument("--register", choices=("claude_desktop", "claude_code"))
     parser.add_argument("--dry-run", action="store_true")

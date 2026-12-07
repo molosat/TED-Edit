@@ -9,14 +9,15 @@ from typing import Literal, TypedDict, cast
 
 import numpy as np
 
-from tededit import camera_math, gameplay, sites, slope_rule
+from tededit import camera_math, gameplay, slope_rule
+from tededit.agent.authoring import sites
 from tededit.d3d.camera import EditorCamera, editor_view_basis, for_document
 from tededit.d3d.objects import ObjectAssets, editor_marker_ids
 from tededit.d3d.prim_scene import with_display_flags
 from tededit.model import MapModel
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
-from tededit.paint_profile import PaintProfile
+from tededit.agent.authoring.paint_profile import PaintProfile
 from tededit.terrain import sample_height
 from .registry import AgentContext
 from . import census, compositions, reference, regularity

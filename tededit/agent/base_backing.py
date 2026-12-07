@@ -10,9 +10,10 @@ from typing import TypedDict
 
 import numpy as np
 
-from tededit import balance, gameplay, headless, relief_generator, shaping, slope_rule
+from tededit import balance, gameplay, headless, shaping, slope_rule
+from tededit.agent.authoring import relief_generator
 from tededit.document import MapDocument
-from tededit.sites import Point, read_campaign_base_position, read_campaign_marker_position
+from tededit.agent.authoring.sites import Point, read_campaign_base_position, read_campaign_marker_position
 from tededit.templates import TemplateProvider
 
 from .layer_profiles import ROLE_CAMPAIGN, read_document_role

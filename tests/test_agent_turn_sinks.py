@@ -10,7 +10,8 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 
-from tededit import headless, layout_planner, scatter, sites
+from tededit import headless, scatter
+from tededit.agent.authoring import layout_planner, sites
 from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.agent import compositions, tools_layout, tools_objects, tools_render, tools_review, tools_sites
 from tededit.agent.background import GameFolders

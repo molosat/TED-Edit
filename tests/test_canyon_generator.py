@@ -11,17 +11,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map, retype_provider
 
-from tededit import (
-    canyon_generator,
-    canyon_measurements,
-    fields,
-    layout_planner,
-    paths,
-    shaping,
-    slope_rule,
-    terrain_noise,
-    water_profile,
-)
+from tededit import fields, paths, shaping, slope_rule, terrain_noise
+from tededit.agent.authoring import canyon_generator, canyon_measurements, layout_planner, water_profile
 from tededit.agent import (
     AgentContext,
     AgentToolError,
@@ -32,8 +23,8 @@ from tededit.agent import (
     tools_reference,
     tools_terrain,
 )
-from tededit.canyon_generator import CanyonResult, DrainageReach
-from tededit.canyon_measurements import (
+from tededit.agent.authoring.canyon_generator import CanyonResult, DrainageReach
+from tededit.agent.authoring.canyon_measurements import (
     CanyonSection,
     CrossingSuggestion,
     ReachMeasurements,

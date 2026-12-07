@@ -12,7 +12,8 @@ from test_agent_bridge import (ARGUMENTS, BANK_HEIGHT_WORLD, CHANNEL_COLUMNS, DE
 from test_agent_bridge import DECK_CENTRE_ROW, HALF_RATIO
 from tededit.agent.tools_terrain import BRIDGE_BEARING_OVERLAP_WORLD
 
-from tededit import shaping, slope_map, slope_rule, water_profile
+from tededit import shaping, slope_map, slope_rule
+from tededit.agent.authoring import water_profile
 from tededit.agent import AgentContext, AgentToolError, ToolResult, bridge_decks, census, planet_crossings, reference
 from tededit.agent import run_tool
 from tededit.document import MapDocument

@@ -8,8 +8,8 @@ import random
 from dataclasses import dataclass
 from typing import Literal
 
-from tededit import district
-from tededit.structure_facing import (
+from . import district
+from tededit.agent.authoring.structure_facing import (
     FacingContext,
     is_structure_type,
     read_front_profile,

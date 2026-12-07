@@ -14,7 +14,8 @@ from editing_helpers import make_editable_map
 from test_agent_district_calibration import paved_context as paved_context  # noqa: F401
 from test_agent_bridge import bridge_context, model_data  # noqa: F401
 
-from tededit import district, headless
+from tededit import headless
+from tededit.agent.authoring import district
 from tededit.agent import AgentContext, AgentToolError, ToolResult, run_tool
 from tededit.agent import census, compositions, reference, tools_district, tools_reference, tools_render, tools_sites
 from tededit.agent.tools_review import ensure_review_state

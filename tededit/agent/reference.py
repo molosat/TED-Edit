@@ -19,10 +19,24 @@ from xml.etree.ElementTree import Element, ParseError
 
 import numpy as np
 
-from tededit import (balance, fields, gamedata, gameplay, headless, kernel, layout_planner, masking, paths, ramparts,
-                     relief_profile, relief_raster, route_profile, shaping, slope_map, slope_rule, space_backdrop,
-                     space_props, templates)
-from tededit.relief_profile import ROLLING_SLOPE_MAX_DEGREES, ROLLING_SLOPE_MIN_DEGREES
+from tededit import (
+    balance,
+    fields,
+    gamedata,
+    gameplay,
+    headless,
+    kernel,
+    masking,
+    paths,
+    shaping,
+    slope_map,
+    slope_rule,
+    space_backdrop,
+    space_props,
+    templates,
+)
+from tededit.agent.authoring import layout_planner, ramparts, relief_profile, relief_raster, route_profile
+from tededit.agent.authoring.relief_profile import ROLLING_SLOPE_MAX_DEGREES, ROLLING_SLOPE_MIN_DEGREES
 from tededit.catalogue import build_xml_catalogue
 from tededit.definitions import ParsedXml, parsed_xml
 from tededit.document import MapDocument

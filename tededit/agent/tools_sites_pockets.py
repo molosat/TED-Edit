@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, TypedDict, cast
 
 import numpy as np
 
-from tededit import balance, headless, paths, shaping, sites
+from tededit import balance, headless, paths, shaping
+from tededit.agent.authoring import sites
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 from .layer_profiles import read_document_role

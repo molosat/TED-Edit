@@ -8,7 +8,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import district, landmarks, masking, sites
+from tededit import masking
+from tededit.agent.authoring import district, landmarks, sites
 from tededit.agent import AgentContext, AgentToolError, run_tool
 from tededit.agent import regularity, tools_sites
 from tededit.document import MapDocument

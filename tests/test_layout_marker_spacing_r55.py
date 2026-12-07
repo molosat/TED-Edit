@@ -7,8 +7,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import layout_planner
-from tededit.route_profile import (PLACE_CAPTURE, PLACE_CLEARING, PLACE_REINFORCEMENT, Destination,
+from tededit.agent.authoring import layout_planner
+from tededit.agent.authoring.route_profile import (PLACE_CAPTURE, PLACE_CLEARING, PLACE_REINFORCEMENT, Destination,
                                    measure_capture_reinforcement_spacing_world)
 from test_agent_base_exits_r46 import make_exit_request
 

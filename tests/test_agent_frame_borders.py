@@ -9,7 +9,8 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from tededit import frame_builder, shaping
+from tededit import shaping
+from tededit.agent.authoring import frame_builder
 from tededit.agent import AgentContext, AgentToolError, ToolResult, census, regularity, run_tool, tools_frame
 from tededit.document import MapDocument
 from test_agent_census_frames import frame_row

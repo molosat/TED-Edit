@@ -11,7 +11,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from tededit import district, masking, shaping, sites, slope_map, slope_rule, structure_facing
+from tededit import masking, shaping, slope_map, slope_rule
+from tededit.agent.authoring import district, sites, structure_facing
 from tededit.agent import base_layout, playability
 from tededit.terrain import sample_heights
 

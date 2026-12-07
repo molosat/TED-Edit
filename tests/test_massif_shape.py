@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from tededit import massif_shape, relief_generator, relief_profile
+from tededit.agent.authoring import massif_shape, relief_generator, relief_profile
 
 GRID_CELLS = 260
 CENTRE_CELLS = 130.0

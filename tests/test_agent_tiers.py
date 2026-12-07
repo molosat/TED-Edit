@@ -10,8 +10,9 @@ from dataclasses import asdict, replace
 import numpy as np
 import pytest
 
-from tededit import headless, kernel, relief_profile, relief_raster, shaping, tier_cliffs, tier_generator, tier_profile
-from tededit import water_profile
+from tededit import headless, kernel, shaping
+from tededit.agent.authoring import relief_profile, relief_raster, tier_cliffs, tier_generator, tier_profile
+from tededit.agent.authoring import water_profile
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, layer_profiles, reference, run_tool,
                            tools_tiers, tools_water)
@@ -20,7 +21,7 @@ from tededit.agent.tools_terrain import open_planet_reference
 from tededit.document import MapDocument
 from tededit.gamedata import GameData
 from gameplay_helpers import catalogue
-from tededit.tier_profile import TierProfile
+from tededit.agent.authoring.tier_profile import TierProfile
 from test_agent_compare_census import make_row
 from test_agent_terrain_w7 import configured_game_root
 

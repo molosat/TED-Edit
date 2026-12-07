@@ -13,7 +13,8 @@ from typing import Any, cast
 
 import numpy as np
 
-from tededit import headless, kernel, landmarks
+from tededit import headless, kernel
+from tededit.agent.authoring import landmarks
 from tededit.gameplay import REINFORCEMENT_PREFIX
 
 from .layer_profiles import ROLE_CAMPAIGN, pool_planet, read_pool_rows

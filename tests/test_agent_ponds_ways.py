@@ -9,11 +9,12 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tededit import kernel, layout_planner, masking, relief_raster, shaping, water_profile
+from tededit import kernel, masking, shaping
+from tededit.agent.authoring import layout_planner, relief_raster, water_profile
 from tededit.agent import AgentContext, census, run_tool, tools_water
 from tededit.agent.results import ToolResult
 from tededit.document import MapDocument
-from tededit.water_profile import WaterProfile
+from tededit.agent.authoring.water_profile import WaterProfile
 from editing_helpers import selected_record
 from test_agent_water import (ENDOR_WATER, FILLED_POND_COUNT, SEEDS, fill_pond, make_context, make_relief_context,
                               shipped_rows)

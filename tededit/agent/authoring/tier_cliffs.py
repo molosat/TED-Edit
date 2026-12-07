@@ -14,7 +14,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import relief_raster, shaping
+from tededit import shaping
+from . import relief_raster
 from .tier_profile import METRES_PER_KM, TierProfile
 
 # A Gaussian-blurred step of gap G and sigma s has its steepest gradient G / (s sqrt(2 pi)); tier_profile reads the

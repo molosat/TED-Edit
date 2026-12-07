@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from editing_helpers import make_editable_map, retype_provider, selected_record
 
-from tededit import district, headless, kernel, sites
+from tededit import headless, kernel
+from tededit.agent.authoring import district, sites
 from tededit.agent import AgentContext, AgentToolError, ToolResult, blockers, run_tool
 from tededit.document import MapDocument
 from tededit.templates import TemplateChoice

@@ -11,11 +11,12 @@ from dataclasses import asdict, replace
 import numpy as np
 import pytest
 
-from tededit import headless, kernel, route_profile, shaping
+from tededit import headless, kernel, shaping
+from tededit.agent.authoring import route_profile
 from tededit.agent import AgentContext, census, layer_profiles, reference, regularity
 from tededit.agent.layer_profiles import LayerProfiles
 from tededit.document import MapDocument
-from tededit.route_profile import PurposeProfile
+from tededit.agent.authoring.route_profile import PurposeProfile
 from test_agent_terrain_w7 import configured_game_root
 
 try:

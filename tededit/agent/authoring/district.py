@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from tededit.scatter import PolygonShape, encloses_area
-from tededit.structure_facing import (
+from tededit.agent.authoring.structure_facing import (
     FacingContext,
     angular_error_degrees,
     is_structure_type,

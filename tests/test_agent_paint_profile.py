@@ -48,7 +48,8 @@ import numpy as np
 import pytest
 
 from editing_helpers import make_editable_map
-from tededit import fields, headless, landmarks, paint_profile, relief_profile, route_profile, shaping, slope_rule
+from tededit import fields, headless, shaping, slope_rule
+from tededit.agent.authoring import landmarks, paint_profile, relief_profile, route_profile
 from tededit.agent.layer_profiles import ROLE_SKIRMISH
 from tededit.agent import (AgentContext, AgentToolError, ToolResult, census, layer_profiles, reference, regularity,
                            run_tool)
