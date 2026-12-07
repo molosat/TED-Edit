@@ -6,13 +6,17 @@ free."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import gamedata, kernel
+from . import gamedata, kernel, profiles
 from .catalogue import build_xml_catalogue
 from .gamedata import GameData
 from .templates import TemplateProvider, XmlCatalogue
+
+if TYPE_CHECKING:
+    from .document import MapDocument
 
 
 @dataclass(frozen=True)
@@ -21,6 +25,7 @@ class Game:
     names: dict
     catalogue: XmlCatalogue
     mod: Path | None = None
+    category_overrides: dict[str, str] = field(default_factory=dict)
 
 
 def load_game(game_root: str | Path, mod: str | Path | None = None) -> Game:
@@ -31,15 +36,18 @@ def load_game(game_root: str | Path, mod: str | Path | None = None) -> Game:
     data = GameData(game_root, mods=mods) if mods else GameData(game_root)
     names = gamedata.type_names(data)
     catalogue = build_xml_catalogue(game_root, mods)
-    return Game(data, names, catalogue, Path(mod) if mod else None)
+    library, _ = profiles.load()
+    return Game(data, names, catalogue, Path(mod) if mod else None, library.categories_for_mod(mod))
 
 
-def provider_for(document, game: Game | None) -> TemplateProvider:
+def provider_for(document: MapDocument, game: Game | None) -> TemplateProvider:
     """A template provider for ``document``: the game's names and XML, or
     the map's own types only without a game."""
     provider = TemplateProvider(document, game.names if game is not None else None)
     if game is not None:
         provider.xml = game.catalogue
+        provider.set_category_overrides(game.category_overrides)
+        document.automatic_layers = provider.category_lookup()
     return provider
 
 

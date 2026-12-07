@@ -195,7 +195,7 @@ class ProfileController(ToolController):
             self.report("warning", str(exc))
             self._changed()
             return False
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.report("warning", f"The profile library was not saved: {exc}")
             return False
         if updated is None:
@@ -203,6 +203,10 @@ class ProfileController(ToolController):
         self._stored = updated
         self._changed()
         return True
+
+    def set_category_override(self, type_name: str, category: str | None) -> bool:
+        mod = self.current().mod_folder
+        return self._write(lambda library: profiles.with_category_override(library, mod, type_name, category))
 
     def _ask_name(self, title: str, default: str = "") -> str | None:
         name = self.prompts.text(title, "Name", default)

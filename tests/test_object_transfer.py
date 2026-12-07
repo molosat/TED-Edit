@@ -175,7 +175,7 @@ def test_never_snaps(tmp_path, app):
 
 def test_hidden_layer_note(tmp_path, app):
     doc = auto_map(object_map())
-    layered(doc, auto_layers=(AutoLayer("Props", hidden=True),))
+    layered(doc, auto_layers=(AutoLayer("Other props", hidden=True),))
     hub = _hub(doc)
     hub.objects.refresh_layers()
     found = collect(hub)

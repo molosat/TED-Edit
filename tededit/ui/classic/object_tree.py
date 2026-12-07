@@ -13,13 +13,14 @@ import numpy as np
 
 from PySide6.QtCore import QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QThreadPool, Signal
 from PySide6.QtGui import QImage, QPixmap, QFont, QShowEvent, QStandardItem, QStandardItemModel, QColor, QPainter, QPen, QPalette, QPaintEvent, QPainterPath, QLinearGradient
-from PySide6.QtWidgets import QAbstractItemView, QComboBox, QLabel, QTreeView, QVBoxLayout, QWidget, QStyledItemDelegate, QStyleOptionViewItem, QHeaderView
+from PySide6.QtWidgets import QAbstractItemView, QComboBox, QLabel, QMenu, QTreeView, QVBoxLayout, QWidget, QStyledItemDelegate, QStyleOptionViewItem, QHeaderView
 
 from ...controllers.schema import Choice
 from ...templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
 from ...thumbnails.cache import YAWS
 from ..background import Task
 from ..bindings import Links
+from ..object_menu import add_set_category_action
 from ..timers import call_later
 
 if TYPE_CHECKING:
@@ -120,6 +121,17 @@ class ObjectTypeTree(QTreeView):
         self._links.connect(self.controller.types_changed, self._on_objects_types_changed)
         self._links.connect(self.controller.availability_changed, self._on_objects_availability_changed)
         self._links.connect(self.selectionModel().currentChanged, self._on_selection_current_changed)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._links.connect(self.customContextMenuRequested, self._on_tree_context_menu_requested)
+
+    def _on_tree_context_menu_requested(self, pos: QPoint) -> None:
+        choice = self.indexAt(pos).data(Qt.ItemDataRole.UserRole)
+        if not isinstance(choice, TemplateChoice):
+            return
+        menu = QMenu(self)
+        add_set_category_action(menu, self.shell.window, choice.name)
+        menu.exec(self.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def _on_objects_changed(self, name: str) -> None:
         if name == "type_search":
@@ -173,9 +185,9 @@ class ObjectTypeTree(QTreeView):
                 return
             self._catalogue_xml = provider.xml
             groups: dict[str, QStandardItem] = {}
-            metadata: list[tuple[str, str]] = provider.categories_and_chips([choice.value for choice in choices.values()])
-            for choice, (category, chip) in zip(choices.values(), metadata):
-                group_name: str = category.upper() if category != "Unknown" else chip
+            for choice in choices.values():
+                category = provider.category(choice.value)
+                group_name: str = category.upper() if category != "Unknown" else "Props"
                 if group_name not in groups:
                     groups[group_name] = QStandardItem(group_name)
                 leaf: QStandardItem = QStandardItem(choice.value.name)

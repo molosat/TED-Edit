@@ -2554,7 +2554,7 @@ R32_CONTAINERS = [(f"{name}: {op.strip().format(t='x')}", op.format(t=f"doc.{nam
                   for op in R32_CONTAINER_OPS[kind] + (R32_NONEMPTY_OPS[kind] if full else [])]
 # Pin all public attributes, including parity-wave reference/limit state and kernel zone IDs.
 # The rebinding and container tables below test tampering with each one.
-R32_PUBLIC = ["automatic_layers", "callbacks", "change", "clamps", "colour_overrides", "decals", "errors",
+R32_PUBLIC = ["callbacks", "change", "clamps", "colour_overrides", "decals", "errors",
               "footprint_revision", "gesture_counter", "height", "height_reference_range", "height_scale", "heights", "history", "kind",
               "known_codes", "layer_names", "layer_z_adjust", "layers", "light", "objects", "obstacle_footprint",
               "occupancy", "original_bytes", "original_limits", "passability", "path", "pending_field_ops", "pending_object_ops",
@@ -2817,7 +2817,7 @@ def test_r32_a_loaded_sidecar_passed_back_is_taken(tmp_path):
         (ProtectRegion("Region 1", ((100.0, 100.0), (300.0, 100.0), (300.0, 300.0))),),
         extra=(("future", "1"),),
         paths=(stored("Road A", a_record()), stored("Road B", recipe=path_records.PRESETS["River"])),
-        layers=(UserLayer("Mine", (11,), hidden=True),), auto_layers=(AutoLayer("Props", locked=True),),
+        layers=(UserLayer("Mine", (11,), hidden=True),), auto_layers=(AutoLayer("Other props", locked=True),),
         reference=Placement("ref.png", 64, 64, 10.0, 20.0, 1.5, 30.0, 0.5, False))
     path = tmp_path / "loaded.tededit.json"
     sidecars.write(path, value)

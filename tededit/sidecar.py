@@ -45,6 +45,7 @@ import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 
 from . import object_layers
@@ -103,6 +104,11 @@ class Sidecar:
     member_maps: tuple = field(default=(), compare=False)
     # M8: the reference image's placement (X8), or None.
     reference: reference_image.Placement | None = None
+
+    @cached_property
+    def layer_index(self) -> dict[int, object_layers.UserLayer]:
+        # First membership wins, just as in the old scan of in-memory layers.
+        return {oid: layer for layer in reversed(self.layers) for oid in layer.members}
 
     @property
     def empty(self) -> bool:

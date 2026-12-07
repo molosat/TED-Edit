@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict
 from uuid import uuid4
 
-from tededit import gamedata, headless
+from tededit import gamedata, headless, profiles
 from tededit.document import MapDocument
 
 from .background import BackgroundSession, GameFolders, SettingsSource, read_settings
@@ -98,8 +99,16 @@ class SessionTable:
         return AgentContext(document, game, headless.provider_for(document, game))
 
     def _add_background(self, document: MapDocument) -> BackgroundSession:
+        game = self.configured_game()
+        if game is not None:
+            # XML is cached for the server's lifetime, while profile edits must
+            # take effect on the next map open.
+            library, _ = profiles.load()
+            overrides = library.categories_for_mod(game.mod)
+            if overrides != game.category_overrides:
+                game = self._game = replace(game, category_overrides=overrides)
         session: BackgroundSession = BackgroundSession(
-            uuid4().hex, document, self.configured_game()
+            uuid4().hex, document, game
         )
         self.sessions[session.session_id] = session
         return session

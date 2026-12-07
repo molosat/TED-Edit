@@ -9,7 +9,7 @@ import os
 import struct
 import threading
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Self, TypedDict, Unpack
 import numpy as np
 
 from . import kernel, object_layers, protection, reference_image, sidecar as sidecars, spline_groups, verify
+from .object_categories import UNCATEGORISED
 from . import paths as path_records
 from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids
 from .history import CHANGED, REVERTED, History, Stroke, _set as _private_set, _unset as _private_unset
@@ -1091,14 +1092,40 @@ class MapDocument(MapDocumentScriptRuns, MapDocumentSave, MapDocumentTerrain, Ma
         self.height_reference_range: tuple[float, float] = tuple(map(float, self.height_range())) if self.heights is not None else (0.0, 0.0)
         self.original_limits = False
         self._transform_state = self._saved_transform_state = self._transform_snapshot()
-        # {type CRC: automatic layer name} from the catalogue (X5); None, or
-        # a CRC missing from it, means unknown: no automatic layer.
-        self.automatic_layers = None
+        # {type CRC: category name} from the catalogue and per-mod overrides; None, or a CRC
+        # missing from it, resolves to Uncategorised, which can be hidden and locked like any category.
+        self._category_lookup: dict[int, str] | None = None
+        self._category_roster: tuple | None = None
+        self._automatic_layers: Mapping[int, str] | None = None
         # The editor sidecar (P8-D4): document state, in every undo snapshot.
         sidecar, self.sidecar_messages = self._read_sidecar(self.path)
         self._own(sidecar=sidecar)
         self._saved_sidecar = self.sidecar
         self._protected_memo = None
+
+    @property
+    def automatic_layers(self) -> Mapping[int, str] | None:
+        """Categories of the map's current types, or None before game data is attached."""
+        if self._category_lookup is None:
+            return None
+        objects = self.objects
+        if self._category_roster is not objects:
+            names = {placed.type_crc: self.category_of_type(placed.type_crc) for placed in objects}
+            if names != self._automatic_layers:
+                self._automatic_layers = types.MappingProxyType(names)
+            self._category_roster = objects
+        return self._automatic_layers
+
+    @automatic_layers.setter
+    def automatic_layers(self, lookup: dict[int, str] | None) -> None:
+        if lookup is not self._category_lookup:
+            self._category_lookup = lookup
+            self._category_roster = None
+
+    def category_of_type(self, type_crc: int) -> str:
+        if self._category_lookup is None:
+            return UNCATEGORISED
+        return self._category_lookup.get(type_crc, UNCATEGORISED)
 
     def _read_sidecar(self, path):
         # A save that would write the own sidecar refuses when the file is
@@ -2179,7 +2206,8 @@ RUN_ADMITTED = {
         "set_track_width", "set_zone_centre", "set_zone_colour", "set_zone_parameters",
         # Read-only queries: they return values (or copies) and change no
         # document state (a derived-read cache at most).
-        "behaviours_of", "bounds_frame", "carried_of", "carried_values", "copy_objects", "current_environment",
+        "behaviours_of", "bounds_frame", "carried_of", "carried_values", "category_of_type", "copy_objects",
+        "current_environment",
         "environment_count", "export_environment_set", "export_material_set", "feature_capability",
         "field_values", "footprint_state", "ground_offsets", "height_range", "known_footprint", "map_bounds",
         "marker_hint", "mirror_bounds_symmetric", "mirror_plan", "num_players", "object", "object_cells",
@@ -2187,7 +2215,8 @@ RUN_ADMITTED = {
         "placement_positions", "playable_bounds", "playable_corners", "preflight_reseat", "shield_cells",
         "starting_object", "to_model",
         # Read-only properties.
-        "can_redo", "can_undo", "dirty", "editable", "lighting_stale", "map_dirty", "objects_editable",
+        "automatic_layers", "can_redo", "can_undo", "dirty", "editable", "lighting_stale", "map_dirty",
+        "objects_editable",
         "preview_bytes", "protected", "replay_base_pending", "settings_editable", "settings_revision",
         "sidecar_dirty", "source_digest", "verification", "verification_error",
         # Not verification_check (Ruling R23): it hands out the live

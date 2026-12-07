@@ -5,7 +5,7 @@ import struct
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 import numpy as np
-from . import kernel, object_layers, sidecar as sidecars, spline_groups
+from . import kernel, object_layers, object_ops, sidecar as sidecars, spline_groups
 from .changes import NOTHING, Change, object_delta, operation_ids
 from .document import (BEHAVIOUR_CACHES, _behaviour_writable, Carried, _CARRIED_KEY, carried_raw, footprint_refusal,
                        ObjectClipboardEntry, _owned_operation, PLACE_PREFAB, PrefabResult, _REPLACE_REQUIRED,
@@ -525,9 +525,13 @@ class MapDocumentObjects:
     def rotate_object(self, objectid, heading):
         return self.rotate_objects({objectid: heading})
 
-    def delete_objects(self, objectids, *, label="Delete objects"):
-        return self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in dict.fromkeys(objectids)],
-                                   label)
+    def delete_objects(self, objectids: Iterable[int], *, label: str = "Delete objects") -> bool:
+        ids, spared = object_ops.spare_protected(self, objectids)
+        # Compound edits rely on the entire deletion succeeding before they
+        # record replacements. Selective erase tools filter their targets first.
+        if spared:
+            raise kernel.WriteRefusal("protected-objects", f"{spared} objects are hidden or locked")
+        return self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in ids], label)
 
     def delete_object(self, objectid):
         return self.delete_objects([objectid])

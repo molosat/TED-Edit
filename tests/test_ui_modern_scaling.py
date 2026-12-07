@@ -17,6 +17,7 @@ from tededit.tools.ui_font import FontUnavailable, real_ui_font
 from tededit.controllers.objects import ObjectsController
 from tededit.controllers.terrain import HeightController
 from tededit.document import MapDocument
+from tededit.ui.asset_browser import BROWSER_EXPANDED_HEIGHT_PX
 from tededit.ui.gameplay_panel import GameplayPanel
 from tededit.ui.main_window import MainWindow
 from tededit.ui.shells.context_bar import ContextBar
@@ -196,7 +197,7 @@ def test_deferred_masks_and_thumbnails(make_window, land_map, app):
     assert window.controllers.texture.get("slot") == 2
     assert (land_map.preview_bytes, land_map.history.labels) == before
     assert shell.browser.view.objectName() == "thumbnailCards"
-    assert shell.browser.height() == 196
+    assert shell.browser.height() == BROWSER_EXPANDED_HEIGHT_PX
     assert "objects.properties" in shell.reachable()
     shell.activate_entry("Objects")
     assert shell.context_bar.controller_id == "objects"
@@ -632,7 +633,8 @@ def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode
     if mode == "Scatter":
         assert {"objects.scatter_rate", "objects.scatter_radius"} <= set(bar.controls)
     chips = {button for button in browser.chips.values() if button.isEnabled()}
-    assert {b.text() for b in chips} == {"Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks",
+    from tededit.object_categories import CHIPS
+    assert {b.text() for b in chips} == {*CHIPS, "Textures", "Decals", "Tracks",
                                            "Prefabs"}
     assert browser.proxy.rowCount()
     targets = keyboard_targets(editors) | keyboard_targets({browser.search, *chips}) | {browser.view}
@@ -722,23 +724,30 @@ def test_palette_reaches_every_phase3_command(modern_objects, app, shell_name):
 
 
 def browser_layout_errors(window, browser):
-    """The expanded browser and its header, chips and first card row never clip."""
+    """The expanded browser fits and can scroll each chip fully into view."""
     errors = []
     origin = browser.mapTo(window, QPoint())
     if not window.rect().contains(browser.geometry().translated(origin - browser.pos())):
         errors.append(f"browser {browser.geometry().getRect()} escapes the window at {origin}")
-    if browser.collapsed or browser.height() != 196:
+    if browser.collapsed or browser.height() != BROWSER_EXPANDED_HEIGHT_PX:
         errors.append(f"browser collapsed={browser.collapsed} height={browser.height()}")
+    scroll = browser.chip_scroll.horizontalScrollBar()
+    start = scroll.value()
     for widget in (browser.collapse, browser.search, browser.grid_button, browser.list_button, *browser.chips.values()):
         if not widget.isVisible():
             errors.append(f"{editor_name(widget)} hidden")
             continue
-        left = widget.mapTo(browser, QPoint()).x()
-        if left < 0 or left + widget.width() > browser.width():
-            errors.append(f"{editor_name(widget)} x={left}..{left + widget.width()} of {browser.width()}")
+        boundary = browser
+        if widget in browser.chips.values():
+            browser.chip_scroll.ensureWidgetVisible(widget, 0, 0)
+            boundary = browser.chip_scroll.viewport()
+        left = widget.mapTo(boundary, QPoint()).x()
+        if left < 0 or left + widget.width() > boundary.width():
+            errors.append(f"{editor_name(widget)} x={left}..{left + widget.width()} of {boundary.width()}")
         text = getattr(widget, "text", lambda: "")()
         if isinstance(widget, QAbstractButton) and widget.width() < widget.fontMetrics().horizontalAdvance(text) + 8:
             errors.append(f"{editor_name(widget)} clipped: width={widget.width()}")
+    scroll.setValue(start)
     viewport = browser.view.viewport()
     first = browser.view.visualRect(browser.proxy.index(0, 0))
     if browser.proxy.rowCount() == 0 or not viewport.rect().contains(first):

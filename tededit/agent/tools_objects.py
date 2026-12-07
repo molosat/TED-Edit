@@ -1587,10 +1587,39 @@ def set_object_layer(context: AgentContext, arguments: dict[str, object]) -> Too
         raise AgentToolError(object_layers.LAYERS_UNREADABLE)
     existing: str | None = next((layer.name for layer in sidecar.layers if layer.name.casefold() == name.casefold()), None)
     if existing is None:
-        sidecar = replace(sidecar, layers=(*sidecar.layers, object_layers.UserLayer(name)))
+        categories = object_layers.category_names(name)
+        if categories:
+            if any(context.document.category_of_type(context.document.object(oid).type_crc) not in categories
+                   for oid in ids):
+                raise AgentToolError("Category membership follows object types. Use a user layer to assign individual objects.")
+            return ToolResult(f"{len(ids)} objects already match {name}", {"changed": False, "ids": list(ids)})
+        colour = object_layers.user_layer_colour(len(sidecar.layers))
+        sidecar = replace(sidecar, layers=(*sidecar.layers, object_layers.UserLayer(name, colour=colour)))
     changed: bool = context.document.set_sidecar(
         object_layers.with_assignment(sidecar, ids, existing or name), label="Assign to layer")
     return ToolResult(f"Assigned {len(ids)} objects to {existing or name}", {"changed": changed, "ids": list(ids)})
+
+
+def set_object_layer_state(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
+    sidecar = context.document.sidecar
+    if object_layers.unreadable(sidecar, "layers"):
+        raise AgentToolError(object_layers.LAYERS_UNREADABLE)
+    name = cast(str, arguments["layer"]).strip()
+    flags = {flag: cast(bool, arguments[flag]) for flag in ("hidden", "locked") if flag in arguments}
+    if not flags:
+        raise AgentToolError("Supply hidden, locked, or both")
+    user_layer = next((layer for layer in sidecar.layers if layer.name.casefold() == name.casefold()), None)
+    if user_layer is not None:
+        layers = tuple(replace(layer, **flags) if layer is user_layer else layer for layer in sidecar.layers)
+        sidecar = replace(sidecar, layers=layers)
+        names = (user_layer.name,)
+    else:
+        names = object_layers.category_names(name)
+        if not names:
+            raise AgentToolError(f"No layer named {name}")
+        sidecar = object_layers.with_category_state(sidecar, names, **flags)
+    changed = context.document.set_sidecar(sidecar, label="Set layer visibility and lock")
+    return ToolResult(f"Set layer state for {name}", {"changed": changed, "layers": list(names)})
 
 
 def register_object_tools() -> None:
@@ -1628,6 +1657,9 @@ def register_object_tools() -> None:
          ["name", "position", "heading"], place_prefab),
         ("group_objects", "Group objects", {"ids": ids, "name": {"type": "string"}}, ["ids", "name"], group_objects),
         ("set_object_layer", "Set object layer", {"ids": ids, "layer": {"type": "string"}}, ["ids", "layer"], set_object_layer),
+        ("set_object_layer_state", "Set object layer state", {
+            "layer": {"type": "string"}, "hidden": {"type": "boolean"}, "locked": {"type": "boolean"},
+        }, ["layer"], set_object_layer_state),
     )
     for name, title, properties, required, run in specs:
         description: str = f"{title} with editor rules; positions, spacing and offsets are world units, headings are degrees."
@@ -1641,6 +1673,13 @@ def register_object_tools() -> None:
             description += f" in_forest keeps every object and cluster centre on forest ground (close_forest_ground's InfantryOnly cells; it refuses a map without any), where density_per_hectare counts over the forest part of the polygon only; it reports trees_per_forest_hectare beside the reference's and warns under {MIN_FOREST_TREE_DENSITY_RATIO:g} of it."
         if name == "place_objects":
             description += f" Warns when a new non-marker footprint overlaps more than {MAX_OVERLAP_SMALLER_FOOTPRINT_SHARE_RATIO:.0%} of the smaller footprint; returns up to {MAX_REPORTED_OVERLAP_PAIRS} pairs with ids, types, positions and extra separation in world units. Layout markers, build pads, base shield volumes and known scenery assemblies (modular architecture, natural clusters, stacked cargo) are excluded."
+        if name == "set_object_layer":
+            description = ("Assign objects to a user layer. When given an automatic category, check membership "
+                           "without changing it. Props matches all prop categories and Gameplay markers matches Markers.")
+        if name == "set_object_layer_state":
+            description = ("Set hidden and/or locked on a user layer or automatic category. Categories: "
+                           f"{', '.join(object_layers.AUTOMATIC)}. Props applies to all prop categories "
+                           "and Gameplay markers applies to Markers.")
         register(ToolSpec(name, title, description,
                           {"type": "object", "additionalProperties": False, "properties": properties, "required": required},
                           True, run, compute_scatter if name == "scatter_objects" else None,

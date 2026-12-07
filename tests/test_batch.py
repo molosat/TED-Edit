@@ -21,9 +21,9 @@ from tededit.batch import (EXISTS, MISSING, NAME_CLASH, NO_CODE, NO_FOLDER, NO_M
                            OPEN_IN_WINDOW, READ_FROM_DISK, SAME_AS_SOURCE, STATUSES, BatchInputs, BatchJob, ProviderParts,
                            inputs_refusal, plan_targets, provider_copy, provider_parts, run_map)
 from tededit.document import MapDocument, SaveRefused
-from tededit.object_layers import UserLayer
+from tededit.object_layers import AutoLayer, UserLayer
 from tededit.templates import TemplateProvider
-from editing_helpers import make_map  # noqa: F401 - fixture
+from editing_helpers import make_map, object_map  # noqa: F401 - fixture
 from generator_helpers import doc_state
 from script_helpers import batch_maps, sha
 
@@ -487,7 +487,8 @@ def test_provider_copy(tmp_path):
     window_doc, batch_doc = MapDocument(first), MapDocument(second)
     provider = TemplateProvider(window_doc, {1: "A"}, index=object())
     provider.game = {"foc": object()}
-    provider.xml = object()
+    from tededit.templates import XmlCatalogue
+    provider.xml = XmlCatalogue({}, [], (), {})
     parts = provider_parts(provider)
     assert isinstance(parts, ProviderParts)
     assert parts.names == provider.names and parts.names is not provider.names
@@ -512,6 +513,26 @@ def test_batch_provider_is_the_batch_document(tmp_path):
     rows = run_inline(inputs(maps, code=code, output=out, provider=parts))
     assert rows[0].status == "unchanged"
     assert rows[0].output == "True SEVEN None ()\nselect() is ignored in batch runs\n"
+
+
+def test_worker_bulk_erase_keeps_hidden_or_locked_categories(tmp_path: Path) -> None:
+    source = tmp_path / "objects.ted"
+    source.write_bytes(object_map().original_bytes)
+    doc = MapDocument.open(source)
+    doc.set_sidecar(replace(doc.sidecar, auto_layers=(AutoLayer("Trees & plants", locked=True),)),
+                    label="Lock trees")
+    doc.save()
+    parts = ProviderParts({}, None, {}, None, {doc.object(11).type_crc: "Trees & plants"})
+    output = outputs(tmp_path)
+    code = ("from tededit.object_ops import spare_protected\n"
+            "targets, spared = spare_protected(doc, [placed.objectid for placed in doc.objects])\n"
+            "assert spared == 3\n"
+            "doc.delete_objects(targets)\n")
+    job = BatchJob(inputs((source,), code=code, output=output, provider=parts))
+    job.start()
+    [row] = wait_rows(job)
+    assert row.status == "written", row
+    assert {placed.objectid for placed in MapDocument.open(output / source.name).objects} == {11, 12, 13}
 
 
 LAYER = ("from dataclasses import replace\nfrom tededit.object_layers import UserLayer\n"

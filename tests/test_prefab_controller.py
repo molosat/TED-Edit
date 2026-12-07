@@ -283,7 +283,7 @@ def test_new_objects_in_a_locked_layer_are_named(app):
     doc, hub = make_hub()
     save_trio(hub)
     auto_map(doc)
-    layered(doc, auto_layers=(AutoLayer("Props", locked=True),))
+    layered(doc, auto_layers=(AutoLayer("Other props", locked=True),))
     hub.objects.refresh_layers()
     messages = statuses(hub.prefabs)
     arm(hub)

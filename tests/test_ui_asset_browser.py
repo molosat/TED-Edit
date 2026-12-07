@@ -42,7 +42,7 @@ def test_asset_states_and_filter_reset(make_window: Callable[[], MainWindow], ap
     assert browser.clear_search.isVisible()
     browser.clear_search.click()
     assert browser.search.text() == "" and browser.view.isVisible() and browser.proxy.rowCount() > 0
-    assert browser.chips["Props"].isChecked() and not browser.chips["Units"].isChecked()
+    assert browser.chips["Uncategorised"].isChecked() and not browser.chips["Units"].isChecked()
     assert browser.grid_button.isChecked() and not browser.list_button.isChecked()
     browser.list_button.click()
     assert browser.list_mode and browser.list_button.isChecked() and not browser.grid_button.isChecked()
@@ -68,7 +68,7 @@ def test_asset_states_and_filter_reset(make_window: Callable[[], MainWindow], ap
 
 
 def first(browser, texture=False):
-    browser.set_chip("Textures" if texture else "Props")
+    browser.set_chip("Textures" if texture else "Uncategorised")
     return browser.proxy.index(0, 0)
 
 
@@ -93,7 +93,7 @@ def test_chip_and_search_filter(modern_objects, monkeypatch, record_property):
     browser = modern_objects.shell.browser
     provider = modern_objects.controllers.objects.provider
     provider.choices = lambda: [TemplateChoice(f"TYPE_{i:04}", "xml") for i in range(3000)]
-    provider.chip = lambda choice: "Markers" if choice.name.endswith("0") else "Props"
+    provider.chip = lambda choice: "Markers" if choice.name.endswith("0") else "Uncategorised"
     provider.category = lambda choice: "Marker" if choice.name.endswith("0") else "Prop"
     browser.refresh_catalogue()
     monkeypatch.setattr(browser.model, "load_image", lambda card: pytest.fail("Filtering loaded a card"))
@@ -278,7 +278,7 @@ def test_rebuild_keeps_filter_selection_and_card_identity(modern_objects, tmp_pa
     modern_objects.thumbnail_manager.card_ready.emit(card.name, card.kind, str(tmp_path / "old.png"))
     modern_objects.thumbnail_manager.progress.emit(0, 100)
     assert card.path == ""
-    assert browser.search.text() == "PROP_A" and browser.proxy.chip == "Props"
+    assert browser.search.text() == "PROP_A" and browser.proxy.chip == "Uncategorised"
     assert browser.view.currentIndex().data(Qt.UserRole) is card
     modern_objects.thumbnail_manager.card_ready.emit(card.name, card.kind, str(tmp_path / "new.png"))
     assert browser.view.currentIndex().data(Qt.UserRole) is card and card.path.endswith("new.png")
@@ -323,7 +323,7 @@ def test_context_menu_places_its_card_after_refresh(modern_objects, monkeypatch)
     """A catalogue refresh while the menu is open must not retarget Place at view centre."""
     from tededit.ui import asset_browser
     browser = modern_objects.shell.browser
-    browser.set_chip("Props")
+    browser.set_chip("Uncategorised")
     assert browser.proxy.rowCount() >= 2
     index = browser.proxy.index(0, 0)
     card = index.data(Qt.UserRole)
@@ -347,7 +347,7 @@ def test_catalogue_refresh_preserves_search_chip_and_selection(modern_objects):
     browser.view.setCurrentIndex(index)
     browser.select_card(index)
     browser.refresh_catalogue()
-    assert browser.search.text() == "PROP_A" and browser.proxy.chip == "Props"
+    assert browser.search.text() == "PROP_A" and browser.proxy.chip == "Uncategorised"
     assert browser.view.currentIndex().data(Qt.UserRole).name == "PROP_A"
 
 
@@ -388,7 +388,7 @@ def test_real_reindex_restores_xml_selection_and_preview(modern_objects, tmp_pat
     new_card = browser.view.currentIndex().data(Qt.UserRole)
     assert new_card is not old_card and new_card.name == "A"
     assert browser.preview.card is new_card
-    assert browser.search.text() == "A" and browser.proxy.chip == "Props"
+    assert browser.search.text() == "A" and browser.proxy.chip == "Other props"
     # Publish real worker output after the replacement catalogue has arrived.
     manager = window.thumbnail_manager
     manager.task_starter = None
@@ -533,9 +533,8 @@ def test_card_flood_updates_rows_not_model(modern_objects, monkeypatch, app, tmp
     assert changes == [] and loaded == [] and resets == []
     assert browser.model.cards[0].failure == "failed"
     browser.set_collapsed(False)
-    app.processEvents()
-    browser.view.viewport().repaint()
-    assert loaded and set(loaded) <= shown and resets == []
+    wait_until(lambda: bool(loaded))
+    assert len(changes) == 1 and set(loaded) <= shown and resets == []
 
 
 def test_collapsed_browser_still_reconciles_open_preview(modern_objects, tmp_path, monkeypatch, app):
@@ -579,13 +578,13 @@ def test_cards_in_view_are_thumbnailed_first(modern_objects, monkeypatch):
     browser = modern_objects.shell.browser
     provider = modern_objects.controllers.objects.provider
     provider.choices = lambda: [TemplateChoice(f"TYPE_{i:04}", "xml") for i in range(600)]
-    provider.chip = lambda choice: "Markers" if choice.name.endswith("0") else "Props"
+    provider.chip = lambda choice: "Markers" if choice.name.endswith("0") else "Uncategorised"
     sent = []
     monkeypatch.setattr(modern_objects.thumbnail_manager, "prioritize", lambda choices: sent.append(list(choices)))
     browser.refresh_catalogue()
     wait_until(lambda: sent)
     cards = [(c.name, c.kind) for c in browser.model.cards if c.choice is not None]
-    props = [(c.name, c.kind) for c in browser.model.cards if c.chip == "Props"]
+    props = [(c.name, c.kind) for c in browser.model.cards if c.chip == "Uncategorised"]
     # The shown chip first, in display order, then every other placeable card.
     assert sent[-1][:len(props)] == props and sorted(set(sent[-1])) == sorted(cards)
     scroll = browser.view.verticalScrollBar()

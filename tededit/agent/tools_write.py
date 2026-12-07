@@ -7,7 +7,7 @@ from typing import Required, TypedDict, cast
 
 import numpy as np
 
-from tededit import object_fields
+from tededit import object_fields, object_ops
 from tededit.model import ObjectInfo
 from tededit.scripting import ScriptError, _write_plane
 from tededit.agent.authoring.structure_facing import replacement_heading_degrees
@@ -74,13 +74,16 @@ def edit_objects(context: AgentContext, arguments: dict[str, object]) -> ToolRes
     ids: list[int] = [change["id"] for change in changes]
     if len(set(ids)) != len(ids):
         raise AgentToolError("An object is listed twice")
-    replacements: dict[int, TemplateChoice] = {}
     for change in changes:
         context.document.object(change["id"])
         if change.get("delete") and set(change) != {"id", "delete"}:
             raise AgentToolError("delete cannot be combined with other object changes")
-        if "replace_type" in change:
-            replacements[change["id"]] = resolve_type(context, change["replace_type"])
+    editable, spared = object_ops.spare_protected(context.document, ids)
+    if spared:
+        editable_ids = set(editable)
+        changes = [change for change in changes if change["id"] in editable_ids]
+    replacements = {change["id"]: resolve_type(context, change["replace_type"])
+                    for change in changes if "replace_type" in change}
     # Each document edit restages every object on the map, so one call per kind of change keeps a bulk edit linear
     #. Each object is listed once, so per-object order still holds.
     # Replacements stay one object per call: replace_type refuses a target already of its type only when every
@@ -111,7 +114,8 @@ def edit_objects(context: AgentContext, arguments: dict[str, object]) -> ToolRes
     warnings: list[str] = marker_inset.list_moved_marker_warnings(context, set(moves))
     if warnings:
         result_data["warnings"] = warnings
-    return ToolResult(f"Edited {len(changes)} objects", result_data)
+    protected_note = f", kept {spared} hidden or locked" if spared else ""
+    return ToolResult(f"Edited {len(changes)} objects{protected_note}", result_data)
 
 
 def _find_deleted_bridges(context: AgentContext, deleted_ids: set[int]) -> list[bridge_decks.RecordedCrossing]:
@@ -134,6 +138,9 @@ def remove_crossing(context: AgentContext, arguments: dict[str, object]) -> Tool
     alive_ids: set[int] = {placed.objectid for placed in context.document.objects}
     deleted_ids: list[int] = ([crossing_id] if crossing.kind == bridge_decks.BRIDGE_CROSSING
                               else [object_id for object_id in crossing.dressing_ids if object_id in alive_ids])
+    _, spared = object_ops.spare_protected(context.document, deleted_ids)
+    if spared:
+        raise AgentToolError(f"The crossing has {spared} hidden or locked objects")
     if deleted_ids:
         context.document.delete_objects(deleted_ids)
     bridge_decks.restore_graded_ground(context.document, [crossing])

@@ -12,8 +12,8 @@ from tededit.sidecar import ProtectRegion, Sidecar
 SQUARE = ((100.0, 100.0), (300.0, 100.0), (300.0, 300.0), (100.0, 300.0))
 FULL = Sidecar(protect=(ProtectRegion("R", SQUARE),),
                groups=(Group("Group 1", (11, 12)), Group("Group 2", (13, 14, 15))),
-               layers=(UserLayer("Walls", (11,), hidden=True), UserLayer("Towers", (16, 13), locked=True)),
-               auto_layers=(AutoLayer("Props", hidden=True),))
+               layers=(UserLayer("Walls", (11,), hidden=True), UserLayer("Towers", (16, 13), locked=True, colour="#ff7700")),
+               auto_layers=(AutoLayer("Other props", hidden=True),))
 
 
 def round_trip(value, **kw):
@@ -22,8 +22,35 @@ def round_trip(value, **kw):
 
 def test_round_trip_with_groups_and_layers():
     data = sidecar.to_json(FULL)
-    assert data["format"] == 1 and data["groups"]["format"] == 1 and data["layers"]["format"] == 1
+    assert data["format"] == 1 and data["groups"]["format"] == 1 and data["layers"]["format"] == 2
     assert round_trip(FULL) == (FULL, ())
+
+
+def test_format_one_migrates_props_and_markers_and_assigns_colours() -> None:
+    old = {"format": 1, "layers": {"format": 1,
+           "items": [{"name": "First", "members": []}, {"name": "Second", "members": []}],
+           "automatic": [{"name": "Props", "hidden": True, "locked": True},
+                         {"name": "Gameplay markers", "locked": True}, {"name": "Units", "hidden": True}]}}
+    migrated, messages = sidecar.from_json(old)
+    assert not messages
+    assert migrated.auto_layers == (*[AutoLayer(name, hidden=True, locked=True)
+                                      for name in object_layers.PROP_CATEGORIES],
+                                    AutoLayer("Markers", locked=True), AutoLayer("Units", hidden=True))
+    assert migrated.layers[0].colour != migrated.layers[1].colour
+    saved = sidecar.to_json(migrated)
+    assert saved["layers"]["format"] == 2
+    assert round_trip(migrated) == (migrated, ())
+
+
+def test_format_two_holds_invalid_colours_and_legacy_names() -> None:
+    layers = {"format": 2, "items": [{"name": "Invalid", "members": [], "colour": "blue"}],
+              "automatic": [{"name": "Props", "hidden": True}]}
+    value, messages = sidecar.from_json({"format": 1, "layers": layers})
+    assert not value.layers and not value.auto_layers
+    assert messages == ("2 unreadable layers kept but not used",)
+    written = sidecar.to_json(value)["layers"]
+    assert written["items"] == [held(layers["items"][0])]
+    assert written["automatic"] == [held(layers["automatic"][0])]
 
 
 def test_without_them_writes_what_m4_wrote():
@@ -33,11 +60,12 @@ def test_without_them_writes_what_m4_wrote():
 @pytest.mark.parametrize("key", ["groups", "layers"])
 def test_newer_sections_are_kept_verbatim(key):
     data = json.loads(json.dumps(sidecar.to_json(FULL)))
-    original = {"format": 2, "items": [{"x": 1}]}
+    version = getattr(object_layers, f"{key.upper()}_FORMAT") + 1
+    original = {"format": version, "items": [{"x": 1}]}
     data[key] = original
     value, messages = sidecar.from_json(data)
     assert getattr(value, key) == () and object_layers.unreadable(value, key)
-    assert len(messages) == 1 and f"{key} format 2" in messages[0] and "kept but not used" in messages[0]
+    assert len(messages) == 1 and f"{key} format {version}" in messages[0] and "kept but not used" in messages[0]
     other = "layers" if key == "groups" else "groups"
     assert getattr(value, other) == getattr(FULL, other) and value.protect == FULL.protect
     assert sidecar.to_json(value)[key] == original
@@ -70,13 +98,14 @@ def test_bad_items_are_kept_verbatim_and_not_used():
     value, messages = sidecar.from_json(data)
     assert value.groups == (Group("ok", (11, 12)),)
     assert value.layers == (UserLayer("Walls", (11,), hidden=True),)
-    assert value.auto_layers == (AutoLayer("Props", hidden=True),)
+    assert value.auto_layers == tuple(AutoLayer(name, hidden=True) for name in object_layers.PROP_CATEGORIES)
     assert messages == ("4 unreadable groups kept but not used", "3 unreadable layers kept but not used")
     written = sidecar.to_json(value)
     # Kept at their positions, written inactive ("held" added, otherwise as read).
     assert written["groups"]["items"] == [groups[0], *(held(g) for g in groups[1:])]
-    assert written["layers"]["items"] == [layers[0], *(held(la) for la in layers[1:])]
-    assert written["layers"]["automatic"] == [automatic[0], held(automatic[1])]
+    assert written["layers"]["items"] == [{**layers[0], "colour": value.layers[0].colour}, *(held(la) for la in layers[1:])]
+    assert written["layers"]["automatic"] == [*({**automatic[0], "name": name} for name in object_layers.PROP_CATEGORIES),
+                                              held(automatic[1])]
     assert all(sidecar._partial(m) for m in messages)      # read as partial, not "ignored"
     again, _ = sidecar.from_json(json.loads(json.dumps(written)))
     assert again.groups == value.groups and again.layers == value.layers and again.auto_layers == value.auto_layers

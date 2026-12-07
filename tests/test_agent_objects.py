@@ -266,7 +266,9 @@ def test_group_objects_and_layer_assignments_undo(object_context: AgentContext) 
     run_tool(object_context, "set_object_layer", {"ids": [11, 12], "layer": "Scenery"})
     assert document.sidecar.layers == (object_layers.UserLayer("Scenery", (11, 12)),)
     run_tool(object_context, "set_object_layer", {"ids": [12, 13], "layer": "Details"})
-    assert document.sidecar.layers == (object_layers.UserLayer("Scenery", (11,)), object_layers.UserLayer("Details", (12, 13)))
+    assert document.sidecar.layers == (object_layers.UserLayer("Scenery", (11,)),
+                                       object_layers.UserLayer("Details", (12, 13),
+                                                               colour=object_layers.user_layer_colour(1)))
     assert document.history.undo_label == "Agent: Set object layer"
     assert document.undo()
     assert document.sidecar.layers == (object_layers.UserLayer("Scenery", (11, 12)),)

@@ -200,7 +200,7 @@ def test_panels_reachable_in_both_shells(make_window, app, shell):
         browser.set_chip("Prefabs")
         assert browser.stack.currentWidget() is browser.prefab_panel
         assert isinstance(browser.prefab_panel, PrefabPanel)
-        browser.set_chip("Props")
+        browser.set_chip("Uncategorised")
         assert browser.stack.currentWidget() is browser.view
     else:
         dock = window.findChild(type(window.shell.docks["prefabs"]), "prefabsDock")
@@ -267,7 +267,7 @@ def test_hidden_m5_widgets_are_built_at_first_show_not_walked_by_theme_switches(
     assert built.names()[-1] == "Trio"
     window.controllers.prefabs.set("prefab", "Trio"); app.processEvents()
     assert built.binding_value() == "Trio"                     # the binder drives the late panel
-    browser.set_chip("Props"); browser.set_chip("Prefabs")
+    browser.set_chip("Uncategorised"); browser.set_chip("Prefabs")
     assert browser.prefab_panel is built                       # built once
     panel.tabs.setCurrentWidget(outliner); app.processEvents()
     combo = outliner.layer_filter

@@ -369,16 +369,11 @@ def _select_mode(c: ObjectsController) -> Applicability:
     return Applicability.when(c.get("mode") == "Select", "Used by the Select mode")
 
 
-NO_CATEGORY = "Select by category needs the game XML"
-
-
 def _select_by(kind: str) -> Callable[..., Any]:
     def availability(c: ObjectsController) -> Applicability:
         doc = c.session.map_document
         if doc is None or c.primary() is None:
             return Applicability.when(False, "Select an object first")
-        if kind == "category" and getattr(c.provider, "xml", None) is None:
-            return Applicability.when(False, NO_CATEGORY)
         if kind == "zone" and c.space():
             return Applicability.when(False, "Space maps have no AI zones")
         return Applicability.when(True)
@@ -2378,7 +2373,6 @@ class ObjectsController(ToolController):
         owner, category, type or AI zone, the primary last; ``add`` adds
         them to the selection. Returns how many were selected."""
         from .. import object_ops
-        from ..templates import TemplateChoice
         doc, primary = self.session.map_document, self.primary()
         if doc is None or primary is None:
             self.report("warning", "Select an object first")
@@ -2393,26 +2387,17 @@ class ObjectsController(ToolController):
         elif kind == "type":
             matches = [o for o in candidates if o.type_crc == reference.type_crc]
         elif kind == "category":
+            # The provider's lookup is current even before the document's copy is refreshed at idle.
             provider = self.provider
-            if getattr(provider, "xml", None) is None:
-                self.report("warning", NO_CATEGORY)
-                return 0
-            chips = {}
+            lookup = provider.category_lookup() if provider is not None else None
 
-            def chip(obj):
-                # A type the game XML does not define has no category (None):
-                # the chip helper would call it Props.
-                if obj.type_crc not in chips:
-                    name = provider.type_name(obj)
-                    choice = TemplateChoice(name, "map", obj.type_crc) if name else None
-                    chips[obj.type_crc] = (None if choice is None or provider.category(choice) == "Unknown"
-                                           else provider.chip(choice))
-                return chips[obj.type_crc]
-            wanted = chip(reference)
-            if wanted is None:
-                self.report("warning", f"OBJECTID {primary}: its type is not in the game XML")
-                return 0
-            matches = [o for o in candidates if chip(o) == wanted]
+            def category_of(type_crc: int) -> str:
+                if lookup is None:
+                    return doc.category_of_type(type_crc)
+                return lookup.get(type_crc, object_layers.UNCATEGORISED)
+
+            wanted = category_of(reference.type_crc)
+            matches = [o for o in candidates if category_of(o.type_crc) == wanted]
         elif kind == "zone":
             from ..masking import zone_plane
             from ..placement_tools import world_cell

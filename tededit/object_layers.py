@@ -47,21 +47,27 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+import re
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from .object_categories import CATEGORY_COLOURS, CHIPS as AUTOMATIC, MARKERS, PROP_CATEGORIES, STRUCTURES, UNCATEGORISED, UNITS
 
 if TYPE_CHECKING:
+    from .document import MapDocument
+    from .model import ObjectInfo
     from .sidecar import Sidecar
 
 MIN_GROUP_MEMBERS = 2
 # The sidecar section formats this editor writes and reads; a newer one is kept verbatim, unused.
 GROUPS_FORMAT = 1
-LAYERS_FORMAT = 1
-
-AUTOMATIC = ("Gameplay markers", "Props", "Units", "Structures")
-CHIP_LAYER = {"Markers": "Gameplay markers", "Props": "Props", "Vegetation": "Props",
-              "Units": "Units", "Structures": "Structures"}
+LEGACY_LAYERS_FORMAT = 1
+LAYERS_FORMAT = 2
+LEGACY_CATEGORIES = {"Props": PROP_CATEGORIES, "Gameplay markers": (MARKERS,),
+                     UNITS: (UNITS,), STRUCTURES: (STRUCTURES,)}
+USER_LAYER_COLOURS = tuple(CATEGORY_COLOURS.values())
+COLOUR_PATTERN = re.compile(r"#[0-9a-fA-F]{6}")
 
 GROUPS_UNREADABLE = "This map's groups were written by a newer TED-Edit"
 LAYERS_UNREADABLE = "This map's layers were written by a newer TED-Edit"
@@ -86,6 +92,7 @@ class UserLayer:
     hidden: bool = False
     locked: bool = False
     held: tuple[str, ...] = ()
+    colour: str = USER_LAYER_COLOURS[0]
 
 
 @dataclass(frozen=True)
@@ -93,6 +100,18 @@ class AutoLayer:
     name: str
     hidden: bool = False
     locked: bool = False
+
+
+def user_layer_colour(index: int) -> str:
+    return USER_LAYER_COLOURS[index % len(USER_LAYER_COLOURS)]
+
+
+def category_names(name: str) -> tuple[str, ...]:
+    """Accept category labels and expand the names used by format 1."""
+    for legacy, names in LEGACY_CATEGORIES.items():
+        if legacy.casefold() == name.casefold():
+            return names
+    return tuple(category for category in AUTOMATIC if category.casefold() == name.casefold())
 
 
 @dataclass(frozen=True, eq=False)
@@ -244,35 +263,56 @@ def groups_from_json(value, proofs):
     return tuple(groups), tuple(raw)
 
 
-def layers_from_json(value, proofs):
+def layers_from_json(
+    value: dict[str, Any], proofs: dict[int, str | None],
+) -> tuple[tuple[UserLayer, ...], tuple[AutoLayer, ...], tuple[tuple[str, int, str], ...]]:
     """(user layers, automatic states, raw items as (list, position, text))."""
-    layers, autos, raw, claimed, names = [], [], [], set(), set()
+    legacy = value["format"] == LEGACY_LAYERS_FORMAT
+    layer_keys = {"name", "members", "hidden", "locked"}
+    if not legacy:
+        layer_keys.add("colour")
+    layers: list[UserLayer] = []
+    autos: list[AutoLayer] = []
+    raw: list[tuple[str, int, str]] = []
+    claimed: set[int] = set()
+    names: set[str] = set()
     for position, item in enumerate(value["items"]):
         found = flags = None
-        if (isinstance(item, dict) and {"name", "members"} <= set(item) <= {"name", "members", "hidden", "locked"}
-                and isinstance(item["name"], str) and item["name"].strip()
-                and item["name"].casefold() not in names):
-            found, flags = _members(item["members"], claimed), _bools(item)
+        fields = item if isinstance(item, dict) else {}
+        name = fields.get("name")
+        colour = fields.get("colour", user_layer_colour(len(layers)))
+        valid_keys = {"name", "members"} <= fields.keys() <= layer_keys
+        valid_name = isinstance(name, str) and bool(name.strip()) and name.casefold() not in names
+        valid_colour = isinstance(colour, str) and COLOUR_PATTERN.fullmatch(colour)
+        if valid_keys and valid_name and valid_colour:
+            found, flags = _members(fields["members"], claimed), _bools(fields)
         if found is None or flags is None:
             raw.append(("layers", position, json.dumps(item, sort_keys=True)))
             continue
         ids, member_proofs, held = found
         claimed.update(ids)
-        names.add(item["name"].casefold())
+        names.add(name.casefold())
         _note_proofs(proofs, member_proofs)
-        layers.append(UserLayer(item["name"], ids, *flags, held=held))
-    seen = set()
+        layers.append(UserLayer(name, ids, *flags, held=held, colour=colour))
+    seen: set[str] = set()
+    valid_names = LEGACY_CATEGORIES if legacy else {name: (name,) for name in AUTOMATIC}
+    expanded = 0
     for position, item in enumerate(value.get("automatic", [])):
-        flags = None
-        if (isinstance(item, dict) and "name" in item and set(item) <= {"name", "hidden", "locked"}
-                and item["name"] in AUTOMATIC and item["name"] not in seen):
-            flags = _bools(item)
+        fields = item if isinstance(item, dict) else {}
+        name = fields.get("name")
+        valid_name = isinstance(name, str) and name in valid_names and name not in seen
+        valid_keys = fields.keys() <= {"name", "hidden", "locked"}
+        flags = _bools(fields) if valid_name and valid_keys else None
         if flags is None:
-            raw.append(("automatic", position, json.dumps(item, sort_keys=True)))
+            raw.append(("automatic", position + expanded, json.dumps(item, sort_keys=True)))
             continue
-        seen.add(item["name"])
+        seen.add(name)
         if any(flags):
-            autos.append(AutoLayer(item["name"], *flags))
+            categories = valid_names[name]
+            autos.extend(AutoLayer(category, *flags) for category in categories)
+            # A legacy Props row becomes one row per prop category, so unreadable rows after it keep their
+            # place by shifting their stored position by the extra rows.
+            expanded += len(categories) - 1
     return tuple(layers), tuple(autos), tuple(raw)
 
 
@@ -323,11 +363,13 @@ def groups_to_json(sidecar, proofs, binding=None):
     return _section({"format": GROUPS_FORMAT, "items": _with_raw(items, raw)}, binding)
 
 
-def layers_to_json(sidecar, proofs, binding=None):
+def layers_to_json(sidecar: Sidecar, proofs: dict[tuple[str, int], str | None],
+                   binding: str | None = None) -> dict[str, object]:
     """``proofs``: {(section, id): proof}."""
     proofs = _scope(proofs, "layers")
     items = [{"name": layer.name, "members": _members_json(layer, proofs),
-              "hidden": layer.hidden, "locked": layer.locked} for layer in sidecar.layers]
+              "hidden": layer.hidden, "locked": layer.locked, "colour": layer.colour}
+             for layer in sidecar.layers]
     autos = [{"name": auto.name, "hidden": auto.hidden, "locked": auto.locked} for auto in sidecar.auto_layers]
     data = {"format": LAYERS_FORMAT,
             "items": _with_raw(items, [(p, t) for kind, p, t in sidecar.raw_members if kind == "layers"])}
@@ -578,11 +620,20 @@ def with_assignment(sidecar: Sidecar, ids: Collection[int], layer_name: str) -> 
     return replace(sidecar, layers=tuple(layers))
 
 
-def layer_of(sidecar, oid):
-    for layer in sidecar.layers:
-        if oid in layer.members:
-            return layer
-    return None
+def layer_of(sidecar: Sidecar, oid: int) -> UserLayer | None:
+    return sidecar.layer_index.get(oid)
+
+
+def with_category_state(sidecar: Sidecar, names: Collection[str], *,
+                        hidden: bool | None = None, locked: bool | None = None) -> Sidecar:
+    states = {category.name: category for category in sidecar.auto_layers}
+    for name in names:
+        current = states.get(name, AutoLayer(name))
+        states[name] = AutoLayer(name, current.hidden if hidden is None else hidden,
+                                 current.locked if locked is None else locked)
+    active = tuple(states[name] for name in AUTOMATIC
+                   if name in states and (states[name].hidden or states[name].locked))
+    return replace(sidecar, auto_layers=active)
 
 
 def expand_groups(sidecar, ids, pickable) -> tuple[int, ...]:
@@ -606,16 +657,16 @@ def expand_groups(sidecar, ids, pickable) -> tuple[int, ...]:
 
 # --- The filter -------------------------------------------------------------
 
-def layer_filter(document) -> LayerFilter:
+def layer_filter(document: MapDocument) -> LayerFilter:
     """The hidden and locked ids of ``document``'s present objects: members
     of hidden (locked) user layers, and the objects whose type is in a
-    hidden (locked) automatic layer. A type the automatic map does not
-    know, or no map at all, is in no automatic layer. Memoised on the
+    hidden (locked) category. Types without a definition are Uncategorised. Memoised on the
     document while its layers, roster and automatic map are the same."""
     sidecar = document.sidecar
     if unreadable(sidecar, "layers"):
         return EMPTY_FILTER
-    objects, automatic = document.objects, getattr(document, "automatic_layers", None)
+    objects = document.objects
+    automatic = document.automatic_layers if sidecar.auto_layers else None
     key = (sidecar.layers, sidecar.auto_layers)
     memo = getattr(document, "_layer_filter_memo", None)
     if memo is not None and memo[0] == key and memo[1] is objects and memo[2] is automatic:
@@ -625,21 +676,24 @@ def layer_filter(document) -> LayerFilter:
     return result
 
 
-def _compute_filter(sidecar, objects, automatic):
-    hidden, locked = set(), set()
+def _compute_filter(sidecar: Sidecar, objects: tuple[ObjectInfo, ...],
+                    automatic: Mapping[int, str] | None) -> LayerFilter:
+    hidden: set[int] = set()
+    locked: set[int] = set()
     for layer in sidecar.layers:
         if layer.hidden:
             hidden.update(layer.members)
         if layer.locked:
             locked.update(layer.members)
     autos = {auto.name: auto for auto in sidecar.auto_layers if auto.hidden or auto.locked}
-    if not hidden and not locked and not (autos and automatic):
+    if not hidden and not locked and not autos:
         return EMPTY_FILTER
     present = set()
     for obj in objects:
         present.add(obj.objectid)
-        if autos and automatic:
-            auto = autos.get(automatic.get(obj.type_crc))
+        if autos:
+            category = automatic.get(obj.type_crc, UNCATEGORISED) if automatic is not None else UNCATEGORISED
+            auto = autos.get(category)
             if auto is not None:
                 if auto.hidden:
                     hidden.add(obj.objectid)

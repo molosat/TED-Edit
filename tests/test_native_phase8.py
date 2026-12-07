@@ -901,7 +901,7 @@ def test_layer_filter_hover_and_frame_cost(make_window, game_root, tmp_path):
     and + 50 ms. A quarter of the objects hidden is reported, not gated."""
     from dataclasses import replace
     from PySide6.QtWidgets import QApplication
-    from tededit.object_layers import AutoLayer, UserLayer
+    from tededit.object_layers import AutoLayer, PROP_CATEGORIES, UserLayer
     from test_native_tools import ground_pixel
     window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
     settled(window)
@@ -952,7 +952,7 @@ def test_layer_filter_hover_and_frame_cost(make_window, game_root, tmp_path):
 
     base = doc.sidecar
     plain_hover, plain_frame = measure()
-    autos = (AutoLayer("Props", locked=True),) if doc.automatic_layers else ()
+    autos = tuple(AutoLayer(name, locked=True) for name in PROP_CATEGORIES) if doc.automatic_layers else ()
     use(replace(base, layers=(UserLayer("Every fourth", tuple(ids[::4]), locked=True),
                               UserLayer("One hidden", (ids[1],), hidden=True)), auto_layers=autos))
     locked = len(hub.objects.locked_ids())

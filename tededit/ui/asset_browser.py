@@ -10,13 +10,15 @@ from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QP
 from PySide6.QtGui import QAction, QColor, QImage, QPaintEvent, QPainter, QPixmap, QPolygonF, QRegion
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QLabel,
                                QLineEdit, QListView,
-                               QMenu, QPushButton, QSizePolicy, QStackedWidget, QStyledItemDelegate,
+                               QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyledItemDelegate,
                                QStyleOptionViewItem, QVBoxLayout, QWidget)
 
 from .. import kernel
 from ..document import MapDocument
+from ..object_categories import CHIPS, OTHER_PROPS, UNCATEGORISED
 from ..templates import BROWSER_SOURCE_PREFERENCE, TemplateChoice
 from .bindings import Links
+from .object_menu import add_set_category_action
 from .theme import apply_theme
 from .theme.tokens import PANEL_INSET_PX, PANEL_ROW_GAP_PX
 from .timers import call_later
@@ -35,8 +37,9 @@ GRID_CARD_HEIGHT_PX = 122
 LIST_CARD_WIDTH_PX = 340
 LIST_CARD_HEIGHT_PX = 30
 BROWSER_COLLAPSED_HEIGHT_PX = 30
-BROWSER_EXPANDED_HEIGHT_PX = 196
-DEFAULT_ASSET_CHIP = "Props"
+# Keep a full row of grid cards below the category strip's scrollbar.
+BROWSER_EXPANDED_HEIGHT_PX = 212
+DEFAULT_ASSET_CHIP = OTHER_PROPS
 PREVIEW_UNAVAILABLE = "Preview unavailable"
 
 
@@ -53,7 +56,7 @@ class AssetCard:
     choice: TemplateChoice | None = None
     category: str = "Unknown"
     source: str = ""
-    chip: str = "Props"
+    chip: str = DEFAULT_ASSET_CHIP
     path: str = ""
     failure: str = ""
     feature: object = None   # a decal card's (column, row) or a track card's texture name
@@ -590,12 +593,13 @@ class AssetBrowser(QWidget):
         body = QVBoxLayout(self.body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        chips = QHBoxLayout()
+        chip_row = QWidget(self.body)
+        chips = QHBoxLayout(chip_row)
+        chips.setContentsMargins(0, 0, 0, 0)
         chips.setSpacing(2)
         self.chips: dict[str, QPushButton] = {}
-        for chip in ("Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks",
-                     "Prefabs", FAVOURITES):
-            button = QPushButton(chip, self.body)
+        for chip in (*CHIPS, "Textures", "Decals", "Tracks", "Prefabs", FAVOURITES):
+            button = QPushButton(chip, chip_row)
             button.setCheckable(True)
             button.setProperty("assetChoice", True)
             button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -604,7 +608,17 @@ class AssetBrowser(QWidget):
             self.chips[chip] = button
             chips.addWidget(button)
         chips.addStretch()
-        body.addLayout(chips)
+        chip_scroll = QScrollArea(self.body)
+        chip_scroll.setContentsMargins(0, 0, 0, 0)
+        chip_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        chip_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        chip_scroll.setWidgetResizable(True)
+        chip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        chip_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        chip_scroll.setWidget(chip_row)
+        chip_scroll.setFixedHeight(chip_row.sizeHint().height() + chip_scroll.horizontalScrollBar().sizeHint().height())
+        self.chip_scroll = chip_scroll
+        body.addWidget(chip_scroll)
         self.view: _AssetView = _AssetView(self.body)
         self.view.setObjectName("thumbnailCards")
         self.view.setUniformItemSizes(True)
@@ -696,13 +710,20 @@ class AssetBrowser(QWidget):
         self.chips[FAVOURITES].setVisible(bool(names))
         self.chips[FAVOURITES].setEnabled(bool(names))
         if not names and self.proxy.chip == FAVOURITES:
-            self.set_chip(DEFAULT_ASSET_CHIP)
+            self.set_chip(self._default_chip())
         self._sync_empty_state()
+
+    def _default_chip(self) -> str:
+        populated = {card.chip for card in self.model.cards if card.choice is not None}
+        if DEFAULT_ASSET_CHIP in populated:
+            return DEFAULT_ASSET_CHIP
+        return next((category for category in CHIPS if category in populated), DEFAULT_ASSET_CHIP)
 
     def _provider_signature(self):
         provider = self.controller.provider
         return (id(provider), id(getattr(provider, "xml", None)), id(getattr(provider, "index", None)),
-                id(getattr(provider, "game", None)), id(getattr(provider, "names", None)))
+                id(getattr(provider, "game", None)), id(getattr(provider, "names", None)),
+                id(getattr(provider, "category_overrides", None)))
 
     def catalogue_changed(self, *_):
         signature = self._provider_signature()
@@ -750,8 +771,8 @@ class AssetBrowser(QWidget):
     def flush(self):
         """Apply the recorded catalogue, path and card changes to the view."""
         self.sync_catalogue()
-        rows, self._dirty_rows = self._dirty_rows, set()
-        if rows:
+        if self._dirty_rows and self.view.isVisible():
+            rows, self._dirty_rows = self._dirty_rows, set()
             self.model.notify_rows(rows)
 
     def sync_catalogue(self):
@@ -815,6 +836,10 @@ class AssetBrowser(QWidget):
         else:
             self.model.replace(cards)
         self._card_sources, self._card_features = sources, self._feature_generation
+        is_default = self.proxy.chip in (DEFAULT_ASSET_CHIP, UNCATEGORISED)
+        has_current_chip = any(card.chip == self.proxy.chip for card in cards)
+        if is_default and not has_current_chip and self._selected_key is None:
+            self.set_chip(self._default_chip())
         self._restore_cards()
         self._sync_empty_state()
         self._schedule_priority()
@@ -895,7 +920,7 @@ class AssetBrowser(QWidget):
             return AssetCard
         shown, rows = self.model.cards, self.model.rows
 
-        def card(name, kind, choice=None, category="Unknown", source="", chip="Props", path="", failure="",
+        def card(name, kind, choice=None, category="Unknown", source="", chip=DEFAULT_ASSET_CHIP, path="", failure="",
                  feature=None, origin=""):
             row = rows.get((name, kind))
             if row is not None and (keep_features or feature is None):
@@ -962,6 +987,7 @@ class AssetBrowser(QWidget):
             return
         for name, button in self.chips.items():
             button.setChecked(name == chip)
+        self.chip_scroll.ensureWidgetVisible(self.chips[chip], 0, 0)
         if chip != "Prefabs":
             self.proxy.refilter(self.search.text(), chip)
         self._sync_empty_state()
@@ -1045,6 +1071,7 @@ class AssetBrowser(QWidget):
         action.triggered.connect(self._menu_place)
         favourites = self.window.controllers.favourites
         if card.choice is not None and card.kind in ("land", "space"):
+            add_set_category_action(menu, self.window, card.choice.name)
             copy_id: QAction = menu.addAction("Copy asset ID")
             copy_id.triggered.connect(partial(self._copy_asset_id, card))
             pinned = favourites.is_pinned(card.name, card.kind)
@@ -1085,11 +1112,13 @@ class AssetBrowser(QWidget):
         self.view.setFocus()
         return self.select_card(index) if select else True
 
-    def _card_changed(self, row):
-        # A hidden view paints every card afresh when shown. A visible view
-        # repaints the changed rows once per event-loop turn.
-        if row is not None and self.view.isVisible():
-            self._dirty_rows.add(row)
+    def _card_changed(self, row: int | None) -> None:
+        # Keep changed rows until the view can repaint. Qt may reuse its
+        # backing store when the browser is collapsed and reopened.
+        if row is None:
+            return
+        self._dirty_rows.add(row)
+        if self.view.isVisible():
             self._schedule_flush()
 
     def card_ready(self, name: str, kind: str, path: str) -> None:
@@ -1159,6 +1188,7 @@ class AssetBrowser(QWidget):
         self.set_collapsed(not self.collapsed)
 
     def set_collapsed(self, collapsed: bool) -> None:
+        reopening = self.collapsed and not collapsed
         self.collapsed = collapsed
         self.body.setVisible(not collapsed)
         self.search.setVisible(not collapsed)
@@ -1166,6 +1196,8 @@ class AssetBrowser(QWidget):
         self.list_button.setVisible(not collapsed)
         self.collapse.setText("Assets ▸" if collapsed else "Assets ▾")
         self.setFixedHeight(BROWSER_COLLAPSED_HEIGHT_PX if collapsed else BROWSER_EXPANDED_HEIGHT_PX)
+        if reopening:
+            self._schedule_flush()
 
     def delete_preview(self):
         if self.preview is not None:

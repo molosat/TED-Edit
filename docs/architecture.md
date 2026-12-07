@@ -12,6 +12,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 
 - **MapDocument** (`tededit/document.py`) — one open map: every edit, change notification, undo entry and the guarded save. UI-free. Mixins split it by area: `document_script_runs.py` (script runs and agent steps), `document_save.py` (replay base, autosave and recovery, verification, save), `document_terrain.py` (terrain edits), `document_objects.py` (object edits).
 - **Loose-file walks** (`tededit/gamedata.py`) — one cached walk of each Data folder's loose files, shared by the terrain, sky, object, particle and footprint loading jobs.
+- **Object categories and layers** (`tededit/object_categories.py`, `object_layers.py`) resolve types from XML and per-mod profile overrides. The template provider caches chips and supplies a type lookup to the document, including in headless and batch runs. The sidecar owns the user-layer index, colours and hide and lock state.
 - **Cyclic collection policy** (`tededit/collector.py`) — when Python's cyclic collector runs: paused around heavy kernel calls, and only on the GUI thread while a window is open.
 - **AI preservation flags** (`tededit/document.py`, `controllers/features.py`) — session-only marks that keep AI hint zones through Reset and Generate; never written to the map.
 - **Animation / frame events** (`tededit/animation_events.py`, `ui/animation.py`) — the AnimationSFXMaps table: line records, conflict-checked saves and the frame-clock viewer.

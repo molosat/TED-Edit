@@ -1,14 +1,19 @@
 """User and automatic layers with hide and lock in both shells (X5, G37)."""
 
 from dataclasses import replace
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QPoint
+from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
-from tededit import kernel, object_layers, sidecar as sidecars
+from tededit import kernel, object_layers, profiles, sidecar as sidecars
 from tededit.document import MapDocument
 from tededit.object_layers import AutoLayer, UserLayer
-from tededit.templates import TemplateChoice
+from tededit.templates import TemplateChoice, XmlCatalogue
+from tededit.ui.main_window import MainWindow
 from editing_helpers import app, auto_map, fake_3d, fake_provider, layered, make_window, object_map  # noqa: F401
 from test_mirror_strokes import hub_for
 from test_ui_shaping import shell  # noqa: F401
@@ -17,6 +22,10 @@ crc = kernel.import_kernel_module("crc").eaw_crc32
 UNREADABLE = "This map's layers were written by a newer TED-Edit"
 NO_XML = "Automatic layers need the game XML"
 
+
+def category_catalogue(**tags: str) -> XmlCatalogue:
+    definitions = {name: SimpleNamespace(tag=tag) for name, tag in tags.items()}
+    return XmlCatalogue(definitions, [], tuple(tags), {"land": (), "space": ()})
 
 def statuses(hub):
     entries = []
@@ -113,16 +122,17 @@ def test_hide_and_lock_toggle_entries(app):
 def test_automatic_layers_need_the_xml(app):
     doc = object_map()
     hub = hub_for(doc)
-    layered(doc, auto_layers=(AutoLayer("Props", hidden=True),))
+    layered(doc, auto_layers=(AutoLayer("Other props", hidden=True),))
     automatic = [r for r in rows(hub) if r.automatic]
     assert [r.name for r in automatic] == list(object_layers.AUTOMATIC)
-    assert all(not r.enabled and r.reason == NO_XML for r in automatic)
+    assert all(not r.enabled and r.reason == NO_XML for r in automatic if r.name != "Uncategorised")
+    assert row(hub, "Uncategorised").count == 6
     assert hub.objects.hidden_ids() == frozenset()
-    choose(hub, "Props")
+    choose(hub, "Other props")
     assert hub.registry.state("object_layers.toggle_hidden").reason == NO_XML
     auto_map(doc)
     hub.objects.layers_resolved(); hub.object_layers.layers_resolved()
-    assert row(hub, "Props").count == 3 and row(hub, "Props").enabled
+    assert row(hub, "Other props").count == 3 and row(hub, "Other props").enabled
     assert hub.objects.hidden_ids() == {11, 12, 13}
 
 
@@ -139,25 +149,28 @@ def test_type_placed_later_is_unknown_until_resolved(app):
     assert new in hub.objects.locked_ids()
 
 
-def test_sync_automatic_layers_at_idle(make_window, app, monkeypatch):
-    from types import SimpleNamespace
+def test_sync_automatic_layers_reuses_the_catalogue(make_window: Callable[[], MainWindow], app: QApplication,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     window = make_window()
     doc = object_map()
     window.show_document(doc)
     window.template_provider = provider = fake_provider(doc)
-    chips = {"PROP_A": "Props", "PROP_B": "Vegetation", "INDEX_ONLY": "Units"}
-    asked = []
-    from tededit.templates import XmlCatalogue
-    monkeypatch.setattr(provider, "xml", XmlCatalogue({}, [], (), {"land": (), "space": ()}))
-    monkeypatch.setattr(provider, "category", lambda choice: "Prop")
-    monkeypatch.setattr(provider, "chip", lambda choice: asked.append(choice.name) or chips[choice.name])
+    asked: list[str] = []
+    classify = provider.chip
+
+    def record_chip(choice: TemplateChoice) -> str:
+        asked.append(choice.name)
+        return classify(choice)
+
+    monkeypatch.setattr(provider, "xml", category_catalogue(PROP_A="Prop", PROP_B="Prop", INDEX_ONLY="Unit"))
+    monkeypatch.setattr(provider, "chip", record_chip)
     window._sync_automatic_layers()
-    assert doc.automatic_layers == {crc("PROP_A"): "Props", crc("PROP_B"): "Props"}
-    assert sorted(asked) == ["PROP_A", "PROP_B"]
+    assert doc.automatic_layers == {crc("PROP_A"): "Other props", crc("PROP_B"): "Other props"}
+    assert sorted(asked) == ["INDEX_ONLY", "PROP_A", "PROP_B"]
     asked.clear()
     doc.place_objects(fake_provider(doc), TemplateChoice("INDEX_ONLY", "index"), [(300.0, 300.0)])
     window._sync_automatic_layers()
-    assert asked == ["INDEX_ONLY"] and doc.automatic_layers[crc("INDEX_ONLY")] == "Units"
+    assert not asked and doc.automatic_layers[crc("INDEX_ONLY")] == "Units"
     monkeypatch.setattr(provider, "xml", None)
     window._sync_automatic_layers()
     assert doc.automatic_layers is None
@@ -177,7 +190,7 @@ def test_sync_runs_at_idle_after_a_catalogue_change(make_window, app, monkeypatc
 def test_unreadable_layers_disable_everything(tmp_path, app):
     path = tmp_path / "objects.ted"
     path.write_bytes(object_map().original_bytes)
-    raw = {"format": 2, "items": [{"name": "Future", "members": [12]}]}
+    raw = {"format": 3, "items": [{"name": "Future", "members": [12]}]}
     sidecars.path_for(path).write_text(
         __import__("json").dumps({"format": 1, "layers": raw}), encoding="utf-8")
     doc = MapDocument.open(path)
@@ -268,10 +281,58 @@ def test_layers_list_reachable_in_both_shells(make_window, app, shell):
     app.processEvents()
     widget = lists[0]
     assert widget.table.item(0, 0).text() == "Walls"
+    assert widget.table.rowCount() == len(object_layers.AUTOMATIC) + 1
+    assert window.controllers.object_layers.set_colour("Walls", "#ff7700")
+    assert doc.sidecar.layers[0].colour == "#ff7700"
     widget.table.item(0, 2).setCheckState(__import__("PySide6.QtCore", fromlist=["Qt"]).Qt.CheckState.Checked)
     app.processEvents()
     assert doc.history.labels[-1] == "Hide layer" and doc.sidecar.layers[0].hidden
     assert window.controllers.objects.hidden_ids() == {11}
+
+
+def test_type_and_outliner_menus_share_mod_override(
+    make_window: Callable[[], MainWindow], app: QApplication,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from tededit.ui import object_menu
+    from test_ui_interface_switch import switch
+
+    window = make_window()
+    window.settings.setValue("modFolder", str(tmp_path))
+    doc = object_map()
+    window.show_document(doc)
+    window.template_provider = provider = fake_provider(doc)
+    provider.xml = category_catalogue(PROP_A="Prop", PROP_B="Unit")
+    window._sync_automatic_layers()
+    assert switch(window, app, "modern")[0]
+    layered(doc, auto_layers=(AutoLayer("Rocks & cliffs", hidden=True),))
+    browser = window.shell.browser
+    browser.refresh_catalogue()
+    card = next(card for card in browser.model.cards if card.name == "PROP_A")
+    assert card.chip == "Other props"
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *args, **kwargs: ("Rocks & cliffs", True))
+    menu = browser.card_menu(card)
+    next(action for action in menu.actions() if action.text() == "Set category...").trigger()
+    menu.deleteLater()
+    app.processEvents()
+    browser.refresh_catalogue()
+    assert next(card for card in browser.model.cards if card.name == "PROP_A").chip == "Rocks & cliffs"
+    assert window.controllers.objects.hidden_ids() == {11, 12, 13}
+    library, _ = profiles.load()
+    assert library.categories_for_mod(tmp_path) == {"PROP_A": "Rocks & cliffs"}
+
+    replacement = object_map()
+    window.show_document(replacement)
+    assert replacement.category_of_type(crc("PROP_A")) == "Rocks & cliffs"
+    outliner = window.shell.right_panel.outliner
+
+    def trigger_category(menu: QMenu, pos: QPoint) -> None:
+        next(action for action in menu.actions() if action.text() == "Set category...").trigger()
+
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *args, **kwargs: (object_menu.DEFAULT_CATEGORY, True))
+    monkeypatch.setattr(object_menu, "exec_menu", trigger_category)
+    object_menu.show_object_menu(window, outliner.tree, 11, QPoint())
+    assert replacement.category_of_type(crc("PROP_A")) == "Other props"
 
 
 def test_hide_only_change_closes_with_a_prompt(make_window, app, tmp_path, monkeypatch):
@@ -458,14 +519,14 @@ def test_swapping_equally_full_categories_is_announced(make_window, app):
 
     def cell(oid):
         return dock.table.item(dock.shown_ids().index(oid), column).text()
-    assert (cell(11), cell(14)) == ("(Props)", "(Units)")
+    assert (cell(11), cell(14)) == ("(Other props)", "(Units)")
     before = rows(hub)
     announced = []
     hub.object_layers.changed.connect(announced.append)
-    doc.automatic_layers = {crc("PROP_A"): "Units", crc("PROP_B"): "Props"}
+    doc.automatic_layers = {crc("PROP_A"): "Units", crc("PROP_B"): "Other props"}
     hub.objects.layers_resolved(); hub.object_layers.layers_resolved(); app.processEvents()
     assert rows(hub) == before and "rows" in announced
-    assert (cell(11), cell(14)) == ("(Units)", "(Props)")
+    assert (cell(11), cell(14)) == ("(Units)", "(Other props)")
     announced.clear()
     doc.automatic_layers = dict(doc.automatic_layers)        # an equal map: no change
     hub.object_layers.layers_resolved()
@@ -477,26 +538,21 @@ def test_swapping_equally_full_categories_is_announced(make_window, app):
     assert "rows" in announced and (cell(11), cell(14)) == ("Keep", "Walls")
 
 
-def test_a_bulk_command_bringing_an_unknown_type_announces_nothing(make_window, app, monkeypatch):
-    """the idle sync maps a type the game XML does not know
-    to None. That changes the automatic map but no label, filter or count,
-    so it must not make every view walk its rows again."""
-    from tededit.templates import XmlCatalogue
+def test_a_bulk_command_bringing_an_unknown_type_increases_the_category_count(
+    make_window: Callable[[], MainWindow], app: QApplication,
+) -> None:
     window = make_window()
     doc = object_map()
     window.show_document(doc)
     window.template_provider = provider = fake_provider(doc)
-    chips = {"PROP_A": "Props", "PROP_B": "Units"}
-    monkeypatch.setattr(provider, "xml", XmlCatalogue({}, [], (), {"land": (), "space": ()}))
-    monkeypatch.setattr(provider, "category", lambda choice: "Prop" if choice.name in chips else "Unknown")
-    monkeypatch.setattr(provider, "chip", lambda choice: chips.get(choice.name))
+    provider.xml = category_catalogue(PROP_A="Prop", PROP_B="Unit")
     window._sync_automatic_layers()
     hub = window.controllers
-    assert row(hub, "Props").count == 3
-    doc.place_objects(fake_provider(doc), TemplateChoice("INDEX_ONLY", "index"),
-                      [(300.0, 300.0), (320.0, 300.0), (340.0, 300.0)])
+    assert row(hub, "Other props").count == 3
     announced = []
     hub.object_layers.changed.connect(announced.append)
+    doc.place_objects(fake_provider(doc), TemplateChoice("INDEX_ONLY", "index"),
+                      [(300.0, 300.0), (320.0, 300.0), (340.0, 300.0)])
     window._sync_automatic_layers()
-    assert crc("INDEX_ONLY") in doc.automatic_layers and doc.automatic_layers[crc("INDEX_ONLY")] is None
-    assert "rows" not in announced
+    assert doc.automatic_layers[crc("INDEX_ONLY")] == "Uncategorised"
+    assert row(hub, "Uncategorised").count == 3 and "rows" in announced

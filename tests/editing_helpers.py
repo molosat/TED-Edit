@@ -311,7 +311,7 @@ def layered(doc, *, groups=(), layers=(), auto_layers=(), label="Layers"):
 def auto_map(doc):
     """object_map's types in automatic layers: PROP_A Props, PROP_B Units."""
     crc = kernel.import_kernel_module("crc").eaw_crc32
-    doc.automatic_layers = {crc("PROP_A"): "Props", crc("PROP_B"): "Units"}
+    doc.automatic_layers = {crc("PROP_A"): "Other props", crc("PROP_B"): "Units"}
     return doc
 
 

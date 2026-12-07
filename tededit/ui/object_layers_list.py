@@ -4,8 +4,9 @@ that run the toggle commands, and New, Rename, Delete, Assign selection and
 Remove selection buttons bound to the layer commands. A binder control for
 ``object_layers.rows`` (read-only: the rows change through the commands)."""
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QGridLayout, QHeaderView, QPushButton, QTableWidget,
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QAbstractItemView, QColorDialog, QGridLayout, QHeaderView, QMenu, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .theme import apply_theme
@@ -38,9 +39,10 @@ class ObjectLayersList(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column in (1, 2, 3):
             self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setMaximumHeight(180)
         self.table.currentCellChanged.connect(self._row_changed)
         self.table.itemChanged.connect(self._item_changed)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_table_context_menu_requested)
         layout.addWidget(self.table)
         grid = QGridLayout()
         self.buttons = {}
@@ -52,6 +54,23 @@ class ObjectLayersList(QWidget):
         layout.addLayout(grid)
         self._value = None
         self._filling = False
+
+    def _on_table_context_menu_requested(self, pos: QPoint) -> None:
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        row = self.controller.rows()[index.row()]
+        if row.automatic or not row.enabled:
+            return
+        menu = QMenu(self)
+        action = menu.addAction("Set colour...")
+        picked = menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        if picked != action:
+            return
+        colour = QColorDialog.getColor(QColor(row.colour), self, "Set layer colour")
+        if colour.isValid():
+            self.controller.set_colour(row.name, colour.name())
 
     def bind_commands(self, scope):
         for command_id, button in self.buttons.items():
@@ -93,6 +112,7 @@ class ObjectLayersList(QWidget):
             for n, row in enumerate(rows):
                 name = QTableWidgetItem(row.name if not row.automatic else f"{row.name} (automatic)")
                 name.setToolTip(row.reason or row.name)
+                name.setData(Qt.ItemDataRole.DecorationRole, QColor(row.colour))
                 count = QTableWidgetItem(str(row.count))
                 cells = [name, count]
                 for flag in (row.hidden, row.locked):

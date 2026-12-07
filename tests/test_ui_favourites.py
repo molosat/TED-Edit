@@ -96,7 +96,7 @@ def test_pin_from_the_card_menu_shows_the_chip(make_window, app):
     pin_menu_action(browser, "PROP_A", "Unpin from Favourites").trigger()
     app.processEvents()
     assert on_disk()["land"] == []
-    assert chip.isHidden() and not chip.isEnabled() and browser.proxy.chip == "Props" and browser.chips["Props"].isChecked()
+    assert chip.isHidden() and not chip.isEnabled() and browser.proxy.chip == "Uncategorised" and browser.chips["Uncategorised"].isChecked()
 
 
 def test_legacy_list_and_edit_menu(make_window, app):

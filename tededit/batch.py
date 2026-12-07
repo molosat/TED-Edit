@@ -12,12 +12,14 @@ failure is its own row, keyed by its index, and never stops the others.
 The pipeline runs in a worker process (ruling Q5, the thumbnail and
 template workers' pattern): a thread in the editor sends the inputs as one
 JSON line and reads one line per map back, so neither the kernel's parse nor
-a script holds the editor's GIL. The worker loads no game catalogue: its
-``provider`` has the map's own types and the names only. A job given another
-pipeline (``run=``) runs it on a thread in this process instead (tests).
+a script holds the editor's GIL. The worker uses a snapshot of the names and
+resolved object categories. A job given another pipeline (``run=``) runs it
+on a thread in this process instead (tests).
 A worker that does not stop after a cancel is killed (``BatchJob.stop``).
 
 Qt-free (P7-D9)."""
+
+from __future__ import annotations
 
 import atexit
 import json
@@ -29,10 +31,14 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import kernel, progress, scripting
 from . import sidecar as sidecars
-from .templates import TemplateProvider
+from .templates import TemplateProvider, XmlCatalogue
+
+if TYPE_CHECKING:
+    from .document import MapDocument
 
 STATUSES = ("written", "overwritten", "unchanged", "refused", "failed", "stopped", "cancelled", "not run")
 
@@ -82,24 +88,29 @@ class ProviderParts:
     names: dict
     index: object
     game: dict
-    xml: object
+    xml: XmlCatalogue | None
+    category_lookup: dict[int, str] | None = None
+    category_overrides: dict[str, str] = field(default_factory=dict)
 
 
-def provider_parts(provider) -> ProviderParts:
+def provider_parts(provider: TemplateProvider | None) -> ProviderParts:
     """Copies of the window provider's ``names`` and ``game`` dicts, and its
     ``index`` and ``xml`` by reference (a catalogue is never mutated once
     built; a game change builds a new one)."""
     if provider is None:
         return ProviderParts({}, None, {}, None)
-    return ProviderParts(dict(provider.names), provider.index, dict(provider.game), provider.xml)
+    return ProviderParts(dict(provider.names), provider.index, dict(provider.game), provider.xml,
+                         provider.category_lookup(), dict(provider.category_overrides))
 
 
-def provider_copy(parts, doc) -> TemplateProvider:
+def provider_copy(parts: ProviderParts, doc: MapDocument) -> TemplateProvider:
     """A provider for one batch document. It gets no footprint, occupancy or
     Layer_Z_Adjust hooks (the window sets those for its own map)."""
     provider = TemplateProvider(doc, parts.names, parts.index)
     provider.game = dict(parts.game)
     provider.xml = parts.xml
+    provider.set_category_overrides(parts.category_overrides)
+    doc.automatic_layers = parts.category_lookup
     return provider
 
 
@@ -120,13 +131,14 @@ class BatchInputs:
     missing: bool = False
 
 
-def inputs_to_json(inputs) -> dict:
-    """The inputs a worker process runs: the provider's names only (the
-    worker loads no game catalogue, ruling Q5)."""
+def inputs_to_json(inputs: BatchInputs) -> dict[str, object]:
+    """Pass the category lookup to the worker without reloading the game XML."""
     return dict(maps=[str(path) for path in inputs.maps], code=inputs.code, source_name=inputs.source_name,
                 output=None if inputs.output is None else str(inputs.output), overwrite=bool(inputs.overwrite),
                 open_map=None if inputs.open_map is None else str(inputs.open_map), limit_s=inputs.limit_s,
                 names={str(key): name for key, name in inputs.provider.names.items()},
+                category_lookup=inputs.provider.category_lookup,
+                category_overrides=inputs.provider.category_overrides,
                 missing=bool(inputs.missing))
 
 
@@ -137,12 +149,15 @@ def _name_key(key):
         return key
 
 
-def inputs_from_json(data) -> "BatchInputs":
+def inputs_from_json(data: dict[str, object]) -> BatchInputs:
+    categories = data.get("category_lookup")
     return BatchInputs(
         maps=tuple(Path(path) for path in data["maps"]), code=data["code"], source_name=data["source_name"],
         output=None if data["output"] is None else Path(data["output"]), overwrite=data["overwrite"],
         open_map=None if data["open_map"] is None else Path(data["open_map"]), limit_s=data["limit_s"],
-        provider=ProviderParts({_name_key(key): name for key, name in data["names"].items()}, None, {}, None),
+        provider=ProviderParts({_name_key(key): name for key, name in data["names"].items()}, None, {}, None,
+                               None if categories is None else {int(key): name for key, name in categories.items()},
+                               data.get("category_overrides", {})),
         missing=data["missing"])
 
 

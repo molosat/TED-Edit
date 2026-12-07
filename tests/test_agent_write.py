@@ -42,6 +42,22 @@ def object_context() -> AgentContext:
     return AgentContext(document, None, retype_provider(document))
 
 
+def test_agent_category_state_accepts_names_and_legacy_aliases(object_context: AgentContext) -> None:
+    document = object_context.document
+    document.automatic_layers = {document.object(11).type_crc: "Rocks & cliffs",
+                                 document.object(14).type_crc: "Units"}
+    result = run_tool(object_context, "set_object_layer_state", {"layer": "Props", "hidden": True})
+    assert "Rocks & cliffs" in result.data["layers"]
+    run_tool(object_context, "set_object_layer_state", {"layer": "Gameplay markers", "locked": True})
+    assert next(layer for layer in document.sidecar.auto_layers if layer.name == "Markers").locked
+    result = run_tool(object_context, "set_object_layer", {"layer": "Rocks & cliffs", "ids": [11]})
+    assert not result.data["changed"] and not document.sidecar.layers
+    result = run_tool(object_context, "edit_objects",
+                      {"changes": [{"id": 11, "delete": True}, {"id": 14, "delete": True}]})
+    assert result.data["count"] == 1
+    assert {placed.objectid for placed in document.objects} == {11, 12, 13, 15, 16}
+
+
 @pytest.mark.parametrize("plane,value", [("heights", WRITTEN_HEIGHT_COUNTS),
                                         ("layers", WRITTEN_LAYER_CODE),
                                         ("passability", WRITTEN_PASSABILITY_CODE)])

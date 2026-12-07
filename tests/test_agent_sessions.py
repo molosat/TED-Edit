@@ -9,13 +9,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from tededit import headless
+from tededit import headless, profiles
 from tededit.agent.background import BackgroundSession, GameFolders, read_settings
 from tededit.agent.registry import AgentToolError
 from tededit.agent.results import ToolResult
 from tededit.agent.server import call_tool
 from tededit.agent.sessions import LIVE_UNAVAILABLE, Session, SessionTable
 from tededit.document import MapDocument
+from tededit.templates import XmlCatalogue
 
 SPACE_WIDTH_WORLD_UNITS = 10000
 SPACE_HEIGHT_WORLD_UNITS = 8000
@@ -100,13 +101,13 @@ def test_live_writer_is_also_excluded(table: SessionTable, map_path: Path) -> No
 def test_one_game_is_shared_per_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    game: Mock = Mock()
+    folders = GameFolders(tmp_path / "game", tmp_path / "mod")
+    game = headless.Game(Mock(), {}, XmlCatalogue({}, [], (), {}), folders.mod)
     load: Mock = Mock(return_value=game)
     attach: Mock = Mock()
     monkeypatch.setattr(headless, "load_game", load)
     monkeypatch.setattr(headless, "attach_game", attach)
     monkeypatch.setattr(headless, "provider_for", Mock())
-    folders: GameFolders = GameFolders(tmp_path / "game", tmp_path / "mod")
     table: SessionTable = SessionTable(lambda: folders)
     first: BackgroundSession = cast(
         BackgroundSession, table.new_background("land", {"width": 1, "height": 1})
@@ -122,6 +123,11 @@ def test_one_game_is_shared_per_server(
     assert first.context.game is second.context.game is game
     assert first.context.document is not second.context.document
     assert attach.call_count == 2
+    profiles.update(lambda library: profiles.with_category_override(library, folders.mod, "CRATE", "Markers"))
+    third = table.new_background("land", {"width": 1, "height": 1})
+    assert third.context.game.catalogue is game.catalogue
+    assert third.context.game.category_overrides == {"CRATE": "Markers"}
+    load.assert_called_once_with(folders.game, folders.mod)
 
 
 def test_session_operations_are_not_edit_transactions(

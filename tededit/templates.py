@@ -8,6 +8,7 @@ editor pairs matched (documented exclusions); all 240,488 known shipped records
 validated, and mixed legacy/upgraded maps survived editor and game checks.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import math
 import re
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING
 from . import kernel
 # Module level: an import statement inside the per-type calls below costs
 # about 2 us each under PySide's import hook (2222 types per catalogue refresh).
-from .object_categories import browser_chip, editor_category
+from .object_categories import RAW_TYPE_CRC, browser_chip, editor_category
 
 if TYPE_CHECKING:
     # The kernel's XML node type; the kernel is loaded from kernel/ at run time (kernel.import_kernel_module).
@@ -180,6 +181,40 @@ class TemplateProvider:
         self.index = index
         self.game = {}
         self.xml = None
+        self.category_overrides: dict[str, str] = {}
+        self._raw_category_overrides: dict[int, str] = {}
+        # (catalogue, overrides, lookup) the last category_lookup resolved; rebuilt when either input changes.
+        self._category_lookup: tuple[object, dict[str, str], dict[int, str] | None] | None = None
+
+    def set_category_overrides(self, overrides: Mapping[str, str]) -> bool:
+        normalised = {name.upper(): category for name, category in overrides.items()}
+        if normalised == self.category_overrides:
+            return False
+        self.category_overrides = normalised
+        self._raw_category_overrides = {int(name, 16): category for name, category in normalised.items()
+                                        if RAW_TYPE_CRC.fullmatch(name)}
+        # Entries keyed by the old overrides would only fill the shared cache.
+        browser_chip.cache_clear()
+        self._catalogue_memo()[1].clear()
+        return True
+
+    def category_lookup(self) -> dict[int, str] | None:
+        """Resolve the loaded types once, including overrides for absent XML types."""
+        held = self._category_lookup
+        if held is not None and held[0] is self.xml and held[1] is self.category_overrides:
+            return held[2]
+        resolved: dict[int, str] | None = None
+        if self.xml is not None or self.category_overrides:
+            crc = kernel.import_kernel_module("crc").eaw_crc32
+            names = self.xml.definitions.keys() if self.xml is not None else set()
+            # CRC-only overrides still apply when a later catalogue names the type.
+            resolved = dict(self._raw_category_overrides)
+            for name in names | self.category_overrides.keys():
+                if name in names or not RAW_TYPE_CRC.fullmatch(name):
+                    type_crc = crc(name)
+                    resolved[type_crc] = self.chip(TemplateChoice(name, "xml", type_crc))
+        self._category_lookup = (self.xml, self.category_overrides, resolved)
+        return resolved
 
     def load_index(self, path):
         module = kernel.import_kernel_module("ted_templates")
@@ -254,17 +289,23 @@ class TemplateProvider:
             cached = self._categories = (self.xml, {}, {})
         return cached[1:]
 
-    def chip(self, choice) -> str:
-        """browser_chip of the category, kept per name with the categories
-        (a function of the catalogue and the name)."""
-        category = self.category(choice)
-        if not self.xml:
-            return browser_chip(category, choice.name)
+    def chip(self, choice: TemplateChoice) -> str:
+        """Resolve the displayed category, memoised with the XML tags."""
         chips = self._catalogue_memo()[1]
         chip = chips.get(choice.name)
         if chip is None:
-            chip = chips[choice.name] = browser_chip(category, choice.name)
+            override = self.category_override(choice)
+            chip = chips[choice.name] = browser_chip(self.category(choice), choice.name, override)
         return chip
+
+    def category_override(self, choice: TemplateChoice) -> str | None:
+        category = self.category_overrides.get(choice.name.upper())
+        if category is not None or not self._raw_category_overrides:
+            return category
+        type_crc = choice.type_crc
+        if type_crc is None:
+            type_crc = kernel.import_kernel_module("crc").eaw_crc32(choice.name)
+        return self._raw_category_overrides.get(type_crc)
 
     def categories_and_chips(self, choices):
         """[(category(c), chip(c)) for c in choices], reading the memo once."""

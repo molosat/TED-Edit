@@ -2,9 +2,8 @@
 
 The layers live in the map sidecar (P8-D4): every command is one undo entry
 that dirties the document and never changes the map file. The list shows
-the user layers in order, then the four automatic layers, which follow the
-asset browser's chips and need the game XML (the window resolves each map
-type's layer at idle, MainWindow._sync_automatic_layers). The hide and lock
+the user layers in order, then the categories shared with the asset browser.
+The hide and lock
 filter itself is ``object_layers.layer_filter``; ObjectsController applies
 it to every view.
 """
@@ -13,9 +12,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from .. import object_layers
+from ..object_categories import CATEGORY_COLOURS, UNCATEGORISED
 from ..object_layers import AUTOMATIC, AutoLayer, UserLayer
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
@@ -40,6 +40,7 @@ class LayerRow:
     locked: bool
     enabled: bool
     reason: str
+    colour: str
 
 
 def _available(c: ObjectLayersController) -> Applicability:
@@ -76,7 +77,7 @@ class ObjectLayersController(ToolController):
     SETTINGS = (
         Setting("rows", object, (), "Object layers", "Layers", 0, state_source=StateSource.RECORDS,
                 editor_id="object_layers", applicability=lambda c: Applicability.when(*c.document_state()),
-                tooltip="User layers and the automatic layers (markers, props, units, structures): hide and "
+                tooltip="User layers and object categories: hide and "
                         "lock are undo entries saved in the sidecar; the map file does not change"),
     )
     COMMANDS = (
@@ -103,7 +104,6 @@ class ObjectLayersController(ToolController):
         self._selected = None       # the list's row: view state, not a setting
         self._rows = ()
         self._key = None
-        self._labels = (None, {})
         self._label_inputs = None     # what each object's Layer label and filter match read (_refresh)
 
     def attached(self) -> None:
@@ -147,19 +147,16 @@ class ObjectLayersController(ToolController):
         ok, reason = self.document_state()
         automatic = doc.automatic_layers
         counts = dict.fromkeys(AUTOMATIC, 0)
-        if automatic:
-            for obj in doc.objects:
-                name = automatic.get(obj.type_crc)
-                if name in counts:
-                    counts[name] += 1
+        for obj in doc.objects:
+            counts[doc.category_of_type(obj.type_crc)] += 1
         states = {auto.name: auto for auto in doc.sidecar.auto_layers}
-        result = [LayerRow(layer.name, False, len(layer.members), layer.hidden, layer.locked, ok, reason)
+        result = [LayerRow(layer.name, False, len(layer.members), layer.hidden, layer.locked, ok, reason, layer.colour)
                   for layer in doc.sidecar.layers]
         for name in AUTOMATIC:
             state = states.get(name, AutoLayer(name))
-            enabled = ok and automatic is not None
+            enabled = ok and (automatic is not None or name == UNCATEGORISED)
             result.append(LayerRow(name, True, counts[name], state.hidden, state.locked, enabled,
-                                   reason if not ok else "" if enabled else NO_XML))
+                                   reason if not ok else "" if enabled else NO_XML, CATEGORY_COLOURS[name]))
         return tuple(result)
 
     def _label_key(self) -> tuple | None:
@@ -172,18 +169,14 @@ class ObjectLayersController(ToolController):
         return doc, doc.objects, doc.sidecar.layers, doc.sidecar.auto_layers, doc.automatic_layers
 
     @staticmethod
-    def _same_categories(before: dict | None, now: dict | None) -> bool:
-        """Whether two automatic maps give every type the same layer: a type
-        mapped to None (in no automatic layer) labels and filters like an
-        unmapped one. No map at all (no game XML) is not an empty one."""
+    def _same_categories(before: Mapping[int, str] | None, now: Mapping[int, str] | None) -> bool:
+        """Existing rows only need relabelling when their type's category changed."""
         if before is now:
             return True
         if before is None or now is None:
             return False
 
-        def named(mapping: dict) -> dict:
-            return {crc: name for crc, name in mapping.items() if name is not None}
-        return named(before) == named(now)
+        return all(before[crc] == now[crc] for crc in before.keys() & now.keys())
 
     @staticmethod
     def _labels_moved(before: tuple, now: tuple) -> bool:
@@ -258,14 +251,8 @@ class ObjectLayersController(ToolController):
         doc = self._document()
         if doc is None:
             return ""
-        layers = doc.sidecar.layers
-        if self._labels[0] is not layers:
-            self._labels = (layers, {oid: layer.name for layer in layers for oid in layer.members})
-        text = self._labels[1].get(oid)
-        if text is None:
-            automatic = doc.automatic_layers
-            name = automatic.get(type_crc) if automatic else None
-            text = f"({name})" if name else ""
+        layer = object_layers.layer_of(doc.sidecar, oid)
+        text = layer.name if layer is not None else f"({doc.category_of_type(type_crc)})"
         if oid in object_layers.layer_filter(doc).locked:
             text = f"{text} (locked)" if text else "(locked)"
         return text
@@ -277,8 +264,8 @@ class ObjectLayersController(ToolController):
         names = ["All layers"]
         if doc is not None:
             names += [layer.name for layer in doc.sidecar.layers]
-            if doc.automatic_layers is not None:
-                names += [f"({name})" for name in AUTOMATIC]
+            categories = AUTOMATIC if doc.automatic_layers is not None else (UNCATEGORISED,)
+            names += [f"({name})" for name in categories]
         return [*names, "No layer"]
 
     def matches(self, name: str, oid: int, type_crc: int) -> bool:
@@ -289,9 +276,9 @@ class ObjectLayersController(ToolController):
         if doc is None:
             return True
         user = object_layers.layer_of(doc.sidecar, oid)
-        automatic = doc.automatic_layers.get(type_crc) if doc.automatic_layers else None
+        automatic = doc.category_of_type(type_crc)
         if name == "No layer":
-            return user is None and automatic is None
+            return user is None
         if name.startswith("(") and name.endswith(")"):
             return automatic == name[1:-1]
         return user is not None and user.name == name
@@ -331,7 +318,8 @@ class ObjectLayersController(ToolController):
         name = self._name("New layer", f"Layer {n}")
         if name is None:
             return False
-        if not self._set(replace(doc.sidecar, layers=(*doc.sidecar.layers, UserLayer(name))), "New layer"):
+        colour = object_layers.user_layer_colour(len(doc.sidecar.layers))
+        if not self._set(replace(doc.sidecar, layers=(*doc.sidecar.layers, UserLayer(name, colour=colour))), "New layer"):
             return False
         self.select(len(doc.sidecar.layers) - 1)
         self.report("info", f"Added layer {name}")
@@ -372,6 +360,14 @@ class ObjectLayersController(ToolController):
             self.select(None)
             self.report("info", f"Deleted layer {layer.name}; its {len(layer.members)} objects are in no layer")
         return changed
+
+    def set_colour(self, layer_name: str, colour: str) -> bool:
+        doc = self._document()
+        if doc is None or not self.document_state()[0] or not object_layers.COLOUR_PATTERN.fullmatch(colour):
+            return False
+        layers = tuple(replace(layer, colour=colour) if layer.name == layer_name else layer
+                       for layer in doc.sidecar.layers)
+        return self._set(replace(doc.sidecar, layers=layers), "Change layer colour")
 
     def assign(self) -> bool:
         index = self._user_index()
@@ -418,12 +414,7 @@ class ObjectLayersController(ToolController):
         doc = self._document()
         value = not getattr(row, flag)
         if row.automatic:
-            states = {auto.name: auto for auto in doc.sidecar.auto_layers}
-            states[row.name] = replace(states.get(row.name, AutoLayer(row.name)), **{flag: value})
-            # Only non-default states are stored, in AUTOMATIC's order.
-            autos = tuple(states[name] for name in AUTOMATIC
-                          if name in states and (states[name].hidden or states[name].locked))
-            sidecar = replace(doc.sidecar, auto_layers=autos)
+            sidecar = object_layers.with_category_state(doc.sidecar, (row.name,), **{flag: value})
         else:
             index = self.selected_index()
             layers = list(doc.sidecar.layers)

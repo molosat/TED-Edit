@@ -117,6 +117,11 @@ the ground under the cursor.
 Use the **Layers** tab in Modern or the **Layers** dock in Legacy. Toggle visibility and, where
 available, adjust opacity. The 3D view has its own **Layers** drop-down beside the camera chips.
 
+The object Layers table shows a count for each user layer and category. **Hide** removes objects
+from the view and **Lock** prevents selection and edits. Both apply if either the object's user
+layer or its category has the box checked. Hidden objects still count for occupancy and checks.
+Right-click a user layer and choose **Set colour...** to change its swatch.
+
 For terrain work, turn on **Height**, **Texture layer** or **Passability**. Use **Slope heat map** to
 find abrupt slopes and preview where a full **Reset Passability** would change painted codes. For
 layout work, **Footprints** shows obstacle rectangles and **Openness (chokes)** highlights tight
@@ -272,6 +277,11 @@ members. **± mode** adds an offset to each object's own value and lets you chan
 above the ground. Use **Edit > Duplicate objects** (`Ctrl+J`) to clone the selection or **Edit >
 Delete objects** (`Delete`) to remove the selection.
 
+The asset browser and **Edit > Select by > Select by category** use the same object categories.
+Right-click a type in the browser or an object in the Outliner and choose **Set category...**.
+That choice applies to every instance of the type in the current mod, across maps. Pick
+**Automatic (from game XML)** to clear the override.
+
 ### Arrange or group a selection
 
 Use **Edit > Arrange** or the **Arrange** controls in **Properties** in Legacy and the right panel in
@@ -285,8 +295,7 @@ the map selects the group. To edit one object, select its row in the object list
 (`Ctrl+Shift+U`) dissolves the group.
 
 In **Layers**, use **New** and **Assign selection** to make a user layer for a set of objects.
-**Hide** clears those objects from the view, and **Lock** prevents direct selection and edits. Hidden
-objects still count for occupancy and checks. Groups and layer assignments are saved in the sidecar.
+The sidecar saves groups, user layers, colours and each map's hide and lock settings.
 
 ### Place along a spline
 
@@ -490,6 +499,11 @@ Use **Tools > Macros > Batch run...** for files on disk. Choose **Add maps...** 
 pick a **Snippet** and set **Output folder**, then click **Run**. It reads the saved files, so save
 any open changes you want included. **Overwrite originals** instead writes over the input maps and
 backs up replaced map files.
+
+Scripts reading `doc.automatic_layers` get a read-only lookup of category names keyed by type CRC. Use `Markers` in
+place of `Gameplay markers` and the ten prop categories in place of `Props`. With a loaded
+catalogue, missing types map to `Uncategorised`. A document with no catalogue or overrides has
+`None` for this lookup.
 
 ## Using Claude
 

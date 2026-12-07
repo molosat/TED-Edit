@@ -1,8 +1,15 @@
 """Groups, user layers and the hide and lock filter (X5, P8-D11), Qt-free."""
 
-from tededit import kernel, object_layers, object_ops
+from types import SimpleNamespace
+from typing import cast
+
+import pytest
+
+from tededit import headless, kernel, object_layers, object_ops
+from tededit.gamedata import GameData
 from tededit.object_layers import AutoLayer, Group, UserLayer, expand_groups, layer_filter, prune, remap
 from tededit.sidecar import Sidecar
+from tededit.templates import XmlCatalogue
 from editing_helpers import auto_map, layered, object_map
 
 
@@ -63,6 +70,35 @@ def test_unreadable_layers_filter_nothing():
     doc = object_map()
     layered(doc, layers=(UserLayer("K", (12,), locked=True),))
     from dataclasses import replace
-    doc.sidecar = replace(doc.sidecar, extra=(("layers", '{"format": 2}'),))
+    doc.sidecar = replace(doc.sidecar, extra=(("layers", '{"format": 3}'),))
     assert object_layers.unreadable(doc.sidecar, "layers")
     assert layer_filter(doc) is object_layers.EMPTY_FILTER
+
+
+def test_layer_index_agrees_with_scan_after_reassignment_and_remap() -> None:
+    original = Sidecar(layers=(UserLayer("A", (11, 12)), UserLayer("B", (14,)), UserLayer("C")))
+    assigned = object_layers.with_assignment(original, (12, 14), "C")
+    moved = remap(assigned, {12: 23})
+    for snapshot in (original, assigned, moved, original):
+        for oid in (11, 12, 14, 23, 99):
+            scanned = next((layer for layer in snapshot.layers if oid in layer.members), None)
+            assert object_layers.layer_of(snapshot, oid) is scanned
+
+
+@pytest.mark.parametrize("flag", ["hidden", "locked"])
+def test_headless_catalogue_protects_objects_from_bulk_erase(flag: str) -> None:
+    doc = object_map()
+    definitions = {"PROP_A": SimpleNamespace(tag="Prop"), "PROP_B": SimpleNamespace(tag="Prop")}
+    catalogue = XmlCatalogue(definitions, [], tuple(definitions), {})
+    game = headless.Game(cast(GameData, None), {}, catalogue, category_overrides={"PROP_A": "Trees & plants"})
+    headless.provider_for(doc, game)
+    layered(doc, auto_layers=(AutoLayer("Trees & plants", **{flag: True}),))
+    assert doc.automatic_layers == {doc.object(11).type_crc: "Trees & plants",
+                                    doc.object(14).type_crc: "Other props"}
+    assert getattr(layer_filter(doc), flag) == {11, 12, 13}
+    targets = [placed.objectid for placed in doc.objects]
+    with pytest.raises(kernel.WriteRefusal, match="hidden or locked"):
+        doc.delete_objects(targets)
+    allowed, spared = object_ops.spare_protected(doc, targets)
+    assert spared == 3 and doc.delete_objects(allowed)
+    assert {placed.objectid for placed in doc.objects} == {11, 12, 13}

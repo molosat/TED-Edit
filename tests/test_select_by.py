@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtWidgets import QMenu
+from PySide6.QtWidgets import QApplication, QMenu
 
 from tededit import object_ops
 from tededit.features import ZoneInfo
@@ -42,7 +42,7 @@ def with_chips(hub, monkeypatch):
     from tededit.templates import TemplateProvider
     provider = TemplateProvider(hub.session.map_document, {})
     provider.xml = Catalogue()
-    chips = {"PROP_A": "Props", "PROP_B": "Units"}
+    chips = {"PROP_A": "Other props", "PROP_B": "Units"}
     monkeypatch.setattr(provider, "chip", lambda choice: chips.get(choice.name, "Other"))
     monkeypatch.setattr(provider, "type_name", lambda obj: {
         o.type_crc: name for o, name in zip(hub.session.map_document.objects,
@@ -59,7 +59,8 @@ def test_select_by_owner_type_and_category(app, monkeypatch):
     hub.objects.select_by("type", add=False)
     assert hub.session.selection == (12, 13, 11)
     state = hub.registry.state("objects.select_by_category")
-    assert not state.enabled and state.reason == "Select by category needs the game XML"
+    assert state.enabled
+    assert hub.objects.select_by("category", add=False) == len(doc.objects)
     with_chips(hub, monkeypatch)
     hub.objects.select((11,))
     assert hub.registry.state("objects.select_by_category").enabled
@@ -169,24 +170,18 @@ def test_rmb_in_the_views_still_pans(make_window, app):
     assert window.view.viewport().contextMenuPolicy() == Qt.ContextMenuPolicy.DefaultContextMenu
 
 
-def test_select_by_category_never_matches_unknown_types(app, monkeypatch):
-    """A type the game XML does not define has no category: it is never
-    matched, and a reference of such a type refuses (review: the chip helper
-    calls every unknown type Props)."""
+def test_select_by_category_matches_uncategorised_types(app: QApplication) -> None:
+    """Unknown types select each other without selecting known props."""
     from tededit.templates import TemplateProvider
     doc, hub, messages = selected_hub()
     provider = TemplateProvider(hub.session.map_document, {})
     catalogue = Catalogue()
     catalogue.definitions = {"PROP_A": SimpleNamespace(tag="Props")}     # PROP_B is unknown to the XML
     provider.xml = catalogue
-    monkeypatch.setattr(provider, "chip", lambda choice: "Props")
-    monkeypatch.setattr(provider, "type_name", lambda obj: {
-        o.type_crc: name for o, name in zip(doc.objects, ("PROP_A",) * 3 + ("PROP_B",) * 3)}.get(obj.type_crc))
     hub.objects.provider = provider
     hub.objects.select((11,))
     hub.objects.select_by("category", add=False)
     assert hub.session.selection == (12, 13, 11)
     hub.objects.select((14,))
-    assert hub.objects.select_by("category", add=False) == 0
-    assert messages[-1] == ("warning", "OBJECTID 14: its type is not in the game XML")
-    assert hub.session.selection == (14,)
+    assert hub.objects.select_by("category", add=False) == 3
+    assert hub.session.selection == (15, 16, 14)

@@ -44,7 +44,7 @@ def test_category_chips_fit_content(modern_objects: MainWindow, app: QApplicatio
     for button in browser.chips.values():
         if button.isVisible():
             assert button.width() == button.sizeHint().width()
-    assert browser.chips["Props"].width() < browser.chips["Vegetation"].width()
+    assert browser.chips["Uncategorised"].width() < browser.chips["Building props & ruins"].width()
 
 
 def test_badges_distinguish_sources(modern_objects: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -73,13 +73,13 @@ def test_scroll_and_category_prioritise_visible_cards(
 ) -> None:
     browser: AssetBrowser = modern_objects.shell.browser
     cards: list[AssetCard] = [
-        AssetCard(f"PROP_{row}", "land", TemplateChoice(f"PROP_{row}", "xml"), chip="Props")
+        AssetCard(f"PROP_{row}", "land", TemplateChoice(f"PROP_{row}", "xml"), chip="Uncategorised")
         for row in range(CATALOGUE_CARD_COUNT)
     ]
     cards += [AssetCard("UNIT", "land", TemplateChoice("UNIT", "xml"), chip="Units")]
     browser.model.replace(cards)
     browser._catalogue_dirty = False
-    browser.set_chip("Props")
+    browser.set_chip("Uncategorised")
     if list_mode:
         browser.toggle_mode()
     app.processEvents()
@@ -212,7 +212,7 @@ def test_controller_error_status_survives_routine_expiry(modern_objects: MainWin
 def test_collapsed_category_still_prioritises_filter(modern_objects: MainWindow) -> None:
     browser: AssetBrowser = modern_objects.shell.browser
     cards: list[AssetCard] = [
-        AssetCard("PROP", "land", TemplateChoice("PROP", "xml"), chip="Props"),
+        AssetCard("PROP", "land", TemplateChoice("PROP", "xml"), chip="Uncategorised"),
         AssetCard("UNIT", "land", TemplateChoice("UNIT", "xml"), chip="Units"),
     ]
     browser.model.replace(cards)
@@ -229,12 +229,12 @@ def test_large_catalogue_bounds_visible_model_and_geometry_queries(
 ) -> None:
     browser: AssetBrowser = modern_objects.shell.browser
     cards: list[AssetCard] = [
-        AssetCard(f"PROP_{row}", "land", TemplateChoice(f"PROP_{row}", "xml"), chip="Props")
+        AssetCard(f"PROP_{row}", "land", TemplateChoice(f"PROP_{row}", "xml"), chip="Uncategorised")
         for row in range(LARGE_CATALOGUE_CARD_COUNT)
     ]
     browser.model.replace(cards)
     browser._catalogue_dirty = False
-    browser.set_chip("Props")
+    browser.set_chip("Uncategorised")
     if list_mode:
         browser.toggle_mode()
     browser.view.setSpacing(PRIORITY_CARD_SPACING_PX)

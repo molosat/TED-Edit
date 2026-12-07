@@ -12,15 +12,20 @@ file under its lock so another window's addition survives."""
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import kernel
+from .object_categories import CHIPS, RAW_TYPE_CRC
 from .user_library import LibraryFile, LibraryReadOnly, check_format
 
 FORMAT = 1
 FILE_NAME = "profiles.json"
 DEFAULT = "Default"
 DEFAULT_REASON = "The Default profile cannot be deleted"
+CATEGORY_OVERRIDES_KEY = "category_overrides"
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,53 @@ class Profiles:
     def get(self, name) -> Profile | None:
         return next((p for p in self.items if p.name == name), None)
 
+    def categories_for_mod(self, mod: str | Path | None) -> dict[str, str]:
+        saved = dict(self.extra).get(CATEGORY_OVERRIDES_KEY)
+        if saved is None:
+            return {}
+        by_mod = json.loads(saved)
+        overrides = by_mod.get(_mod_key(mod)) if isinstance(by_mod, dict) else None
+        if not isinstance(overrides, dict):
+            return {}
+        return {name.upper(): category for name, category in overrides.items() if category in CHIPS}
+
+
+def _mod_key(mod: str | Path | None) -> str:
+    return os.path.normcase(str(Path(mod).resolve())) if mod else ""
+
+
+def with_category_override(library: Profiles, mod: str | Path | None,
+                           name: str, category: str | None) -> Profiles:
+    if category is not None and category not in CHIPS:
+        raise ValueError(f"Unknown category {category}")
+    extra = dict(library.extra)
+    # The library's additive key is shared by all named profiles of the same
+    # mod, including a mod picked directly in Settings before it has a profile.
+    by_mod = json.loads(extra.get(CATEGORY_OVERRIDES_KEY, "{}"))
+    if not isinstance(by_mod, dict):
+        raise ValueError("The profile library's category overrides are unreadable")
+    key = _mod_key(mod)
+    overrides = by_mod.get(key, {})
+    if not isinstance(overrides, dict):
+        raise ValueError("This mod's category overrides are unreadable")
+    name = name.upper()
+    if not RAW_TYPE_CRC.fullmatch(name) and any(RAW_TYPE_CRC.fullmatch(saved) for saved in overrides):
+        # A named edit replaces a CRC-only override made before the type was named.
+        crc = kernel.import_kernel_module("crc").eaw_crc32(name)
+        overrides.pop(f"0X{crc:08X}", None)
+    if category is None:
+        overrides.pop(name, None)
+    else:
+        overrides[name] = category
+    if overrides:
+        by_mod[key] = overrides
+    else:
+        by_mod.pop(key, None)
+    if by_mod:
+        extra[CATEGORY_OVERRIDES_KEY] = json.dumps(by_mod, sort_keys=True)
+    else:
+        extra.pop(CATEGORY_OVERRIDES_KEY, None)
+    return replace(library, extra=tuple(extra.items()))
 
 def _text(value) -> str:
     if not isinstance(value, str):

@@ -685,6 +685,7 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         controllers.reference.image_changed.connect(self._reference_changed)
         controllers.view.changed.connect(self._grid_setting_changed)
         controllers.profiles.library_changed.connect(self._sync_profiles_menu)
+        controllers.profiles.library_changed.connect(self._on_profiles_library_changed)
         controllers.profiles.changed.connect(self._sync_profile_checks)
 
     def _connect_shell_signals(self) -> None:
@@ -3155,6 +3156,9 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         self._place_gesture(gx, gy, gx, gy, False)
 
     def _refresh_templates(self):
+        self._load_category_overrides()
+        if isinstance(self.document, MapDocument):
+            self.document.automatic_layers = self.template_provider.category_lookup()
         # The object types the catalogue was built for; a delta that
         # changes them refreshes it again.
         self._object_types = frozenset(o.type_crc for o in getattr(self.document, "objects", ()))
@@ -3167,42 +3171,32 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         self.controllers.gameplay.catalogue_changed()
         self.controllers.overlays.catalogue_changed()      # the Symmetry layer's match keys (M6)
         self.controllers.request_refresh(self.controllers.objects)
-        # Each map type's automatic layer (X5), at idle: never inside the
-        # open, the catalogue load or the edit that brought a new type.
+        # The document already has the lookup. Coalesce the view refresh at idle.
         call_later(0, self, self._sync_automatic_layers)
 
-    def _sync_automatic_layers(self):
-        """Set the document's {type CRC: automatic layer} from the catalogue
-        (None without the game XML), keeping the entries already resolved
-        against the same catalogue; a type the XML does not define maps to
-        None (unknown: no automatic layer). Then the layers re-read it."""
-        from .. import object_layers
-        from ..templates import TemplateChoice
+    def _load_category_overrides(self) -> bool:
+        mod = str(self.settings.value("modFolder", "") or "")
+        overrides = self.controllers.profiles.known_library().categories_for_mod(mod)
+        return self.template_provider.set_category_overrides(overrides)
+
+    def _on_profiles_library_changed(self) -> None:
+        self.refresh_category_overrides()
+
+    def refresh_category_overrides(self) -> None:
+        if self._load_category_overrides():
+            self._refresh_templates()
+
+    def _sync_automatic_layers(self) -> None:
         doc = self.document
-        if doc is None or not hasattr(doc, "automatic_layers"):
+        if not isinstance(doc, MapDocument):
+            self._automatic_source = None
             return
-        provider = self.template_provider
-        xml = getattr(provider, "xml", None)
-        if xml is None:
-            mapping = None
-        else:
-            source = getattr(self, "_automatic_source", None)
-            held = doc.automatic_layers if source is not None and source[0] == id(doc) and source[1] is xml else None
-            mapping = dict(held or {})
-            first = {}
-            for obj in doc.objects:
-                if obj.type_crc not in mapping:
-                    first.setdefault(obj.type_crc, obj)
-            for crc, obj in first.items():
-                choice = TemplateChoice(provider.type_name(obj), "map", crc)
-                known = provider.category(choice) != "Unknown"
-                mapping[crc] = object_layers.CHIP_LAYER.get(provider.chip(choice)) if known else None
-            if held is not None and mapping == held:
-                mapping = held
-            self._automatic_source = (id(doc), xml)
-        if mapping is doc.automatic_layers:
+        lookup = self.template_provider.category_lookup()
+        doc.automatic_layers = lookup
+        previous = getattr(self, "_automatic_source", None)
+        if previous is not None and previous[0] == id(doc) and previous[1] is lookup:
             return
-        doc.automatic_layers = mapping
+        self._automatic_source = (id(doc), lookup)
         self.controllers.objects.layers_resolved()
         self.controllers.object_layers.layers_resolved()
 

@@ -41,6 +41,11 @@ def place_one(doc, x=300.0):
     return doc.place_objects(fake_provider(doc), TemplateChoice("PROP_A", "map", crc), [(x, 300.0)])
 
 
+def delete_as_older_editor(doc: MapDocument) -> None:
+    # Older editors could delete a locked record without its membership metadata.
+    assert doc._apply_objects([kernel.ObjectOperation("delete", 16)], "Delete old record")
+
+
 def test_open_holds_entries_naming_missing_objects(saved):
     layered(saved, groups=(Group("G", (11, 12, 99)),))
     saved.save()
@@ -64,7 +69,7 @@ def test_delete_prunes_in_the_same_entry_and_undo_restores():
 def test_a_reused_id_never_inherits_a_membership():
     doc = object_map()
     layered(doc, layers=(UserLayer("L", (16,), locked=True),))
-    doc.delete_objects((16,))
+    delete_as_older_editor(doc)
     assert place_one(doc) == [16]
     assert object_layers.layer_of(doc.sidecar, 16) is None
     assert object_ops.locked_ids(doc) == set()
@@ -140,7 +145,7 @@ def test_recovery_never_trusts_a_membership_of_a_reused_id(saved):
     sidecar, the disk entry is not proven for the recovered 16."""
     layered(saved, layers=(UserLayer("L", (16, 11), locked=True),))
     saved.save()
-    saved.delete_objects((16,))
+    delete_as_older_editor(saved)
     assert place_one(saved) == [16]
     data = saved.autosave_job()()
     doc = MapDocument.recover(data, saved.path)
@@ -158,7 +163,7 @@ def same_place_replacement(doc):
     old = doc.object(16)
     crc = kernel.import_kernel_module("crc").eaw_crc32
     name = next(n for n in ("PROP_A", "PROP_B") if crc(n) == old.type_crc)
-    doc.delete_objects((16,))
+    delete_as_older_editor(doc)
     assert doc.place_objects(fake_provider(doc), TemplateChoice(name, "map", old.type_crc),
                              [old.position[:2]]) == [16]
     new = doc.object(16)
@@ -216,7 +221,7 @@ def test_an_object_changed_outside_keeps_no_membership(saved, tmp_path):
 def test_failed_final_write_never_lends_a_membership_to_a_reused_id(saved, monkeypatch):
     layered(saved, layers=(UserLayer("L", (16,), locked=True),))
     saved.save()
-    saved.delete_objects((16,))
+    delete_as_older_editor(saved)
     assert place_one(saved) == [16]
     fail_after_install(monkeypatch)
     result = saved.save()
@@ -543,7 +548,7 @@ def test_recovery_binds_a_section_an_older_build_copied_to_its_own_bytes(saved):
     layered(saved, layers=(UserLayer("L", (16, 11), locked=True),), groups=(Group("G", (16, 12)),))
     saved.save()
     copied = json.loads(sidecars.path_for(saved.path).read_text(encoding="utf-8"))
-    saved.delete_objects((16,))
+    delete_as_older_editor(saved)
     assert place_one(saved) == [16]
     data = saved.autosave_job()()
     doc = MapDocument.recover(data, saved.path, map_sidecar=copied,
