@@ -95,6 +95,7 @@ bundle or, when run from source, from `kernel/` in this repository. A `MapDocume
 above it holds one open map with its undo history for the editor, command line and MCP server.
 [How TED-Edit works](docs/HOW-IT-WORKS.md) follows a map from opening through an edit to saving,
 with the files to read first. The [architecture map](docs/architecture.md) lists every system.
+The [.ted format specification](docs/ted-format.md) documents the map file format for other tool authors.
 
 <a href="docs/HOW-IT-WORKS.md">
   <picture>
