@@ -416,7 +416,10 @@ def test_phase4_viewport_edits(make_window, renderer, game_root, tmp_path, monke
     assert all(gates.values()), results
 
 
-DETAILS_FIRST_MS, DETAILS_LATER_MS = 150, 30
+DETAILS_FIRST_MS, DETAILS_LATER_MS = 150, 40
+# The later open is gated on the median of several, so one stray slow frame cannot fail it;
+# 40 ms leaves headroom over the 7-28 ms medians measured on 2026-12-06 (single samples reached 35 ms).
+DETAILS_LATER_OPENS = 5
 
 
 @pytest.mark.native_timing
@@ -439,7 +442,7 @@ def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp
                         60000)
         QApplication.processEvents()
 
-    # Tool Details pages: first open and a later open after another page.
+    # Tool Details pages: first open, then the median of later opens after another page.
     # Timed: the swap, its layout and the panel's paint. A free-running
     # processEvents also runs the viewport's particle frames (D3D9: 20-30 ms)
     # whenever their timer is due, which the page swap does not cause.
@@ -461,8 +464,11 @@ def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp
     details = {}
     for page in ("cinematics", "events", "environment"):
         first = open_details(page)
-        open_details("objects")
-        details[page] = (first, open_details(page))
+        later_opens_ms: list[int] = []
+        for _ in range(DETAILS_LATER_OPENS):
+            open_details("objects")
+            later_opens_ms.append(open_details(page))
+        details[page] = (first, median(later_opens_ms))
     results["details_open_ms"] = details
 
     # Swaps with the Cinematics page pinned while another tool is active.
