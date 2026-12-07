@@ -16,6 +16,9 @@ if not defined TED_NATIVE_SUFFIX (
     exit /b 1
 )
 set "TED_NATIVE_TARGET=target\%TED_NATIVE_SUFFIX:~1,-4%"
+rem rustc embeds the cargo registry source paths under the user profile for panic messages;
+rem remap the profile so a shipped module never carries the builder's user name.
+set "RUSTFLAGS=%RUSTFLAGS% --remap-path-prefix=%USERPROFILE%=~"
 pushd "%~dp0" || exit /b 1
 cargo build --locked --release --target-dir "%TED_NATIVE_TARGET%"
 if errorlevel 1 (
