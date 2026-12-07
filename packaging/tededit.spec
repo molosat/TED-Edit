@@ -6,6 +6,8 @@ from PyInstaller.utils.hooks import collect_submodules
 mcp_modules = collect_submodules("mcp", filter=lambda name: not name.startswith("mcp.cli"))
 
 root = Path(SPECPATH).parent
+# One .ico for both executables and the running window (tededit/__main__.py loads it too).
+app_icon = str(root / "tededit" / "ui" / "app_icon.ico")
 qt_excludes = [
     "QtWebEngineCore", "QtWebEngineWidgets", "QtWebEngineQuick",
     "Qt3DCore", "Qt3DRender", "Qt3DInput", "Qt3DLogic", "Qt3DExtras", "Qt3DAnimation",
@@ -18,14 +20,15 @@ a = Analysis(
     # renderer.py loads the DLL from tededit/native beside the package.
     binaries=[(str(root / "tededit" / "native" / "tedrender.dll"), "tededit/native")],
     datas=[(str(root / "packaging" / "staging" / "kernel"), "kernel"),
-           (str(root / "tededit" / "ui" / "classic" / "icons"), "tededit/ui/classic/icons")],
+           (str(root / "tededit" / "ui" / "classic" / "icons"), "tededit/ui/classic/icons"),
+           (app_icon, "tededit/ui")],
     hiddenimports=collect_submodules("OpenGL") + mcp_modules,
     excludes=["PySide6." + name for name in qt_excludes],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="TED-Edit",
-          debug=False, strip=False, upx=False, console=False)
+          debug=False, strip=False, upx=False, console=False, icon=app_icon)
 agent = Analysis(
     [str(root / "packaging" / "agent_entrypoint.py")],
     pathex=[str(root)],
@@ -35,6 +38,6 @@ agent = Analysis(
 )
 agent_pyz = PYZ(agent.pure)
 agent_exe = EXE(agent_pyz, agent.scripts, [], exclude_binaries=True, name="tededit-mcp",
-                debug=False, strip=False, upx=False, console=True)
+                debug=False, strip=False, upx=False, console=True, icon=app_icon)
 coll = COLLECT(exe, agent_exe, a.binaries, a.datas, agent.binaries, agent.datas,
                strip=False, upx=False, name="TED-Edit")

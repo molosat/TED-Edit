@@ -19,18 +19,33 @@ def test_spec_collects_both_console_and_gui_executables() -> None:
     tree: ast.Module = ast.parse((ROOT / "packaging/tededit.spec").read_text(encoding="utf-8"))
     calls: list[ast.Call] = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                            and isinstance(node.func, ast.Name)]
+    # Keywords that name spec variables (icon=app_icon) keep the variable name; literals are evaluated.
     executables: dict[str, dict[str, object]] = {
         next(keyword.value.value for keyword in node.keywords if keyword.arg == "name"):
-        {keyword.arg: ast.literal_eval(keyword.value) for keyword in node.keywords}
+        {keyword.arg: keyword.value.id if isinstance(keyword.value, ast.Name) else ast.literal_eval(keyword.value)
+         for keyword in node.keywords}
         for node in calls if node.func.id == "EXE"
     }
     assert executables["TED-Edit"]["console"] is False
     assert executables["tededit-mcp"]["console"] is True
+    assert executables["TED-Edit"]["icon"] == executables["tededit-mcp"]["icon"] == "app_icon"
+    # The running window loads the same file at runtime, so the spec must also bundle it.
+    assert '(app_icon, "tededit/ui")' in (ROOT / "packaging/tededit.spec").read_text(encoding="utf-8")
     collection: ast.Call = next(node for node in calls if node.func.id == "COLLECT")
     assert {argument.id for argument in collection.args if isinstance(argument, ast.Name)} >= {"exe", "agent_exe"}
     entrypoint: str = (ROOT / "packaging/agent_entrypoint.py").read_text(encoding="utf-8")
     assert "from tededit.agent.server import main" in entrypoint
     assert "ui.main_window" not in entrypoint
+
+
+def test_app_icon_carries_small_and_large_frames() -> None:
+    from PIL import Image
+    from tededit.__main__ import APP_ICON_PATH
+
+    with Image.open(APP_ICON_PATH) as icon:
+        frame_sizes: set[tuple[int, int]] = set(icon.info["sizes"])
+    # Windows draws 16 px in title bars, 32 px on the taskbar and in Alt-Tab, 256 px in large Explorer views.
+    assert {(16, 16), (32, 32), (256, 256)} <= frame_sizes
 
 
 def test_frozen_render_host_uses_console_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

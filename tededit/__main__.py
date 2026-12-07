@@ -1,11 +1,15 @@
 """Run the read-only map viewer."""
 
 import argparse
+from pathlib import Path
 import sys
 
 from . import cli
 from .cli import write as _smoke_output  # stdout, or the WinAPI handle in a windowed build
 from .kernel import import_kernel_module, locate_kernel
+
+# Packaged beside the module by packaging/tededit.spec, which also stamps it on both executables.
+APP_ICON_PATH: Path = Path(__file__).resolve().parent / "ui" / "app_icon.ico"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,10 +29,12 @@ def main(argv: list[str] | None = None) -> int:
             import_kernel_module(name)
         _smoke_output(f"kernel ok: {locate_kernel()}")
         return 0
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
     from .ui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([sys.argv[0]])
+    app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
     window = MainWindow()
     window.show()
     # A recovered map takes the window; a path given as well is left unopened.
