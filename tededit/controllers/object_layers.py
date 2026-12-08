@@ -186,7 +186,7 @@ class ObjectLayersController(ToolController):
         return doc, doc.objects, doc.sidecar.layers, doc.sidecar.auto_layers, doc.automatic_layers
 
     @staticmethod
-    def _same_categories(before: Mapping[int, str] | None, now: Mapping[int, str] | None) -> bool:
+    def same_categories(before: Mapping[int, str] | None, now: Mapping[int, str] | None) -> bool:
         """Existing rows only need relabelling when their type's category changed."""
         if before is now:
             return True
@@ -221,7 +221,7 @@ class ObjectLayersController(ToolController):
         before, inputs = self._rows, self._label_inputs
         now = self._label_inputs = self._label_key()
         same_inputs = (inputs is not None and now is not None and inputs[0] is now[0]
-                       and inputs[3] == now[3] and self._same_categories(inputs[4], now[4])
+                       and inputs[3] == now[3] and self.same_categories(inputs[4], now[4])
                        and not self._labels_moved(inputs, now))
         rows = self.rows()
         if self.focus.active:
@@ -477,39 +477,42 @@ class ObjectLayersController(ToolController):
         return self._set(replace(doc.sidecar, layers=layers), "Change layer colour")
 
     def assign(self) -> bool:
-        index = self._user_index()
-        ids = self.hub.objects.selected_ids()
+        index: int | None = self._user_index()
+        ids: tuple[int, ...] = self.hub.objects.selected_ids()
         if index is None or not ids:
             return False
-        doc = self._document()
+        doc: MapDocument | None = self._document()
+        assert doc is not None, "A user layer must belong to an open map"
+        shared: int
         ids, shared = object_layers.unique_ids(doc.objects, ids)
         if shared:
             self.report("warning", f"{shared} selected objects share an id with another object and cannot "
                                    "join a layer")
             if not ids:
                 return False
-        name = doc.sidecar.layers[index].name
+        name: str = doc.sidecar.layers[index].name
+        assigned: tuple[int, ...] = object_layers.assignment_ids(doc.sidecar, ids)
         changed: bool = self._set(object_layers.with_assignment(doc.sidecar, ids, name), "Assign to layer")
         if changed:
-            self.report("info", f"Assigned {len(ids)} objects to {name}")
+            self.report("info", f"Assigned {len(assigned)} objects to {name}")
         return changed
 
     def unassign(self) -> bool:
-        index = self._user_index()
-        ids = set(self.hub.objects.selected_ids())
+        index: int | None = self._user_index()
+        ids: tuple[int, ...] = self.hub.objects.selected_ids()
         if index is None or not ids:
             return False
-        doc = self._document()
-        layer = doc.sidecar.layers[index]
-        members = tuple(oid for oid in layer.members if oid not in ids)
-        if members == layer.members:
+        doc: MapDocument | None = self._document()
+        assert doc is not None, "A user layer must belong to an open map"
+        layer: UserLayer = doc.sidecar.layers[index]
+        members: tuple[int, ...] = tuple(oid for oid in ids if object_layers.layer_of(doc.sidecar, oid) is layer)
+        if not members:
             self.report("info", f"No selected object is in {layer.name}")
             return False
-        layers = list(doc.sidecar.layers)
-        layers[index] = replace(layer, members=members)
-        changed = self._set(replace(doc.sidecar, layers=tuple(layers)), "Remove from layer")
+        removed: int = sum(oid in doc.sidecar.layer_index for oid in object_layers.assignment_ids(doc.sidecar, members))
+        changed: bool = self._set(object_layers.with_assignment(doc.sidecar, members, None), "Remove from layer")
         if changed:
-            self.report("info", f"Removed {len(layer.members) - len(members)} objects from {layer.name}")
+            self.report("info", f"Removed {removed} objects from their layers")
         return changed
 
     def _toggle(self, flag: str) -> bool:

@@ -5,13 +5,97 @@ import struct
 
 import numpy as np
 import pytest
+from PySide6.QtWidgets import QApplication
 
 from tededit import kernel
 from tededit.document import MapDocument
+from tededit.object_layers import Group, UserLayer, group_layer, layer_of, with_assignment
 from tededit.templates import TemplateProvider
+from editing_helpers import app, layered, object_map as editable_map  # noqa: F401 (app fixture)
+from test_mirror_strokes import hub_for
 from test_objects import NAMES, crc, fx, object_map, space_map
 from test_xml_templates import catalogue
 
+GROUP_PASTE_POINT_WORLD = (60.0, 60.0)
+
+
+@pytest.mark.parametrize("operation,label", [("duplicate", "Duplicate objects"), ("paste", "Paste objects")])
+@pytest.mark.parametrize("whole", [True, False])
+def test_controller_copies_only_whole_groups(
+    app: QApplication, operation: str, label: str, whole: bool,
+) -> None:
+    document: MapDocument = editable_map()
+    hub = hub_for(document)
+    hub.objects.provider = TemplateProvider(document, NAMES)
+    group = Group("Bridge", (11, 12))
+    layer = UserLayer("Scenery", (11, 12, 13))
+    layered(document, groups=(group,), layers=(layer,))
+    before = document.sidecar
+    labels: tuple[str, ...] = document.history.labels
+    hub.objects.select((12, 11, 13) if whole else (11, 13))
+    if operation == "paste":
+        assert hub.objects.copy()
+        assert document.history.labels == labels
+        ids = hub.objects.paste(GROUP_PASTE_POINT_WORLD)
+    else:
+        ids = hub.objects.duplicate()
+
+    assert ids is not None and len(ids) == (3 if whole else 2)
+    after = document.sidecar
+    if whole:
+        original, copied = after.groups
+        assert original == group and copied.name != group.name
+        assert set(copied.members) == set(ids[:-1])
+        assert group_layer(after, copied) is after.layers[0]
+    else:
+        assert after.groups == (group,)
+        assert all(layer_of(after, oid) is None for oid in ids)
+    assert layer_of(after, ids[-1]) is None
+    assert document.history.labels == (*labels, label)
+    assert document.undo() and document.sidecar == before
+    assert not set(ids).intersection(placed.objectid for placed in document.objects)
+    assert document.redo() and document.sidecar == after
+
+
+def test_part_of_a_copied_group_can_fall_outside_the_map(object_map: tuple[MapDocument, bytes]) -> None:
+    document, _ = object_map
+    group = Group("Bridge", (11, 12))
+    layered(document, groups=(group,), layers=(UserLayer("Scenery", (11, 12)),))
+    provider = TemplateProvider(document, NAMES)
+    clipboard = document.copy_objects((12, 11))
+    near_corner_world = 110.0
+    new_id, = document.paste_objects(provider, clipboard, near_corner_world, near_corner_world)
+    assert document.sidecar.groups == (group,)
+    assert layer_of(document.sidecar, new_id) is None
+
+
+def test_whole_group_paste_carries_its_layer_to_another_map(object_map: tuple[MapDocument, bytes]) -> None:
+    source, raw = object_map
+    group = Group("Bridge", (11, 12))
+    layer = UserLayer("Scenery", group.members, colour="#123456")
+    layered(source, groups=(group,), layers=(layer,))
+    clipboard = source.copy_objects(group.members, provider=TemplateProvider(source, NAMES))
+    assert source.set_sidecar(with_assignment(source.sidecar, group.members, None), label="Remove from layer")
+
+    target = MapDocument.from_bytes(raw)
+    ids: list[int] = target.paste_objects(TemplateProvider(target, NAMES), clipboard, *GROUP_PASTE_POINT_WORLD)
+    copied, = target.sidecar.groups
+    assert copied.members == tuple(ids)
+    assert target.sidecar.layers == (replace(layer, members=tuple(ids)),)
+    assert target.history.labels == ("Paste objects",)
+    assert target.undo() and not target.sidecar.layers and not target.sidecar.groups
+
+
+def test_repeated_clipboard_ids_do_not_create_overlapping_groups(object_map: tuple[MapDocument, bytes]) -> None:
+    document, _ = object_map
+    group = Group("Bridge", (11, 12))
+    layered(document, groups=(group,), layers=(UserLayer("Scenery", group.members),))
+    provider = TemplateProvider(document, NAMES)
+    clipboard = document.copy_objects((11, 11, 12), provider=provider)
+    ids: list[int] = document.paste_objects(provider, clipboard, *GROUP_PASTE_POINT_WORLD)
+    original, copied = document.sidecar.groups
+    assert original == group and copied.members == tuple(ids[1:])
+    assert layer_of(document.sidecar, ids[0]) is None
 
 
 def paste_selection(doc, provider, clipboard, *point):

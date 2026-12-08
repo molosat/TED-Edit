@@ -488,7 +488,7 @@ def test_modern_mount_does_no_rebuild_when_unchanged(modern_objects, app, monkey
     assert switch(window, app, "modern")[0]
     app.processEvents()
     assert calls == [("update_object", (11,))]
-    assert panel.outliner.rows[11].text() == "11"
+    assert panel.outliner.rows[11].text() == "PROP_A · 11"
     assert "X 140.00, Y 140.00" in panel.outliner.rows[11].toolTip()
 
 

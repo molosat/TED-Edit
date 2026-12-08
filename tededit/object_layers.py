@@ -48,7 +48,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Collection, Mapping
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -94,6 +95,12 @@ class UserLayer:
     locked: bool = False
     held: tuple[str, ...] = ()
     colour: str = USER_LAYER_COLOURS[0]
+
+
+@dataclass(frozen=True)
+class CopiedGroup:
+    group: Group
+    layer: UserLayer | None     # None for a group in no user layer or split across layers
 
 
 @dataclass(frozen=True)
@@ -585,14 +592,39 @@ def _group_index(groups):
     return held[1]
 
 
-def index_groups(sidecar):
+def index_groups(sidecar: Sidecar) -> None:
     """Build the group index of ``sidecar`` now (the objects controller does
     on every document or sidecar change), so a pick never pays for it."""
     _group_index(sidecar.groups)
 
 
-def group_of(sidecar, oid):
+def group_of(sidecar: Sidecar, oid: int) -> Group | None:
     return _group_index(sidecar.groups).get(oid)
+
+
+def group_layer(sidecar: Sidecar, group: Group) -> UserLayer | None:
+    """The shared user layer, or None for an unlayered or split group."""
+    first: UserLayer | None = layer_of(sidecar, group.members[0]) if group.members else None
+    if first is not None and all(layer_of(sidecar, oid) is first for oid in group.members):
+        return first
+    return None
+
+
+def split_groups(sidecar: Sidecar) -> tuple[Group, ...]:
+    return tuple(group for group in sidecar.groups if group_layer(sidecar, group) is None
+                 and any(oid in sidecar.layer_index for oid in group.members))
+
+
+def majority_layer(sidecar: Sidecar, ids: Collection[int]) -> str | None:
+    counts: Counter[str | None] = Counter(layer_name_of(sidecar, oid) for oid in ids)
+    # Ties follow sidecar layer order, with the no-layer bucket after all user layers.
+    return max((*(layer.name for layer in sidecar.layers), None), key=counts.__getitem__)
+
+
+def _next_group_number(names: set[str], number: int = 1) -> int:
+    while f"Group {number}" in names:
+        number += 1
+    return number
 
 
 def with_group(sidecar: Sidecar, ids: Collection[int], name: str | None = None) -> Sidecar:
@@ -610,36 +642,98 @@ def with_group(sidecar: Sidecar, ids: Collection[int], name: str | None = None) 
             kept.append(group if remaining == group.members else replace(group, members=remaining))
     if name is None:
         names: set[str] = {group.name for group in kept}
-        number = 1
-        while f"Group {number}" in names:
-            number += 1
-        name = f"Group {number}"
+        name = f"Group {_next_group_number(names)}"
     else:
         name = name.strip()
         if not name:
             raise ValueError("A group name is required")
-    return replace(sidecar, groups=(*kept, Group(name, members)))
+    grouped: Sidecar = replace(sidecar, groups=(*kept, Group(name, members)))
+    winner: str | None = majority_layer(sidecar, members)
+    if all(layer_name_of(sidecar, oid) == winner for oid in members):
+        return grouped
+    return with_assignment(grouped, members, winner)
 
 
-def with_assignment(sidecar: Sidecar, ids: Collection[int], layer_name: str) -> Sidecar:
-    """Move members to an existing user layer, retaining each layer's state."""
+def assignment_ids(sidecar: Sidecar, ids: Collection[int]) -> tuple[int, ...]:
+    return tuple(dict.fromkeys(expand_groups(sidecar, ids, lambda _object_id: True)))
+
+
+def with_assignment(sidecar: Sidecar, ids: Collection[int], layer_name: str | None) -> Sidecar:
+    """Move whole groups to an existing user layer, or to no layer with None."""
     if unreadable(sidecar, "layers"):
         raise ValueError(LAYERS_UNREADABLE)
-    if not any(layer.name == layer_name for layer in sidecar.layers):
+    if layer_name is not None and not any(layer.name == layer_name for layer in sidecar.layers):
         raise ValueError(f"No user layer named {layer_name}")
-    members_to_assign: tuple[int, ...] = tuple(dict.fromkeys(ids))
+    members_to_assign: tuple[int, ...] = tuple(oid for oid in assignment_ids(sidecar, ids)
+                                             if layer_name_of(sidecar, oid) != layer_name)
+    if not members_to_assign:
+        return sidecar
     chosen: set[int] = set(members_to_assign)
+    source_layers: set[str | None] = {layer_name_of(sidecar, oid) for oid in members_to_assign}
     layers: list[UserLayer] = []
     for layer in sidecar.layers:
-        members: tuple[int, ...] = tuple(oid for oid in layer.members if oid not in chosen)
         if layer.name == layer_name:
-            members = (*members, *members_to_assign)
-        layers.append(layer if members == layer.members else replace(layer, members=members))
+            layer = replace(layer, members=(*layer.members, *members_to_assign))
+        elif layer.name in source_layers:
+            layer = replace(layer, members=tuple(oid for oid in layer.members if oid not in chosen))
+        layers.append(layer)
     return replace(sidecar, layers=tuple(layers))
+
+
+def copied_groups(sidecar: Sidecar, ids: Collection[int]) -> dict[int, CopiedGroup]:
+    """Capture complete groups once, keyed by their first member's id."""
+    if not sidecar.groups or unreadable(sidecar, "groups"):
+        return {}
+    chosen: set[int] = set(ids)
+    copies: dict[int, CopiedGroup] = {}
+    for oid in ids:
+        group: Group | None = group_of(sidecar, oid)
+        if group is None or oid != group.members[0]:
+            continue
+        if chosen.issuperset(group.members):
+            copies[oid] = CopiedGroup(group, group_layer(sidecar, group))
+    return copies
+
+
+def with_copied_groups(sidecar: Sidecar, copies: Iterable[CopiedGroup], mapping: Mapping[int, int]) -> Sidecar:
+    """Install group copies whose members all survived placement."""
+    if unreadable(sidecar, "groups"):
+        # The objects can still be pasted when the destination has an opaque groups section.
+        return sidecar
+    groups: list[Group] = list(sidecar.groups)
+    names: set[str] = {group.name for group in groups}
+    layers: dict[str, UserLayer] = {layer.name.casefold(): layer for layer in sidecar.layers}
+    additions: dict[str, list[int]] = {}
+    are_layers_editable: bool = not unreadable(sidecar, "layers")
+    number = 1
+    for copy in copies:
+        if not all(oid in mapping for oid in copy.group.members):
+            continue
+        members: tuple[int, ...] = tuple(mapping[oid] for oid in copy.group.members)
+        # A copy gets a fresh Group N name so it never shares a name with its source or another copy.
+        number = _next_group_number(names, number)
+        groups.append(Group(f"Group {number}", members))
+        number += 1
+        if copy.layer is not None and are_layers_editable:
+            key: str = copy.layer.name.casefold()
+            if key not in layers:
+                # A layer created in another map carries its colour without hiding or locking the paste.
+                layers[key] = UserLayer(copy.layer.name, colour=copy.layer.colour)
+            additions.setdefault(key, []).extend(members)
+    if len(groups) == len(sidecar.groups):
+        return sidecar
+    return replace(sidecar, groups=tuple(groups), layers=tuple(
+        replace(layer, members=(*layer.members, *additions[key])) if key in additions else layer
+        for key, layer in layers.items()))
 
 
 def layer_of(sidecar: Sidecar, oid: int) -> UserLayer | None:
     return sidecar.layer_index.get(oid)
+
+
+def layer_name_of(sidecar: Sidecar, oid: int) -> str | None:
+    layer: UserLayer | None = layer_of(sidecar, oid)
+    return layer.name if layer is not None else None
 
 
 def with_category_state(sidecar: Sidecar, names: Collection[str], *,
@@ -654,17 +748,20 @@ def with_category_state(sidecar: Sidecar, names: Collection[str], *,
     return replace(sidecar, auto_layers=active)
 
 
-def expand_groups(sidecar, ids, pickable) -> tuple[int, ...]:
+def expand_groups(sidecar: Sidecar, ids: Iterable[int], pickable: Callable[[int], bool]) -> tuple[int, ...]:
     """Each id expanded to its group's pickable members, in group order with
     the picked id last; ids in no group come back alone. Nothing expands
     while the groups are unreadable."""
     if not sidecar.groups or unreadable(sidecar, "groups"):
         return tuple(ids)
-    index = _group_index(sidecar.groups)
-    result = {}
+    index: dict[int, Group] = _group_index(sidecar.groups)
+    result: dict[int, None] = {}
+    # A picked selection can already contain every member of a large group.
+    expanded: set[int] = set()
     for oid in ids:
-        group = index.get(oid)
-        if group is not None:
+        group: Group | None = index.get(oid)
+        if group is not None and group.members[0] not in expanded:
+            expanded.add(group.members[0])
             for member in group.members:
                 if member != oid and member not in result and pickable(member):
                     result[member] = None

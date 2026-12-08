@@ -1558,11 +1558,15 @@ def group_objects(context: AgentContext, arguments: dict[str, object]) -> ToolRe
         raise AgentToolError("Select at least 2 objects")
     if object_layers.unreadable(context.document.sidecar, "groups"):
         raise AgentToolError(object_layers.GROUPS_UNREADABLE)
-    if any(group.name.casefold() == name.casefold() for group in context.document.sidecar.groups):
+    before: Sidecar = context.document.sidecar
+    if any(group.name.casefold() == name.casefold() for group in before.groups):
         raise AgentToolError(f"A group named {name} exists")
-    changed: bool = context.document.set_sidecar(
-        object_layers.with_group(context.document.sidecar, ids, name), label="Group")
-    return ToolResult(f"Grouped {len(ids)} objects as {name}", {"changed": changed, "ids": list(ids)})
+    grouped: Sidecar = object_layers.with_group(before, ids, name)
+    moved: list[int] = [oid for oid in ids if object_layers.layer_name_of(before, oid)
+                        != object_layers.layer_name_of(grouped, oid)]
+    changed: bool = context.document.set_sidecar(grouped, label="Group")
+    return ToolResult(f"Grouped {len(ids)} objects as {name}",
+                      {"changed": changed, "ids": list(ids), "moved_ids": moved})
 
 
 def _membership_ids(context: AgentContext, arguments: dict[str, object]) -> tuple[int, ...]:
@@ -1592,12 +1596,17 @@ def set_object_layer(context: AgentContext, arguments: dict[str, object]) -> Too
             if any(context.document.category_of_type(context.document.object(oid).type_crc) not in categories
                    for oid in ids):
                 raise AgentToolError("Category membership follows object types. Use a user layer to assign individual objects.")
-            return ToolResult(f"{len(ids)} objects already match {name}", {"changed": False, "ids": list(ids)})
+            return ToolResult(f"{len(ids)} objects already match {name}",
+                              {"changed": False, "ids": list(ids), "moved_ids": []})
         colour = object_layers.user_layer_colour(len(sidecar.layers))
         sidecar = replace(sidecar, layers=(*sidecar.layers, object_layers.UserLayer(name, colour=colour)))
-    changed: bool = context.document.set_sidecar(
-        object_layers.with_assignment(sidecar, ids, existing or name), label="Assign to layer")
-    return ToolResult(f"Assigned {len(ids)} objects to {existing or name}", {"changed": changed, "ids": list(ids)})
+    target: str = existing or name
+    assigned: tuple[int, ...] = object_layers.assignment_ids(sidecar, ids)
+    moved: list[int] = [oid for oid in assigned if object_layers.layer_name_of(sidecar, oid) != target]
+    changed: bool = context.document.set_sidecar(object_layers.with_assignment(sidecar, ids, target),
+                                                 label="Assign to layer")
+    return ToolResult(f"Assigned {len(assigned)} objects to {target}",
+                      {"changed": changed, "ids": list(assigned), "moved_ids": moved})
 
 
 def set_object_layer_state(context: AgentContext, arguments: dict[str, object]) -> ToolResult:
@@ -1673,9 +1682,13 @@ def register_object_tools() -> None:
             description += f" in_forest keeps every object and cluster centre on forest ground (close_forest_ground's InfantryOnly cells; it refuses a map without any), where density_per_hectare counts over the forest part of the polygon only; it reports trees_per_forest_hectare beside the reference's and warns under {MIN_FOREST_TREE_DENSITY_RATIO:g} of it."
         if name == "place_objects":
             description += f" Warns when a new non-marker footprint overlaps more than {MAX_OVERLAP_SMALLER_FOOTPRINT_SHARE_RATIO:.0%} of the smaller footprint; returns up to {MAX_REPORTED_OVERLAP_PAIRS} pairs with ids, types, positions and extra separation in world units. Layout markers, build pads, base shield volumes and known scenery assemblies (modular architecture, natural clusters, stacked cargo) are excluded."
+        if name == "group_objects":
+            description = ("Group the objects in their majority user layer, counting objects without a user layer "
+                           "together. Ties follow user layer order. Returns the ids whose memberships moved.")
         if name == "set_object_layer":
-            description = ("Assign objects to a user layer. When given an automatic category, check membership "
-                           "without changing it. Props matches all prop categories and Gameplay markers matches Markers.")
+            description = ("Assign objects and their whole groups to a user layer. Returns the ids whose memberships "
+                           "moved. When given an automatic category, check membership without changing it. "
+                           "Props matches all prop categories and Gameplay markers matches Markers.")
         if name == "set_object_layer_state":
             description = ("Set hidden and/or locked on a user layer or automatic category. Categories: "
                            f"{', '.join(object_layers.AUTOMATIC)}. Props applies to all prop categories "

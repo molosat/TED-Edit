@@ -122,6 +122,9 @@ from the view and **Lock** prevents selection and edits. Both apply if either th
 layer or its category has the box checked. Hidden objects still count for occupancy and checks.
 Right-click a user layer and choose **Set colour...** to change its swatch.
 
+The Outliner lists user layers, with groups nested beneath them. **No layer** holds objects without
+a user layer, by category. Ungrouped objects are listed by type. The layer filter can also show a category, and search shows matching objects in a flat list.
+
 Tick **Focus** on one or more rows to tint their objects and dim other markers in 2D. In 3D, focused
 objects have coloured rings at their bases. Large sets show the nearest rings. Use **Frame focus**
 to fit the 2D view to the focused objects, or **Clear focus** to remove the highlighting. Focus resets
@@ -300,6 +303,14 @@ the map selects the group. To edit one object, select its row in the object list
 (`Ctrl+Shift+U`) dissolves the group.
 
 In **Layers**, use **New** and **Assign selection** to make a user layer for a set of objects.
+Assign or remove any group member to move the whole group. When you group objects from different
+layers, the layer with the most members wins. Objects with no user layer count together, and ties
+go to the first tied user layer in the list. If a map opens with a split group, TED-Edit reports it and
+keeps its memberships until you assign the group again.
+
+Duplicate or copy and paste a whole group to create a new group in the source layer. Pasting into
+another map reuses or creates a layer with that name. Copying part of a group creates individual objects.
+
 The sidecar saves groups, user layers, colours and each map's hide and lock settings.
 The Outliner and Legacy Objects list show each object's user layer or category colour. Use
 **Select focused** to replace the selection with the focused objects you can see and edit.

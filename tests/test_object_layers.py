@@ -85,6 +85,44 @@ def test_layer_index_agrees_with_scan_after_reassignment_and_remap() -> None:
             assert object_layers.layer_of(snapshot, oid) is scanned
 
 
+@pytest.mark.parametrize("layers,expected", [
+    ((UserLayer("A", (11, 12)),), "A"),
+    ((), None),
+    ((UserLayer("A", (11,)),), None),
+    ((UserLayer("A", (11,)), UserLayer("B", (12,))), None),
+])
+def test_group_layer_is_shared_by_every_member(layers: tuple[UserLayer, ...], expected: str | None) -> None:
+    group = Group("Rocks", (11, 12))
+    sidecar = Sidecar(groups=(group,), layers=layers)
+    derived: UserLayer | None = object_layers.group_layer(sidecar, group)
+    assert derived is next((layer for layer in layers if layer.name == expected), None)
+
+
+@pytest.mark.parametrize("members,expected", [
+    ((11, 13, 14), "B"),
+    ((13, 11), "A"),
+    ((15, 11), "A"),
+    ((11, 15, 16), None),
+])
+def test_grouping_uses_majority_including_no_layer(members: tuple[int, ...], expected: str | None) -> None:
+    sidecar = Sidecar(layers=(UserLayer("A", (11, 12)), UserLayer("B", (13, 14))))
+    grouped: Sidecar = object_layers.with_group(sidecar, members)
+    assert grouped.groups[0].members == members
+    assert {object_layers.layer_name_of(grouped, oid) for oid in members} == {expected}
+    assert object_layers.layer_name_of(grouped, 12) == "A"
+
+
+def test_assignment_and_unassignment_reach_every_group_member() -> None:
+    group = Group("Rocks", (11, 12, 13))
+    sidecar = Sidecar(groups=(group,), layers=(UserLayer("A", (11, 14)), UserLayer("B", (12,), locked=True)))
+    assigned: Sidecar = object_layers.with_assignment(sidecar, (11,), "B")
+    assert assigned.layers == (UserLayer("A", (14,)), UserLayer("B", (12, 13, 11), locked=True))
+    assert object_layers.group_layer(assigned, group) is assigned.layers[1]
+    unassigned: Sidecar = object_layers.with_assignment(assigned, (12,), None)
+    assert unassigned.layers == (UserLayer("A", (14,)), UserLayer("B", locked=True))
+    assert unassigned.groups == (group,)
+
+
 @pytest.mark.parametrize("flag", ["hidden", "locked"])
 def test_headless_catalogue_protects_objects_from_bulk_erase(flag: str) -> None:
     doc = object_map()

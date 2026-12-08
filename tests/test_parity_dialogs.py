@@ -163,11 +163,10 @@ def test_objects_dock_category_column_filter_and_centre(make_window, app, monkey
     assert window.controllers.camera.current().target[:2] == pytest.approx(window.document.object(14).position[:2])
 
 
-def test_modern_outliner_already_has_g20(make_window, app, monkeypatch):
-    """Modern's Outliner delivered the category tree and centring in Phase 4
-    (test_ui_right_tabs.py::test_outliner_groups_and_select); its double-click
-    is the same camera path."""
-    from test_ui_right_tabs import test_outliner_groups_and_select  # noqa: F401  (the cited test exists)
+def test_modern_outliner_already_has_g20(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Outliner can still find a category and centre one of its objects."""
     window = make_window()
     window.show_document(object_map())
     categorised(window, monkeypatch)
@@ -176,10 +175,11 @@ def test_modern_outliner_already_has_g20(make_window, app, monkeypatch):
     panel.tabs.setCurrentWidget(panel.outliner)
     tab = panel.outliner
     item = tab.rows[14]
-    assert item.parent().text().startswith("PROP_B") and item.parent().parent().text().startswith("Buildings")
-    centres = []
+    assert item.parent().parent().parent().text() == "No layer (6)" and item.text() == "PROP_B · 14"
+    tab.search.setText("Buildings")
+    centres: list[tuple[float, float]] = []
     monkeypatch.setattr(window.controllers.camera, "centre_on", lambda x, y: centres.append((x, y)))
-    tab.tree.doubleClicked.emit(tab.proxy.mapFromSource(item.index()))
+    tab.tree.doubleClicked.emit(tab.proxy.mapFromSource(tab._search_rows[14].index()))
     assert centres == [window.document.object(14).position[:2]]
 
 

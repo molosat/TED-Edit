@@ -4,10 +4,11 @@ from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel
 
 from test_ui_modern_objects import modern_objects, app, fake_3d, make_window
-from editing_helpers import object_map, fake_provider
+from editing_helpers import object_map, fake_provider, layered
 from test_ui_objects import draft
 from tededit import kernel
 from tededit.document import MapDocument
+from tededit.object_layers import Group, UserLayer
 from tededit.ui.controls import FactionMenu
 from tededit.ui.main_window import MainWindow
 from tededit.ui.shells.selection_tab import SelectionTab
@@ -345,13 +346,17 @@ def test_pending_draft_refused_after_hide_or_replace(modern_objects, tmp_path, c
     assert window.statusBar().currentMessage()
 
 
-def test_outliner_groups_and_select(modern_objects, monkeypatch):
+def test_outliner_groups_and_select(modern_objects: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
     window = modern_objects
+    layered(window.document, groups=(Group("Bridge", (11, 12)),), layers=(UserLayer("Scenery", (11, 12, 13)),))
     tab = outliner(window)
     item = tab.rows[11]
-    assert item.parent().text().startswith("PROP_A")
-    assert item.parent().parent().text().startswith("Unknown")
-    assert item.parent().parent().parent().text().startswith("Owner 0")
+    assert item.text() == "PROP_A · 11"
+    assert item.parent().text() == "Bridge (2)"
+    assert item.parent().parent().text() == "Scenery (3)"
+    assert tab.rows[13].parent().parent() is item.parent().parent()
+    assert tab.rows[13].parent().text() == "PROP_A (1)"
+    assert tab.rows[14].parent().parent().parent().text() == "No layer (3)"
     index = tab.proxy.mapFromSource(item.index())
     tab.tree.selectionModel().select(index, QItemSelectionModel.ClearAndSelect)
     assert window.session.selection == (11,)
@@ -361,6 +366,52 @@ def test_outliner_groups_and_select(modern_objects, monkeypatch):
     assert centres == [window.document.object(11).position[:2]]
     tab.search.setText("PROP_B")
     assert not tab.proxy.mapFromSource(item.index()).isValid()
+
+
+@pytest.mark.parametrize("is_hidden", [False, True])
+def test_outliner_updates_a_moved_group_in_place(
+    modern_objects: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch, is_hidden: bool,
+) -> None:
+    window = modern_objects
+    group = Group("Bridge", (11, 12))
+    layered(window.document, groups=(group,), layers=(UserLayer("A", (11, 12, 13)), UserLayer("B", (14,))))
+    tab = outliner(window)
+    unaffected = tab.rows[13]
+    old_group_branch = tab.rows[11].parent()
+    combo = tab.layer_filter
+    combo.setCurrentText("A")
+    assert tab.proxy.mapFromSource(tab.rows[11].index()).isValid()
+    if is_hidden:
+        panel = window.shell.right_panel
+        panel.tabs.setCurrentWidget(panel.history)
+        app.processEvents()
+
+    changed: list[int] = []
+    update = tab.update_object
+
+    def track_update(object_id: int) -> None:
+        changed.append(object_id)
+        update(object_id)
+
+    monkeypatch.setattr(tab, "update_object", track_update)
+    monkeypatch.setattr(tab, "rebuild", lambda: pytest.fail("Full Outliner rebuild"))
+    layers = window.controllers.object_layers
+    layers.select(next(index for index, row in enumerate(layers.rows()) if row.name == "B"))
+    window.controllers.objects.select((11,))
+    assert layers.assign()
+    if is_hidden:
+        assert not changed and tab.rows[11].parent() is old_group_branch
+        outliner(window)
+        app.processEvents()
+
+    assert sorted(changed) == [11, 12]
+    assert tab.rows[13] is unaffected
+    branch = tab.rows[11].parent()
+    assert branch is tab.rows[12].parent() and branch.text() == "Bridge (2)"
+    assert branch.parent().text() == "B (3)"
+    assert not tab.proxy.mapFromSource(tab.rows[11].index()).isValid()
+    combo.setCurrentText("B")
+    assert tab.proxy.mapFromSource(tab.rows[11].index()).isValid()
 
 
 def test_outliner_hidden_not_selectable(modern_objects):
@@ -509,16 +560,17 @@ def test_history_follows_completed_viewport_strokes(modern_objects, monkeypatch,
         router.focus_out()
 
 
-def test_outliner_reindexes_categories_in_place(modern_objects):
+def test_outliner_reindexes_categories_in_place(modern_objects: MainWindow) -> None:
     from tededit.templates import XmlCatalogue
     from xml.etree.ElementTree import fromstring
     window = modern_objects
     tab = outliner(window)
-    assert tab.rows[11].parent().parent().text().startswith("Unknown")
+    item = tab.rows[11]
+    assert " / Unknown / " in item.toolTip()
     window.template_provider.xml = XmlCatalogue({"PROP_A": fromstring('<Prop Name="PROP_A"/>')}, [],
                                                ("PROP_A",), {"land": ("PROP_A",), "space": ()})
     window.controllers.objects.availability_changed.emit()
-    assert tab.rows[11].parent().parent().text().startswith("Prop")
+    assert tab.rows[11] is item and " / Prop / " in item.toolTip()
     assert len(tab.rows) == 6
 
 

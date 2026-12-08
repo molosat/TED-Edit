@@ -2,24 +2,31 @@
 
 While the tab is hidden (another tab, Legacy) it only records what changed
 and catches up once when shown."""
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QItemSelectionModel, QSortFilterProxyModel, Qt
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import QAbstractItemView, QComboBox, QHeaderView, QLineEdit, QTreeView, QVBoxLayout, QWidget
 
+from ... import object_layers
+from ...controllers.object_layers import ObjectLayersController
 from ...model import ObjectInfo
 from ..bindings import Binder
 from ..object_layers_list import layer_swatch, shows_swatch
 from ..theme.tokens import OUTLINER_INDENTATION_PX, OUTLINER_LAYER_CAP_PX
 
 if TYPE_CHECKING:
+    from ...document import MapDocument
+    from ...sidecar import Sidecar
     from ..main_window import MainWindow
 
 ALL_LAYERS = "All layers"
+NO_LAYER = "No layer"
 LAYER_COLUMN = 1
 OUTLINER_COLUMNS = ("Name", "Layer")
 POSITION_TOOLTIP_DECIMAL_PLACES = 2
+BranchPath = tuple[str | None | tuple[str, int], ...]
 
 
 class _LayerProxy(QSortFilterProxyModel):
@@ -62,12 +69,17 @@ class OutlinerTab(QWidget):
         super().__init__(parent)
         self.window, self.controller = window, window.controllers.objects
         self.scope = binder.scope(self)
-        self.document = None
-        self.rows, self.groups, self.paths, self.counts = {}, {}, {}, {}
+        self.document: MapDocument | None = None
+        self.rows: dict[int, QStandardItem] = {}
+        self.groups: dict[BranchPath, QStandardItem] = {}
+        self.paths: dict[int, BranchPath] = {}
+        self.counts: dict[BranchPath, int] = {}
+        self._membership_sidecar: Sidecar | None = None
+        self._automatic_layers: Mapping[int, str] | None = None
         self._query: str = ""
         self._search_model: QStandardItemModel | None = None
         self._search_rows: dict[int, QStandardItem] = {}
-        self._expanded_paths: set[tuple[str, ...]] = set()
+        self._expanded_paths: set[BranchPath] = set()
         self._syncing = False
         self._selected_ids = set()
         self._hidden = frozenset()
@@ -110,6 +122,7 @@ class OutlinerTab(QWidget):
         self.scope._links.connect(self.controller.locked_changed, self.locked_changed)
         self.scope._links.connect(window.controllers.object_layers.changed, self.layers_changed)
         self.scope._links.connect(window.session.document_replaced, self.document_replaced)
+        self.scope._links.connect(window.session.document_edited, self._on_session_document_edited)
         self.scope._links.connect(window.session.selection_changed, self.sync_selection)
         self.scope._links.connect(self.controller.availability_changed, self.catalogue_changed)
         self._catalogue_signature = self.catalogue_signature()
@@ -170,7 +183,7 @@ class OutlinerTab(QWidget):
         self.layout().insertWidget(1, combo)
         apply_theme(combo)        # under the themed tab: inherits its sheet
 
-    def flush(self):
+    def flush(self) -> None:
         """Apply everything recorded while hidden; a replaced map rebuilds."""
         if self._rebuild_pending():
             self.rebuild()
@@ -182,19 +195,22 @@ class OutlinerTab(QWidget):
             # state it compares later changes against is the live one.
             self._locked = self.controller.locked_ids()
         self._stale_all = False
-        self._sync_layer_filter()
+        self._sync_layer_changes()
         if ids:
             self.objects_changed(tuple(ids))
+        self.locked_changed(self.controller.locked_ids())
         if self._stale_hidden:
             self._stale_hidden = False
             self.hidden_changed(self.controller.hidden_ids())
         if self._stale_selection:
             self.sync_selection()
 
-    def _reset(self, document):
+    def _reset(self, document: "MapDocument | None") -> None:
         self._stale_all = self._stale_hidden = False
         self._stale_ids.clear()
         self.document = document
+        self._membership_sidecar = document.sidecar if document is not None else None
+        self._automatic_layers = document.automatic_layers if document is not None else None
         self.model.setRowCount(0)
         if self._search_model is not None:
             self._search_model.setRowCount(0)
@@ -215,22 +231,28 @@ class OutlinerTab(QWidget):
         self._sync_layer_filter()
         self.sync_selection()
 
-    def _group(self, path):
+    @staticmethod
+    def _branch_name(key: str | None | tuple[str, int]) -> str:
+        if isinstance(key, tuple):
+            return key[0]
+        return NO_LAYER if key is None else key
+
+    def _group(self, path: BranchPath) -> QStandardItem:
         if path not in self.groups:
             parent = self._group(path[:-1]) if len(path) > 1 else self.model.invisibleRootItem()
-            item = QStandardItem(str(path[-1]))
+            item = QStandardItem(self._branch_name(path[-1]))
             item.setEditable(False)
             item.setSelectable(False)
-            item.setToolTip(" / ".join(map(str, path)))
+            item.setToolTip(" / ".join(self._branch_name(key) for key in path))
             parent.appendRow(item)
             self.groups[path], self.counts[path] = item, 0
         return self.groups[path]
 
-    def _change_counts(self, path, delta):
+    def _change_counts(self, path: BranchPath, delta: int) -> None:
         for size in range(1, len(path)+1):
             key = path[:size]
             self.counts[key] += delta
-            self.groups[key].setText(f"{key[-1]} ({self.counts[key]})")
+            self.groups[key].setText(f"{self._branch_name(key[-1])} ({self.counts[key]})")
 
     def _remove(self, oid):
         item = self.rows.pop(oid)
@@ -262,7 +284,21 @@ class OutlinerTab(QWidget):
         factions = catalogue.factions if catalogue else ()
         owner = (factions[obj.owner] if obj.owner is not None and 0 <= obj.owner < len(factions)
                  else f"Owner {obj.owner}" if obj.owner is not None else "No owner")
-        path = owner, category, name
+        assert self.document is not None, "Outliner rows belong to an open map"
+        sidecar: Sidecar = self.document.sidecar
+        layer_name: str | None = object_layers.layer_name_of(sidecar, oid)
+        group: object_layers.Group | None = object_layers.group_of(sidecar, oid)
+        # A split group appears under each member's actual layer. The first id distinguishes names that repeat.
+        # Ungrouped objects nest by type name (and category under No layer, which holds most of a map) so a
+        # large map's branches stay short.
+        tail: BranchPath
+        if group is not None:
+            tail = ((group.name, group.members[0]),)
+        elif layer_name is None:
+            tail = (self.document.category_of_type(obj.type_crc), name)
+        else:
+            tail = (name,)
+        path: BranchPath = (layer_name, *tail)
         if oid in self.rows and self.paths[oid] != path:
             self._remove(oid)
         if oid not in self.rows:
@@ -277,8 +313,9 @@ class OutlinerTab(QWidget):
         item = self.rows[oid]
         coordinates: str = ", ".join(f"{axis} {value:.{POSITION_TOOLTIP_DECIMAL_PLACES}f}"
                                      for axis, value in zip("XYZ", obj.position))
-        item.setText(str(oid))
-        item.setToolTip(f"{' / '.join(path)} / {oid}\n{coordinates}")
+        item.setText(f"{name} · {oid}")
+        branches: str = " / ".join(self._branch_name(key) for key in path)
+        item.setToolTip(f"{owner} / {category} / {name} / {oid}\n{coordinates}\n{branches}")
         if self._query:
             self._sync_search_row(oid)
         self._set_layer_cell(oid, obj)
@@ -318,31 +355,76 @@ class OutlinerTab(QWidget):
             cell.setEnabled(visible)
             cell.setSelectable(pickable)
 
-    def locked_changed(self, ids):
-        if self._rebuild_pending() or not self.isVisible():
-            self._stale_all = True
+    def _is_deferred(self) -> bool:
+        # A hidden tab or a pending rebuild catches up in flush().
+        return self._rebuild_pending() or not self.isVisible()
+
+    def locked_changed(self, ids: frozenset[int]) -> None:
+        if ids == self._locked or self._is_deferred():
             return
         self._syncing = True
         for oid in self._locked ^ ids:
-            if oid in self.rows:
+            placed: ObjectInfo | None = self.controller._roster.get(oid)
+            if oid in self.rows and placed is not None:
                 self._set_visibility(oid)
+                self._set_layer_cell(oid, placed)
         self._locked = ids
         self._syncing = False
 
-    def layers_changed(self, name):
-        """The layers changed: the filter's entries and every Layer cell."""
-        if name != "rows":
+    def _on_session_document_edited(self, kind: str, document: "MapDocument") -> None:
+        is_membership_edit: bool = (kind == "map" and document is self.document
+                                    and document.sidecar is not self._membership_sidecar)
+        if is_membership_edit:
+            self.layers_changed("rows")
+
+    def layers_changed(self, name: str) -> None:
+        if name != "rows" or self._is_deferred():
             return
-        if self._rebuild_pending() or not self.isVisible():
-            self._stale_all = True
-            return
+        self._sync_layer_changes()
+
+    def _sync_layer_changes(self) -> None:
         self._sync_layer_filter()
-        for oid in self.rows:
-            obj = self.controller._roster.get(oid)
-            if obj is not None:
-                self._set_layer_cell(oid, obj)
-        if self.proxy.layer != ALL_LAYERS:
+        if self.document is None:
+            return
+        before: Sidecar | None = self._membership_sidecar
+        assert before is not None, "The Outliner snapshots memberships when it builds the map"
+        now: Sidecar = self.document.sidecar
+        self._membership_sidecar = now
+        previous_categories: Mapping[int, str] | None = self._automatic_layers
+        self._automatic_layers = self.document.automatic_layers
+        categories_changed: bool = not ObjectLayersController.same_categories(previous_categories,
+                                                                               self._automatic_layers)
+        ids: set[int] = set(self.rows) if categories_changed else self._changed_members(before, now)
+        if ids:
+            self.objects_changed(tuple(oid for oid in ids if oid in self.rows))
+        if categories_changed and self.proxy.layer != ALL_LAYERS:
             self.proxy.refilter()
+
+    @staticmethod
+    def _changed_members(before: "Sidecar", now: "Sidecar") -> set[int]:
+        # Immutable sidecar items are shared by edits. Only changed items contribute candidate ids.
+        changed: set[int] = set()
+        if before.groups is not now.groups:
+            changed_groups: set[int] = {id(group) for group in before.groups} ^ {id(group) for group in now.groups}
+            for group in (*before.groups, *now.groups):
+                if id(group) in changed_groups:
+                    changed.update(group.members)
+        if before.layers is not now.layers:
+            old_layers: dict[str, object_layers.UserLayer] = {layer.name: layer for layer in before.layers}
+            new_layers: dict[str, object_layers.UserLayer] = {layer.name: layer for layer in now.layers}
+            for name in old_layers.keys() | new_layers.keys():
+                old_layer: object_layers.UserLayer | None = old_layers.get(name)
+                new_layer: object_layers.UserLayer | None = new_layers.get(name)
+                if old_layer is new_layer:
+                    continue
+                old_ids: tuple[int, ...] = () if old_layer is None else old_layer.members
+                new_ids: tuple[int, ...] = () if new_layer is None else new_layer.members
+                if old_layer is None or new_layer is None or old_layer.colour != new_layer.colour:
+                    changed.update(old_ids)
+                    changed.update(new_ids)
+                elif old_ids is not new_ids:
+                    changed.update(set(old_ids).symmetric_difference(new_ids))
+        return changed
 
     def _sync_layer_filter(self):
         combo = self.layer_filter
@@ -467,7 +549,7 @@ class OutlinerTab(QWidget):
             self._search_model.appendRow([result, self._layer_item(source).clone()])
             self._search_rows[oid] = result
             self._selected_ids.discard(oid)
-        name: str = f"{self.paths[oid][-1]} · {oid}"
+        name: str = source.text()
         if result.text() != name:
             result.setText(name)
         if result.toolTip() != tooltip:

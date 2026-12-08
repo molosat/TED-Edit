@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QS
 
 from tededit import kernel, object_layers, profiles, sidecar as sidecars
 from tededit.document import MapDocument
-from tededit.object_layers import CATEGORY_COLOURS, AutoLayer, UserLayer
+from tededit.object_layers import CATEGORY_COLOURS, AutoLayer, Group, UserLayer
 from tededit.overlay_style import UNFOCUSED_MARKER_OPACITY_RATIO
 from tededit.templates import TemplateChoice, XmlCatalogue
 from tededit.ui.main_window import MainWindow
@@ -83,6 +83,37 @@ def test_assign_moves_members_from_another_layer(app):
     hub.objects.select((12,))
     hub.registry.run("object_layers.assign")
     assert doc.sidecar.layers == (UserLayer("A", (11,)), UserLayer("B", (12,)))
+
+
+def test_open_reports_split_group_once_and_assignment_reunites_it(
+    make_window: Callable[[], MainWindow], tmp_path: Path,
+) -> None:
+    path: Path = tmp_path / "split.ted"
+    path.write_bytes(object_map().original_bytes)
+    source: MapDocument = MapDocument.open(path)
+    group = Group("Bridge", (11, 12, 13))
+    layers: tuple[UserLayer, ...] = (UserLayer("A", (11, 14)), UserLayer("B", (12,)))
+    layered(source, groups=(group,), layers=layers)
+    source.save()
+
+    window: MainWindow = make_window()
+    messages: list[str] = []
+    window.statusBar().messageChanged.connect(messages.append)
+    opened: MapDocument = MapDocument.open(path)
+    window.show_document(opened)
+    assert opened.sidecar.groups == (group,) and opened.sidecar.layers == layers
+    assert not opened.dirty
+
+    hub = window.controllers
+    choose(hub, "B")
+    hub.objects.select((12,))
+    assert hub.registry.run("object_layers.assign")
+    assert object_layers.group_layer(opened.sidecar, group) is opened.sidecar.layers[1]
+    assert set(opened.sidecar.layers[1].members) == set(group.members)
+    assert hub.registry.run("object_layers.unassign")
+    assert opened.sidecar.layers == (UserLayer("A", (14,)), UserLayer("B"))
+    assert [message for message in messages if "Groups split across layers" in message] == [
+        "Sidecar: Groups split across layers: Bridge. Assign a member to reunite its group."]
 
 
 def test_duplicate_and_empty_names_refused(app):

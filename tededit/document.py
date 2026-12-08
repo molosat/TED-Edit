@@ -22,7 +22,7 @@ from .object_categories import UNCATEGORISED
 from . import paths as path_records
 from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids
 from .history import CHANGED, REVERTED, History, Stroke, _set as _private_set, _unset as _private_unset
-from .model import MapModel
+from .model import MapModel, ObjectInfo
 
 if TYPE_CHECKING:
     from .features import ZoneInfo
@@ -393,13 +393,14 @@ def _bbox(mask):
 @dataclass(frozen=True)
 class ObjectClipboardEntry:
     """Captured record clone, binary32 relative position and copied rotation."""
-    source: object
+    source: ObjectInfo
     position: tuple
     rotation: tuple
     index: object = None
     template: object = None
     record_bytes: bytes = b""
     kind: str = "land"
+    copied_group: object_layers.CopiedGroup | None = None
 
 
 PLAYABLE_BOUNDS = {"map.playable_min": "map.playable_max", "map.playable_max": "map.playable_min"}
@@ -1139,7 +1140,8 @@ class MapDocument(MapDocumentScriptRuns, MapDocumentSave, MapDocumentTerrain, Ma
         self._raw_sidecar = (value, messages)        # as read, unbound (recovery binds it again)
         return self._validated_sidecar(value, messages)
 
-    def _validated_sidecar(self, value, messages=(), *, data=None):
+    def _validated_sidecar(self, value: sidecars.Sidecar, messages: tuple[str, ...] = (), *,
+                           data: bytes | None = None) -> tuple[sidecars.Sidecar, tuple[str, ...]]:
         if self.heights is not None:
             value, dropped = sidecars.validate(value, self.heights.shape)
             messages = (*messages, *(f"Sidecar: {text}" for text in dropped))
@@ -1152,6 +1154,11 @@ class MapDocument(MapDocumentScriptRuns, MapDocumentSave, MapDocumentTerrain, Ma
                   if object_layers.has_members(value) else None)
         value, unproven, held = object_layers.check(value, self.objects, map_digest=digest)
         messages = (*messages, *(f"Sidecar: {text}" for text in object_layers.check_messages(unproven, held)))
+        split: tuple[object_layers.Group, ...] = object_layers.split_groups(value)
+        if split:
+            names: str = ", ".join(group.name for group in split)
+            messages = (*messages, f"Sidecar: Groups split across layers: {names}. "
+                                   "Assign a member to reunite its group.")
         roster_bytes: bytes = self.original_bytes if data is None else data
         return spline_groups.prune_members(value, self.objects, roster_bytes), tuple(messages)
 

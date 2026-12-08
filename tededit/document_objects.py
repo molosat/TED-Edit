@@ -2,7 +2,7 @@
 # cells, type replacement, prefabs, copy and paste, reseating. Does not own features (decals, tracks, zones).
 
 import struct
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 import numpy as np
 from . import kernel, object_layers, object_ops, sidecar as sidecars, spline_groups
@@ -95,7 +95,8 @@ class MapDocumentObjects:
         return matches[0]
 
     @_owned_operation
-    def _apply_objects(self, operations, label):
+    def _apply_objects(self, operations: Sequence[kernel.ObjectOperation], label: str, *,
+                       copied_sidecar: sidecars.Sidecar | None = None) -> bool:
         if not self.objects_editable:
             raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
         from dataclasses import replace
@@ -123,24 +124,27 @@ class MapDocumentObjects:
         self.pending_operations.extend(operations)
         self._object_preview_bytes, self._check = staged, check
         self._own(objects=objects)
-        pruned = False
+        sidecar_changed = False
+        if copied_sidecar is not None and copied_sidecar is not self.sidecar:
+            self._own(sidecar=copied_sidecar)
+            sidecar_changed = True
         if removed and object_layers.has_members(self.sidecar):
             # In the same entry: a later object that reuses a freed id never
             # inherits its group or layer, and Undo restores both together.
             value, count = object_layers.prune(self.sidecar, {o.objectid for o in objects})
             if count:
                 self._own(sidecar=value)
-                pruned = True
+                sidecar_changed = True
         # Behaviour edits can change record bytes without changing the decoded roster.
         if removed or (changed | touched):
             spline_sidecar: sidecars.Sidecar = spline_groups.prune_members(self.sidecar, objects, staged)
             if spline_sidecar is not self.sidecar:
                 self._own(sidecar=spline_sidecar)
-                pruned = True
+                sidecar_changed = True
         if automatic:
             self.end_stroke()
         self._notify(Change(objects_added=added, objects_removed=removed, objects_changed=changed | touched,
-                            sidecar=pruned))
+                            sidecar=sidecar_changed))
         return True
 
     def marker_hint(self, objectid):
@@ -719,9 +723,8 @@ class MapDocumentObjects:
             self._apply_objects(operations, label)
         return ids
 
-    def duplicate_objects(self, provider, objectids):
-        from .templates import TemplateChoice
-        operations = []
+    def duplicate_objects(self, provider: "TemplateProvider", objectids: Sequence[int]) -> list[int]:
+        operations: list[kernel.ObjectOperation] = []
         populate = kernel.import_kernel_module("ted_populate")
         ids = populate.allocate_ids([obj.objectid for obj in self.objects], len(objectids))
         for oid, new_id in zip(objectids, ids):
@@ -729,7 +732,10 @@ class MapDocumentObjects:
             index, template = provider.from_map(oid)
             operations.append(kernel.ObjectOperation("duplicate", new_id,
                 (*obj.position, *obj.rotation), index, template, True))
-        self._apply_objects(operations, "Duplicate objects")
+        groups: dict[int, object_layers.CopiedGroup] = object_layers.copied_groups(self.sidecar, objectids)
+        copied_sidecar: sidecars.Sidecar = object_layers.with_copied_groups(
+            self.sidecar, groups.values(), dict(zip(objectids, ids))) if groups else self.sidecar
+        self._apply_objects(operations, "Duplicate objects", copied_sidecar=copied_sidecar)
         return ids
 
     def replace_type(self, objectids: Iterable[int], provider: "TemplateProvider", choice: "TemplateChoice", *,
@@ -1009,7 +1015,8 @@ class MapDocumentObjects:
                 dropped[text] = dropped.get(text, 0) + count
         return PrefabResult(ids, off_map, dropped)
 
-    def copy_objects(self, objectids, *, provider=None):
+    def copy_objects(self, objectids: Iterable[int], *,
+                     provider: "TemplateProvider | None" = None) -> list[ObjectClipboardEntry]:
         """Copy in caller selection order without changing history.
 
         A provider resolves templates immediately, as Duplicate does. Without
@@ -1022,6 +1029,8 @@ class MapDocumentObjects:
         objects = [self.object(oid) for oid in objectids]
         if not objects:
             return []
+        groups: dict[int, object_layers.CopiedGroup] = object_layers.copied_groups(
+            self.sidecar, [obj.objectid for obj in objects])
         f = np.float32
         sums = [f(0), f(0), f(0)]
         for obj in objects:
@@ -1052,10 +1061,12 @@ class MapDocumentObjects:
                         self.preview_bytes[span.offset:span.offset + span.length]))
             relative = tuple(float(f(f(value) - c)) for value, c in zip(obj.position, centre))
             entries.append(ObjectClipboardEntry(obj, relative, tuple(obj.rotation),
-                                                index, template, record_bytes, self.kind))
+                                                index, template, record_bytes, self.kind,
+                                                copied_group=groups.get(obj.objectid)))
         return entries
 
-    def paste_objects(self, provider, clipboard, px, py, pz=0.):
+    def paste_objects(self, provider: "TemplateProvider", clipboard: Sequence[ObjectClipboardEntry],
+                      px: float, py: float, pz: float = 0.) -> list[int]:
         """Paste fresh types, or captured clones, in one object transaction."""
         self._write("paste_clone_count", 0)
         if not clipboard:
@@ -1107,7 +1118,13 @@ class MapDocumentObjects:
                                                index, template, in_map)
                       for oid, (entry, position, index, template, in_map) in zip(ids, surviving)]
         if operations:
-            self._apply_objects(operations, "Paste objects")
+            groups: dict[int, object_layers.CopiedGroup] = {
+                entry.source.objectid: entry.copied_group for entry, *_ in surviving if entry.copied_group is not None}
+            copied_sidecar: sidecars.Sidecar = self.sidecar
+            if groups:
+                mapping: dict[int, int] = {survivor[0].source.objectid: oid for oid, survivor in zip(ids, surviving)}
+                copied_sidecar = object_layers.with_copied_groups(self.sidecar, groups.values(), mapping)
+            self._apply_objects(operations, "Paste objects", copied_sidecar=copied_sidecar)
         self._write("paste_clone_count", sum(in_map for _, _, _, _, in_map in surviving))
         self._notify(NOTHING)      # the paste count; the objects were notified above
         return ids

@@ -265,9 +265,10 @@ def test_group_objects_and_layer_assignments_undo(object_context: AgentContext) 
     assert document.history.entries() == (("Agent: Group objects",), ())
     run_tool(object_context, "set_object_layer", {"ids": [11, 12], "layer": "Scenery"})
     assert document.sidecar.layers == (object_layers.UserLayer("Scenery", (11, 12)),)
-    run_tool(object_context, "set_object_layer", {"ids": [12, 13], "layer": "Details"})
-    assert document.sidecar.layers == (object_layers.UserLayer("Scenery", (11,)),
-                                       object_layers.UserLayer("Details", (12, 13),
+    moved: ToolResult = run_tool(object_context, "set_object_layer", {"ids": [12, 13], "layer": "Details"})
+    assert moved.data["ids"] == moved.data["moved_ids"] == [11, 12, 13]
+    assert document.sidecar.layers == (object_layers.UserLayer("Scenery"),
+                                       object_layers.UserLayer("Details", (11, 12, 13),
                                                                colour=object_layers.user_layer_colour(1)))
     assert document.history.undo_label == "Agent: Set object layer"
     assert document.undo()
@@ -276,6 +277,14 @@ def test_group_objects_and_layer_assignments_undo(object_context: AgentContext) 
     assert document.sidecar.layers == ()
     assert document.undo()
     assert document.sidecar.groups == ()
+
+
+def test_agent_grouping_reports_ids_moved_by_the_majority(object_context: AgentContext) -> None:
+    run_tool(object_context, "set_object_layer", {"ids": [11], "layer": "Walls"})
+    grouped: ToolResult = run_tool(object_context, "group_objects", {"ids": [11, 12, 13], "name": "Gate"})
+    assert grouped.data["ids"] == [11, 12, 13]
+    assert grouped.data["moved_ids"] == [11]
+    assert object_context.document.sidecar.layers == (object_layers.UserLayer("Walls"),)
 
 
 @pytest.mark.parametrize("tool,arguments", [
