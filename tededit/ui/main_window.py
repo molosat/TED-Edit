@@ -124,8 +124,16 @@ SELECTION_COMMANDS = frozenset({"prefabs.save", "object_layers.assign", "object_
 FLAT_NEEDS_HEIGHTFIELD_REASON = "Flat needs a terrain heightfield"
 MAP_CHECK_ERROR_PREFIX = "Map check failed:"
 SAVE_CHECK_WARNING = "Save refused: the map failed its whole-file check"
+# A controller report's level ("info", "notice", "ok", "warning", "error") in the session log; others log as info.
+STATUS_LOG_LEVELS: dict[str, int] = {"warning": logging.WARNING, "error": logging.ERROR}
 
 _LOG: logging.Logger = logging.getLogger(__name__)
+
+
+def editor_settings() -> QSettings:
+    """The editor's settings scope, for code that runs before the window exists (the startup
+    guards in __main__). Built here so tests reach it through the patched main_window.QSettings."""
+    return QSettings("tededit", "tededit")
 
 
 def create_terrain_view(parent):
@@ -991,6 +999,9 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         self.object_status.setText(" | ".join(filter(None, (c.hover_text(c.hovered_id), c.count_text(), ruler))))
 
     def _controller_status(self, level, text):
+        # Every report goes to the session log, so a user's log shows what they were told and when.
+        if text:
+            _LOG.log(STATUS_LOG_LEVELS.get(level, logging.INFO), "Status (%s): %s", level, text)
         # "notice" failures stay in the owning panel, as Legacy shows them today.
         if text and level in ("info", "warning", "error"):
             self.statusBar().showMessage(text)
@@ -1343,6 +1354,14 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
             self._find_game()
             if self._game_generation == generation:
                 self.set_game_folder(None)     # no install found: the previous one's data must not stay
+
+    def show_log_folder(self) -> None:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from ..app_log import log_directory
+        folder: Path = log_directory()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def show_about(self):
         try:
@@ -3954,6 +3973,7 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
             self._terrain_failure_timer.start(0)
 
     def _terrain_failed(self, message):
+        _LOG.error("3D view unavailable: %s", message)
         self._retire_terrain_input()
         self._terrain_failure_timer.stop()
         if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):

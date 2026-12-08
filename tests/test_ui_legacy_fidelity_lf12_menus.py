@@ -168,6 +168,9 @@ ADDITION_ROWS: dict[str, list[str]] = {
         "Macros",
         "Agent bridge",
         "Set up agent..."
+    ],
+    "help": [
+        "Show &log files"
     ]
 }
 
@@ -278,6 +281,9 @@ ADDITION_COMMANDS: dict[str, list[str]] = {
         "cinematic.toggle_look_through",
         "cinematic.camera_track",
         "cinematic.target_track"
+    ],
+    "help": [
+        "help.show_logs"
     ]
 }
 

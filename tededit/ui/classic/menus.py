@@ -308,12 +308,15 @@ class ClassicMenus(QObject):
             command("tool.environment"), command("tool.objects"), None, command("map.compute_shadows"),
             self.remove_teams_action, None, command("file.export_map_preview"), command("map.rotate"), None,
             command("file.test_in_game"), None, self.object_overview_action]
+        original_help: list[QAction | QMenu | None] = [command("help.about")]
+        help_menu: list[QAction | QMenu | None] = [command("help.about"), command("help.show_logs")]
         # LF-D4 keeps the original popup intact. Bookmarks has the same View path in both shells.
         layout: dict[QMenu, list[QAction | QMenu | None]] = {}
         for name, original, current in (("file", original_file, file_menu),
                                          ("edit", original_edit, edit_menu),
                                          ("view", original_view, view_menu),
-                                         ("tools", original_tools, tools_menu)):
+                                         ("tools", original_tools, tools_menu),
+                                         ("help", original_help, help_menu)):
             additions: list[QAction | QMenu | None] = [
                 entry for entry in current if entry is not None and entry not in original]
             menu: QMenu = getattr(window, f"{name}_menu")

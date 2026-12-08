@@ -319,6 +319,8 @@ class SessionController(ToolController):
         Command("hints.reset", "Reset hints", "reset_hints", target_document="none",
                 modern=True),
         Command("help.about", "&About", "about", target_document="none"),
+        Command("help.show_logs", "Show &log files", "show_logs", target_document="none", modern=True,
+                tooltip="Open the folder of TED-Edit's session logs, to attach to a bug report"),
         Command("interface.toggle", "Switch interface", "toggle_interface", target_document="none",
                 shortcut=("Ctrl+Shift+L",), modern=True,
                 legacy_alias="Toggle interface"),
@@ -461,6 +463,9 @@ class SessionController(ToolController):
 
     def about(self):
         return self.host.show_about()
+
+    def show_logs(self) -> None:
+        self.host.show_log_folder()
 
     # Edits that run here.
     def undo(self) -> bool:

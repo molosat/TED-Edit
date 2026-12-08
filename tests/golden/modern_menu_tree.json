@@ -1640,6 +1640,15 @@
     "icon_null": true,
     "status_tip": "About",
     "visible": true
+   },
+   {
+    "text": "Show &log files",
+    "data": "help.show_logs",
+    "shortcuts": [],
+    "checkable": false,
+    "icon_null": true,
+    "status_tip": "Open the folder of TED-Edit's session logs, to attach to a bug report",
+    "visible": true
    }
   ]
  }

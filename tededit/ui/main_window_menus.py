@@ -388,6 +388,7 @@ class MainWindowMenus:
         help_menu = self._add_window_menu("&Help")
         self.help_menu = help_menu
         self.about_action = self._command_action(help_menu, "help.about")
+        self._command_action(help_menu, "help.show_logs")
         self._command_action(None, "brush.smaller")
         self._command_action(None, "brush.larger")
         for command_id, (_, command) in self.controllers.registry.commands():
