@@ -22,16 +22,19 @@ if TYPE_CHECKING:
     from ..gamedata import GameData
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QEvent, QSettings, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QByteArray, QEvent, QObject, QSettings, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QDockWidget, QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow,
-                               QMessageBox, QPushButton, QTabWidget)
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QDialog, QDockWidget, QFileDialog,
+                               QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+                               QTabWidget, QTextEdit, QWidget)
 
 from .. import brushes, collector, grid_lines, kernel, terrain_surface
 from .. import reference_image
 from .. import sidecar as sidecars
 from ..changes import FULL, object_delta
 from ..autosave import AutosaveDeferred, AutosaveStore
+from ..camera_bookmarks import Bookmark, Pose3D
+from ..d3d.camera import EditorCamera, for_document
 from ..d3d.overlays import MAX_FOCUS_RINGS, FocusRings
 from ..document import UNVERIFIED, MapDocument, SaveRefused
 from ..definitions import forget_parsed_xml
@@ -381,6 +384,7 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         self._feature_composite = None
         self._terrain_dirty = True
         self.terrain_view = None
+        self._pending_bookmark_pose_3d: Pose3D | None = None
         self._focus_rings: FocusRings | None = None
         self._focus_ring_cap_reported = False
         self.renderer_failure = ""
@@ -1438,6 +1442,7 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         return True
 
     def _detach_document(self):
+        self._pending_bookmark_pose_3d = None
         self._hide_map_load_overlay()
         tactical = getattr(self.controllers, "tactical", None)
         if tactical is not None:
@@ -3428,6 +3433,17 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
             return True
         return False
 
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        # _command_action installs this on scope="window" command actions: it drops their shortcuts
+        # while a text field has focus, so a menu click can still run the command.
+        if event.type() == QEvent.Type.Shortcut:
+            focus: QWidget | None = QApplication.focusWidget()
+            is_text_editor: bool = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox))
+            is_editable_combo: bool = isinstance(focus, QComboBox) and focus.isEditable()
+            if is_text_editor or is_editable_combo:
+                return True
+        return super().eventFilter(watched, event)
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.ActivationChange and not getattr(self, "_closed", False):
@@ -3904,6 +3920,8 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
                 self._terrain_failed(str(exc))
                 return
         self._sync_terrain()
+        if self._pending_bookmark_pose_3d is not None and self.terrain_view is not None:
+            self._show_bookmark_pose_3d(self._pending_bookmark_pose_3d)
         self._update_cinematic()
         if (self.terrain_view is not None and hasattr(self.terrain_view, 'expect_first_present')
                 and self.interface_switcher.pending is None and not self.renderer_recovery.retry_pending):
@@ -4561,6 +4579,35 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
             return hit
         centre = self.view.mapToScene(self.view.viewport().rect().center())
         return grid_to_world(centre.x(), -centre.y())
+
+    def current_bookmark(self, slot: int) -> Bookmark:
+        world_x: float
+        world_y: float
+        scale: float
+        world_x, world_y, scale = self.view.view_pose()
+        pose: Pose3D | None = None
+        if self.terrain_view is not None:
+            camera: EditorCamera = self.terrain_view.camera
+            target_x: float
+            target_y: float
+            target_z: float
+            target_x, target_y, target_z = map(float, camera.target)
+            pose = Pose3D((target_x, target_y, target_z), camera.pitch_deg, camera.yaw_deg, camera.distance)
+        return Bookmark(slot, (world_x, world_y), scale, pose)
+
+    def show_bookmark(self, mark: Bookmark) -> None:
+        if mark.centre_2d is not None and mark.scale_2d is not None:
+            self.view.show_pose(*mark.centre_2d, mark.scale_2d)
+        if mark.pose_3d is not None:
+            self._show_bookmark_pose_3d(mark.pose_3d)
+
+    def _show_bookmark_pose_3d(self, pose: Pose3D) -> None:
+        if self.terrain_view is None:
+            self._pending_bookmark_pose_3d = pose
+            return
+        camera: EditorCamera = EditorCamera(pose.target, pose.pitch_deg, pose.yaw_deg, pose.distance)
+        self.terrain_view.camera = for_document(camera, self.document)
+        self._pending_bookmark_pose_3d = None
 
     def _terrain_centre_hit(self):
         """The ground under the 3D view centre when the 3D workspace is shown (Decision 9)."""

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Self, TypedDict, Unpack
 
 import numpy as np
 
-from . import kernel, object_layers, protection, reference_image, sidecar as sidecars, spline_groups, verify
+from . import camera_bookmarks, kernel, object_layers, protection, reference_image, sidecar as sidecars, spline_groups, verify
 from .object_categories import UNCATEGORISED
 from . import paths as path_records
 from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids
@@ -653,8 +653,8 @@ _exact_records = None
 def _exact_value(value, depth=0):
     """Whether ``value`` is built only from exact immutable types:
     _EXACT_ATOMS, tuples and frozensets of them, and the sidecar's own
-    frozen dataclasses (those of tededit.sidecar, object_layers, paths and
-    reference_image), the shapes sidecar.read produces. No dict, list or
+    frozen dataclasses (those of tededit.sidecar, object_layers, paths,
+    reference_image and camera_bookmarks), the shapes sidecar.read produces. No dict, list or
     set: a script could change one after it was taken (Ruling R32). Only
     types are inspected and exact containers walked, so no method a script
     defined is called."""
@@ -668,7 +668,7 @@ def _exact_value(value, depth=0):
         return all(_exact_value(item, depth + 1) for item in value)
     if _exact_records is None:
         _exact_records = frozenset(
-            record for module in (sidecars, object_layers, path_records, reference_image)
+            record for module in (sidecars, object_layers, path_records, reference_image, camera_bookmarks)
             for record in vars(module).values()
             if isinstance(record, type) and dataclasses.is_dataclass(record) and record.__module__ == module.__name__
             and record.__dataclass_params__.frozen)

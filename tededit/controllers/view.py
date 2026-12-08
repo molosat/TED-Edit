@@ -1,21 +1,25 @@
 """View state shown by both shells (the design notes recorded test results): layer
-visibility and opacity and elevation colours. Persisted in settings; it
-edits no document."""
+visibility, opacity and elevation colours in settings, and camera bookmarks
+in the map sidecar."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Signal
 from .. import balance, drop_zones, footprints, openness, symmetry_check
+from ..camera_bookmarks import BOOKMARK_SLOTS, Bookmark, bookmark_in, with_bookmark, without_bookmark
+from ..sidecar import UNREADABLE_TEXT, section_unreadable
 from .base import ToolController
 from ..d3d.quality import (DETAIL_CHOICES, DETAIL_POST_EFFECTS_MIN, SHADER_LEVEL_MAX, WATER_LEVEL_MAX,
                            GraphicsQuality, SHADER_CHOICES, WATER_CHOICES, detail_preset)
 from ..model import MapModel
 from ..overlay_style import MODERN_STYLE
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 from .schema import Applicability, Command, NumericPresentation, Setting, StateSource
 
 if TYPE_CHECKING:
+    from ..document import MapDocument
     from ..ui.viewport_input import ViewportSurface
     from . import Controllers
 
@@ -182,6 +186,21 @@ def layer_data(model: MapModel) -> dict[str, object | None]:
             "outside_dim": None if space else model.heights}
 
 
+def _bookmark_availability(controller: ViewController, slot: int | None) -> Applicability:
+    document: MapDocument | None = controller.map_document
+    if document is None:
+        return Applicability.when(False, "Open a map")
+    if document.sidecar.read_failed:
+        return Applicability.when(False, "The map's sidecar could not be read")
+    if document.sidecar.raw_top is not None:
+        return Applicability.when(False, UNREADABLE_TEXT)
+    if section_unreadable(document.sidecar, "bookmarks"):
+        return Applicability.when(False, "The bookmarks section is unreadable or uses a newer format")
+    if slot is not None and bookmark_in(document.sidecar, slot) is None:
+        return Applicability.when(False, f"Bookmark {slot} is empty")
+    return Applicability.when(controller.host is not None, "Open an editor window")
+
+
 class ViewController(ToolController):
     visibility_changed = Signal()
     id = "view"
@@ -196,6 +215,11 @@ class ViewController(ToolController):
           for layer, key in (("objects", "Ctrl+H"), ("passability", "Ctrl+P"), ("wireframe", "Ctrl+W"), ("water", "Ctrl+I"), ("fog", "Ctrl+F"))),
         Command("view.grid_custom", "Custom grid...", "grid_custom", target_document="none",
                 tooltip="Choose the custom grid's step in world units"),
+        *(Command(f"view.bookmark_{operation}_{slot}", f"{label} bookmark {slot}", f"bookmark_{operation}",
+                  availability=partial(_bookmark_availability, slot=None if operation == "save" else slot),
+                  shortcut=(f"{modifier}+{slot}",) if modifier else (), scope="window", handler_args=(slot,))
+          for slot in BOOKMARK_SLOTS
+          for operation, label, modifier in (("save", "Save", "Ctrl"), ("go", "Go to", "Alt"), ("clear", "Clear", ""))),
     )
 
     def __init__(self, hub: Controllers) -> None:
@@ -285,6 +309,25 @@ class ViewController(ToolController):
 
     def toggle_objects(self) -> bool:
         return self.set("objects_visible", not self.get("objects_visible"))
+
+    def bookmark_save(self, slot: int) -> bool:
+        document: MapDocument = self.map_document
+        if document.history.stroke is not None:
+            self.hub.end_stroke()  # A bookmark edit gets its own undo entry.
+        mark: Bookmark = self.host.current_bookmark(slot)
+        return document.set_sidecar(with_bookmark(document.sidecar, mark), label=f"Save bookmark {slot}")
+
+    def bookmark_go(self, slot: int) -> None:
+        document: MapDocument = self.map_document
+        mark: Bookmark | None = bookmark_in(document.sidecar, slot)
+        assert mark is not None, f"Bookmark {slot} must be filled before recall"
+        self.host.show_bookmark(mark)
+
+    def bookmark_clear(self, slot: int) -> bool:
+        document: MapDocument = self.map_document
+        if document.history.stroke is not None:
+            self.hub.end_stroke()
+        return document.set_sidecar(without_bookmark(document.sidecar, slot), label=f"Clear bookmark {slot}")
 
     def _persist(self, name: str) -> None:
         settings = getattr(self.host, "settings", None)

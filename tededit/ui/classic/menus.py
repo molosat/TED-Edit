@@ -308,7 +308,7 @@ class ClassicMenus(QObject):
             command("tool.environment"), command("tool.objects"), None, command("map.compute_shadows"),
             self.remove_teams_action, None, command("file.export_map_preview"), command("map.rotate"), None,
             command("file.test_in_game"), None, self.object_overview_action]
-        # LF-D4 keeps the original popup intact and all additions in one trailing submenu.
+        # LF-D4 keeps the original popup intact. Bookmarks has the same View path in both shells.
         layout: dict[QMenu, list[QAction | QMenu | None]] = {}
         for name, original, current in (("file", original_file, file_menu),
                                          ("edit", original_edit, edit_menu),
@@ -327,7 +327,7 @@ class ClassicMenus(QObject):
                 self.ted_edit_menus[name] = submenu
             submenu = self.ted_edit_menus[name]
             layout[submenu] = additions
-            layout[menu] = [*original, None, submenu]
+            layout[menu] = [*original, None, window.bookmarks_menu, submenu] if name == "view" else [*original, None, submenu]
         panel_toggles = [docks[name].toggleViewAction() for name in PANEL_ORDER if name in docks]
         _arrange_actions(self.panels_menu, [*panel_toggles, self.pages_menu.menuAction(),
                                                    self.panel_separator,

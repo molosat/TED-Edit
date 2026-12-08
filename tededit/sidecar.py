@@ -47,7 +47,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
+from typing import Any
 
+from . import camera_bookmarks
 from . import object_layers
 from . import paths as path_records
 from . import reference_image
@@ -104,6 +106,9 @@ class Sidecar:
     member_maps: tuple = field(default=(), compare=False)
     # M8: the reference image's placement (X8), or None.
     reference: reference_image.Placement | None = None
+    bookmarks: tuple[camera_bookmarks.Bookmark, ...] = ()
+    # Failed reads have no decoded value to preserve in raw_top.
+    read_failed: bool = field(default=False, compare=False)
 
     @cached_property
     def layer_index(self) -> dict[int, object_layers.UserLayer]:
@@ -114,7 +119,7 @@ class Sidecar:
     def empty(self) -> bool:
         return (not self.protect and not self.extra and not self.paths and not self.raw_items
                 and self.raw_top is None and not self.groups and not self.layers and not self.auto_layers
-                and not self.raw_members and self.reference is None)
+                and not self.raw_members and self.reference is None and not self.bookmarks)
 
 
 @dataclass(frozen=True)
@@ -214,6 +219,8 @@ def to_json(sidecar: Sidecar, *, roster=None, map_digest=None) -> dict:
         data["layers"] = object_layers.layers_to_json(sidecar, proofs, maps.get("layers"))
     if sidecar.reference is not None:
         data["reference"] = reference_image.placement_to_json(sidecar.reference)
+    if sidecar.bookmarks:
+        data["bookmarks"] = camera_bookmarks.bookmarks_to_json(sidecar.bookmarks)
     return data
 
 
@@ -292,7 +299,7 @@ def from_json(data) -> tuple[Sidecar, tuple[str, ...]]:
     """(sidecar, reasons) from a decoded JSON value; bad entries are dropped
     with one reason, an unreadable value gives an empty sidecar."""
     if not isinstance(data, dict):
-        return Sidecar(), ("not a JSON object",)
+        return Sidecar(read_failed=True), ("not a JSON object",)
     raw = json.dumps(data, sort_keys=True)
     version = data.get("format", FORMAT)
     # Not read: the whole file is kept exactly and written back as it was
@@ -383,6 +390,19 @@ def _read_reference(data, context):
     return {"reference": placement}
 
 
+def _read_bookmarks(data: dict[str, object], context: dict[str, Any]) -> dict[str, tuple[camera_bookmarks.Bookmark, ...]] | None:
+    value: object = data["bookmarks"]
+    bookmarks: tuple[camera_bookmarks.Bookmark, ...] | None = camera_bookmarks.bookmarks_from_json(value)
+    if bookmarks is None:
+        version: object = value.get("format") if isinstance(value, dict) else None
+        context["reasons"].append(
+            f"bookmarks format {version} is newer than this editor reads; kept as written"
+            if _is_int(version) and version > camera_bookmarks.BOOKMARKS_FORMAT
+            else "the bookmarks section is not readable; kept as written")
+        return None
+    return {"bookmarks": bookmarks}
+
+
 # The state of a sidecar file: the SHA-256 of its bytes, ABSENT when there is
 # no file, or None when it could not be read (unknown).
 ABSENT = "absent"
@@ -406,16 +426,16 @@ def read_state(path) -> tuple[Sidecar, tuple[str, ...], str | None]:
     except FileNotFoundError:
         return Sidecar(), (), ABSENT
     except OSError as exc:
-        return Sidecar(), (f"Sidecar {path.name} ignored: {exc}",), None
+        return Sidecar(read_failed=True), (f"Sidecar {path.name} ignored: {exc}",), None
     state = state_of(raw)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        return Sidecar(), (f"Sidecar {path.name} ignored: {exc}",), state
+        return Sidecar(read_failed=True), (f"Sidecar {path.name} ignored: {exc}",), state
     try:
         data = json.loads(text)
     except ValueError:
-        return Sidecar(), (f"Sidecar {path.name} ignored: not valid JSON",), state
+        return Sidecar(read_failed=True), (f"Sidecar {path.name} ignored: not valid JSON",), state
     sidecar, reasons = from_json(data)
     return sidecar, tuple(f"Sidecar {path.name}{'' if _partial(reason) else ' ignored'}: {reason}"
                           for reason in reasons), state
@@ -626,3 +646,5 @@ register(Section("groups", _read_groups, _groups_bound, _harden_groups))
 register(Section("layers", _read_layers, _layers_bound, _harden_layers))
 # M8: the reference image (X8) holds nothing bound to the map bytes.
 register(Section("reference", _read_reference, lambda sidecar: False, lambda sidecar, reason: sidecar))
+# Camera poses can be recalled even after the map bytes change.
+register(Section("bookmarks", _read_bookmarks, lambda sidecar: False, lambda sidecar, reason: sidecar))

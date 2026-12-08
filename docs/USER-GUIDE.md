@@ -97,6 +97,10 @@ Press `F` or use **View > Fit** to see the whole map. In **3D View**, left-drag 
 or `Shift`+left-drag to pan, and wheel to zoom. With focus in the 3D view, `R` resets its navigation
 camera.
 
+Use **View > Bookmarks** to go to, save or clear slots 1–9. Each slot stores the 2D centre and zoom
+and the 3D camera if it has been opened. Bookmarks are saved with the map's sidecar, and saving or
+clearing a slot can be undone. Bookmark shortcuts work outside text fields.
+
 Check the cursor readout for world position, terrain height, texture slot, slope and passability.
 Below the water table it also gives water depth. On land it can name the objects or shields blocking
 the ground under the cursor.
@@ -566,6 +570,8 @@ limits.
 | `Ctrl+Shift+L` | Switch between Modern and Legacy. |
 | `Ctrl+F1` to `Ctrl+F4` | Texture, height, scene and object tools, respectively. |
 | `F` | Fit the 2D map in the view. |
+| `Ctrl+1` to `Ctrl+9` | Save a camera bookmark. |
+| `Alt+1` to `Alt+9` | Recall a camera bookmark. |
 | `Space` | Hold in 3D for **Game camera**. |
 | `[` / `]` | Decrease / increase brush size. |
 | `Enter` / `Esc` | Apply / cancel a pending shape or placement preview. |

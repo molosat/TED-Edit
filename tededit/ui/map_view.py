@@ -2865,6 +2865,27 @@ class MapView(QGraphicsView):
         if rect is not None:
             self.centerOn(rect.center())
 
+    def view_pose(self) -> tuple[float, float, float]:
+        centre: QPointF = self.mapToScene(self.viewport().rect().center())
+        world_x: float
+        world_y: float
+        world_x, world_y = grid_to_world(centre.x(), -centre.y())
+        return world_x, world_y, self.transform().m11()
+
+    def show_pose(self, x: float, y: float, scale: float) -> None:
+        grid_x: float
+        grid_y: float
+        grid_x, grid_y = world_to_grid(x, y)
+        bounds: QRectF = self._content_rect
+        scene_x: float = min(bounds.right(), max(bounds.left(), grid_x))
+        scene_y: float = min(bounds.bottom(), max(bounds.top(), -grid_y))
+        self.setTransform(QTransform.fromScale(scale, scale))
+        self._set_navigation_bounds()
+        self.centerOn(scene_x, scene_y)
+        # The integer scroll bars round centreOn, which can put an edge pose outside the map.
+        centre: QPointF = self.mapToScene(self.viewport().rect().center())
+        self.translate(centre.x() - scene_x, centre.y() - scene_y)
+
     def fit_objects(self, objects: tuple[ObjectInfo, ...]) -> None:
         positions: list[tuple[float, float]] = [world_to_grid(*placed.position[:2]) for placed in objects
                                                 if all(map(math.isfinite, placed.position[:2]))]

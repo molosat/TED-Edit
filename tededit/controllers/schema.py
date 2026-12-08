@@ -219,13 +219,14 @@ class Command:
     shortcut: tuple = ()
     legacy_alias: str | None = None
     modern: bool = False
-    scope: str = "global"
+    scope: str = "global"                 # "window" also suppresses shortcuts in text editors
     tooltip: str | None = None             # the trigger's tooltip and the menu status tip; the label when None
     # The availability reads the view: its camera or centre (Place at view
     # centre). No setting announces a camera move, so the window calls
     # Controllers.view_moved() once per turn after the view moves (navigation,
     # look-through playback, a view switch) and binders re-check these only.
     reads_view: bool = False
+    handler_args: tuple[object, ...] = ()  # arguments fixed by this command, not supplied by its caller
 
     @property
     def plain_label(self) -> str:
@@ -303,7 +304,7 @@ class Registry:
         self._settings.update(settings)
         self._commands.update(commands)
         for command in controller.COMMANDS:
-            if command.scope not in ("global", "viewport"):
+            if command.scope not in ("global", "window", "viewport"):
                 raise SchemaError(f"Invalid scope for {command.id}")
             for key in command.shortcut:
                 pieces = _sequence(key).split("+")
@@ -344,7 +345,7 @@ class Registry:
         if not state.enabled:
             controller.report("warning", state.reason or f"{command.label} is unavailable")
             return None
-        return getattr(controller, command.handler)(**parameters)
+        return getattr(controller, command.handler)(*command.handler_args, **parameters)
 
     def bindings(self) -> dict[str, list[tuple]]:
         result = {}
@@ -358,7 +359,7 @@ class Registry:
             raise SchemaError(f"Duplicate or empty gesture id: {entry.id}")
         if entry.command_id is not None and entry.command_id not in self._commands:
             raise SchemaError(f"{entry.id}: unknown command {entry.command_id}")
-        if entry.scope not in ("global", "viewport"):
+        if entry.scope not in ("global", "window", "viewport"):
             raise SchemaError(f"{entry.id}: invalid scope")
         self._gestures[entry.id] = entry
 

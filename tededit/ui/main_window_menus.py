@@ -4,6 +4,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import QMenu
+from ..camera_bookmarks import BOOKMARK_SLOTS, Bookmark
 from ..controllers.schema import Applicability, Command
 from ..controllers.view import OUTSIDE_DIM_LABEL
 from .object_menu import GROUP_COMMANDS, LAYER_MENU, SELECT_BY_MENU
@@ -77,6 +78,8 @@ class MainWindowMenus:
         else:
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             self.addAction(action)
+            if command.scope == "window":
+                action.installEventFilter(self)
         if menu is not None:
             menu.addAction(action)
         self.command_actions[command_id] = action
@@ -265,6 +268,14 @@ class MainWindowMenus:
         view_menu.addAction(self.key_hints_action)
         self._command_action(view_menu, "view.fit")
         self.map_camera_action = self._command_action(view_menu, "view.map_camera")
+        self.bookmarks_menu: QMenu = view_menu.addMenu("Bookmarks")
+        for slot in BOOKMARK_SLOTS:
+            slot_menu: QMenu = self.bookmarks_menu.addMenu(str(slot))
+            slot_menu.setToolTipsVisible(True)
+            for operation, label in (("go", "Go to"), ("save", "Save here"), ("clear", "Clear")):
+                action: QAction = self._command_action(slot_menu, f"view.bookmark_{operation}_{slot}")
+                action.setText(label)
+        self.bookmarks_menu.aboutToShow.connect(self._on_bookmarks_menu_about_to_show)
         camera_menu = view_menu.addMenu("Camera")
         self.camera_menu = camera_menu
         self.camera_mode_actions = {}
@@ -382,6 +393,13 @@ class MainWindowMenus:
         for command_id, (_, command) in self.controllers.registry.commands():
             if command_id not in self.command_actions and (command.shortcut or command_id.startswith("camera.")):
                 self._command_action(None, command_id)
+
+    def _on_bookmarks_menu_about_to_show(self) -> None:
+        bookmarks: tuple[Bookmark, ...] = () if self.document is None else self.document.sidecar.bookmarks
+        filled_slots: set[int] = {mark.slot for mark in bookmarks}
+        slot_action: QAction
+        for slot, slot_action in zip(BOOKMARK_SLOTS, self.bookmarks_menu.actions()):
+            slot_action.setText(f"{slot} (saved)" if slot in filled_slots else str(slot))
 
     def _make_profiles_menu(self, settings_menu):
         """Settings > Profiles (X6): one checkable action per profile (an
