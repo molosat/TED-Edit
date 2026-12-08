@@ -55,6 +55,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 - **Native terrain blend uploads** (`native/tedrender/tedrender.cpp`) — reuses one staging texture per size and format; device loss clears it.
 - **Graphics quality** (`tededit/d3d/quality.py`, `controllers/view.py`) — the immutable quality request and preset; changes recreate the renderer's resources.
 - **OpenGL fallback renderer** (`tededit/ui/terrain3d.py`) — the 3D view when Direct3D 9 cannot start. Frozen: new rendering features go to Direct3D 9 only.
+- **Direct3D 9 crash guard and crash log** (`tededit/ui/renderer_crash_guard.py`, `tededit/crash_log.py`) — a lock file held while Direct3D 9 runs; a launch that finds it left by a dead session switches to OpenGL. Native crash stacks go to `%LOCALAPPDATA%\TED-Edit\crash.log`.
 - **Map previews** (`tededit/rendered_preview.py`, `tededit/map_preview.py`) — the top-down rendered preview export and the original 256 x 256 TGA preview.
 
 ## Agent ([platform](architecture/agent.md), [editing tools](architecture/agent-tools.md), [map generation](architecture/agent-map-generation.md))
