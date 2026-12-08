@@ -73,6 +73,10 @@ def test_narrow_pane_can_widen_to_show_original_controls(
     pane.select_page(page_id)
     app.processEvents()
     separator_width_px: int = classic_style().pixelMetric(QStyle.PixelMetric.PM_DockWidgetSeparatorExtent)
+    # The user can still narrow the pane to the original editor's footprint.
+    window.resizeDocks([pane], [NARROW_PANE_WIDTH_PX - separator_width_px - VIEWPORT_FRAME_WIDTH_PX],
+                       Qt.Orientation.Horizontal)
+    app.processEvents()
     assert pane.width() + separator_width_px + VIEWPORT_FRAME_WIDTH_PX == NARROW_PANE_WIDTH_PX
     window.resizeDocks([pane], [WIDE_PANE_WIDTH_PX], Qt.Orientation.Horizontal)
     app.processEvents()

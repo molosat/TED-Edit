@@ -1,5 +1,5 @@
 """Visit every Classic page in isolated Qt processes at supported display scales.
-Original template controls intentionally clip behind the narrow, scrolling pane.
+At the default pane width every page shows whole, with no sideways scroll bar.
 """
 
 from collections.abc import Callable
@@ -35,8 +35,8 @@ WINDOWS_FONT_DIR: Path = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 def assert_controls_fit(page: ClassicPage) -> None:
     viewport: QWidget = page.viewport()
-    assert page.horizontalScrollBar().isVisible()
-    assert page.widget().width() > viewport.width()
+    assert not page.horizontalScrollBar().isVisible(), page.spec.id
+    assert page.widget().width() <= viewport.width(), (page.spec.id, page.widget().width(), viewport.width())
     for control in page.widget().findChildren(QWidget):
         if not control.isVisibleTo(page):
             continue

@@ -20,6 +20,7 @@ from test_ui_shells import app, fake_3d, make_map, make_window, map_window  # no
 OLD_QT_STATE_VERSION = 1
 CLASSIC_QT_STATE_VERSION = 2
 RESIZED_PANE_WIDTH_PX = 340
+ORIGINAL_PANE_WIDTH_PX = 186        # the original editor's pane, saved by TED-Edit 0.1.0
 WIDTH_TOLERANCE_PX = 2
 FLOATING_WIDTH_PX = 350
 FLOATING_HEIGHT_PX = 300
@@ -52,6 +53,19 @@ def test_version_1_layout_is_ignored(make_window: Callable[[], MainWindow], app:
     saved: QByteArray = reopened.settings.value("windowState")
     assert saved != old_layout
     assert reopened.shell.restore_layout(saved)
+
+
+def test_saved_narrow_pane_opens_at_the_default_width(
+    make_window: Callable[[], MainWindow], app: QApplication,
+) -> None:
+    window: MainWindow = make_window()
+    window.resizeDocks([window.shell.tool_pane], [ORIGINAL_PANE_WIDTH_PX], Qt.Orientation.Horizontal)
+    app.processEvents()
+    assert window.shell.tool_pane.width() < DEFAULT_PANE_DOCK_WIDTH_PX - WIDTH_TOLERANCE_PX
+    window._save_layout()
+    reopened: MainWindow = make_window()
+    assert reopened.layout_restored[1]
+    assert abs(reopened.shell.tool_pane.width() - DEFAULT_PANE_DOCK_WIDTH_PX) <= WIDTH_TOLERANCE_PX
 
 
 def test_reset_layout(map_window: MainWindow, app: QApplication) -> None:
