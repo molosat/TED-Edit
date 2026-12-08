@@ -118,6 +118,15 @@ def steep_mask(heights, rows, cols, *, border=True):
     return steep | _border(heights.shape, rows, cols) if border else steep
 
 
+def steep_samples(heights: np.ndarray, rows: slice, cols: slice, sample_mask: np.ndarray) -> np.ndarray:
+    """Apply the slope rule at masked vertices of a clipped window, without the border band."""
+    normal_x: np.ndarray
+    normal_y: np.ndarray
+    normal_z: np.ndarray
+    normal_x, normal_y, normal_z = _normals(heights, rows, cols)
+    return _quantised_z(normal_x[sample_mask], normal_y[sample_mask], normal_z[sample_mask]) < nz_limit()
+
+
 def nz_limit():
     """The kernel's Reset threshold on the quantised normal's z (0.96)."""
     return _constants()[1]

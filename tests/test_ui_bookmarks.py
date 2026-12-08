@@ -19,6 +19,7 @@ from tededit.ui.main_window import MainWindow
 from tededit.ui.map_view import MapView
 from tededit.ui.view_host import WORKSPACE_2D, WORKSPACE_3D
 
+from test_camera_bookmarks import UNSAFE_2D_SCALE_RATIO
 from test_ui_interface_switch import switch
 from test_ui_shells import FakeTerrainView, app, fake_3d, make_map, make_window  # noqa: F401 (fixtures)
 
@@ -62,6 +63,21 @@ def test_saving_and_clearing_are_undo_steps(bookmark_window: MainWindow) -> None
 def test_empty_slot_go_is_unavailable_with_reason(bookmark_window: MainWindow) -> None:
     state: Applicability = bookmark_window.controllers.registry.state("view.bookmark_go_5")
     assert not state.enabled and "empty" in state.reason.lower()
+
+
+@pytest.mark.parametrize("scale_ratio", [UNSAFE_2D_SCALE_RATIO, float("inf")])
+def test_bookmark_save_refuses_an_invalid_camera_scale(
+    bookmark_window: MainWindow, monkeypatch: pytest.MonkeyPatch, scale_ratio: float,
+) -> None:
+    document: MapDocument = bookmark_window.document
+    registry: Registry = bookmark_window.controllers.registry
+    assert registry.run("view.bookmark_save_1")
+    saved: Bookmark | None = bookmark_in(document.sidecar, 1)
+    undo_depth: int = len(document.history.labels)
+    monkeypatch.setattr(bookmark_window, "current_bookmark", lambda slot: Bookmark(slot, (0.0, 0.0), scale_ratio, None))
+    assert not registry.run("view.bookmark_save_1")
+    assert bookmark_in(document.sidecar, 1) == saved
+    assert len(document.history.labels) == undo_depth
 
 
 def test_centre_outside_the_map_clamps(bookmark_window: MainWindow) -> None:

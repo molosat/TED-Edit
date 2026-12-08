@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -12,11 +12,13 @@ from PySide6.QtWidgets import QApplication
 from editing_helpers import (  # noqa: F401
     app, big_map, fake_3d, flat_map, hub, legacy_window, make_editable_map, make_window,
 )
+from tededit.brushes import BrushTip
 from tededit.controllers import Controllers
 from tededit.controllers.schema import Registry
 from tededit.controllers.terrain import StrokeEngine
 from tededit.document import MapDocument
 from tededit.raster import grid_to_world
+from tededit.shaping import CELL
 from tededit.templates import TemplateChoice
 from tededit.ui.main_window import MainWindow
 from tededit.ui.map_view import MapView
@@ -28,6 +30,11 @@ START_GRID = (10, 10)
 END_GRID = (60, 10)
 MIDPOINT_CELL = (10, 35)
 OFF_LINE_CELL = (40, 35)
+EDGE_BRUSH_RADIUS_WORLD = 120.0
+EDGE_HIT_RADIUS_RATIO = 0.5
+EDGE_TEST_VIEW_SCALE_RATIO = 2.0
+TEXTURE_PAINT_SLOT = 1
+TIP_SIDE_PX = 4
 
 
 def test_finished_stroke_sets_the_family_last_point(hub: Controllers) -> None:
@@ -112,6 +119,48 @@ def test_2d_shift_click_falls_back_then_draws_a_line(
     assert view._feature_overlays.stroke_line is None
     QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.ShiftModifier, end)
     assert len(big_map.history.labels) == 2 and big_map.heights[MIDPOINT_CELL] > 0
+
+
+def test_2d_shift_click_outside_the_map_paints_to_the_edge(
+    legacy_window: MainWindow, app: QApplication, big_map: MapDocument,
+) -> None:
+    window: MainWindow = legacy_window
+    window.view_host.show_workspace("2d")
+    window.controllers.session_controller.set("tool", "Raise")
+    assert window.controllers.height.set("radius", EDGE_BRUSH_RADIUS_WORLD)
+    app.processEvents()
+    view: MapView = window.view
+    view.show_pose(*grid_to_world(*START_GRID), EDGE_TEST_VIEW_SCALE_RATIO)
+    start: QPoint = view.mapFromScene(view.grid_to_scene(*START_GRID))
+    outside_x_grid: float = -EDGE_HIT_RADIUS_RATIO * EDGE_BRUSH_RADIUS_WORLD / CELL
+    end: QPoint = view.mapFromScene(view.grid_to_scene(outside_x_grid, START_GRID[1]))
+    assert view.viewport().rect().contains(end) and view.pick_terrain(QPointF(end)) is None
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, start)
+    assert big_map.heights[START_GRID[1], 0] == 0
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.ShiftModifier, end)
+    assert big_map.heights[START_GRID[1], 0] > 0
+
+
+def test_texture_shift_click_paints_a_line_with_a_height_image_enabled(
+    legacy_window: MainWindow, app: QApplication, big_map: MapDocument,
+) -> None:
+    window: MainWindow = legacy_window
+    window.view_host.show_workspace("2d")
+    window.controllers.session_controller.set("tool", "Raise")
+    tip_pixels: np.ndarray = np.ones((TIP_SIDE_PX, TIP_SIDE_PX), dtype=np.float32)
+    window.controllers.height.tip = BrushTip(tip_pixels, "test image")
+    assert window.controllers.height.set("tip_enabled", True)
+    window.controllers.session_controller.set("tool", "Paint texture")
+    window.controllers.texture.set("slot", TEXTURE_PAINT_SLOT)
+    app.processEvents()
+    assert window.controllers.height.tip_active()
+    view: MapView = window.view
+    start: QPoint = view.mapFromScene(view.grid_to_scene(*START_GRID))
+    end: QPoint = view.mapFromScene(view.grid_to_scene(*END_GRID))
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, start)
+    assert big_map.layers[MIDPOINT_CELL] == 0
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.ShiftModifier, end)
+    assert big_map.layers[MIDPOINT_CELL] == TEXTURE_PAINT_SLOT
 
 
 def test_3d_shift_previews_and_ctrl_shift_inverts(

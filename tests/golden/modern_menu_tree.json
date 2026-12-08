@@ -829,6 +829,335 @@
     "visible": true
    },
    {
+    "menu": "Bookmarks",
+    "items": [
+     {
+      "menu": "1",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_1",
+        "shortcuts": [
+         "Alt+1"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 1",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_1",
+        "shortcuts": [
+         "Ctrl+1"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 1",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_1",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 1",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "2",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_2",
+        "shortcuts": [
+         "Alt+2"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 2",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_2",
+        "shortcuts": [
+         "Ctrl+2"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 2",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_2",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 2",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "3",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_3",
+        "shortcuts": [
+         "Alt+3"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 3",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_3",
+        "shortcuts": [
+         "Ctrl+3"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 3",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_3",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 3",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "4",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_4",
+        "shortcuts": [
+         "Alt+4"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 4",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_4",
+        "shortcuts": [
+         "Ctrl+4"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 4",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_4",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 4",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "5",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_5",
+        "shortcuts": [
+         "Alt+5"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 5",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_5",
+        "shortcuts": [
+         "Ctrl+5"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 5",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_5",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 5",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "6",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_6",
+        "shortcuts": [
+         "Alt+6"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 6",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_6",
+        "shortcuts": [
+         "Ctrl+6"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 6",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_6",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 6",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "7",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_7",
+        "shortcuts": [
+         "Alt+7"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 7",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_7",
+        "shortcuts": [
+         "Ctrl+7"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 7",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_7",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 7",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "8",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_8",
+        "shortcuts": [
+         "Alt+8"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 8",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_8",
+        "shortcuts": [
+         "Ctrl+8"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 8",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_8",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 8",
+        "visible": true
+       }
+      ]
+     },
+     {
+      "menu": "9",
+      "items": [
+       {
+        "text": "Go to",
+        "data": "view.bookmark_go_9",
+        "shortcuts": [
+         "Alt+9"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Go to bookmark 9",
+        "visible": true
+       },
+       {
+        "text": "Save here",
+        "data": "view.bookmark_save_9",
+        "shortcuts": [
+         "Ctrl+9"
+        ],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Save bookmark 9",
+        "visible": true
+       },
+       {
+        "text": "Clear",
+        "data": "view.bookmark_clear_9",
+        "shortcuts": [],
+        "checkable": false,
+        "icon_null": true,
+        "status_tip": "Clear bookmark 9",
+        "visible": true
+       }
+      ]
+     }
+    ]
+   },
+   {
     "menu": "Camera",
     "items": [
      {

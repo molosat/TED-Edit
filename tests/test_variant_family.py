@@ -18,3 +18,9 @@ def test_family_members_are_natural_sorted_and_limited_to_candidates() -> None:
     assert family_members("TREE_2", (*names, "TREE_2")) == (
         "TREE_01", "TREE_02", "TREE_2", "TREE_10",
     )
+
+
+def test_unseparated_letter_variants_require_a_case_boundary() -> None:
+    assert family_members("RockA", ("RockB", "Rock_A", "Rock", "RockA")) == ("RockA", "RockB", "Rock_A")
+    assert family_key("TREE") is None
+    assert family_key("A") is None

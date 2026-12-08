@@ -26,7 +26,7 @@ whoever owns it.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING
 
@@ -109,17 +109,20 @@ def zones(document: MapDocument, types: TypeTable) -> tuple[Zone, ...]:
     found: list[Zone] = []
     for map_object in document.objects:
         value: float | None = types.zone_radius(map_object.type_crc)
-        if value is None:
+        capture_radius: float | None = types.capture_radius(map_object.type_crc) if kind == DROP else None
+        # A zero or missing drop radius draws no drop ring, but the capture circle still applies.
+        has_drop_ring: bool = value is not None and value > 0
+        if not has_drop_ring and capture_radius is None:
             continue
         x_world, y_world = float(map_object.position[0]), float(map_object.position[1])
         if not (math.isfinite(x_world) and math.isfinite(y_world)):
             continue
-        zone = Zone(int(map_object.objectid), types.lookup(map_object.type_crc)[0], x_world, y_world, value, kind)
-        found.append(zone)
-        if kind == DROP:
-            capture_radius: float | None = types.capture_radius(map_object.type_crc)
-            if capture_radius is not None:
-                found.append(replace(zone, radius=capture_radius, kind=CAPTURE))
+        object_id: int = int(map_object.objectid)
+        name: str = types.lookup(map_object.type_crc)[0]
+        if has_drop_ring:
+            found.append(Zone(object_id, name, x_world, y_world, value, kind))
+        if capture_radius is not None:
+            found.append(Zone(object_id, name, x_world, y_world, capture_radius, CAPTURE))
     return tuple(found)
 
 

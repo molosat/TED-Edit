@@ -536,7 +536,7 @@ class MapDocumentSave:
         digest, data, on_disk = self._target_sidecar(path)
         seen = digest                   # the target's state after this phase
         disk_records = sidecars.bound(on_disk)
-        if data is not None and sidecars.unreadable_sections(on_disk):
+        if data is not None and sidecars.unreadable_sections(on_disk, map_bound_only=True):
             if not own:
                 raise SaveRefused("sidecar-foreign", f"{path.name} beside {target.name} was written by a newer "
                                   "TED-Edit (or cannot be read); save under another name")

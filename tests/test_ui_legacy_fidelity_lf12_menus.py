@@ -306,7 +306,8 @@ def test_original_rows_and_trailing_ted_edit_submenu(
         assert menu_rows(menu) == ORIGINAL_ROWS[name]
         assert name not in menus.ted_edit_menus
         return
-    assert menu_rows(menu) == [*ORIGINAL_ROWS[name], "---", "TED-Edit"]
+    extra_rows: list[str] = ["Bookmarks"] if name == "view" else []
+    assert menu_rows(menu) == [*ORIGINAL_ROWS[name], "---", *extra_rows, "TED-Edit"]
     submenu: QMenu = menus.ted_edit_menus[name]
     assert menu.actions()[-1].menu() is submenu
     assert menu_rows(submenu) == ADDITION_ROWS[name]

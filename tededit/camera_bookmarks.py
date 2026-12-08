@@ -13,6 +13,12 @@ BOOKMARK_SLOTS: range = range(1, 10)
 BOOKMARKS_FORMAT = 1
 CENTRE_AXES = 2
 TARGET_AXES = 3
+MIN_2D_WHEEL_SCALE_FACTOR = 0.02
+MAX_2D_WHEEL_SCALE_FACTOR = 256.0
+# Fit can zoom past the wheel limits for very large or small maps.
+FIT_SCALE_HEADROOM_FACTOR = 8.0
+MIN_2D_BOOKMARK_SCALE_FACTOR = 1e-6
+MAX_2D_BOOKMARK_SCALE_FACTOR = MAX_2D_WHEEL_SCALE_FACTOR * FIT_SCALE_HEADROOM_FACTOR
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,10 @@ def bookmarks_to_json(items: tuple[Bookmark, ...]) -> dict[str, object]:
     return {"format": BOOKMARKS_FORMAT, "items": [asdict(item) for item in items]}
 
 
+def is_valid_bookmark(bookmark: Bookmark) -> bool:
+    return _bookmark_from_json(asdict(bookmark)) is not None
+
+
 def bookmarks_from_json(value: object) -> tuple[Bookmark, ...] | None:
     # Unknown fields or conflicting slots hold the whole section so a save cannot erase them.
     if not isinstance(value, dict) or value.keys() != {"format", "items"}:
@@ -81,7 +91,8 @@ def _bookmark_from_json(value: object) -> Bookmark | None:
     centre: object = value["centre_2d"]
     scale: object = value["scale_2d"]
     if centre is not None or scale is not None:
-        is_valid_scale: bool = _is_finite_number(scale) and scale > 0
+        is_valid_scale: bool = (_is_finite_number(scale)
+                                and MIN_2D_BOOKMARK_SCALE_FACTOR <= scale <= MAX_2D_BOOKMARK_SCALE_FACTOR)
         if not _is_finite_vector(centre, CENTRE_AXES) or not is_valid_scale:
             return None
         centre = tuple(centre)
@@ -100,7 +111,8 @@ def _pose_from_json(value: object) -> Pose3D | None:
     distance: object = value["distance"]
     if not _is_finite_vector(target, TARGET_AXES):
         return None
-    if not all(map(_is_finite_number, (pitch_deg, yaw_deg, distance))) or distance <= 0:
+    # A full 3D wheel zoom-in parks the camera at distance 0, a pose worth keeping.
+    if not all(map(_is_finite_number, (pitch_deg, yaw_deg, distance))) or distance < 0:
         return None
     return Pose3D(tuple(target), pitch_deg, yaw_deg, distance)
 

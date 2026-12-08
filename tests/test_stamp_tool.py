@@ -15,7 +15,8 @@ from tededit.controllers.base import Prompts
 from tededit.document import MapDocument
 from tededit.session import Session
 from tededit.shaping import CELL, ShapeOverlay
-from tededit import kernel
+from tededit import kernel, sidecar
+from tededit.controllers.shaping import ShapeController
 from tededit.ui.main_window import MainWindow
 from test_ui_interface_switch import switch
 from test_ui_shaping import click, pixel, shape_window, shell, use  # noqa: F401
@@ -71,6 +72,24 @@ def test_protect_region_and_live_mirror_apply(hub: Controllers, big_map: MapDocu
     assert big_map.heights[row, mirrored_col] == big_map.heights[row, col]
     assert np.array_equal(big_map.heights[:row - 1], before[:row - 1])
     assert big_map.history.labels[-1] == "Hill"
+
+
+def test_crater_refuses_unreadable_protect_regions(hub: Controllers, big_map: MapDocument) -> None:
+    region = sidecar.ProtectRegion("Keep ground", PROTECT_BOX_WORLD)
+    payload: dict[str, object] = sidecar.to_json(sidecar.Sidecar(protect=(region,)))
+    payload["format"] = sidecar.FORMAT + 1
+    unreadable: sidecar.Sidecar
+    unreadable, _ = sidecar.from_json(payload)
+    assert unreadable.raw_top is not None
+    assert big_map.set_sidecar(unreadable, label="Load newer Protect regions")
+    hub.session_controller.set("tool", "Stamp")
+    hub.shape.set("stamp_shape", "Crater")
+    reports: list[tuple[str, str]] = []
+    hub.shape.status.connect(lambda level, message: reports.append((level, message)))
+    before: np.ndarray = big_map.heights.copy()
+    assert not hub.shape.stamp_apply(*CENTRE_WORLD)
+    np.testing.assert_array_equal(big_map.heights, before)
+    assert reports[-1] == ("warning", "Crater not applied: Protect regions could not be read")
 
 
 def test_turn_commands_only_with_stamp(hub: Controllers) -> None:
@@ -143,6 +162,23 @@ def test_three_dimensional_shift_click_stamps_once(shape_window: MainWindow, fla
     assert preview is not None and preview.outline and preview.contours and preview.surface is not None
     click(shape_window, *centre_world, Qt.ShiftModifier)
     assert flat_map.history.labels == ("Crater",)
+
+
+def test_stamp_hover_survives_apply_undo_and_redo(shape_window: MainWindow, flat_map: MapDocument) -> None:
+    use(shape_window, "Stamp")
+    shape: ShapeController = shape_window.controllers.shape
+    shape.set("stamp_shape", "Mesa")
+    centre_world = (320.0, 320.0)
+    shape.stamp_hover(*centre_world)
+    assert shape.stamp_apply(*centre_world)
+    assert flat_map.history.labels == ("Mesa",)
+    assert shape._stamp_centre == centre_world and shape.stamp_cliff_note()
+    shape_window.undo()
+    assert shape._stamp_centre == centre_world and shape.stamp_cliff_note()
+    shape_window.redo()
+    assert shape._stamp_centre == centre_world and shape.stamp_cliff_note()
+    shape_window.terrain_view.input.focus_out()
+    assert shape._stamp_centre is None and not shape.stamp_cliff_note()
 
 
 def test_two_dimensional_click_and_window_shortcuts(

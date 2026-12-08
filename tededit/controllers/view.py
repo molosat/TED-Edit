@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Signal
 from .. import balance, drop_zones, footprints, openness, symmetry_check
-from ..camera_bookmarks import BOOKMARK_SLOTS, Bookmark, bookmark_in, with_bookmark, without_bookmark
+from ..camera_bookmarks import BOOKMARK_SLOTS, Bookmark, bookmark_in, is_valid_bookmark, with_bookmark, without_bookmark
 from ..sidecar import UNREADABLE_TEXT, section_unreadable
 from .base import ToolController
 from ..d3d.quality import (DETAIL_CHOICES, DETAIL_POST_EFFECTS_MIN, SHADER_LEVEL_MAX, WATER_LEVEL_MAX,
@@ -315,6 +315,9 @@ class ViewController(ToolController):
         if document.history.stroke is not None:
             self.hub.end_stroke()  # A bookmark edit gets its own undo entry.
         mark: Bookmark = self.host.current_bookmark(slot)
+        if not is_valid_bookmark(mark):
+            self.report("warning", "Bookmark not saved: camera pose is out of range or non-finite")
+            return False
         return document.set_sidecar(with_bookmark(document.sidecar, mark), label=f"Save bookmark {slot}")
 
     def bookmark_go(self, slot: int) -> None:

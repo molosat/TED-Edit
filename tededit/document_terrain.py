@@ -54,7 +54,7 @@ class MapDocumentTerrain:
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
         if not join_stroke:
             self._require_no_stroke("Finish the stroke before transforming the map", script_message=TRANSFORM_IN_SCRIPT)
-        if operation.kind in sidecars.DROPS_RECORDS and sidecars.unreadable_sections(self.sidecar):
+        if operation.kind in sidecars.DROPS_RECORDS and sidecars.unreadable_sections(self.sidecar, map_bound_only=True):
             # Data this build cannot read cannot be moved with the map, and
             # would name the wrong ground for a build that reads it.
             raise kernel.WriteRefusal("sidecar-unreadable", sidecars.UNREADABLE_TEXT

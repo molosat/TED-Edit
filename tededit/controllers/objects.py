@@ -1608,7 +1608,7 @@ class ObjectsController(ToolController):
             choice.value.name: choice.value for choice in self.placement_choices() if choice.enabled
         }
         members: tuple[str, ...] = family_members(current.name, choices)
-        if len(members) <= 1:
+        if not any(member != current.name for member in members):
             changed: bool = self.cycle_placement(direction)
         else:
             step: int = 1 if direction > 0 else -1

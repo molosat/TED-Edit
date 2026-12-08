@@ -29,6 +29,8 @@ ZONE_XML = b"""<?xml version="1.0"?>
   <Marker Name="Team_00_Reinforcement_Point_Plus2_Cap"><Behavior>MARKER</Behavior><Marker_For_Specific_Object_Type>Missing_Type, Reinforcement_Point_Rebel, Reinforcement_Point</Marker_For_Specific_Object_Type></Marker>
   <Marker Name="Team_01_Reinforcement_Point_Plus2_Cap"><Behavior>MARKER</Behavior><Marker_For_Specific_Object_Type>Reinforcement_Point_Plus2_Cap</Marker_For_Specific_Object_Type></Marker>
   <Marker Name="Disabled_Capture_Point"><Variant_Of_Existing_Type>Reinforcement_Point</Variant_Of_Existing_Type><Capture_Point_Radius>0</Capture_Point_Radius></Marker>
+  <Marker Name="Disabled_Drop_Point"><Variant_Of_Existing_Type>Reinforcement_Point</Variant_Of_Existing_Type><Reinforcement_Enabling_Radius>0</Reinforcement_Enabling_Radius></Marker>
+  <Marker Name="Capture_Only_Point"><Capture_Point_Radius>100</Capture_Point_Radius></Marker>
   <Marker Name="Broken_Point"><Reinforcement_Enabling_Radius>wide</Reinforcement_Enabling_Radius></Marker>
   <Marker Name="Underscore_Point"><Reinforcement_Enabling_Radius>1_000</Reinforcement_Enabling_Radius></Marker>
   <Marker Name="Infinite_Point"><Reinforcement_Enabling_Radius>inf</Reinforcement_Enabling_Radius></Marker>
@@ -92,6 +94,14 @@ def test_team_marker_takes_the_named_type_capture_radius() -> None:
     assert drop_zones.radius(zone_catalogue(), "Team_01_Reinforcement_Point_Plus2_Cap", "land",
                              drop_zones.CAPTURE_TAG) == 100.0
     assert drop_zones.radius(zone_catalogue(), "Disabled_Capture_Point", "land", drop_zones.CAPTURE_TAG) is None
+
+
+@pytest.mark.parametrize("name", ["Disabled_Drop_Point", "Capture_Only_Point"])
+def test_capture_circle_survives_a_missing_or_disabled_drop_radius(name: str) -> None:
+    land: MapDocument = gameplay_map([record(1, name, (100.0, 200.0, 0.0))])
+    assert drop_zones.zones(land, _types(land)) == (
+        drop_zones.Zone(1, name.upper(), 100.0, 200.0, 100.0, drop_zones.CAPTURE),
+    )
 
 
 def test_space_maps_get_no_capture_circles() -> None:

@@ -237,7 +237,7 @@ def test_schema_coverage_in_both_shells(make_window: Callable[[], MainWindow]) -
     registry = window.controllers.registry
     keys = {key for key, _ in registry.settings()} | {key for key, _ in registry.commands()}
     missing: set[str] = keys - window.shell.reachable()
-    assert missing == MODERN_SCATTER_KEYS, f"not reachable in Legacy: {sorted(missing)}"
+    assert missing == MODERN_SCATTER_KEYS | LEGACY_VIEWPORT_KEYS, f"not reachable in Legacy: {sorted(missing)}"
     assert "view.faction_filter" in window.shell.reachable()
     from tededit.ui.classic.pages import PAGES
 
@@ -707,7 +707,7 @@ PHASE3_SETTINGS = {"objects.mode", "objects.random_angle", "objects.add_list", "
 PHASE3_COMMANDS = {"objects.place_at_centre", "objects.clear_add_list", "objects.rotate_left",
                    "objects.rotate_right", "objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate", "thumbnails.rebuild", "thumbnails.retry_failed",
-                   "settings.thumbnails", "view.toggle_objects"}
+                   "settings.thumbnails", "view.toggle_objects", "objects.variant_next", "objects.variant_previous"}
 # Phase 6 M3 built the three fields; two still refuse on this window (no
 # game XML, no build pad) with their reason, the Marker Hint is writable.
 DEFERRED_G16 = {"vertical_offset": "Layer_Z_Adjust needs the game XML",
@@ -751,6 +751,8 @@ MODERN_SCATTER_KEYS = frozenset({
     "objects.scatter_rectangle_width", "objects.scatter_rectangle_height",
     "objects.palette_preset", "objects.palette_saved",
 })
+# Legacy turns the Stamp ghost with R and Shift+R in the viewport, not a panel row.
+LEGACY_VIEWPORT_KEYS = frozenset({"shape.stamp_turn", "shape.stamp_turn_quarter"})
 
 
 def phase3_keys(registry):

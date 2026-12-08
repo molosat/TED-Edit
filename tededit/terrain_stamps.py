@@ -147,5 +147,5 @@ def mesa_cliff_blocks(spec: StampSpec, heights: np.ndarray, height_scale: float,
     cols: slice = slice(first_col, first_col + cliff.shape[1])
     rule_scale, _, _ = slope_rule._constants()
     rule_heights: np.ndarray = new * (height_scale / float(rule_scale))
-    steep: np.ndarray = slope_rule.steep_mask(rule_heights, rows, cols, border=False)
-    return bool(np.mean(steep[cliff]) >= MESA_BLOCKING_EDGE_SHARE_RATIO)
+    steep: np.ndarray = slope_rule.steep_samples(rule_heights, rows, cols, cliff)
+    return bool(np.mean(steep) >= MESA_BLOCKING_EDGE_SHARE_RATIO)

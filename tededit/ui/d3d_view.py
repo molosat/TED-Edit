@@ -543,8 +543,8 @@ class D3DView(CameraSurface, QWidget):
                 self._resize_renderer(size)
             self.render()            # present without waiting for the frame timer's phase
 
-    def cancel_gestures(self):
-        self.input.focus_out()
+    def cancel_gestures(self) -> None:
+        self.input.cancel()
         self._mouse = None
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()

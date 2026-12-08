@@ -1662,7 +1662,7 @@ class StrokeEngine:
 
     def line_start(self, tool: str | None) -> tuple[float, float] | None:
         family: str | None = family_of(tool)
-        if family is None or self.hub.height.tip_active():
+        if family is None or (family == "height" and self.hub.height.tip_active()):
             return None
         if family == "texture" and self.hub.texture.get("mode") != "Draw":
             return None

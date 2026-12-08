@@ -367,8 +367,8 @@ def test_reapply_restoring_into_a_locked_slot_is_refused(hub, reports):
 
 def test_ramp_plateau_protect_unchanged(hub):
     from tededit.controllers.terrain import SHAPE_CONTROLLER_TOOLS, SHAPE_TOOLS
-    assert SHAPE_CONTROLLER_TOOLS == ("Ramp", "Plateau", "Protect")
-    assert SHAPE_TOOLS == ("Ramp", "Plateau", "Protect", "Path")
+    assert SHAPE_CONTROLLER_TOOLS == ("Ramp", "Plateau", "Stamp", "Protect")
+    assert SHAPE_TOOLS == ("Ramp", "Plateau", "Stamp", "Protect", "Path")
     for tool in ("Ramp", "Plateau", "Protect"):
         hub.session_controller.set("tool", tool)
         assert hub.shape.tool() == tool

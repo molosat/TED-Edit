@@ -130,11 +130,13 @@ class Section:
     is kept verbatim (its reason added to ``context["reasons"]``); ``bound``
     says whether a sidecar holds data of this section bound to the map bytes
     it was written beside; ``harden(sidecar, reason)`` holds that data for
-    good (stricter only)."""
+    good (stricter only). ``map_bound`` says whether unreadable data could
+    depend on the map it was written beside."""
     key: str
     read: Callable
     bound: Callable
     harden: Callable
+    map_bound: bool = True
 
 
 SECTIONS: dict[str, Section] = {}
@@ -150,10 +152,10 @@ def section_unreadable(sidecar: Sidecar, key: str) -> bool:
     return sidecar.raw_top is not None or any(name == key for name, _ in sidecar.extra)
 
 
-def unreadable_sections(sidecar: Sidecar) -> tuple[str, ...]:
-    """The registered sections this build keeps verbatim (all of them when
-    the whole file could not be read)."""
-    return tuple(key for key in SECTIONS if section_unreadable(sidecar, key))
+def unreadable_sections(sidecar: Sidecar, *, map_bound_only: bool = False) -> tuple[str, ...]:
+    """Registered sections kept verbatim, optionally limited to map-bound data."""
+    return tuple(key for key, section in SECTIONS.items()
+                 if (section.map_bound or not map_bound_only) and section_unreadable(sidecar, key))
 
 
 def bound(sidecar: Sidecar) -> bool:
@@ -647,4 +649,5 @@ register(Section("layers", _read_layers, _layers_bound, _harden_layers))
 # M8: the reference image (X8) holds nothing bound to the map bytes.
 register(Section("reference", _read_reference, lambda sidecar: False, lambda sidecar, reason: sidecar))
 # Camera poses can be recalled even after the map bytes change.
-register(Section("bookmarks", _read_bookmarks, lambda sidecar: False, lambda sidecar, reason: sidecar))
+register(Section("bookmarks", _read_bookmarks, lambda sidecar: False, lambda sidecar, reason: sidecar,
+                 map_bound=False))

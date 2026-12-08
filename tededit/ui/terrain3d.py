@@ -728,8 +728,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         super().resizeEvent(event)
         self._framebuffer_geometry = geometry
 
-    def cancel_gestures(self):
-        self.input.focus_out()
+    def cancel_gestures(self) -> None:
+        self.input.cancel()
         self.set_hover(None)
         self._last_mouse = None
         if QWidget.mouseGrabber() is self:

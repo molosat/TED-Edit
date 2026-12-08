@@ -1,13 +1,17 @@
 """Whole-map replay parity and integrated history on synthetic land maps."""
 
+import json
 import struct
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from tededit import brushes, fields, kernel
+from tededit import brushes, fields, kernel, sidecar
 from tededit.brushes import Brush
+from tededit.camera_bookmarks import BOOKMARKS_FORMAT
 from tededit.document import MapDocument
+from tededit.object_layers import Group
 from test_document_save import make_map, fx
 from test_features import helper
 
@@ -132,6 +136,24 @@ def test_mixed_paint_shift_object_sequence(transform_map):
     assert doc.undo() and doc.undo() and doc.undo()
     assert doc.preview_bytes == raw
     np.testing.assert_array_equal(doc.heights, kernel.open_document(doc.path, raw).heights)
+
+
+def test_shift_and_save_keep_newer_bookmarks_with_bound_sidecar_data(
+    transform_map: tuple[MapDocument, bytes],
+) -> None:
+    original, _ = transform_map
+    raw_bookmarks: dict[str, object] = {"format": BOOKMARKS_FORMAT + 1, "items": ["future pose"]}
+    sidecar_path = sidecar.path_for(original.path)
+    sidecar_path.write_text(json.dumps({"format": sidecar.FORMAT, "bookmarks": raw_bookmarks}), encoding="utf-8")
+    document = MapDocument(original.path)
+    members: tuple[int, ...] = tuple(placed.objectid for placed in document.objects)
+    groups: tuple[Group, ...] = (Group("Keep together", members),)
+    assert document.set_sidecar(replace(document.sidecar, groups=groups), label="Group")
+    assert document.shift_map(1, 1)
+    assert sidecar.bound(document.sidecar)
+    assert document.save().written
+    assert json.loads(sidecar_path.read_text(encoding="utf-8"))["bookmarks"] == raw_bookmarks
+    assert MapDocument(original.path).sidecar.groups == groups
 
 
 def test_settings_and_height_edits_survive_transform_history(transform_map):

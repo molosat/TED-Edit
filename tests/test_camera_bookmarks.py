@@ -1,12 +1,16 @@
 """Exercise bookmark records and their sidecar format without opening a view."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from tededit import camera_bookmarks, sidecar
 from tededit.camera_bookmarks import BOOKMARKS_FORMAT, Bookmark, Pose3D, bookmark_in, with_bookmark, without_bookmark
 from tededit.sidecar import Sidecar
+
+UNSAFE_2D_SCALE_RATIO = 1e308
+ZOOMED_OUT_FIT_SCALE_RATIO = 0.001
 
 
 def test_bookmarks_round_trip_through_sidecar_json() -> None:
@@ -17,6 +21,28 @@ def test_bookmarks_round_trip_through_sidecar_json() -> None:
     restored, messages = sidecar.from_json(json.loads(json.dumps(sidecar.to_json(value))))
     assert restored.bookmarks == (mark,) and messages == ()
     assert not value.empty
+
+
+def test_zero_distance_bookmark_round_trips_with_another_slot() -> None:
+    pose = Pose3D((1200.0, 800.0, 40.0), 50.0, 30.0, 900.0)
+    first = Bookmark(1, None, None, replace(pose, distance=0.0))
+    second = Bookmark(2, (1200.0, 800.0), ZOOMED_OUT_FIT_SCALE_RATIO, pose)
+    stored = Sidecar(bookmarks=(first, second))
+    restored: Sidecar
+    messages: tuple[str, ...]
+    restored, messages = sidecar.from_json(json.loads(json.dumps(sidecar.to_json(stored))))
+    assert restored.bookmarks == (first, second) and messages == ()
+
+
+def test_out_of_range_bookmark_scale_is_kept_verbatim() -> None:
+    payload: dict[str, object] = {"format": sidecar.FORMAT, "bookmarks": {"format": BOOKMARKS_FORMAT, "items": [
+        {"slot": 1, "centre_2d": [0.0, 0.0], "scale_2d": UNSAFE_2D_SCALE_RATIO, "pose_3d": None},
+    ]}}
+    restored: Sidecar
+    messages: tuple[str, ...]
+    restored, messages = sidecar.from_json(payload)
+    assert not restored.bookmarks and messages
+    assert sidecar.to_json(restored)["bookmarks"] == payload["bookmarks"]
 
 
 def test_saving_a_slot_replaces_it_and_clearing_removes_it() -> None:

@@ -45,6 +45,8 @@ class Controllers:
     def _document_replaced(self, kind: str, document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self.strokes.forget_stroke_ends()
+        if kind == "map" and hasattr(self, "shape"):
+            self.shape.clear_stamp_hover()  # the ghost marks ground on the map just closed
         if kind == "map" and hasattr(self, "objects"):
             self.objects.document_changed(replaced=True)
         if kind == "map" and hasattr(self, "decals"):

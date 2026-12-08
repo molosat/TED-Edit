@@ -69,6 +69,15 @@ def test_cycle_variant_without_family_cycles_the_add_list(variant_objects: Objec
     assert variant_objects.get("placement_type") == choices[0]
 
 
+def test_cycle_variant_uses_the_only_visible_sibling(variant_objects: ObjectsController) -> None:
+    choices: dict[str, TemplateChoice] = {choice.value.name: choice.value for choice in variant_objects.placement_choices()}
+    variant_objects.set("add_list", (choices["TREE_02"], choices["ROCK_A"]))
+    variant_objects.set("type_search", "TREE_10")
+    assert variant_objects.get("placement_type") == choices["TREE_02"]
+    assert variant_objects.cycle_variant(1)
+    assert variant_objects.get("placement_type") == choices["TREE_10"]
+
+
 def test_variant_commands_are_viewport_scoped_with_both_key_spellings(
     objects_hub: tuple[Controllers, MapDocument],
 ) -> None:

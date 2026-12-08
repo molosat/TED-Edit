@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmap
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
                                QStyle, QStyleOptionGraphicsItem, QWidget)
 
+from ..camera_bookmarks import MAX_2D_WHEEL_SCALE_FACTOR, MIN_2D_WHEEL_SCALE_FACTOR
 from ..replay import ReplayDocument
 from ..d3d.overlays import PLACED_SPLINE_COLOUR
 from ..controllers.cinematic_tools import CinematicOverlays
@@ -2924,7 +2925,7 @@ class MapView(QGraphicsView):
         before = self.mapToScene(event.position().toPoint())
         factor = 1.2 ** (event.angleDelta().y() / 120)
         scale = self.transform().m11()
-        target = min(256.0, max(0.02, scale * factor))
+        target: float = min(MAX_2D_WHEEL_SCALE_FACTOR, max(MIN_2D_WHEEL_SCALE_FACTOR, scale * factor))
         self.scale(target / scale, target / scale)
         self._set_navigation_bounds()
         after = self.mapToScene(event.position().toPoint())
@@ -3000,9 +3001,11 @@ class MapView(QGraphicsView):
                 self.centre_camera_requested.emit(point.x()*20, point.y()*20)
             event.accept()
             return
-        if self._brush is not None and self.object_input is not None and self.object_input.try_stroke_line(event):
-            self.setFocus()
-            return
+        if self._brush is not None and self.object_input is not None:
+            endpoint: QPointF = self._event_grid(event)
+            if self.object_input.try_stroke_line(event, point_grid=(endpoint.x(), endpoint.y())):
+                self.setFocus()
+                return
         original_brush: bool = self._uses_original_stroke_input()
         if original_brush and event.button() in (Qt.LeftButton, Qt.MiddleButton):
             self.setFocus()

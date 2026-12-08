@@ -417,7 +417,7 @@ class CameraSurface:
         camera_changed = not camera_math.same_pose(before, self.effective_camera)
         if camera_changed:
             if hasattr(self, "input"):
-                self.input.focus_out()
+                self.input.cancel()
             self.camera_changed.emit(self.effective_camera)
         if camera_changed or old_fog != getattr(self._cinematic_camera, "fog", None):
             self.request_frame()
@@ -524,7 +524,7 @@ class ViewportInput(QObject):
         if self.controllers is controllers:
             return
         if self.controllers is not None:
-            self.focus_out()
+            self.cancel()
             self.controllers.session_controller.changed.disconnect(self._session_changed)
             self.controllers.objects.changed.disconnect(self._objects_changed)
             self.controllers.objects.transients_cleared.disconnect(self._clear_objects)
@@ -1164,9 +1164,7 @@ class ViewportInput(QObject):
         if self.effective_tool == STAMP_TOOL:
             # Off the map the gesture point still places the ghost, so a stamp can hang over an edge.
             point: PointXY | None = world if world is not None else self._gesture_xy(event.position())
-            if point is None:
-                shape.clear_stamp_hover()
-            else:
+            if point is not None:
                 shape.stamp_hover(*point)
             return world
         if action is None:
@@ -1209,7 +1207,6 @@ class ViewportInput(QObject):
         if self.controllers is not None:
             shape: ShapeController = self.controllers.shape
             shape.cancel_drag()
-            shape.clear_stamp_hover()
             if self.surface.overlay_style == "modern" and shape.hover_handle is not None:
                 shape.hover_handle = None
                 self._push_shape()
@@ -2218,7 +2215,8 @@ class ViewportInput(QObject):
         self.surface.camera = pose
         self.surface.request_frame()
 
-    def try_stroke_line(self, event: QMouseEvent, *, operation: str | None = None) -> bool:
+    def try_stroke_line(self, event: QMouseEvent, *, operation: str | None = None,
+                        point_grid: PointXY | None = None) -> bool:
         if operation is None:
             # The 2D brush path calls here before its normal press handling.
             # The shared 3D press path already resolved the gesture.
@@ -2228,7 +2226,7 @@ class ViewportInput(QObject):
             operation = entry.operation_id if entry else ""
         if operation != "terrain.line":
             return False
-        point: PointXY | None = self.surface.pick_terrain(event.position())
+        point: PointXY | None = point_grid if point_grid is not None else self.surface.pick_terrain(event.position())
         if point is not None:
             mode: str = "invert" if event.modifiers() & Qt.ControlModifier else "primary"
             self.controllers.strokes.line_to(*point, mode=mode)
@@ -2708,7 +2706,7 @@ class ViewportInput(QObject):
             event.accept()
             return True
         if key == Qt.Key_Escape and self._object_tools():
-            self.focus_out()
+            self.cancel()
             return True
         if key == Qt.Key_Shift and self._object_tools():
             self._shift = True
@@ -2884,7 +2882,13 @@ class ViewportInput(QObject):
                                              scatter_ghosts=c.scatter_ghosts if field else ()))
             self._pointer = None
 
-    def focus_out(self):
+    def focus_out(self) -> None:
+        if self.controllers is not None:
+            self.controllers.shape.clear_stamp_hover()
+        self.cancel()
+
+    def cancel(self) -> None:
+        # Unlike focus_out, keeps the stamp ghost: camera moves, Escape and stroke cleanup leave the pointer here.
         self.update_stroke_line(None, Qt.NoModifier)
         self._set_cinematic_hover(None)
         if self.controllers is not None and self._object_tools():
@@ -2904,8 +2908,6 @@ class ViewportInput(QObject):
         self.arrow_timer.stop()
         self.controllers.strokes.set_modifier(False)
         self.controllers.camera.hold_game(False)
-
-    cancel = focus_out
 
     def _publish_modifiers(self):
         """D16 (Decision 12): the held Shift/Ctrl, for the status readouts."""

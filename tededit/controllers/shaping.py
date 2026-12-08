@@ -880,6 +880,9 @@ class ShapeController(ToolController):
 
     def _apply_window(self, doc: MapDocument, window: Window, tool: str, mode: str,
                       *, stamp: StampSpec | None = None) -> bool:
+        if doc.sidecar.raw_top is not None or doc.sidecar.read_failed:
+            self.report("warning", f"{tool} not applied: Protect regions could not be read")
+            return False
         self.hub.end_stroke()
         # Live mirror (W4): one write over the union of the images, their
         # weights combined by maximum.
