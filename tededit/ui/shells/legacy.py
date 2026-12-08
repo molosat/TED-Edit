@@ -17,7 +17,7 @@ from ..classic.height_preview import HeightPreview
 from ..classic.cursors import rasterise_legacy_cursors
 from ..classic.menus import ClassicMenus
 from ..classic.lazy_dock import LazyDock
-from ..classic.pane import ClassicPage, ToolPane
+from ..classic.pane import TEMPLATE_BODY_WIDTH_PX, ClassicPage, ToolPane
 from ..classic.pages import CINEMATIC_PAGE_ID, PAGES
 from ..classic.status import ClassicStatusBar
 from ..classic.toolbars import ClassicToolbars
@@ -57,10 +57,12 @@ DOCK_TITLES = {"layers": ("Layers", "layersDock"), "tools": ("Tool list", "tools
                "console": ("Python Console", "consoleDock")}
 # Auxiliary docks and chrome expose these six schemas outside the nine page declarations.
 DOCK_SCHEMA_CONTROLLERS: frozenset[str] = frozenset({"view", "profiles", "gameplay", "scripting", "object_layers", "bounds"})
-# Wide enough for a whole 278 px page body plus its vertical scroll bar and frame (17 px measured)
-# with slack for fractional scales. The original editor's 186 px pane (classic.pane.PANE_WIDTH_PX)
-# hid a third of every page behind a sideways scroll bar; a design decision.
-DEFAULT_PANE_DOCK_WIDTH_PX = 300
+# Wide enough for a whole page body plus its vertical scroll bar and frame (17 px measured), with
+# slack for fractional scales. The original editor's 186 px pane (classic.pane.PANE_WIDTH_PX) hid a
+# third of every page behind a sideways scroll bar; a design decision.
+PANE_SCROLL_CHROME_PX = 17
+PANE_SCALE_SLACK_PX = 5
+DEFAULT_PANE_DOCK_WIDTH_PX = TEMPLATE_BODY_WIDTH_PX + PANE_SCROLL_CHROME_PX + PANE_SCALE_SLACK_PX
 LEGACY_TITLE_SEPARATOR = " - "     # LC-D9: a plain hyphen while Legacy is mounted
 CORNER_TOGGLE_RIGHT_MARGIN_PX = 6   # the interface toggle's gap from the menu bar's right end
 
@@ -287,7 +289,6 @@ class LegacyShell(Shell):
             # First-show events build floating bodies and can redistribute dock
             # sizes. Restore only after those bodies have their final hints.
             self.restore_layout(saved)
-            self.widen_narrow_restored_pane()
         else:
             self.apply_default_pane_width()
         self._prefabs_shown(not self.docks["prefabs"].isHidden())
@@ -298,13 +299,6 @@ class LegacyShell(Shell):
         self.window.resizeDocks([self.tool_pane], [DEFAULT_PANE_DOCK_WIDTH_PX], Qt.Orientation.Horizontal)
         if self.window.isVisible():
             self._default_pane_width_pending = False
-
-    def widen_narrow_restored_pane(self) -> None:
-        """Layouts saved before 0.1.1 hold the original's narrow pane: open them at the default width.
-        Runs only at startup: a pane the user narrows keeps that width for the session."""
-        if self.tool_pane.isFloating() or self.tool_pane.width() >= DEFAULT_PANE_DOCK_WIDTH_PX:
-            return
-        self.window.resizeDocks([self.tool_pane], [DEFAULT_PANE_DOCK_WIDTH_PX], Qt.Orientation.Horizontal)
 
     def bind(self) -> None:
         if self.resume_parked():

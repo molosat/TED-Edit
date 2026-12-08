@@ -12,13 +12,16 @@ from test_ui_shells import app, fake_3d, make_window  # noqa: F401
 
 from tededit.ui.classic import style
 from tededit.ui.classic.toolbars import PANEL_TRAILING_SPACE_PX
+from tededit.ui.classic.pane import PANE_WIDTH_PX
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.legacy import DEFAULT_PANE_DOCK_WIDTH_PX
 
 CAPTURE_SCALE_RATIO = 1.5
 WINDOW_WIDTH_PX = round(2560 / CAPTURE_SCALE_RATIO)
 WINDOW_HEIGHT_PX = 900
 # The offscreen Windows base reserves two more logical pixels than windowsvista.
-VIEWPORT_START_CAPTURE_PX = 290
+# The original's view started 290 capture px in, past its narrow pane (classic.pane.PANE_WIDTH_PX).
+ORIGINAL_VIEWPORT_START_CAPTURE_PX = 290
 MODE_START_CAPTURE_PX = 1775
 GEOMETRY_TOLERANCE_CAPTURE_PX = 4
 MENU_WIDTHS_CAPTURE_PX: dict[str, int] = {
@@ -50,7 +53,10 @@ def test_pane_allocation_keeps_measured_viewport_start(
     window.resize(WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX)
     app.processEvents()
     viewport_left_px: int = window.view_host.tabs.widget(0).mapTo(window, QPoint()).x()
-    assert abs(viewport_left_px * CAPTURE_SCALE_RATIO - VIEWPORT_START_CAPTURE_PX) <= 1
+    # Today's default pane is wider than the original's; the separator and frame keep the same gap.
+    expected_start_capture_px: float = (ORIGINAL_VIEWPORT_START_CAPTURE_PX
+                                        + (DEFAULT_PANE_DOCK_WIDTH_PX - PANE_WIDTH_PX) * CAPTURE_SCALE_RATIO)
+    assert abs(viewport_left_px * CAPTURE_SCALE_RATIO - expected_start_capture_px) <= 1
 
 
 @pytest.mark.parametrize("name", MENU_WIDTHS_CAPTURE_PX)
