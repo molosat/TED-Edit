@@ -33,6 +33,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 
 - **MainWindow** (`tededit/ui/main_window.py`) — the window: views, docks, menus, background game-data loading and the open document. Mixins split it by area: `main_window_menus.py` (menu bar), `main_window_loading.py` (game data, the background task lane and map-load progress), `main_window_thumbnails.py` (thumbnail work).
   Signal wiring is in the `_connect_*` methods; each background `TaskKind` result goes to its `_TASK_RESULT_HANDLERS` entry.
+- **Session log and crash reports** (`tededit/app_log.py`, `ui/crash_report.py`) — one log per run in `%LOCALAPPDATA%\TED-Edit\logs` (Python logging, uncaught errors, Qt warnings, native crash stacks, every controller status report; the profile path shown as `~`). The launch after a session died copies its log to the Desktop and shows one recovery dialog. Help > Show log files opens the folder.
 - **Map load overlay** (`tededit/ui/main_window.py`, `ui/view_host.py`) — covers the viewports while a map opens or reverts and holds input until loading finishes or `MAP_LOAD_OVERLAY_MAX_MS` passes.
 - **Overlay style and shapes** (`tededit/overlay_style.py`, `overlay_shapes.py`) — the Modern viewport's guide shapes and their pixel sizes, cached per renderer.
 - **Available Resources / Map Properties** (`ui/resource_dialog.py`, `ui/map_properties_dialog.py`) — texture picker and map metadata dialogs; OK applies one undoable change, Cancel nothing.
@@ -55,7 +56,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 - **Native terrain blend uploads** (`native/tedrender/tedrender.cpp`) — reuses one staging texture per size and format; device loss clears it.
 - **Graphics quality** (`tededit/d3d/quality.py`, `controllers/view.py`) — the immutable quality request and preset; changes recreate the renderer's resources.
 - **OpenGL fallback renderer** (`tededit/ui/terrain3d.py`) — the 3D view when Direct3D 9 cannot start. Frozen: new rendering features go to Direct3D 9 only.
-- **Direct3D 9 crash guard and crash log** (`tededit/ui/renderer_crash_guard.py`, `tededit/crash_log.py`) — a lock file held while Direct3D 9 runs; a launch that finds it left by a dead session switches to OpenGL. Native crash stacks go to `%LOCALAPPDATA%\TED-Edit\crash.log`.
+- **Direct3D 9 crash guard** (`tededit/ui/renderer_crash_guard.py`) — a lock file held while Direct3D 9 runs; a launch that finds it left by a dead session switches to OpenGL.
 - **Startup guard** (`tededit/ui/startup_guard.py`) — a lock file held until the window has been up 15 s; a launch that finds it left by a dead process backs up and resets the settings (game and mod folders kept) and clears the caches.
 - **Map previews** (`tededit/rendered_preview.py`, `tededit/map_preview.py`) — the top-down rendered preview export and the original 256 x 256 TGA preview.
 
@@ -88,6 +89,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 
 ## How it flows
 
+- Launch: dead-session check -> Desktop crash report -> session log -> startup guard and renderer fallback -> window -> one recovery dialog.
 - Open: file -> `kernel.open_document` -> `MapDocument` -> `Session.set_document` -> views and docks.
 - Edit: view input -> controller (`StrokeEngine`) -> `MapDocument` edit and history -> change notification -> Session -> views and docks.
 - Save: `MapDocument.save` -> `kernel.stage_document` (writers and gates) -> atomic install.

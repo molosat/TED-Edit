@@ -146,7 +146,7 @@ def test_classic_menu_order_and_contents(make_window, app):
     assert tools[tools.index(command(window, "map.rotate")) + 1].isSeparator()
     assert window.shell.classic_menus.additional_menu.menuAction() not in window.shell.classic_menus.panels_menu.actions()
     assert window.settings_menu.actions() and "Thumbnails..." in titles(window.settings_menu)
-    assert titles(window.help_menu) == ["&About TerrainEditor..."]
+    assert titles(window.help_menu) == ["&About TerrainEditor...", "---", "TED-Edit"]
 
 
 def test_inline_recent_files_four_then_more(make_window, app, tmp_path):

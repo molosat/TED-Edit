@@ -1,6 +1,7 @@
 """Run the read-only map viewer."""
 
 import argparse
+import logging
 from pathlib import Path
 import sys
 
@@ -10,6 +11,8 @@ from .kernel import import_kernel_module, locate_kernel
 
 # Packaged beside the module by packaging/tededit.spec, which also stamps it on both executables.
 APP_ICON_PATH: Path = Path(__file__).resolve().parent / "ui" / "app_icon.ico"
+
+_LOG: logging.Logger = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -29,27 +32,40 @@ def main(argv: list[str] | None = None) -> int:
             import_kernel_module(name)
         _smoke_output(f"kernel ok: {locate_kernel()}")
         return 0
-    from PySide6.QtCore import QSettings, QTimer
+    from PySide6.QtCore import QTimer
     from PySide6.QtGui import QIcon
-    from PySide6.QtWidgets import QApplication, QMessageBox
-    from .crash_log import enable_crash_log
-    from .ui import renderer_crash_guard, startup_guard
-    from .ui.main_window import MainWindow
+    from PySide6.QtWidgets import QApplication
+    from . import app_log
+    from .ui import crash_report, renderer_crash_guard, startup_guard
+    from .ui.main_window import MainWindow, editor_settings
 
-    enable_crash_log()
+    # Before this run's log starts, so this run's own lock is never mistaken for a crash.
+    crashed_logs: list[Path] = app_log.find_crashed_session_logs()
+    log_failure: str = ""
+    try:
+        app_log.start_session_log()
+    except OSError as error:
+        # TED-Edit still runs without a log; the dialog tells the user why there is nothing to send.
+        log_failure = f"TED-Edit cannot write its log to {app_log.log_directory()}: {error}"
+    # One report is enough to act on; older crashed sessions stay in the logs folder.
+    report_path: Path | None = crash_report.write_crash_report(crashed_logs[-1]) if crashed_logs else None
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
-    settings = QSettings("tededit", "tededit")
+    settings = editor_settings()
+    _LOG.info("Saved renderer %s, interface %s",
+              settings.value(renderer_crash_guard.RENDERER_KEY, renderer_crash_guard.OPENGL),
+              settings.value("interface", "modern"))
+    # The startup guard runs first: a reset renderer choice makes the Direct3D 9 fallback moot.
     startup_notice: str = startup_guard.reset_after_failed_start(settings)
     renderer_notice: str = renderer_crash_guard.fall_back_if_direct3d9_crashed(settings)
+    notices: list[str] = [notice for notice in (log_failure, startup_notice, renderer_notice) if notice]
+    for notice in notices:
+        _LOG.warning("%s", notice)
     startup_guard.hold_startup_lock()
     window = MainWindow()
     window.show()
     QTimer.singleShot(startup_guard.STARTUP_SETTLED_MS, startup_guard.release_startup_lock)
-    if startup_notice:
-        QMessageBox.information(window, "Settings reset", startup_notice)
-    if renderer_notice:
-        QMessageBox.information(window, "3D renderer changed", renderer_notice)
+    crash_report.show_recovery_dialog(window, report_path, notices)
     # A recovered map takes the window; a path given as well is left unopened.
     if not window.offer_recovery() and args.path:
         window.open_map(args.path)
@@ -57,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     exit_code: int = app.exec()
     startup_guard.release_startup_lock()
     renderer_crash_guard.release_direct3d9_lock()
+    app_log.end_session_log()
     return exit_code
 
 
