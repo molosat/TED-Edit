@@ -168,7 +168,7 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
         assert overflows == [] and not candidate.context_bar._overflow_timer.isActive()
         assert styled and set(styled.values()) == {1}
         assert set(sheets.values()) == {1} and set(sheets) <= set(candidate.theme_roots())
-        assert sum(sheets.values()) <= 12
+        assert sum(sheets.values()) <= 13
         assert not [widget for root in candidate.theme_roots() for widget in unthemed_widgets(root)]
     finally:
         candidate.retire()

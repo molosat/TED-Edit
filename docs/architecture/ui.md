@@ -16,7 +16,7 @@ and its events.
 
 - **ContextBar** (`tededit/ui/shells/context_bar.py`) ranks retained Modern controls by tool, operation or mode. Whole controls that fall below the width cutoff and other applicable settings appear in the Tool details menu. The bar emits `details_requested` to open Details or focus the chosen setting in the current mode.
 
-- **KeyHintStrip** (`tededit/ui/shells/chips.py`) accepts the complete gesture sentence from ContextBar when the bar runs out of room. In context hint mode, the strip wraps that sentence in the viewport and shows it even when the user turns off navigation hints.
+- **KeyHintStrip** (`tededit/ui/shells/chips.py`) shows navigation reminders in Modern when key hints are enabled. The HintPill carries the active tool's instructions independently of that setting.
 
 - **Interface toggle** (`tededit/ui/interface_toggle.py`) is the painted "Modern" switch each shell places (Modern: its context bar, left of Tool details; Legacy: the menu bar's top-right corner). A click or Space runs the existing `interface.modern` / `interface.legacy` command; each shell sets its checked state at mount. No events.
 

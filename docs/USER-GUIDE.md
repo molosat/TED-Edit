@@ -34,7 +34,9 @@ In Legacy, the **Modern** switch is at the right end of the menu bar.
 - **Modern** puts tool choices on the bar, tool-specific settings on their pages, and **Layers**,
   **Gameplay** and **Check** in the right panel. Use the **Height** entry to find terrain operations
   such as **Ramp**, **Plateau** and **Path**. The Objects mode on the bar includes **Spline** and
-  **Scatter**.
+  **Scatter**. The pill at the bottom of the view says what the tool wants next. To leave a tool,
+  press **Done** or `Esc`; **Select** at the top of the rail is where you land. While you are placing
+  points, `Esc` first cancels the points, and **Apply** or `Enter` finishes them.
 - **Legacy** opens on **3D View**, with **2D Map** next to it. Choose a tool from the toolbar to
   change the page in the left pane. **Height** includes passability and shaping operations. **AI
   Data** opens zone tools. Expand **Advanced** for less-used controls or drag the pane divider to give

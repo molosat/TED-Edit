@@ -12,6 +12,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QPushButton
 
+from tededit.controllers.terrain import POLYGON_TIP
 from tededit.d3d import overlays
 from editing_helpers import (app, fake_3d, make_window, make_map, flat_map, read_only_map,  # noqa: F401
                              selected_document)
@@ -177,8 +178,7 @@ def test_pending_fill_uses_shape_hint_and_bar_commands(shape_window, flat_map, a
     for x, y in CORNERS:
         click(window, x, y)
     app.processEvents()
-    hint = bar.hints.text() if bar.hints.isVisible() else shell.key_hint_strip.label.text()
-    assert "Enter" in hint and "Esc" in hint
+    assert shell.hint_pill.isVisible() and shell.hint_pill.text.text() == POLYGON_TIP
     for command_id in ("shape.apply", "shape.cancel"):
         button = bar.pages[bar.controller_id][0].findChild(QPushButton, command_id)
         assert button is not None and button.isVisible() and button.isEnabled()

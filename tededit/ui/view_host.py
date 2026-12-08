@@ -27,6 +27,7 @@ WORKSPACE_3D = "3d"
 WORKSPACE_2D = "2d"
 WORKSPACE_ORDER = (WORKSPACE_3D, WORKSPACE_2D)
 WORKSPACE_TITLES = {WORKSPACE_3D: "3D View", WORKSPACE_2D: "2D Map"}
+BOTTOM_OVERLAY_GAP_PX = 8
 MAP_LOAD_SCRIM = "rgba(0, 0, 0, 128)"
 MAP_LOAD_NATIVE_SCRIM = "#252525"
 MAP_LOAD_INPUT_EVENTS = frozenset({
@@ -459,7 +460,7 @@ class ViewportOverlays(QObject):
     stable parent and geometry.
     """
 
-    ANCHORS = ("top-left", "top-right", "top-center", "bottom-left", "bottom-right", "center")
+    ANCHORS = ("top-left", "top-right", "top-center", "bottom-left", "bottom-right", "bottom-center", "center")
 
     def __init__(self, host, parent=None):
         super().__init__(parent)
@@ -534,7 +535,12 @@ class ViewportOverlays(QObject):
             right_width = max((w.sizeHint().expandedTo(w.minimumSize()).boundedTo(w.maximumSize()).width()
                                for w, a in self.groups
                                if a == "bottom-right" and shiboken6.isValid(w) and not w.isHidden()), default=0)
-            for widget, anchor in self.groups:
+            bottom_corner_rects: list[QRect] = []
+            # Bottom-center needs both corners' final positions even if it was added first.
+            layout_order: list[tuple[QWidget, str]] = sorted(
+                self.groups, key=lambda group: group[1] == "bottom-center",
+            )
+            for widget, anchor in layout_order:
                 if not shiboken6.isValid(widget):
                     continue
                 size = widget.sizeHint().expandedTo(widget.minimumSize()).boundedTo(widget.maximumSize())
@@ -565,7 +571,19 @@ class ViewportOverlays(QObject):
                     y = candidate.y()
                     if not widget.isHidden():
                         top_rects.append(candidate)
-                geometry = QRect(x, y, width, height)
+                geometry: QRect = QRect(x, y, width, height)
+                is_visible: bool = not widget.isHidden()
+                if is_visible and anchor in ("bottom-left", "bottom-right"):
+                    bottom_corner_rects.append(geometry)
+                elif is_visible and anchor == "bottom-center":
+                    overlapping_tops: list[int] = [
+                        corner.top() for corner in bottom_corner_rects if geometry.intersects(corner)
+                    ]
+                    if overlapping_tops:
+                        lifted_top_px: int = min(overlapping_tops) - BOTTOM_OVERLAY_GAP_PX - height
+                        snapped_top_px: int = self._snap_offset(lifted_top_px, origin.y(), step, -1)
+                        overlay_top_px: int = self._snap_offset(rect.top(), origin.y(), step, 1)
+                        geometry.moveTop(max(overlay_top_px, snapped_top_px))
                 if widget.geometry() != geometry:
                     widget.setGeometry(geometry)
         finally:

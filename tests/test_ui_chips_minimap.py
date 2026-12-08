@@ -341,7 +341,7 @@ def test_all_overlay_groups_park_and_resume(make_window, flat_map, app):
     assert switch(window, app, "modern") == (True, "")
     shell = window.shell
     groups = shell.overlay_groups
-    assert len(groups) == 4     # camera chips (with the Layers menu), hints, minimap, toasts
+    assert groups == (shell.camera_chips, shell.key_hint_strip, shell.minimap, shell.toasts, shell.hint_pill)
     assert all(widget in shell._allocations and widget in shell.theme_roots() for widget in groups)
     assert all(not unthemed_widgets(widget) for widget in groups)
     window.controllers.height.report("warning", "test refusal")
@@ -637,7 +637,7 @@ def test_overlay_groups_keep_chip_and_minimap_input_rects_separate(make_window, 
     # No free-floating chip grid: the camera chips (with the Layers button)
     # are the only group at the view's top edge.
     assert {group.objectName() for group in shell.overlay_groups} == {
-        "cameraChips", "keyHintStrip", "minimap", "toastHost"}
+        "cameraChips", "keyHintStrip", "minimap", "toastHost", "hintPill"}
 
 
 def test_overlay_geometry_snaps_to_whole_device_pixels():

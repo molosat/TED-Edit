@@ -23,7 +23,7 @@ from test_ui_interface_switch import switch
 # hint, the thumbnail pill and the overlay groups (no hidden tree among them);
 # the layer chip grid is gone from the view and the
 # shared menu bar takes the variant's sheet instead (item 21).
-SWITCH_SHEET_ROOTS = 13
+SWITCH_SHEET_ROOTS = 14
 
 
 @pytest.fixture(autouse=True)

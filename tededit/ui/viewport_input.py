@@ -513,6 +513,11 @@ class ViewportInput(QObject):
         surface.installEventFilter(self)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride and isinstance(event, QKeyEvent):
+            if event.key() == Qt.Key_Escape and self._can_cancel_track_draft_on_escape():
+                # The window shortcut can be gated off on maps without a tracks section.
+                event.accept()
+                return True
         is_display_change: bool = event.type() in (QEvent.Type.DevicePixelRatioChange, QEvent.Type.ScreenChangeInternal)
         # A held button owns its drag or pan cursor; its release refreshes at the new ratio.
         if is_display_change and self._button is None:
@@ -1479,9 +1484,10 @@ class ViewportInput(QObject):
         self.refresh_cursor()
 
     def gesture_key(self, event: QKeyEvent) -> bool:
-        """Enter/Return apply, Backspace removes the last point and Esc cancels
-        while the active tool has a pending gesture (Decision 4a); False
-        otherwise, so the key falls through to today's handling."""
+        """Enter/Return apply (in Modern they also finish a track draft),
+        Backspace removes the last point and Esc cancels while the active tool
+        has a pending gesture (Decision 4a); False otherwise, so the key falls
+        through to today's handling."""
         if self.controllers is None or event.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
             return False
         key = event.key()
@@ -1495,6 +1501,9 @@ class ViewportInput(QObject):
             if key == Qt.Key_Escape:
                 self.controllers.measure.clear()
                 return True
+        if key in (Qt.Key_Return, Qt.Key_Enter) and self._has_modern_track_draft():
+            self.controllers.registry.run("tracks.finish_track")
+            return True
         if self._spline_mode() and self.controllers.objects.spline.pending():
             objects = self.controllers.objects
             dragging = self._object_action == "spline_drag"
@@ -2691,22 +2700,64 @@ class ViewportInput(QObject):
         event.accept()
         return True
 
-    def key_press(self, event):
-        if not self._focused():
+    def _has_modern_track_draft(self) -> bool:
+        if self.surface.overlay_style != "modern" or self.effective_tool != "Tracks":
             return False
-        if event.isAutoRepeat():
-            return event.key() in self._keys
-        key = event.key()
-        if key in MODIFIER_NAMES:
-            self._held.add(key)
-            self._publish_modifiers()
+        return self.controllers is not None and self.controllers.tracks.pending.active
+
+    def _can_cancel_track_draft_on_escape(self) -> bool:
+        # The 2D map view clears its own track placement on Esc; only the 3D view must claim the key.
+        return not getattr(self.surface, "is_2d", False) and self._has_modern_track_draft()
+
+    def handle_escape(self, event: QKeyEvent) -> bool:
         if self.escape_previews(event):
             return True
         if self.gesture_key(event):
             event.accept()
             return True
-        if key == Qt.Key_Escape and self._object_tools():
-            self.cancel()
+        is_object_tool: bool = self._object_tools()
+        is_modern: bool = self.surface.overlay_style == "modern"
+        if is_object_tool:
+            if is_modern:
+                self.focus_out()
+            else:
+                # Legacy Esc keeps the stamp hover, unlike losing viewport focus.
+                self.cancel()
+                return True
+        else:
+            if self._cinematic_tools() and self.controllers is not None:
+                if self.controllers.cinematics.cancel_capture():
+                    return True
+            if self._cinematic_action is not None:
+                self.cancel_cinematic_gestures()
+                return True
+        # Switching tools ends the stroke. Let the held button finish it on release.
+        if self._stroke:
+            # Object tools always consume Esc, as before the shell could leave the tool.
+            return is_object_tool
+        if self._has_modern_track_draft():
+            self.controllers.tracks.clear_pending()
+            event.accept()
+            return True
+        shell: Shell | None = getattr(self.surface.window(), "shell", None) if hasattr(self.surface, "window") else None
+        if shell is not None and shell.escape_from_tool():
+            event.accept()
+            return True
+        return is_object_tool
+
+    def key_press(self, event: QKeyEvent) -> bool:
+        if not self._focused():
+            return False
+        if event.isAutoRepeat():
+            return event.key() in self._keys
+        key: int = event.key()
+        if key == Qt.Key_Escape:
+            return self.handle_escape(event)
+        if key in MODIFIER_NAMES:
+            self._held.add(key)
+            self._publish_modifiers()
+        if self.gesture_key(event):
+            event.accept()
             return True
         if key == Qt.Key_Shift and self._object_tools():
             self._shift = True
@@ -2723,12 +2774,6 @@ class ViewportInput(QObject):
             return True
         if key == Qt.Key_Shift and self.effective_tool in LINE_TOOLS:
             self.update_stroke_line(self._stroke_cursor, event.modifiers() | Qt.ShiftModifier)
-            return True
-        if (key == Qt.Key_Escape and self._cinematic_tools() and self.controllers is not None
-                and self.controllers.cinematics.cancel_capture()):
-            return True   # Esc cancels a running capture (Decision 8)
-        if key == Qt.Key_Escape and self._cinematic_action is not None:
-            self.cancel_cinematic_gestures()
             return True
         if key == Qt.Key_Control:
             self._ctrl = True

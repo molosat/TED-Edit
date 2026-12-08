@@ -1,17 +1,21 @@
-"""Modern editing chrome: schema controls, core tools and viewport overlays."""
+"""Modern editing chrome: schema controls, core tools and viewport overlays.
+The shell installs an application event filter while mounted.
+"""
 
 import json
 import re
 from functools import partial
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QImage
-from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QByteArray, QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QKeyEvent
+from PySide6.QtWidgets import (QAbstractSlider, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QFrame,
+                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
+                               QTextEdit, QVBoxLayout, QWidget)
 
 from ...budget import Budget
 from ...controllers.schema import Registry
+from ...controllers.terrain import view_tool
 from ...document import MapDocument
 from ..theme import apply_theme, set_default_variant, set_title_bar_dark, system_dark, theme_batch
 from ..theme.qss import menubar_stylesheet, window_menu_stylesheet
@@ -25,7 +29,8 @@ from ..timers import call_later
 from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, EmptyCanvas, KeyHintStrip
-from .context_bar import ContextBar, HEIGHT_OPERATION_KEY, shared_detail_keys
+from .context_bar import ContextBar, HEIGHT_OPERATION_KEY, SCATTER_SHAPE_SETTING, ZONE_MODE_SETTING, shared_detail_keys
+from .hint_pill import HintPill, describe_hint
 from ..console_panel import CONSOLE_TAB
 from .right_panel import SCATTER_LEGACY_ROWS, RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
@@ -34,15 +39,23 @@ from ..interface_toggle import InterfaceToggle
 from ..agent_indicator import AgentIndicator
 
 if TYPE_CHECKING:
+    from ...controllers import Controllers
     from ...controllers.spline_tool import SplineTool
+    from ...templates import TemplateChoice
     from .right_panel import ObjectsDetails
     from ..cinematics import CinematicsEditor
+    from ..d3d_view import D3DTerrainView
     from ..events_dock import EventsEditor
+    from ..main_window import MainWindow
+    from ..terrain3d import Terrain3DView
+    from ..viewport_input import ViewportInput
 
-RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
+RAIL = ("Select", "Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
         "Environment", "Animation", "Measure")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
 STATUS_MESSAGE_DURATION_MS = 6000
+# Rail commands are keyed by their shortcut digit: rail.5 is the 5 key's Objects entry.
+OBJECTS_COMMAND_IDS = ("rail.5", "tool.objects")
 # Notices that only confirm internal state; the texts come from main_window.py
 # (track placement) and interface_switch.py (swap timing), so keep them in step.
 INTERNAL_STATUS_NOTICES = frozenset({"Track placement cleared", "Open a .ted map"})
@@ -56,6 +69,41 @@ BANNER_HEIGHT = 28
 # A theme switch parks hidden pages; they come back after the switch's repaint,
 # one per REATTACH_STEP_MS, each paying its re-polish alone.
 REATTACH_DELAY_MS = 400
+# These widgets use Esc to cancel their own edit.
+ESCAPE_OWNING_EDITORS = (QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit)
+
+
+class EscapeRouter(QObject):
+    """Offer Esc from Modern chrome to the viewport's input consumers."""
+
+    def __init__(self, window: "MainWindow", parent: QObject) -> None:
+        super().__init__(parent)
+        self.window: MainWindow = window
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() != QEvent.Type.KeyPress or not isinstance(event, QKeyEvent):
+            return False
+        if event.key() != Qt.Key.Key_Escape or event.modifiers() != Qt.KeyboardModifier.NoModifier:
+            return False
+        if not isinstance(watched, QWidget) or watched.window() is not self.window:
+            return False
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            return False
+
+        view: D3DTerrainView | Terrain3DView | None = self.window.terrain_view
+        focus: QWidget | None = QApplication.focusWidget()
+        if view is None or isinstance(focus, ESCAPE_OWNING_EDITORS):
+            return False
+        # Let the slider's control cancel its drag preview before Esc can leave the tool.
+        if isinstance(focus, QAbstractSlider) and focus.isSliderDown():
+            return False
+        # Viewport focus already delivers Esc through its own key handler.
+        is_focus_in_viewport: bool = focus is not None and any(
+            focus is viewport or viewport.isAncestorOf(focus) for viewport in (view, self.window.view)
+        )
+        if is_focus_in_viewport:
+            return False
+        return view.input.handle_escape(event)
 
 
 class FirstRunBanner(QFrame):
@@ -80,7 +128,8 @@ class FirstRunBanner(QFrame):
         row.addWidget(self.close_button)
         self.close_button.clicked.connect(self.closed)
 # Rail entries and the controllers whose bar and Tool Details they show (Decision 10).
-ENTRY_CONTROLLERS = {"Height": "height", "Texture": "texture", "Passability": "passability", "Water": "water",
+ENTRY_CONTROLLERS = {"Select": "objects", "Height": "height", "Texture": "texture",
+                     "Passability": "passability", "Water": "water",
                      "Objects": "objects", "Decals": "decals", "Tracks": "tracks", "AI Zones": "zones",
                      "Cinematics": "cinematics", "Environment": "environment", "Measure": "measure"}
 # Controllers a rail entry shows for some of its tools (Ramp and Plateau, and Path, under Height).
@@ -114,13 +163,14 @@ class ModernShell(Shell):
     name = "modern"
     LAYOUT_KEY = "modernLayout"
     RAIL = RAIL
-    RAIL_TOOLS = {"Height": lambda hub: hub.height.get("operation"), "Texture": "Paint texture",
+    RAIL_TOOLS = {"Select": "Select", "Height": lambda hub: hub.height.get("operation"), "Texture": "Paint texture",
                   "Passability": "Paint passability", "Water": "Water", "Objects": "Select",
                   "Decals": "Decals", "Tracks": "Tracks", "AI Zones": "AI Zones",
                   "Cinematics": "Cinematics", "Environment": "Environment", "Measure": "Measure"}
 
     @theme_batch()
     def build(self):
+        self._escape_router: EscapeRouter = EscapeRouter(self.window, self)
         self.entry = ""
         self.variant = self.session_variant()
         set_default_variant(self.variant)
@@ -150,8 +200,8 @@ class ModernShell(Shell):
         self.banner.closed.connect(self._banner_closed)
         self.banner.hide()
         top_layout.addWidget(self.banner)
-        self.key_hint_strip = self.create_widget(KeyHintStrip, self.window.controllers, context_hint=True)
-        self.context_bar = self.create_widget(ContextBar, self.binder, self.key_hint_strip, self.top)
+        self.key_hint_strip = self.create_widget(KeyHintStrip, self.window.controllers, navigation_only=True)
+        self.context_bar = self.create_widget(ContextBar, self.binder, self.top)
         self._allocations.append(self.context_bar.parked)   # a window child outside the bar's tree; retired with it
         top_layout.addWidget(self.context_bar)
         self.context_bar.setObjectName("modernContextBar")
@@ -184,7 +234,7 @@ class ModernShell(Shell):
         self.reset_hints_button = QPushButton("Reset hints", self.context_bar)
         # The bar's one stretch sits before its right-hand group, so Tool details is
         # always at the right end: [pages][title, message] stretch
-        # [Settings buttons][hints][interface toggle][Tool details]; hidden widgets take no room.
+        # [Settings buttons][interface toggle][Tool details]; hidden widgets take no room.
         stretch = next(i for i in range(bar.count()) if bar.itemAt(i).spacerItem() is not None)
         for widget in (self.context_title, self.context_message, self.verification_button):
             bar.insertWidget(stretch, widget)
@@ -212,7 +262,8 @@ class ModernShell(Shell):
             if name is None:
                 column.addStretch(1)
                 continue
-            button = RailButton(name, rail_keys.get(name, ""), self.rail)
+            button: RailButton = RailButton(name, rail_keys.get(name, ""), self.rail)
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             button.deferred = name not in (*self.RAIL_TOOLS, "Animation", "Settings")
             self.rail_group.addButton(button)
             self.rail_buttons[name] = button
@@ -443,9 +494,10 @@ class ModernShell(Shell):
         if collapsed != self.browser.collapsed:
             self.browser.set_collapsed(collapsed)
 
-    def show_entry(self, name):
+    def show_entry(self, name: str) -> None:
         self._sync_browser(self.entry, name)
         self.entry = name
+        self._refusal = ""
         settings = name == "Settings"
         self.renderer_combo.setVisible(settings)
         self.profile_combo.setVisible(settings)
@@ -480,6 +532,7 @@ class ModernShell(Shell):
             button.setChecked(True)
         if delivered:
             self._order_editing_focus()
+        self._refresh_hint_pill()
 
     def _entry_controller(self, name):
         """The controller an entry's bar and Tool Details show: Height shows
@@ -550,7 +603,16 @@ class ModernShell(Shell):
     def message_text(self):
         return self.context_message.text()
 
-    def activate_entry(self, name):
+    def escape_from_tool(self) -> bool:
+        is_selecting: bool = (
+            self.window.controllers.tool() == "Select" and self.window.controllers.objects.get("mode") == "Select"
+        )
+        # A refused rail entry can still be displayed while Select owns the viewport.
+        if is_selecting and not self._refusal:
+            return False
+        return self.activate_entry("Select")
+
+    def activate_entry(self, name: str) -> bool:
         if name == "Animation":
             self.window.show_animation_tool()
             return True
@@ -566,8 +628,12 @@ class ModernShell(Shell):
                 return True
             target = target(self.window.controllers) if callable(target) else target
             self._activating_rail = True
+            accepted: bool
             try:
-                accepted = self.window.controllers.session_controller.set("tool", target)
+                if name == "Select":
+                    accepted = self.window.controllers.objects.set("mode", "Select")
+                else:
+                    accepted = self.window.controllers.session_controller.set("tool", target)
             finally:
                 self._activating_rail = False
             if not accepted:
@@ -588,7 +654,7 @@ class ModernShell(Shell):
         self.right_panel.focus_details(page)
         return True
 
-    def _show_unavailable(self, name, tool):
+    def _show_unavailable(self, name: str, tool: str) -> None:
         """A refused feature entry says why in the bar (land maps only, or the
         tool's reason) instead of leaving the previous tool's bar up."""
         from ...controllers.features import LAND_ONLY
@@ -608,33 +674,98 @@ class ModernShell(Shell):
         button = self.rail_buttons.get(name)
         if button is not None:
             button.setChecked(True)
+        self._refusal = reason
+        self._refresh_hint_pill()
 
-    def sync_tool_presentation(self):
-        tool = self.window.controllers.tool()
+    def sync_tool_presentation(self) -> None:
+        tool: str | None = self.window.controllers.tool()
         from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
-        name = ("Height" if tool in (*HEIGHT_TOOLS, *SHAPE_TOOLS) else "Texture" if tool == "Paint texture" else
-                "Passability" if tool == "Paint passability" else "Water" if tool == "Water" else
-                "Objects" if tool in ("Select", "Place") else
-                tool if tool in (*FEATURE_ENTRIES, "Cinematics", "Environment", "Measure") else "")
+        is_select_mode: bool = tool == "Select" and self.window.controllers.objects.get("mode") == "Select"
+        name: str = ("Select" if is_select_mode else
+                     "Height" if tool in (*HEIGHT_TOOLS, *SHAPE_TOOLS) else "Texture" if tool == "Paint texture" else
+                     "Passability" if tool == "Paint passability" else "Water" if tool == "Water" else
+                     "Objects" if tool in ("Select", "Place") else
+                     tool if tool in (*FEATURE_ENTRIES, "Cinematics", "Environment", "Measure") else "")
         self.show_entry(name)
 
     def _build_overlays(self) -> None:
         hub, host = self.window.controllers, self.window.view_host
-        self.overlays = ViewportOverlays(host, self)
         # The camera chips carry the one Layers drop-down: no grid of layer
         # chips covers the view.
         self.camera_chips = self.create_widget(CameraChips, hub, renderer=host.widget_3d)
         self.layer_menu = self.camera_chips.layer_menu
         self.minimap = self.create_widget(Minimap, hub, host)
         self.toasts = self.create_widget(ToastHost)
+        self.hint_pill: HintPill = self.create_widget(HintPill)
+        self.overlays = ViewportOverlays(host, self)
+        self._refusal: str = ""
         self.empty_canvas = self.create_widget(EmptyCanvas, hub, self.window.command_dispatcher)
-        self.overlay_groups = (self.camera_chips, self.key_hint_strip, self.minimap, self.toasts)
-        for widget, anchor in zip(self.overlay_groups, ("top-right", "bottom-left", "bottom-right", "top-center")):
+        self.overlay_groups = (self.camera_chips, self.key_hint_strip, self.minimap, self.toasts, self.hint_pill)
+        anchors: tuple[str, ...] = ("top-right", "bottom-left", "bottom-right", "top-center", "bottom-center")
+        for widget, anchor in zip(self.overlay_groups, anchors):
             self.overlays.add(widget, anchor)
             apply_theme(widget)
         self.overlays.add(self.empty_canvas, "center")
         apply_theme(self.empty_canvas, independent=True)
         self.overlays.set_active(False)
+
+    def _is_draft_pending(self) -> bool:
+        hub: Controllers = self.window.controllers
+        return bool(hub.shape.pending() or hub.paths.pending or hub.objects.spline.pending()
+                    or hub.objects.density.field_pending() or hub.tracks.pending.active)
+
+    def _refresh_hint_pill(self) -> None:
+        if not self.overlays.active:
+            return
+        if self.window.session.map_document is None and not self._refusal:
+            self.hint_pill.hide()
+            return
+        hub: Controllers = self.window.controllers
+        chosen_type: TemplateChoice | None = hub.objects.get("placement_type")
+        self.hint_pill.show_state(describe_hint(
+            tool=view_tool(hub) or "",
+            objects_mode=hub.objects.get("mode"),
+            chosen_type=chosen_type.name if chosen_type is not None else "",
+            is_draft_pending=self._is_draft_pending(),
+            refusal=self._refusal,
+            scatter_shape=hub.objects.get(SCATTER_SHAPE_SETTING),
+            zone_mode=hub.zones.get(ZONE_MODE_SETTING),
+        ))
+
+    def _on_hint_pill_done_clicked(self) -> None:
+        self.escape_from_tool()
+
+    def _find_active_viewport_input(self) -> "ViewportInput":
+        if self.window.view_host.three_d_active():
+            view: D3DTerrainView | Terrain3DView | None = self.window.terrain_view
+            viewport_input: ViewportInput | None = view.input if view is not None else None
+        else:
+            viewport_input = self.window.view.object_input
+        assert viewport_input is not None, "Hint pill draft mode needs a viewport input"
+        return viewport_input
+
+    def _on_hint_pill_apply_clicked(self) -> None:
+        viewport_input: ViewportInput = self._find_active_viewport_input()
+        viewport_input.gesture_key(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Enter, Qt.KeyboardModifier.NoModifier))
+
+    def _on_hint_pill_cancel_clicked(self) -> None:
+        viewport_input: ViewportInput = self._find_active_viewport_input()
+        viewport_input.handle_escape(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+
+    def _on_objects_changed(self, name: str) -> None:
+        if name == "mode" and self._refusal:
+            self.sync_tool_presentation()
+        elif name in ("mode", "placement_type", SCATTER_SHAPE_SETTING):
+            self._refresh_hint_pill()
+
+    def _on_zones_changed(self, name: str) -> None:
+        if name == ZONE_MODE_SETTING:
+            self._refresh_hint_pill()
+
+    def _on_brush_changed(self, name: str) -> None:
+        # Mask and fill mode can change before there is a polygon preview.
+        if name in ("mask_draw", "mode"):
+            self._refresh_hint_pill()
 
     def _bind_prefab_panel(self, panel):
         self.binder.bind(panel, "prefabs.prefab")
@@ -696,6 +827,15 @@ class ModernShell(Shell):
         links.connect(self.right_panel.selection.open_details.clicked, self._on_selection_details_clicked)
         links.connect(window.statusBar().messageChanged, self._on_status_bar_message_changed)
         links.connect(window.controllers.session_controller.changed, self._session_changed)
+        links.connect(self.hint_pill.done_clicked, self._on_hint_pill_done_clicked)
+        links.connect(self.hint_pill.apply_clicked, self._on_hint_pill_apply_clicked)
+        links.connect(self.hint_pill.cancel_clicked, self._on_hint_pill_cancel_clicked)
+        hub: Controllers = window.controllers
+        for signal in (hub.shape.preview_changed, hub.paths.preview_changed, hub.measure.points_changed,
+                       hub.objects.spline_changed, hub.objects.scatter_changed, hub.tracks.pending_changed):
+            links.connect(signal, self._refresh_hint_pill)
+        for brush in (hub.height, hub.texture, hub.passability):
+            links.connect(brush.changed, self._on_brush_changed)
         links.connect(window.session.selection_changed, self._selection_readout)
         for controller in window.controllers.all():
             links.connect(controller.status, self._on_controller_status_reported)
@@ -711,7 +851,12 @@ class ModernShell(Shell):
         links.connect(window.controllers.objects.hidden_changed, self._object_readout)
         links.connect(window.controllers.objects.spline_changed, self._on_spline_changed)
         links.connect(self.right_panel.tabs.currentChanged, self._on_spline_changed)
-        links.connect(window.controllers.objects.changed, self._on_objects_mode_changed)
+        # Clear a refusal and sync the entry before the mode handler updates Tool Details.
+        links.connect(hub.objects.changed, self._on_objects_changed)
+        links.connect(hub.objects.changed, self._on_objects_mode_changed)
+        links.connect(hub.zones.changed, self._on_zones_changed)
+        for command_id in OBJECTS_COMMAND_IDS:
+            links.connect(window.command_actions[command_id].triggered, self._on_objects_action_triggered)
         links.connect(window.budget_changed, self._budget_readout)
         links.connect(window.thumbnail_manager.progress, self._progress_changed)
         links.connect(window.controllers.cinematics.capture_progress, self._capture_progress)
@@ -754,10 +899,23 @@ class ModernShell(Shell):
     def _on_selection_details_clicked(self) -> None:
         self._details_requested("")
 
+    def _on_objects_action_triggered(self, _checked: bool) -> None:
+        # The command has already selected the tool. An explicit Objects action opens its controls.
+        if self.entry == "Objects" or self.window.controllers.tool() not in ("Select", "Place"):
+            return
+        self.show_entry("Objects")
+        if self.window.document is not None:
+            self.hint.activate("Objects")
+
     def _on_objects_mode_changed(self, name: str) -> None:
-        if name != "mode" or self.entry != "Objects":
+        if name != "mode" or self.entry not in ("Select", "Objects"):
             return
         mode: str = self.window.controllers.objects.get("mode")
+        entry: str = "Select" if mode == "Select" else "Objects"
+        if self.entry != entry and not getattr(self, "_activating_rail", False):
+            self.show_entry(entry)
+        if self.entry != "Objects":
+            return
         self.right_panel.selection.set_details_tool(mode)
         if mode != "Scatter":
             return
@@ -803,6 +961,10 @@ class ModernShell(Shell):
     def _on_document_replaced(self, kind: str, document: MapDocument | None) -> None:
         if kind != "map":
             return
+        if self._refusal:
+            self.sync_tool_presentation()
+        else:
+            self._refresh_hint_pill()
         self._clear_cursor_readout()
         self.show_measure_readout("")
         self.show_track_progress("")
@@ -891,7 +1053,7 @@ class ModernShell(Shell):
         else:
             self._progress_changed(*getattr(self, "_thumbnail_progress", (0, 0)))
 
-    def _session_changed(self, name):
+    def _session_changed(self, name: str) -> None:
         if name == "renderer":
             self.status.set_segment("renderer", self.window.controllers.session_controller.get("renderer"))
         elif name == "modifiers":
@@ -905,7 +1067,7 @@ class ModernShell(Shell):
             if should_show_hint and not getattr(self, "_activating_rail", False):
                 self.hint.activate(self.entry)
 
-    def mount(self):
+    def mount(self) -> None:
         self.apply_variant(self.session_variant())   # the theme may have changed while parked (Decision 14)
         self.interface_toggle.set_checked(True)      # it showed off when it asked for Legacy
         for holder in (self.right_panel, self.context_bar):
@@ -930,11 +1092,16 @@ class ModernShell(Shell):
         self.reclaim_chrome()
         self.show_verification(window.verification_failed)
         self.overlays.set_active(True)
+        # Activating the overlay host shows each group before its state is restored.
+        self._refresh_hint_pill()
         self._refresh_overlays()
         if window.view_host.strategy == "reparenting":
             self.root.show()
         else:
             self.root.hide()  # S shows only chrome mounted in ShellFrame
+        # Reuse one router when the interface switch remounts a parked Modern shell.
+        app: QApplication = QApplication.instance()
+        app.installEventFilter(self._escape_router)
 
     def show_verification(self, failed: bool) -> None:
         """The window's verification state changed (or this shell mounted)."""
@@ -942,7 +1109,10 @@ class ModernShell(Shell):
             self.verification_button.setVisible(failed)
             self.context_bar.schedule_overflow()
 
-    def unmount(self):
+    def unmount(self) -> None:
+        # The interface switch parks Modern, so Legacy cannot rely on the router being destroyed.
+        app: QApplication = QApplication.instance()
+        app.removeEventFilter(self._escape_router)
         # Trees built while this shell is parked (the palette opened from
         # Legacy) take the session's variant, so they match when it returns.
         set_default_variant(self.session_variant())
@@ -1032,7 +1202,9 @@ class ModernShell(Shell):
         splitter = getattr(self.window.view_host.frame, "panel_splitter", None)
         if splitter is not None:
             splitter.setSizes([max(1, splitter.width()-width), width])
-        if entry == "Settings":
+        # Select and the Objects page share the Select tool; a layout saved on the page reopens there.
+        is_saved_objects_page: bool = entry == "Objects" and self.window.controllers.tool() in ("Select", "Place")
+        if entry == "Settings" or is_saved_objects_page:
             self.show_entry(entry)
         else:
             self.sync_tool_presentation()

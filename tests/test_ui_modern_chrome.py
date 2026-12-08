@@ -282,7 +282,7 @@ def test_panel_tabs_fit_the_default_width_without_scroll_arrows(modern, app):
     assert panel.current_tab() == tabs.tabText(tabs.currentIndex())
 
 
-# 3: Tool details at the right end, whole gesture hints -----------------------
+# 3: Tool details at the right end -------------------------------------------
 
 ENTRIES = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones",
            "Cinematics", "Environment")
@@ -306,10 +306,7 @@ def test_tool_details_sits_at_the_bar_end_in_every_tool(
         app.processEvents()
         assert bar.more.isVisible(), entry
         assert abs(bar.more.geometry().right() + 1 - right) <= 1, (entry, bar.more.geometry(), right)
-        hints: QLabel = bar.hints
-        if hints.isVisible():
-            assert hints.geometry().right() < bar.more.x(), entry
-            assert hints.width() >= hints.sizeHint().width(), entry
+        assert not hasattr(bar, "hints"), entry
 
 
 def test_key_hints_elide_instead_of_clipping(app):
@@ -425,7 +422,7 @@ def test_layers_are_a_menu_beside_the_camera_chips(modern, app):
     shell = modern.shell
     assert not hasattr(shell, "layer_chips")
     assert [group.objectName() for group in shell.overlay_groups] == [
-        "cameraChips", "keyHintStrip", "minimap", "toastHost"]
+        "cameraChips", "keyHintStrip", "minimap", "toastHost", "hintPill"]
     chips = shell.camera_chips
     assert chips.layers_button.menu() is shell.layer_menu
     assert all(action.isCheckable() for action in shell.layer_menu.actions())

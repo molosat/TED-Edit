@@ -38,7 +38,8 @@ from ...controllers.search import SearchEntry, fuzzy_score
 from ...controllers.terrain import TerrainController, WATER_DETAILS_GROUPS, WaterController
 from ...session import Session
 from ...spline_groups import SplineGroup
-from .context_bar import CELL_SNAP_KEY, DEFAULT_RANK, RANKING, SCATTER_HINTS, shared_detail_keys
+from .context_bar import CELL_SNAP_KEY, DEFAULT_RANK, RANKING, shared_detail_keys
+from .hint_pill import SCATTER_HINTS
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow

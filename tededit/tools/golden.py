@@ -50,6 +50,7 @@ BASE_SCENES = ("height", "texture", "passability", "water", "height_details_unpi
                "height_details_pinned", "palette_over", "chips_minimap", "hint", "toast", "banner",
                "minimum_overflow", *OBJECT_SCENES, *TOOL_SCENES)
 LIGHT_SUFFIX = "@light"
+RESCROLLED_SCENES = ("cinematics_capture_details", "water_lava_labels", "environment_map_group")
 SCENES = (*BASE_SCENES, *(name + LIGHT_SUFFIX for name in BASE_SCENES))
 
 
@@ -351,6 +352,16 @@ def feature_document(directory: Path):
     return MapDocument(path)
 
 
+def _scroll_to_scene_editor(name: str, shell: ModernShell) -> None:
+    panel = shell.right_panel
+    if name == "cinematics_capture_details":
+        panel.reveal_editor(panel.controls["cinematics.keys"].capture_progress)
+    elif name == "water_lava_labels":
+        panel.focus_details("water", "water.color_1")
+    elif name == "environment_map_group":
+        panel.controls["environment.fields"].show_group("Map")
+
+
 def _tool_scene(name: str, window: MainWindow, shell: ModernShell, temporary: str) -> None:
     hub = window.controllers
     window.show_document(feature_document(Path(temporary)))
@@ -618,10 +629,11 @@ def scene(name: str):
                 app.processEvents()
                 assert (window.width(), window.height()) == size
                 assert window.shell is shell and window.shell.name == "modern"
-                if name == "cinematics_capture_details":
-                    # The font pass and the resize re-lay the page: scroll to the Capture group last.
-                    editor = shell.right_panel.controls["cinematics.keys"]
-                    shell.right_panel.reveal_editor(editor.capture_progress)
+                if name in RESCROLLED_SCENES:
+                    # The font pass and the resize re-lay the page, so scroll to the scene's
+                    # editor last, from the top, whatever height the page had while staged.
+                    shell.right_panel.scroll.verticalScrollBar().setValue(0)
+                    _scroll_to_scene_editor(name, shell)
                     app.processEvents()
                 if name == "palette_over":
                     palette = window.command_palette

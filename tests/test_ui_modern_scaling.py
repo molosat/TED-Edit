@@ -24,7 +24,7 @@ from tededit.ui.shells.context_bar import ContextBar
 from tededit.ui.shells.modern import ModernShell
 from tededit.ui.shells.right_panel import RightPanel
 from tededit.ui.theme.tokens import RADII
-from tededit.ui.theme.widgets import SegmentedControl, ToggleSwitch, ValueSlider
+from tededit.ui.theme.widgets import RailButton, SegmentedControl, ToggleSwitch, ValueSlider
 
 from editing_helpers import app, fake_3d, make_window, settings_map, land_map  # noqa: F401
 from editing_helpers import object_map, fake_provider
@@ -52,7 +52,7 @@ def test_context_ranks_by_operation(modern_objects: MainWindow, app: QApplicatio
     assert bar._ranked_keys()[:3] == ("height.operation", "height.radius", "height.strength")
     assert height.set("operation", "Lower")
     app.processEvents()
-    assert bar.hints.text() == "Ctrl raises · Middle drag smooths"
+    assert shell.hint_pill.text.text() == "Drag to lower the ground."
     assert height.set("operation", "Set height")
     app.processEvents()
     assert bar._ranked_keys()[:4] == ("height.operation", "height.radius", "height.target", "height.strength")
@@ -221,7 +221,7 @@ def test_minimum_window_at_every_scaling(scale, tmp_path):
         __file__+"::test_tools_minimum_window_child", __file__+"::test_phase5_controls_minimum_window_child",
         __file__+"::test_gameplay_balance_at_minimum_panel_child",
         __file__+"::test_numeric_edges_and_shared_wrap",
-        f"{hint_test}::test_complete_hint_moves_once",
+        f"{hint_test}::test_tool_hint_stays_on_pill_when_window_resizes",
         f"{objects_test}::test_pending_spline_bar_at_both_widths",
         "--basetemp", str(tmp_path / "dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
@@ -540,14 +540,18 @@ def test_minimum_window_child(layout_font, make_window, land_map, app, size):
     assert not errors, "\n".join(errors)
 
 
-def test_rail_tooltips_include_registered_keys(make_window, app):
-    window = make_window()
+def test_rail_tooltips_include_registered_keys(make_window: Callable[[], MainWindow], app: QApplication) -> None:
+    window: MainWindow = make_window()
     assert switch(window, app, "modern")[0]
-    for key, name in zip("1234567890", window.shell.RAIL):
-        button = window.shell.rail_buttons[name]
+    shell: ModernShell = window.shell
+    for command_id, (_, command) in window.controllers.registry.commands():
+        if not (command_id.startswith("rail.") or command_id == "measure.tool"):
+            continue
+        key: str = command.shortcut[0]
+        button: RailButton = shell.rail_buttons[command.label]
         assert button.key == key
-        assert button.toolTip() == f"{name} ({key})"
-        assert window.controllers.registry.command(f"rail.{key}")[1].label == name
+        assert button.toolTip() == f"{command.label} ({key})"
+    assert shell.rail_buttons["Select"].key == ""
 
 
 # Phase 3 (verification criteria): Objects keyboard reachability, the palette and scaling.
@@ -647,15 +651,15 @@ def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode
         assert target in reached, (panel.tabs.tabText(index), editor_name(target), trail)
 
 
-def test_context_bar_key_hints_are_readable(modern_objects: MainWindow, app: QApplication) -> None:
-    """Regression: the Objects key hint carried a "?" where its separator was lost."""
-    shell = modern_objects.shell
-    texts = {}
+def test_pill_tool_hints_are_readable(modern_objects: MainWindow, app: QApplication) -> None:
+    shell: ModernShell = modern_objects.shell
+    texts: dict[str, str] = {}
     for tool in ("Height", "Texture", "Passability", "Objects"):
-        shell.activate_entry(tool); app.processEvents()
-        texts[tool] = shell.context_bar.hints.text()
-    assert texts["Height"] == "Ctrl lowers · Middle drag smooths"
-    assert texts["Objects"] == "Click or drag to select"
+        assert shell.activate_entry(tool)
+        app.processEvents()
+        texts[tool] = shell.hint_pill.text.text()
+    assert texts["Height"] == "Drag to raise the ground. Ctrl lowers."
+    assert texts["Objects"] == "" and shell.hint_pill.isHidden()
     assert not [text for text in texts.values() if "?" in text or "\ufffd" in text], texts
 
 

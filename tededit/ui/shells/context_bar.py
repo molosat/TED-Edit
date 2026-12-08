@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu,
                                QToolButton, QWidget)
 
 from ...controllers.base import ToolController
-from ...controllers.features import ZONE_MODE_STATUS
 from ...controllers.objects import ObjectsController
 from ...controllers.schema import Applicability, Registry, Setting
 from ...controllers.shaping import ShapeController
@@ -21,7 +20,6 @@ from ..theme import apply_theme, retag, theme_batch
 from ..theme.tokens import CONTEXT_BAR_HEIGHT
 from ..timers import call_later
 from ..theme.widgets import ElidedLabel, ToggleSwitch
-from .chips import KeyHintStrip
 
 REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
 BAR_INSET_PX = 8
@@ -30,14 +28,8 @@ CONTROL_GAP_PX = 4
 RULER_WIDTH_SAMPLE = "Ruler: 00000.00 (2D 00000.00) · 0000.00 cells"
 
 SHAPE_HINT = "Click points · Enter apply · Backspace undo point · Esc cancel"
-STAMP_HINT = "Click to stamp · R turns · Shift+R quarter-turns"
 SHAPE_GESTURE_PAGES = frozenset(("height", "texture", "passability", "shape"))
 
-HEIGHT_SMOOTH_HINT = "Middle drag smooths"
-HEIGHT_HINTS = {
-    "Raise": f"Ctrl lowers · {HEIGHT_SMOOTH_HINT}",
-    "Lower": f"Ctrl raises · {HEIGHT_SMOOTH_HINT}",
-}
 HINTS = {"texture": "Draw · Sample · Fill",
          "passability": "Left or middle drag paints",
          "decals": "Shift+click places · Ctrl toggles · Delete deletes",
@@ -47,19 +39,6 @@ HINTS = {"texture": "Draw · Sample · Fill",
          "shape": SHAPE_HINT,
          "measure": "Click points · Backspace removes the last · Esc clears",
          "paths": "Click points · drag a point · Ctrl+click removes · Enter apply · Esc cancel"}
-OBJECT_HINTS = {
-    "Select": "Click or drag to select",
-    "Place": "Click to place · Shift+wheel changes type",
-    "Eyedropper": "Click an object to sample its type",
-    "Ruler": "Click two points to measure · Esc clears",
-    "Spline": "Click to add points · Enter places · Esc cancels",
-}
-SCATTER_HINTS = {
-    "Brush": "Drag to scatter",
-    "Ring": "Click centre and edge · Enter places · Esc cancels",
-    "Polygon": "Click corners · Enter places · Esc cancels",
-    "Rectangle": "Drag opposite corners · Enter places · Esc cancels",
-}
 
 DEFAULT_RANK = ""
 OPERATION_SETTING = "operation"
@@ -188,13 +167,12 @@ class ContextBar(QFrame):
     # The split button and compact editors ask ModernShell to reveal a Details key.
     details_requested = Signal(str)
 
-    def __init__(self, binder: Binder, hint_strip: KeyHintStrip, parent: QWidget | None = None) -> None:
+    def __init__(self, binder: Binder, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.scope: _BindingScope = binder.scope(self)
         self.registry: Registry = binder.registry
         self._shape: ShapeController = self.registry.controller("shape")
         self._command_visibility: tuple[bool, ...] = ()
-        self.hint_strip = hint_strip
         self.setObjectName("modernContextBar")
         self.setFixedHeight(CONTEXT_BAR_HEIGHT)
         self.row: QHBoxLayout = QHBoxLayout(self)
@@ -211,11 +189,6 @@ class ContextBar(QFrame):
         self._revealed_key = ""
         self._overflow_timer: QTimer = QTimer(self)
         self._overflow_timer.setSingleShot(True)
-        self.hints: QLabel = QLabel(self)
-        self.hints.setTextFormat(Qt.TextFormat.PlainText)
-        self.hints.setProperty("role", "muted")
-        self.hints.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.hints.hide()
         self.ruler: ElidedLabel = ElidedLabel(self)
         self.ruler.hide()
         self.more: QToolButton = QToolButton(self)
@@ -229,7 +202,6 @@ class ContextBar(QFrame):
         self._register_handlers()
         self.row.addWidget(self.ruler)
         self.row.addStretch(1)
-        self.row.addWidget(self.hints)
         self.row.addWidget(self.more)
         # Hidden pages stay in the bar; a theme switch parks them under a
         # hidden holder outside the bar's tree first, as the Tool Details pages
@@ -279,9 +251,7 @@ class ContextBar(QFrame):
                 page.hide()
         self._revealed_key = ""
         self._command_visibility = ()
-        self.hints.hide()
         self.ruler.hide()
-        self.hint_strip.set_context_gesture("")
 
     def _build_page(self, controller_id: str) -> None:
         from .right_panel import details_settings
@@ -465,25 +435,6 @@ class ContextBar(QFrame):
     def _on_overflow_menu_triggered(self, action: QAction) -> None:
         self.details_requested.emit(action.objectName())
 
-    def _get_tool_gesture(self) -> str:
-        if self.controller_id == "shape" and self._shape.tool() == STAMP_TOOL:
-            return STAMP_HINT
-        if self.controller_id in SHAPE_GESTURE_PAGES and SHAPE_COMMANDS.is_shown(self._shape):
-            return SHAPE_HINT
-        if self.controller_id == "zones":
-            mode = self.registry.controller("zones").get(ZONE_MODE_SETTING)
-            return ZONE_MODE_STATUS.get(mode, HINTS["zones"])
-        if self.controller_id == "height":
-            operation: str = self.registry.controller("height").get("operation")
-            return HEIGHT_HINTS.get(operation, HEIGHT_SMOOTH_HINT)
-        if self.controller_id != "objects":
-            return HINTS.get(self.controller_id, "")
-        objects: ObjectsController = self.registry.controller("objects")
-        mode: str = objects.get("mode")
-        if mode == "Scatter":
-            return SCATTER_HINTS[objects.get("scatter_shape")]
-        return OBJECT_HINTS.get(mode, "")
-
     def _on_controller_changed(self, controller: ToolController, name: str) -> None:
         is_relabelled: bool = name in controller.RELABEL_ON
         if is_relabelled:
@@ -619,18 +570,13 @@ class ContextBar(QFrame):
         room_px: int = self.contentsRect().width() - margins.left() - margins.right() + BAR_GAP_PX
         for index in range(self.row.count()):
             widget: QWidget | None = self.row.itemAt(index).widget()
-            is_fixed: bool = widget not in (page, self.hints, self.ruler)
+            is_fixed: bool = widget not in (page, self.ruler)
             if is_fixed and widget is not None and not widget.isHidden():
                 room_px -= self._measure_whole_width_px(widget) + BAR_GAP_PX
         for holder in self.command_rows[self.controller_id]:
             if not holder.isHidden():
                 room_px -= self._measure_whole_width_px(holder) + BAR_GAP_PX
         return room_px
-
-    def _spline_hint_reserve(self, hint_width_px: int) -> int:
-        if self.controller_id == "objects" and self.registry.controller("objects").spline.pending():
-            return hint_width_px
-        return 0
 
     def _promote_revealed_key(self, ranked_keys: tuple[str, ...], holders: dict[str, QWidget]) -> tuple[str, ...]:
         # A refused edit needs its own editor so the draft can be corrected.
@@ -640,10 +586,9 @@ class ContextBar(QFrame):
         return (key, *(ranked for ranked in ranked_keys if ranked != key))
 
     def _fit_ranked_rows(self, rows: PageRows, ranked_keys: tuple[str, ...],
-                         room_px: int, hint_width_px: int, drafts: set[QWidget]) -> tuple[set[str], int]:
+                         room_px: int, drafts: set[QWidget]) -> tuple[set[str], int]:
         holders = dict(rows)
         shown: set[str] = set()
-        spline_hint_reserve_px = self._spline_hint_reserve(hint_width_px)
         ranked_keys = self._promote_revealed_key(ranked_keys, holders)
         # Give drafts first claim on space. Keep their normal visual order.
         draft_keys = tuple(key for key, _ in rows if self.controls[key] in drafts and key in self._applicability)
@@ -651,18 +596,13 @@ class ContextBar(QFrame):
             if key not in self._applicability:
                 continue
             width_px = self._measure_whole_width_px(holders[key]) + BAR_GAP_PX
-            hint_reserve_px = spline_hint_reserve_px if self._yields_to_hint(key, draft_keys) else 0
-            if width_px + hint_reserve_px > room_px:
+            if width_px > room_px:
                 if key in draft_keys:
                     continue
                 break
             shown.add(key)
             room_px -= width_px
         return shown, room_px
-
-    def _yields_to_hint(self, key: str, draft_keys: tuple[str, ...]) -> bool:
-        """True when key should give way so the pending spline's full gesture sentence fits in the bar."""
-        return key == SPLINE_INTERVAL_KEY and key != self._revealed_key and key not in draft_keys
 
     def _hide_holder_keeping_focus(self, holder: QWidget, control: QWidget, has_draft: bool) -> None:
         focus: QWidget = QApplication.focusWidget()
@@ -721,12 +661,7 @@ class ContextBar(QFrame):
                 self.more_menu.removeAction(action)
             self.more_menu.addActions(omitted)
 
-    def _place_hint(self, gesture: str, hint_width_px: int, room_px: int) -> None:
-        fits: bool = bool(gesture) and hint_width_px <= room_px
-        self.hints.setVisible(fits)
-        self.hint_strip.set_context_gesture("" if fits else gesture)
-
-    def _place_ruler(self, room_px: int) -> int:
+    def _place_ruler(self, room_px: int) -> None:
         is_ruler: bool = self.controller_id == "objects" and self.registry.controller("objects").get("mode") == "Ruler"
         width_px: int = self.ruler.fontMetrics().horizontalAdvance(RULER_WIDTH_SAMPLE)
         fits: bool = is_ruler and width_px + BAR_GAP_PX <= room_px
@@ -735,7 +670,6 @@ class ContextBar(QFrame):
             objects: ObjectsController = self.registry.controller("objects")
             self.ruler.setText(objects.ruler_text())
         self.ruler.setVisible(fits)
-        return room_px - (width_px + BAR_GAP_PX if fits else 0)
 
     def set_ruler_readout(self, text: str) -> None:
         if not self.ruler.isHidden() and self.ruler.text() != text:
@@ -751,15 +685,13 @@ class ContextBar(QFrame):
         page, _controls, rows = self.pages[self.controller_id]
         if page.isHidden():
             return
-        gesture: str = self._get_tool_gesture()
-        self.hints.setText(gesture)
-        hint_width_px: int = self._measure_whole_width_px(self.hints) + BAR_GAP_PX
         ranked_keys: tuple[str, ...] = self._ranked_keys()
         drafts = self.scope.draft_widgets()
         room_px = self._measure_settings_room_px(page)
-        shown, room_px = self._fit_ranked_rows(rows, ranked_keys, room_px, hint_width_px, drafts)
+        shown: set[str]
+        shown, room_px = self._fit_ranked_rows(rows, ranked_keys, room_px, drafts)
         self._show_ranked_rows(rows, ranked_keys, shown, drafts)
         self._sync_overflow_menu(ranked_keys, shown)
-        self._place_hint(gesture, hint_width_px, self._place_ruler(room_px))
+        self._place_ruler(room_px)
         self.row.activate()
         page.layout().activate()

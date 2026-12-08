@@ -32,6 +32,7 @@ DETAILS_WINDOW_SIZE_PX = (1024, 768)
 WIDE_CONTEXT_WINDOW_SIZE_PX = (1280, 800)
 CONTEXT_HEIGHT_PX = 44
 FIXED_ACTIONS_ONLY_BAR_WIDTH_PX = 300
+SPLINE_OVERFLOW_BAR_WIDTH_PX = 800
 DEFAULT_DETAILS_WIDTH_PX = 296
 SPLINE_INTERVAL_WORLD = 50.0
 SPLINE_POINTS_WORLD = ((100.0, 320.0), (300.0, 360.0), (520.0, 320.0))
@@ -159,11 +160,10 @@ def test_pending_spline_bar_at_both_widths(
                 assert holder.width() >= holder.sizeHint().width()
                 assert bar.rect().contains(QRect(holder.mapTo(bar, QPoint()), holder.size()))
         assert bar.controls["objects.mode"].isVisible() and bar.controls["objects.spline_types"].isVisible()
-        assert interval.isVisible() == (size_px == WIDE_CONTEXT_WINDOW_SIZE_PX)
+        assert interval.isVisible()
         targets: set[QWidget] = {*buttons, bar.controls["objects.mode"].combo,
                                  bar.controls["objects.spline_types"].combo}
-        if interval.isVisible():
-            targets.add(interval.draft_focus_widget())
+        targets.add(interval.draft_focus_widget())
         reached, trail = tab_targets(window, app, targets)
         assert reached == targets, trail
     watched_keys: list[str] = []
@@ -198,7 +198,7 @@ def test_overflow_targets_exact_editor(
     window.activateWindow()
     field.setFocus()
     assert app.focusWidget() is field
-    window.resize(*DETAILS_WINDOW_SIZE_PX)
+    bar.setFixedWidth(SPLINE_OVERFLOW_BAR_WIDTH_PX)
     app.processEvents()
     assert app.focusWidget() is bar.more
     requested = QSignalSpy(bar.details_requested)

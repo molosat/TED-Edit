@@ -187,7 +187,7 @@ ICONS = {"Height": _height, "Texture": _texture, "Passability": _passability, "W
          "Objects": _objects, "Decals": _decals, "Tracks": _tracks, "AI Zones": _zones,
          "Cinematics": _cinematics, "Animation": _animation, "Environment": _environment, "Measure": _measure, "Settings": _settings,
          # The right panel's tabs.
-         "Selection": _selection, "Outliner": _outliner, "Layers": _layers, "History": _history,
+         "Select": _selection, "Selection": _selection, "Outliner": _outliner, "Layers": _layers, "History": _history,
          "Tool Details": _details, "Gameplay": _gameplay, "Check": _check, "Game Log": _game_log,
          "Console": _console,
          # Small glyphs (steppers, drop arrows).

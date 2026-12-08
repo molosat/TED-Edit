@@ -29,8 +29,9 @@ from test_ui_shells import run_until, type_pending
 
 # Each widget a shell owns flips its enabled state once when it parks or mounts;
 # Legacy's menu-bar interface toggle brought the round trip to 50, and the
-# prebuilt Texture and Passability pages' widgets to 54.
-MAX_ENABLE_CHANGES_PER_ROUND_TRIP = 54
+# prebuilt Texture and Passability pages' widgets to 54, and the leave-tool chrome
+# (the Select rail button and the hint pill) to 55.
+MAX_ENABLE_CHANGES_PER_ROUND_TRIP = 55
 
 
 def test_round_trip_work_budgets(

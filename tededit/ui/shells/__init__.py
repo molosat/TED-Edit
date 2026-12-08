@@ -286,6 +286,10 @@ class Shell(QObject):
         # ViewportInput asks the active shell when refreshing tool feedback.
         return default
 
+    def escape_from_tool(self) -> bool:
+        # ViewportInput offers an unconsumed Esc here; Modern leaves the tool, Legacy keeps it.
+        return False
+
     def validate_pending(self):
         found = self.binder.pending_invalid()
         return None if found is None else (found[0], found[2])

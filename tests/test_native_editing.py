@@ -20,9 +20,10 @@ import shiboken6
 from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from tededit.document import MapDocument
+from tededit.ui.view_host import BOTTOM_OVERLAY_GAP_PX
 from tededit.d3d.camera import EditorCamera
 from native_view_probes import TARGET_MS, percentile
 from test_document_save import fx
@@ -274,7 +275,7 @@ def assert_overlay_pixels(window, view):
     for root in (*shell.theme_roots(), window.command_palette):
         assert not unthemed_widgets(root, window.view_host.view_widgets())
         assert not root.grab().isNull()
-    for group in shell.overlay_groups:
+    for group in shown_overlay_groups(shell):
         assert group.isVisible() and group.isEnabled()
         assert user32.GetParent(int(group.winId())) == stack
         assert user32.IsWindowVisible(int(group.winId()))
@@ -296,7 +297,7 @@ def assert_overlay_pixels(window, view):
             wait_for(lambda: False, 50 if ok else 100)
         return False, detail
     assert_overlay_placement(window, shell)
-    for group in shell.overlay_groups:
+    for group in shown_overlay_groups(shell):
         ok, detail = stable_compare(group)
         assert ok, detail
     assert len(shell.toasts._labels) == 3
@@ -308,7 +309,12 @@ def assert_overlay_pixels(window, view):
 # Where each native overlay group belongs (verification criteria), stated here rather than
 # read back from the shell's own registration.
 OVERLAY_ANCHORS = {"cameraChips": "top-right", "keyHintStrip": "bottom-left",
-                   "minimap": "bottom-right", "toastHost": "top-center"}
+                   "minimap": "bottom-right", "toastHost": "top-center", "hintPill": "bottom-center"}
+
+
+def shown_overlay_groups(shell) -> list[QWidget]:
+    # The hint pill hides by design while Select is active and no tool wants anything.
+    return [group for group in shell.overlay_groups if group is not shell.hint_pill or not group.isHidden()]
 
 
 def assert_overlay_placement(window, shell):
@@ -325,7 +331,9 @@ def assert_overlay_placement(window, shell):
     page = rect(window.view_host.shortcut_owner())
     assert sorted(g.objectName() for g in shell.overlay_groups) == sorted(OVERLAY_ANCHORS)
     tops = []
-    for group in shell.overlay_groups:
+    corner_tops = [rect(o).top for o in shown_overlay_groups(shell)
+                   if OVERLAY_ANCHORS[o.objectName()] in ("bottom-left", "bottom-right")]
+    for group in shown_overlay_groups(shell):
         anchor, g = OVERLAY_ANCHORS[group.objectName()], rect(group)
         dpr = group.devicePixelRatioF()
         # Groups snap inward to whole device pixels by up to step-1 logical
@@ -338,7 +346,10 @@ def assert_overlay_placement(window, shell):
         assert (g.left >= page.left+inset-slack and g.right <= page.right-inset+slack and
                 g.top >= page.top+inset-slack and g.bottom <= page.bottom-inset+slack), where
         if anchor.startswith("bottom"):
-            assert abs(g.bottom-(page.bottom-inset)) <= slack, where
+            # At narrow widths the bottom-centre pill sits a gap above the bottom corner group it would overlap.
+            gap = BOTTOM_OVERLAY_GAP_PX*dpr
+            is_lifted = anchor == "bottom-center" and any(abs(g.bottom-(top-gap)) <= slack for top in corner_tops)
+            assert abs(g.bottom-(page.bottom-inset)) <= slack or is_lifted, where
         else:
             tops.append((g, where, dpr, inset, slack))
         if anchor.endswith("right"):

@@ -20,6 +20,7 @@ LAYER_SUPPORT = {"wireframe": "set_wireframe", "particles": "set_show_particles"
                  "zones": "set_zones"}
 KEY_HINT_HORIZONTAL_INSET_PX = 8
 KEY_HINT_VERTICAL_INSET_PX = 4
+NAVIGATION_HINT_MAX_WIDTH_PX = 240
 
 
 class _Group(QFrame):
@@ -170,11 +171,13 @@ class LayerMenu(QMenu):
 
 
 class KeyHintStrip(_Group):
-    def __init__(self, hub: Controllers, parent: QWidget | None = None, *, context_hint: bool = False) -> None:
+    def __init__(self, hub: Controllers, parent: QWidget | None = None, *, navigation_only: bool = False) -> None:
         super().__init__(hub, parent)
         self.setObjectName("keyHintStrip")
-        self._uses_context_hint = context_hint
-        self._gesture = ""
+        self._navigation_only: bool = navigation_only
+        if navigation_only:
+            # Wrap wide fonts before the navigation strip takes the pill's space.
+            self.setMaximumWidth(NAVIGATION_HINT_MAX_WIDTH_PX)
         row: QHBoxLayout = QHBoxLayout(self)
         row.setContentsMargins(KEY_HINT_HORIZONTAL_INSET_PX, KEY_HINT_VERTICAL_INSET_PX,
                                KEY_HINT_HORIZONTAL_INSET_PX, KEY_HINT_VERTICAL_INSET_PX)
@@ -193,20 +196,16 @@ class KeyHintStrip(_Group):
         return QSize(metrics.horizontalAdvance(self.label.text()) + margins.left() + margins.right(),
                      metrics.height() + margins.top() + margins.bottom())
 
-    def set_context_gesture(self, gesture: str) -> None:
-        if gesture != self._gesture:
-            self._gesture = gesture
-            self.refresh()
-
     def refresh(self, *_: object) -> None:
         show_navigation: bool = self.hub.view.get("key_hints")
-        # The bar supplies the current tool's wording. A drawing instruction stays
-        # visible when the mapper turns off the optional navigation reminders.
-        tool_hints: list[str] = [] if self._uses_context_hint else self._registered_tool_hints()
-        navigation: list[str] = [*tool_hints, "RMB pan", "Ctrl+RMB orbit", "Home map camera"] if show_navigation else []
-        self.label.setText("  ".join(filter(None, (self._gesture, *navigation))))
+        reminders: list[str] = []
+        if show_navigation:
+            if not self._navigation_only:
+                reminders.extend(self._registered_tool_hints())
+            reminders.extend(("RMB pan", "Ctrl+RMB orbit", "Home map camera"))
+        self.label.setText("  ".join(reminders))
         has_map: bool = self.hub.session.map_document is not None
-        self.setVisible(self.active and has_map and bool(self._gesture or show_navigation))
+        self.setVisible(self.active and has_map and show_navigation)
 
     def _registered_tool_hints(self) -> list[str]:
         tool: str = self.hub.session_controller.get("tool")

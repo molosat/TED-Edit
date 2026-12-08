@@ -1834,7 +1834,7 @@ def test_corrupt_saved_interface_and_layout_fall_back_to_legacy_defaults(app, fa
         window.settings.setValue("interface", "modern")
         window.apply_saved_interface()
         run_until(app, lambda: window.interface_switcher.pending is None)
-        assert window.shell.name == "modern" and window.shell.entry == "Objects"
+        assert window.shell.name == "modern" and window.shell.entry == "Select"
         assert window.settings.value("interface") == "modern"
     finally:
         window.autosave.close()

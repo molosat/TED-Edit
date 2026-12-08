@@ -18,11 +18,12 @@ from test_ui_modern_scaling import layout_font, modern_objects  # noqa: F401
 WIDE_HINT_WINDOW_SIZE_PX = (1280, 800)
 NARROW_HINT_WINDOW_SIZE_PX = (1024, 768)
 WRAPPED_HINT_VIEWPORT_WIDTH_PX = 180
-SPLINE_HINT = "Click to add points · Enter places · Esc cancels"
-SCATTER_RING_HINT = "Click centre and edge · Enter places · Esc cancels"
+NAVIGATION_HINTS = "RMB pan  Ctrl+RMB orbit  Home map camera"
+DRAFT_INSTRUCTION = "Enter applies, Backspace removes the last point."
 
 
-def test_complete_hint_moves_once(layout_font: QFont, modern_objects: MainWindow, app: QApplication) -> None:
+def test_tool_hint_stays_on_pill_when_window_resizes(layout_font: QFont, modern_objects: MainWindow,
+                                                    app: QApplication) -> None:
     window: MainWindow = modern_objects
     shell: ModernShell = window.shell
     bar: ContextBar = shell.context_bar
@@ -35,26 +36,27 @@ def test_complete_hint_moves_once(layout_font: QFont, modern_objects: MainWindow
     assert objects.spline_add_point(0.0, 0.0)
     window.resize(*WIDE_HINT_WINDOW_SIZE_PX)
     app.processEvents()
-    assert bar.hints.isVisible() and bar.hints.text() == SPLINE_HINT
-    assert SPLINE_HINT not in strip.label.text()
+    assert not hasattr(bar, "hints")
+    assert shell.hint_pill.isVisible() and shell.hint_pill.text.text() == DRAFT_INSTRUCTION
+    assert strip.isVisible() and strip.label.text() == NAVIGATION_HINTS
     shell.show_verification(True)
     window.resize(*NARROW_HINT_WINDOW_SIZE_PX)
     app.processEvents()
-    assert not bar.hints.isVisible()
-    assert strip.isVisible() and strip.label.text().count(SPLINE_HINT) == 1
-    assert "RMB pan" in strip.label.text()
+    assert shell.hint_pill.isVisible() and shell.hint_pill.text.text() == DRAFT_INSTRUCTION
+    assert strip.isVisible() and strip.label.text() == NAVIGATION_HINTS
+    assert strip.heightForWidth(WRAPPED_HINT_VIEWPORT_WIDTH_PX) > strip.sizeHint().height()
     assert window.controllers.view.set("key_hints", False)
     app.processEvents()
-    assert strip.isVisible() and strip.label.text() == SPLINE_HINT
-    assert strip.heightForWidth(WRAPPED_HINT_VIEWPORT_WIDTH_PX) > strip.sizeHint().height()
+    assert strip.isHidden() and strip.label.text() == ""
+    assert shell.hint_pill.isVisible() and shell.hint_pill.text.text() == DRAFT_INSTRUCTION
     assert objects.spline_cancel()
     assert objects.set("mode", "Scatter")
     assert objects.set("scatter_fill", "Density")
     assert objects.set("scatter_shape", "Ring")
     assert objects.field_add_point(0.0, 0.0)
     app.processEvents()
-    shown: list[str] = [label.text() for label in (bar.hints, strip.label) if label.isVisible()]
-    assert sum(message.count(SCATTER_RING_HINT) for message in shown) == 1
+    assert strip.isHidden()
+    assert shell.hint_pill.isVisible() and shell.hint_pill.text.text() == DRAFT_INSTRUCTION
     for command_id in ("objects.field_apply", "objects.field_cancel"):
         button: QPushButton = bar.findChild(QPushButton, command_id)
         assert button.isVisible() and button.isEnabled()

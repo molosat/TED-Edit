@@ -243,7 +243,9 @@ def test_theme_leak_tools(modern_features, app):
     window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
 
 
-def test_zone_connect_ranks_connection_type_and_shows_connect_instruction(modern_features, app):
+def test_zone_connect_ranks_connection_type_and_shows_connect_hint(
+    modern_features: MainWindow, app: QApplication,
+) -> None:
     window = modern_features
     shell = window.shell
     assert shell.activate_entry("AI Zones")
@@ -253,5 +255,5 @@ def test_zone_connect_ranks_connection_type_and_shows_connect_instruction(modern
     app.processEvents()
     bar = shell.context_bar
     assert bar._ranked_keys()[:2] == ("zones.zone_mode", "zones.connection_type")
-    hint = bar.hints.text() if bar.hints.isVisible() else shell.key_hint_strip.label.text()
-    assert "Click another zone" in hint
+    assert shell.hint_pill.isVisible()
+    assert shell.hint_pill.text.text() == "Click another zone to toggle the selected connection type"
