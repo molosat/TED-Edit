@@ -17,7 +17,7 @@ from ..classic.height_preview import HeightPreview
 from ..classic.cursors import rasterise_legacy_cursors
 from ..classic.menus import ClassicMenus
 from ..classic.lazy_dock import LazyDock
-from ..classic.pane import PANE_WIDTH_PX, ClassicPage, ToolPane
+from ..classic.pane import TEMPLATE_BODY_WIDTH_PX, ClassicPage, ToolPane
 from ..classic.pages import CINEMATIC_PAGE_ID, PAGES
 from ..classic.status import ClassicStatusBar
 from ..classic.toolbars import ClassicToolbars
@@ -57,8 +57,12 @@ DOCK_TITLES = {"layers": ("Layers", "layersDock"), "tools": ("Tool list", "tools
                "console": ("Python Console", "consoleDock")}
 # Auxiliary docks and chrome expose these six schemas outside the nine page declarations.
 DOCK_SCHEMA_CONTROLLERS: frozenset[str] = frozenset({"view", "profiles", "gameplay", "scripting", "object_layers", "bounds"})
-# The footprint excludes the separator; windowsvista reserves the viewport frame itself.
-DEFAULT_PANE_DOCK_WIDTH_PX = PANE_WIDTH_PX
+# Wide enough for a whole page body plus its vertical scroll bar and frame (17 px measured), with
+# slack for fractional scales. The original editor's 186 px pane (classic.pane.PANE_WIDTH_PX) hid a
+# third of every page behind a sideways scroll bar; a design decision.
+PANE_SCROLL_CHROME_PX = 17
+PANE_SCALE_SLACK_PX = 5
+DEFAULT_PANE_DOCK_WIDTH_PX = TEMPLATE_BODY_WIDTH_PX + PANE_SCROLL_CHROME_PX + PANE_SCALE_SLACK_PX
 LEGACY_TITLE_SEPARATOR = " - "     # LC-D9: a plain hyphen while Legacy is mounted
 CORNER_TOGGLE_RIGHT_MARGIN_PX = 6   # the interface toggle's gap from the menu bar's right end
 
@@ -292,7 +296,6 @@ class LegacyShell(Shell):
     def apply_default_pane_width(self) -> None:
         if not self._default_pane_width_pending:
             return
-        # The measured footprint includes the native dock separator and viewport's left edge.
         self.window.resizeDocks([self.tool_pane], [DEFAULT_PANE_DOCK_WIDTH_PX], Qt.Orientation.Horizontal)
         if self.window.isVisible():
             self._default_pane_width_pending = False

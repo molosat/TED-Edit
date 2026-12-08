@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 import gc
 
 import pytest
@@ -20,6 +21,7 @@ from tededit.gamedata import GameData
 from tededit.templates import TemplateChoice, XmlCatalogue
 from tededit.thumbnails.identity import index_stamp, policy
 from tededit.thumbnails.manager import ThumbnailManager
+from tededit.ui import background
 from tededit.ui.asset_browser import GRID_THUMBNAIL_SIZE_PX, AssetBrowser, AssetCard, AssetPreview, _TextureJob
 from tededit.ui.main_window import MainWindow
 
@@ -808,6 +810,23 @@ def test_thumbnail_preparation_failure_withdraws_warm_cards(
     assert str(failure) in window.statusBar().currentMessage()
     assert manager.shown_path(*choice) is None
     assert not browser.model.cards[browser.model.rows[choice]].path
+
+
+def test_thumbnails_include_game_templates_the_catalogue_does_not_offer(
+        modern_objects: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The browser shows the game's template index beside the catalogue (DAY_CLEAR_SKY, a
+    skydome the Add Object catalogue leaves out): its card must get a render job, or it
+    stays blank with no image and no failure."""
+    window: MainWindow = modern_objects
+    window.game_data = SimpleNamespace(root=Path("game"), mods=(), cache_root=None)
+    window.template_provider.game = {"land": SimpleNamespace(templates=("DAY_CLEAR_SKY", "A"))}
+    catalogue: XmlCatalogue = XmlCatalogue({}, [], ("A",), {"land": ("A",), "space": ()})
+    operations: list[Callable[[], tuple[object, object, list[tuple[str, str]]]]] = []
+    monkeypatch.setattr(window, "_start_task", lambda key, operation: operations.append(operation))
+    monkeypatch.setattr(background, "thumbnail_sources", lambda *args: (None, None))
+    window._start_thumbnails(catalogue)
+    _assets, _xml, choices = operations[-1]()
+    assert choices == [("A", "land"), ("DAY_CLEAR_SKY", "land")]
 
 
 def test_game_folder_switch_rebuild_waits_for_new_sources(

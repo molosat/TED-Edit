@@ -33,6 +33,7 @@ from tededit.ui.classic.pane import ClassicPage, ToolPane
 from tededit.ui.classic.pages import PAGES
 from tededit.ui.classic.slot_grid import SlotGrid
 from tededit.ui.main_window import MainWindow
+from tededit.ui.shells.legacy import DEFAULT_PANE_DOCK_WIDTH_PX
 
 CHILD_ENVIRONMENT = "TEDEDIT_LF13_NATIVE_CHILD"
 CAPTURE_SCALE_RATIO = 1.5
@@ -71,7 +72,6 @@ GRIP_SHADE_PIXEL_COUNT = 15
 GROUP_CAPTION_INSET_CAPTURE_PX = 10
 PALE_FIELD_EDGE_COLOUR = "#ededed"
 SWATCH_TOP_REFERENCE_COLOURS = ("#a0a0a0", "#a0a0a0", "#696969", "#ff0000")
-VIEWPORT_LEFT_CAPTURE_PX = 287
 TREE_BODY_CAPTURE_WIDTH_PX = 243
 NATIVE_TIMEOUT_SECONDS = 150
 NATIVE_FAILURE_DETAIL_CHARACTERS = 240
@@ -292,10 +292,18 @@ def _assert_toolbar_pixels(window: MainWindow) -> None:
             assert abs(pitch_px - PANEL_PITCH_CAPTURE_PX) <= 1
     modes: QToolBar = window.shell.toolbars.bars[-2]
     assert abs(modes.x() * CAPTURE_SCALE_RATIO - MODE_LEFT_CAPTURE_PX) <= MODE_LEFT_TOLERANCE_PX
+    # The view starts past the default pane, the dock separator and its own frame (the original's
+    # 287 capture px came from its narrower pane; owner widened the pane 2026-12-08).
+    separator_width_px: int = style.classic_style().pixelMetric(QStyle.PixelMetric.PM_DockWidgetSeparatorExtent)
+    expected_view_left_px: float = (DEFAULT_PANE_DOCK_WIDTH_PX + separator_width_px
+                                    + style.VIEWPORT_FRAME_WIDTH_PX) * CAPTURE_SCALE_RATIO
     view_left_px: float = window.view_host.shortcut_owner().mapTo(window, QPoint()).x() * CAPTURE_SCALE_RATIO
-    assert abs(view_left_px - VIEWPORT_LEFT_CAPTURE_PX) <= PIXEL_TOLERANCE_PX
+    assert abs(view_left_px - expected_view_left_px) <= PIXEL_TOLERANCE_PX
     surround: QImage = window.tabs.grab().toImage()
-    assert surround.pixelColor(surround.width() - 1, surround.height() // 2) == QColor("white")
+    # 150 percent rounding puts the frame's white line within the last few physical columns.
+    edge_colours: list[QColor] = [surround.pixelColor(surround.width() - offset_px, surround.height() // 2)
+                                  for offset_px in range(1, PIXEL_TOLERANCE_PX + 2)]
+    assert QColor("white") in edge_colours, [colour.name() for colour in edge_colours]
     assert surround.pixelColor(surround.width() - PIXEL_TOLERANCE_PX, surround.height() // 2) == QColor(style.FACE_COLOUR)
 
 

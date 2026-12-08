@@ -2,6 +2,7 @@
 # and prefab thumbnails and the thumbnail settings. Does not render or cache them (ui/thumbnails.py).
 
 from functools import partial
+from itertools import chain
 from typing import Any
 from PySide6.QtWidgets import QDialog, QMessageBox
 from .background import load_slot_thumbnails
@@ -125,7 +126,14 @@ class MainWindowThumbnails:
         # The asset browser shows the open map's kind: index those types first.
         shown = getattr(self.session.map_document, 'kind', 'land')
         kinds = sorted(('land', 'space'), key=lambda kind: kind != shown)
-        choices = [(name, kind) for kind in kinds for name in catalogue.offered[kind]]
+        # The asset browser also shows the game's template index (types the Add Object catalogue
+        # leaves out, such as skydomes); each card needs a render job or a failure to resolve.
+        # The index is applied before the catalogue is built (_apply_templates_result).
+        game_templates: dict[str, Any] = self.template_provider.game   # kind -> kernel TemplateIndex
+        choices: list[tuple[str, str]] = []
+        for kind in kinds:
+            game_names: tuple[str, ...] = game_templates[kind].templates if kind in game_templates else ()
+            choices.extend((name, kind) for name in dict.fromkeys(chain(catalogue.offered[kind], game_names)))
         manager = self.thumbnail_manager
         manager.stop()
         data = self.game_data

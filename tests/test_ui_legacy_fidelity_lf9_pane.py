@@ -93,7 +93,7 @@ def test_original_groups_never_move_for_extras(
     assert PANE_WIDTH_PX == EXPECTED_PANE_WIDTH_PX
     assert window.shell.tool_pane.width() == DEFAULT_PANE_DOCK_WIDTH_PX
     assert page.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
-    assert page.horizontalScrollBar().maximum() > 0
+    assert page.horizontalScrollBar().maximum() == 0     # the default pane shows the whole body
     assert "Advanced" not in page.groups
     for row in page.rows:
         if row.spec.template_extra:
