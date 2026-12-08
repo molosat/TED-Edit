@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from . import bounds_edit, space_guides
+from . import bounds_edit, drop_zones, space_guides
 from .brush_outline import OUTLINE_LIFT, brush_outline, clip_outline_to_extent, outline_unit
 from .brushes import Brush
 from .d3d.overlays import ARRIVAL, CAMERA_PATH, TARGET_PATH, ZONES
@@ -101,6 +101,7 @@ ZONE_CELL_EDGES: tuple[tuple[ZoneCell, ZoneCell, ZoneCell], ...] = (
 
 class ShapeRole(Enum):
     GUIDE = auto()
+    CAPTURE_RING = auto()
     PLACED_GUIDE = auto()
     HANDLE = auto()
     ACTIVE_HANDLE = auto()
@@ -421,7 +422,9 @@ def drop_zone_shapes(
     if zones is None:
         return ()
     return tuple(
-        replace(_draped_guide(space_guides.circle(zone), heights, surface), stroke_argb=ZONES[zone.kind])
+        replace(_draped_guide(space_guides.circle(zone), heights, surface,
+                              ShapeRole.CAPTURE_RING if zone.kind == drop_zones.CAPTURE else ShapeRole.GUIDE),
+                stroke_argb=ZONES[zone.kind])
         for zone in zones.zones
     )
 
@@ -628,9 +631,13 @@ def feature_tool_shapes(
         return ()
     zone_role: ShapeRole = ShapeRole.ERROR if state.zone_preview_mode == "erase" else ShapeRole.ZONE_PAINT
     track_points: tuple[TrackPoint, ...] = state.selected_track.points if state.selected_track is not None else ()
+    stroke_line: tuple[Polyline, ...] = (
+        (_draped_guide(state.stroke_line, heights, surface),) if state.stroke_line is not None else ()
+    )
     return (*decal_shapes(state.decal_footprint, state.decal_selection, heights, surface),
             *footprint_selection_shapes(state.footprint_selection, heights, surface),
             *mirror_shapes(state.mirror, heights, surface), *measure_shapes(state.measure, heights, surface),
+            *stroke_line,
             *zone_cell_shapes(state.zone_footprint, ShapeRole.GUIDE, heights, surface),
             *zone_cell_shapes(state.zone_preview, zone_role, heights, surface),
             *track_shapes(state.pending_track, None, heights, surface),
@@ -646,6 +653,7 @@ def feature_tool_guide_key(state: FeatureOverlays | None) -> tuple[object, ...]:
     if state is None:
         return ()
     return (state.decal_footprint, state.decal_selection, state.footprint_selection, state.mirror, state.measure,
+            state.stroke_line,
             state.zone_footprint, state.zone_preview, state.zone_preview_mode, state.pending_track, state.track_drag,
             state.selected_track, state.track_active_index,
             state.protect, state.mask_polygon, state.masked, state.shape, state.shape_active_index,
@@ -670,6 +678,7 @@ def without_feature_tool_lines(state: FeatureOverlays) -> FeatureOverlays:
     if not (any(feature_tool_guide_key(state)) or any(gameplay_guide_key(state))):
         return state
     return replace(state, decal_footprint=(), decal_selection=(), footprint_selection=(), mirror=None, measure=(),
+                   stroke_line=None,
                    zone_footprint=frozenset(), zone_preview=frozenset(), zone_preview_mode="", pending_track=(),
                    track_drag=None, selected_track=None, track_active_index=None,
                    protect=(), mask_polygon=(), masked=(), shape=None, shape_active_index=None,
@@ -978,7 +987,7 @@ def ground_shape_colours(role: ShapeRole, style: OverlayStyle) -> tuple[int, int
 
 
 def is_dashed_guide(role: ShapeRole) -> bool:
-    return role in (ShapeRole.BRUSH_HALF, ShapeRole.MIRROR_REFERENCE)
+    return role in (ShapeRole.BRUSH_HALF, ShapeRole.MIRROR_REFERENCE, ShapeRole.CAPTURE_RING)
 
 
 def ground_screen_triangles(

@@ -160,7 +160,7 @@ def synthetic_textures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
     return SyntheticTextures(SimpleNamespace(_layers=(), _archives={}, root=tmp_path), worker_threads)
 
 
-# These entries have a reachable menu or panel home, or belong to Modern only.
+# These entries have a reachable menu, panel or viewport home, or belong to Modern only.
 ELSEWHERE: dict[str, str] = {
     "cinematic.toggle_look_through": "menu: View > Panels > Additional commands",
     "cinematic.camera_track": "menu: View > Panels > Additional commands",
@@ -171,6 +171,8 @@ ELSEWHERE: dict[str, str] = {
     "water.convert": "menu: Edit > Convert Water",
     "objects.rotate_left": "menu: View > Panels > Additional commands",
     "objects.rotate_right": "menu: View > Panels > Additional commands",
+    "objects.variant_next": "viewport: period and greater-than keys",
+    "objects.variant_previous": "viewport: comma and less-than keys",
     "objects.delete": "menu: Edit > Delete objects",
     "objects.cut": "menu: Edit > Cut",
     "objects.copy": "menu: Edit > Copy",
@@ -213,7 +215,7 @@ def test_classic_pages_cover_every_setting() -> None:
     missing: set[str] = owned_keys - covered - ELSEWHERE.keys()
     assert not missing, f"Choose a Classic row or document where these belong: {sorted(missing)}"
     assert not ELSEWHERE.keys() - owned_keys, "Remove stale coverage exceptions when a schema entry is removed"
-    assert all(home.startswith(("menu:", "hidden panel:", "no Legacy surface before either", "Modern only:"))
+    assert all(home.startswith(("menu:", "hidden panel:", "viewport:", "no Legacy surface before either", "Modern only:"))
                for home in ELSEWHERE.values())
 
     all_keys: set[str] = {

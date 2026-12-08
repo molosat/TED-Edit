@@ -1,10 +1,10 @@
-"""Reinforcement zones (in-game session 2, E4 and E12): the drop ring round
-each reinforcement point on land and the no-arrival circle round each
+"""Reinforcement zones (in-game session 2, E4 and E12): the drop and capture
+circles round reinforcement points on land and the no-arrival circle round each
 station and merchant dock on space. Qt-free.
 
 The radius is each type's own game XML, read along its variant chain: on
-land ``Reinforcement_Enabling_Radius`` (250 on every shipped reinforcement
-point), on space ``Reinforcement_Prevention_Radius`` (2000 on the
+land ``Reinforcement_Enabling_Radius`` and ``Capture_Point_Radius`` (250 and 100
+on every shipped reinforcement point), on space ``Reinforcement_Prevention_Radius`` (2000 on the
 starbases, 800 on ``Skirmish_Merchant_Dock``, 1000 on
 ``Skirmish_Hutt_Asteroid_Base``, others on asteroid bases and the
 gravity-well station). A marker type the game replaces
@@ -24,17 +24,29 @@ refuses arrival near enemy stations and these neutral structures (session
 2 saw no refusal round the player's own base); this layer draws every zone,
 whoever owns it.
 """
-from dataclasses import dataclass
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
 import math
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .document import MapDocument
+    from .gameplay import TypeTable
+    from .templates import XmlCatalogue
 
 DROP, NO_ARRIVAL = "drop", "no-arrival"
+CAPTURE = "capture"
+CAPTURE_TAG = "CAPTURE_POINT_RADIUS"
 TAGS = {"land": "REINFORCEMENT_ENABLING_RADIUS", "space": "REINFORCEMENT_PREVENTION_RADIUS"}
 MARKER_TAG = "MARKER_FOR_SPECIFIC_OBJECT_TYPE"
 # The ring colours (2D "#rrggbb"; the 3D views use the same RGB): the game's
 # green drop rings and a magenta apart from the arrival lines' red.
 COLOURS = {DROP: "#40e060", NO_ARRIVAL: "#e050e0"}
+COLOURS[CAPTURE] = COLOURS[DROP]
 NOTE = ("Land: each reinforcement point's drop ring, its type's Reinforcement_Enabling_Radius (250 in the shipped "
-        "XML; a drop landed about 245 from an owned point, OBSERVED E4). Space: each station's and merchant dock's "
+        "XML; a drop landed about 245 from an owned point, OBSERVED E4), and its dashed capture circle, "
+        "Capture_Point_Radius (100 in the shipped XML). Space: each station's and merchant dock's "
         "no-arrival circle, its type's Reinforcement_Prevention_Radius (2000 and 800 in the shipped XML; arrival "
         "was refused inside them, OBSERVED E12 on one FoC space skirmish; a Hutt asteroid base's 1000 roughly, "
         "about 1000 to 1300, OBSERVED in session 3; other types THEORY). The game shows only its own points' "
@@ -49,13 +61,13 @@ class Zone:
     x: float
     y: float
     radius: float
-    kind: str          # DROP or NO_ARRIVAL
+    kind: str          # DROP, CAPTURE or NO_ARRIVAL
 
 
 @dataclass(frozen=True, eq=False)
 class ZoneOverlay:
     """What the views draw; equal by identity, like ArrivalOverlay."""
-    zones: tuple
+    zones: tuple[Zone, ...]
 
 
 def _value(synth, chain, tag):
@@ -67,12 +79,13 @@ def _value(synth, chain, tag):
     return value if value is not None and value > 0 else None
 
 
-def radius(xml, name, map_kind):
+def radius(xml: XmlCatalogue, name: str, map_kind: str, tag: str | None = None) -> float | None:
     """The zone radius of type ``name`` on a ``map_kind`` map, or None: its
     own tag, else the first type its Marker_For_Specific_Object_Type list
     names that has one."""
     from . import templates
-    tag = TAGS["space" if map_kind == "space" else "land"]
+    if tag is None:
+        tag = TAGS["space" if map_kind == "space" else "land"]
     synth, chain = templates._type_chain(xml, name)
     if chain is None:
         return None
@@ -89,18 +102,24 @@ def radius(xml, name, map_kind):
     return None
 
 
-def zones(document, types):
+def zones(document: MapDocument, types: TypeTable) -> tuple[Zone, ...]:
     """Every object's zone (hidden ones too), in object order, from a
     gameplay.TypeTable (each type read once)."""
-    kind = NO_ARRIVAL if getattr(document, "kind", "land") == "space" else DROP
-    found = []
-    for obj in document.objects:
-        value = types.zone_radius(obj.type_crc)
+    kind: str = NO_ARRIVAL if document.kind == "space" else DROP
+    found: list[Zone] = []
+    for map_object in document.objects:
+        value: float | None = types.zone_radius(map_object.type_crc)
         if value is None:
             continue
-        x, y = float(obj.position[0]), float(obj.position[1])
-        if math.isfinite(x) and math.isfinite(y):
-            found.append(Zone(int(obj.objectid), types.lookup(obj.type_crc)[0], x, y, value, kind))
+        x_world, y_world = float(map_object.position[0]), float(map_object.position[1])
+        if not (math.isfinite(x_world) and math.isfinite(y_world)):
+            continue
+        zone = Zone(int(map_object.objectid), types.lookup(map_object.type_crc)[0], x_world, y_world, value, kind)
+        found.append(zone)
+        if kind == DROP:
+            capture_radius: float | None = types.capture_radius(map_object.type_crc)
+            if capture_radius is not None:
+                found.append(replace(zone, radius=capture_radius, kind=CAPTURE))
     return tuple(found)
 
 

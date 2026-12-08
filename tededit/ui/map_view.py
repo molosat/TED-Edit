@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from ..original_brushes import TED_EDIT_STYLE
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QImage, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+from PySide6.QtGui import (QBrush, QColor, QImage, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                            QTransform, QWheelEvent)
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmap
 from ..replay import ReplayDocument
 from ..d3d.overlays import PLACED_SPLINE_COLOUR
 from ..controllers.cinematic_tools import CinematicOverlays
+from ..drop_zones import CAPTURE, COLOURS, ZoneOverlay
 from ..replay_preview import ReplayPreview
 from ..model import MapModel, ObjectInfo
 from ..object_layers import EMPTY_FOCUS, LayerFocus
@@ -67,10 +68,10 @@ from .overlay_painter import (
 from .viewport_input import FeatureOverlays, ObjectOverlays, ViewportInput
 
 if TYPE_CHECKING:
+    from ..controllers.schema import Command, Registry
     from ..balance import BalanceOverlay
     from ..controllers.bounds import BoundsOverlay
     from ..d3d.objects import ObjectAssets
-    from ..drop_zones import ZoneOverlay
     from ..paths import PathOverlay
     from ..shaping import ShapeOverlay
     from ..space_guides import ArrivalOverlay
@@ -103,6 +104,7 @@ FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells 
 DECAL_OUTLINE_COLOUR = "#f8a866"
 DECAL_SELECTED_PEN_WIDTH_PX = 3.0
 DECAL_PEN_WIDTH_PX = 1.5
+REINFORCEMENT_RING_WIDTH_PX = 1.5
 LEGACY_GESTURE_REPAINT_MARGIN_PX = 3
 FIELD_MIDPOINT_RADIUS_PX = 3
 FIELD_HANDLE_RADIUS_PX = 5
@@ -273,7 +275,7 @@ class MapView(QGraphicsView):
         self._footprint_image = None
         self._footprint_squares = None   # (selection, QPainterPath) of the highlighted cells
         self._arrival_paths = None       # (ArrivalOverlay, {colour: QPainterPath} lines, circles) (M9)
-        self._zone_paths = None          # (ZoneOverlay, {colour: QPainterPath}) (E4, E12)
+        self._zone_paths = None          # (ZoneOverlay, {kind: QPainterPath}) (E4, E12)
         self._tint_items = {}            # X6: key -> QGraphicsPixmapItem (TINT_LAYERS)
         self._bounds_item = None         # X6: the playable rectangle
         self._view_footprint_item = None  # M11: the tactical preview's view footprint
@@ -599,6 +601,7 @@ class MapView(QGraphicsView):
         if overlays.mirror != old.mirror:
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
+                or overlays.stroke_line != old.stroke_line
                 or overlays.balance is not old.balance or overlays.protect != old.protect
                 or overlays.masked != old.masked or overlays.mask_polygon != old.mask_polygon
                 or overlays.footprint_selection != old.footprint_selection
@@ -663,6 +666,10 @@ class MapView(QGraphicsView):
 
     def set_hover(self, point):
         pass
+
+    def pick_terrain(self, pos: QPointF) -> PointXY | None:
+        ground: PointWorld | None = self.pick_ground(pos)
+        return world_to_grid(*ground[:2]) if ground is not None else None
 
     def set_cursor_shape(self, shape):
         self.viewport().setCursor(shape)
@@ -1094,6 +1101,13 @@ class MapView(QGraphicsView):
             points_px = QPolygonF([transform.map(QPointF(x / CELL_SIZE, -y / CELL_SIZE))
                                    for x, y, _height in shape.points_world])
             self._projected_tool_polygons[shape_id] = points_px
+        if shape.role is ShapeRole.CAPTURE_RING:
+            # Let Qt clip the dashes to the exposed view even for large radii.
+            pen = QPen(QColor.fromRgba(stroke_argb), MODERN_STYLE.line_px, Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawPolyline(points_px)
+            return
         paint_ground_path(painter, points_px, stroke_argb, fill_argb, MODERN_STYLE, is_dashed=False)
 
     def _paint_range_rings(self, painter: QPainter, exposed: QRectF) -> None:
@@ -1299,6 +1313,7 @@ class MapView(QGraphicsView):
         masked: tuple[PointXY, ...] = self._feature_overlays.masked if is_legacy else ()
         polygon: tuple[tuple[PointXY, ...], ...] = self._feature_overlays.mask_polygon if is_legacy else ()
         measured: tuple[PointXY, ...] = self._feature_overlays.measure
+        stroke_line: tuple[PointXY, PointXY] | None = self._feature_overlays.stroke_line if is_legacy else None
         mirror: MirrorOverlay | None = self._feature_overlays.mirror
         selected = self._feature_overlays.footprint_selection
         curve: PathOverlay | None = self._feature_overlays.path if is_legacy else None
@@ -1307,7 +1322,7 @@ class MapView(QGraphicsView):
         drop_zones: ZoneOverlay | None = self._feature_overlays.drop_zones if is_legacy else None
         if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
                 and not polygon and not selected and curve is None and handles is None and arrival is None
-                and drop_zones is None):
+                and drop_zones is None and stroke_line is None):
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
@@ -1388,6 +1403,11 @@ class MapView(QGraphicsView):
                 painter.drawPolyline(points)
             for point in points:
                 painter.drawEllipse(point, 3 / scale, 3 / scale)
+        if stroke_line is not None:
+            pen = QPen(QColor("#ffff00"))
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawPath(self._polyline_path((stroke_line,)))
         if shape is None:
             painter.restore()
             return
@@ -1436,21 +1456,20 @@ class MapView(QGraphicsView):
                 painter.setPen(pen)
                 painter.drawPath(drawn)
 
-    def _draw_zones(self, painter, overlay):
-        """The reinforcement zones (E4, E12): cosmetic 1.5 px circles, green
-        drop rings on land and magenta no-arrival circles on space, built
-        once per overlay."""
-        from ..drop_zones import COLOURS
-        cached = self._zone_paths
+    def _draw_zones(self, painter: QPainter, overlay: ZoneOverlay) -> None:
+        cached: tuple[ZoneOverlay, dict[str, QPainterPath]] | None = self._zone_paths
         if cached is None or cached[0] is not overlay:
-            circles = {}
+            circles: dict[str, QPainterPath] = {}
+            # Drop and capture have the same colour and need separate pens.
             for zone in overlay.zones:
-                path = circles.setdefault(COLOURS[zone.kind], QPainterPath())
-                path.addEllipse(QPointF(zone.x / 20, -zone.y / 20), zone.radius / 20, zone.radius / 20)
+                path: QPainterPath = circles.setdefault(zone.kind, QPainterPath())
+                path.addEllipse(QPointF(zone.x / CELL_SIZE, -zone.y / CELL_SIZE),
+                                zone.radius / CELL_SIZE, zone.radius / CELL_SIZE)
             cached = self._zone_paths = (overlay, circles)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for colour, drawn in cached[1].items():
-            pen = QPen(QColor(colour), 1.5)
+        for kind, drawn in cached[1].items():
+            style: Qt.PenStyle = Qt.PenStyle.DashLine if kind == CAPTURE else Qt.PenStyle.SolidLine
+            pen = QPen(QColor(COLOURS[kind]), REINFORCEMENT_RING_WIDTH_PX, style)
             pen.setCosmetic(True)
             painter.setPen(pen)
             painter.drawPath(drawn)
@@ -1631,6 +1650,8 @@ class MapView(QGraphicsView):
         if event.key() == Qt.Key_Shift:
             self._update_decal_footprint(self._cursor_point, is_shift_held=True)
             self._update_zone_footprint(self._cursor_point, is_shift_held=True)
+            if self._brush is not None and self.object_input is not None:
+                self.object_input.key_press(event)
         if self.object_input is not None and self.object_input.escape_previews(event):
             return
         if self._routed() and self.object_input.gesture_key(event):
@@ -1640,6 +1661,16 @@ class MapView(QGraphicsView):
             self.object_input.focus_out()
             event.accept()
             return
+        # The 2D view does not dispatch viewport-scope shortcuts itself, as Q and E below show.
+        if self.scene().focusItem() is None and self._objects_active():
+            registry: Registry = self.object_input.controllers.registry
+            key: str = QKeySequence(event.keyCombination()).toString()
+            for command_id in ("objects.variant_next", "objects.variant_previous"):
+                command: Command = registry.command(command_id)[1]
+                if key in command.shortcut and registry.state(command_id).enabled:
+                    registry.run(command_id)
+                    event.accept()
+                    return
         if (self.scene().focusItem() is None and event.modifiers() == Qt.NoModifier
                 and event.key() in (Qt.Key_Q, Qt.Key_E) and hasattr(self, "objects_controller")):
             self.objects_controller.hub.registry.run("objects.rotate_left" if event.key() == Qt.Key_Q else "objects.rotate_right")
@@ -1666,6 +1697,8 @@ class MapView(QGraphicsView):
         if event.key() == Qt.Key_Shift:
             self._update_decal_footprint(self._cursor_point, is_shift_held=False)
             self._update_zone_footprint(self._cursor_point, is_shift_held=False)
+            if self._brush is not None and self.object_input is not None:
+                self.object_input.key_release(event)
         super().keyReleaseEvent(event)
 
     def _update_decal_footprint(self, cursor: QPointF | None, *, is_shift_held: bool) -> None:
@@ -2946,6 +2979,9 @@ class MapView(QGraphicsView):
                 self.centre_camera_requested.emit(point.x()*20, point.y()*20)
             event.accept()
             return
+        if self._brush is not None and self.object_input is not None and self.object_input.try_stroke_line(event):
+            self.setFocus()
+            return
         original_brush: bool = self._uses_original_stroke_input()
         if original_brush and event.button() in (Qt.LeftButton, Qt.MiddleButton):
             self.setFocus()
@@ -3098,6 +3134,9 @@ class MapView(QGraphicsView):
         if self._pan_position is None:
             self._update_decal_footprint(point, is_shift_held=bool(event.modifiers() & Qt.ShiftModifier))
             self._update_zone_footprint(point, is_shift_held=bool(event.modifiers() & Qt.ShiftModifier))
+        if self._brush is not None and self.object_input is not None:
+            stroke_point: PointXY | None = self.pick_terrain(event.position()) if self._pan_position is None else None
+            self.object_input.update_stroke_line(stroke_point, event.modifiers())
         if self._overlay_style == "modern" and self._brush is not None:
             self.viewport().update()
         elif self._outline is not None:

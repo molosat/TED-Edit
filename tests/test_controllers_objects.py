@@ -5,24 +5,27 @@ import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from types import SimpleNamespace
+from collections.abc import Callable
 
 import pytest
 
 pytest.importorskip("PySide6")
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QDockWidget
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDockWidget, QWidget
 
 from tededit import kernel, templates
 from tededit.controllers import Controllers
 from tededit.controllers.base import Prompts
 from tededit.controllers.objects import ObjectsController, SELECT_REASON
-from tededit.controllers.schema import Applicability
+from tededit.controllers.schema import Applicability, Command
 from tededit.document import MapDocument
 from tededit.session import Session
 from tededit.templates import TemplateChoice, TemplateProvider
 from tededit.ui.docks import PlacementDock
 from tededit.ui.main_window import MainWindow
-from editing_helpers import fake_provider
+from editing_helpers import fake_3d, fake_provider, make_window  # noqa: F401
 from test_objects import NAMES, object_map  # noqa: F401
 from test_ui_editor import app, window  # noqa: F401
 from test_ui_objects import show_objects
@@ -35,6 +38,86 @@ def objects_hub(app, object_map):
     hub = Controllers(Session(), host=host, prompts=Prompts())
     hub.session.set_document("map", doc)
     return hub, doc
+
+
+@pytest.fixture
+def variant_objects(
+    objects_hub: tuple[Controllers, MapDocument], monkeypatch: pytest.MonkeyPatch,
+) -> ObjectsController:
+    hub, _document = objects_hub
+    choices: tuple[TemplateChoice, ...] = tuple(
+        TemplateChoice(name, "index") for name in ("TREE_10", "TREE_02", "TREE_01", "ROCK_A")
+    )
+    monkeypatch.setattr(hub.objects.provider, "choices", lambda: choices)
+    monkeypatch.setattr(hub.objects.provider, "enabled", lambda choice: True)
+    hub.objects.set("placement_type", choices[1])
+    return hub.objects
+
+
+def test_cycle_variant_steps_within_family_and_wraps(variant_objects: ObjectsController) -> None:
+    for direction, name in ((1, "TREE_10"), (1, "TREE_01"), (-1, "TREE_10")):
+        assert variant_objects.cycle_variant(direction)
+        assert variant_objects.get("placement_type").name == name
+
+
+def test_cycle_variant_without_family_cycles_the_add_list(variant_objects: ObjectsController) -> None:
+    choices: tuple[TemplateChoice, ...] = tuple(choice.value for choice in variant_objects.placement_choices())
+    before: TemplateChoice = choices[-1]
+    variant_objects.set("add_list", (before, choices[0]))
+    variant_objects.set("placement_type", before)
+    assert variant_objects.cycle_variant(1)
+    assert variant_objects.get("placement_type") == choices[0]
+
+
+def test_variant_commands_are_viewport_scoped_with_both_key_spellings(
+    objects_hub: tuple[Controllers, MapDocument],
+) -> None:
+    hub, _document = objects_hub
+    for command_id, keys in (("objects.variant_next", (".", ">")), ("objects.variant_previous", (",", "<"))):
+        command: Command = hub.registry.command(command_id)[1]
+        assert command.scope == "viewport" and set(keys) <= set(command.shortcut)
+
+
+@pytest.mark.parametrize("workspace", ["2d", "3d"])
+def test_variant_keys_cycle_in_the_viewport_and_leave_text_input_alone(
+    make_window: Callable[[], MainWindow], app: QApplication, object_map: tuple[MapDocument, bytes],
+    workspace: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window: MainWindow = make_window()
+    show_objects(window, app, object_map)
+    window.view_host.show_workspace(workspace)
+    objects: ObjectsController = window.controllers.objects
+    choices: tuple[TemplateChoice, ...] = (TemplateChoice("TREE_01", "index"), TemplateChoice("TREE_02", "index"))
+    monkeypatch.setattr(objects.provider, "choices", lambda: choices)
+    monkeypatch.setattr(objects.provider, "enabled", lambda choice: True)
+    objects.set("placement_type", choices[0])
+    window.controllers.session_controller.set("tool", "Raise")
+    window.flush_chrome()
+    if workspace == "3d":
+        assert not window.command_actions["objects.variant_next"].isEnabled()
+    objects.set("mode", "Place")
+    window.flush_chrome()
+    viewport: QWidget = window.view_host.widget_3d() if workspace == "3d" else window.view
+    viewport.setFocus()
+    for key, mods, expected in (
+        (Qt.Key_Period, Qt.NoModifier, choices[1]),
+        (Qt.Key_Comma, Qt.ShiftModifier, choices[0]),
+        (Qt.Key_Greater, Qt.NoModifier, choices[1]),
+        (Qt.Key_Less, Qt.NoModifier, choices[0]),
+        (Qt.Key_Greater, Qt.ShiftModifier, choices[1]),
+        (Qt.Key_Less, Qt.ShiftModifier, choices[0]),
+    ):
+        QTest.keyClick(viewport, key, mods)
+        assert objects.get("placement_type") == expected
+    placement_dock: PlacementDock = window.placement_dock.ensure_built()
+    placement_dock.show()
+    search = placement_dock.search
+    search.setFocus()
+    app.processEvents()
+    assert search.hasFocus()
+    QTest.keyClick(search, Qt.Key_Period)
+    assert search.text() == "." and objects.get("placement_type") == choices[0]
 
 
 def test_commands_follow_selection_stroke_and_clipboard(objects_hub, monkeypatch):

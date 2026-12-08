@@ -4,10 +4,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .schema import GestureEntry
-from .terrain import GESTURE_SHAPE_TOOLS, HEIGHT_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS
+from .terrain import GESTURE_SHAPE_TOOLS, HEIGHT_TOOLS, LINE_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS
 
 if TYPE_CHECKING:
     from .schema import Registry
+
+# Above the plain brush rows, which also match Shift+click because they ignore modifiers.
+STROKE_LINE_PRIORITY = 35
 
 
 def register_gestures(registry: Registry) -> None:
@@ -25,6 +28,7 @@ def register_gestures(registry: Registry) -> None:
     row("height.smooth", HEIGHT_TOOLS, ("MMB",))
     row("passability.paint_middle", ("Paint passability",), ("MMB",))
     row("terrain.primary", ("Paint texture", "Paint passability"), ("LMB",))
+    row("terrain.line", LINE_TOOLS, ("LMB",), ("Shift",), ignored=("Ctrl",), priority=STROKE_LINE_PRIORITY)
     row("objects.pick", ("Select",), ("LMB",), ignored=("Ctrl", "Alt"), modes=("Select",))
     row("objects.drag", ("Select",), ("LMB",), trigger="drag", priority=30, modes=("Select",))
     # Phase 8 X6: an edge of the playable bounds, only while "Drag playable

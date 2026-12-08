@@ -29,7 +29,7 @@ from .. import original_brushes
 from ..original_limits import HEIGHT_PAGE_WATER_TABLE_BOUNDS
 from ..original_brushes import TED_EDIT_STYLE, LEVELING_STYLE, PASSABILITY_STYLE
 from ..document import RESET_SLOPES
-from ..raster import grid_to_world
+from ..raster import grid_to_world, world_to_grid
 from ..protection import protection_confirm
 from .base import ToolController
 from .schema import (ANGLE_PRESENTATION, PERCENT_RATIO_PRESENTATION, WORLD_POSITION_PRESENTATION,
@@ -61,6 +61,7 @@ HEIGHT_MAP_RANGE_PRESENTATION: NumericPresentation = replace(
     WORLD_POSITION_PRESENTATION, slider_range=(-math.inf, math.inf),
 )
 HEIGHT_TOOLS = ("Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", "Terrace")
+LINE_TOOLS: tuple[str, ...] = (*HEIGHT_TOOLS, "Paint texture", "Paint passability")
 FAMILIES = {"height": HEIGHT_TOOLS, "texture": ("Paint texture",),
             "passability": ("Paint passability",)}
 # Polygon fill (X2): a paint tool in its Polygon mode routes this pseudo-tool
@@ -1623,6 +1624,7 @@ class StrokeEngine:
 
     def __init__(self, hub: Controllers) -> None:
         self.hub = hub
+        self._last_points: dict[str, tuple[float, float]] = {}
         self.settings = None
         self.position = None
         self.distance = 0.0
@@ -1647,6 +1649,32 @@ class StrokeEngine:
     @property
     def active(self) -> bool:
         return self.settings is not None
+
+    def last_point(self, family: str) -> tuple[float, float] | None:
+        return self._last_points.get(family)
+
+    def remember_stroke_end(self, family: str, point_grid: tuple[float, float]) -> None:
+        self._last_points[family] = point_grid
+
+    def forget_stroke_ends(self) -> None:
+        self._last_points.clear()
+
+    def line_start(self, tool: str | None) -> tuple[float, float] | None:
+        family: str | None = family_of(tool)
+        if family is None or self.hub.height.tip_active():
+            return None
+        if family == "texture" and self.hub.texture.get("mode") != "Draw":
+            return None
+        return self.last_point(family)
+
+    def line_to(self, gx: float, gy: float, *, mode: str = "primary") -> bool:
+        start: tuple[float, float] | None = self.line_start(view_tool(self.hub))
+        if start is None or not self.begin(*start, mode=mode):
+            return False
+        # Original cadence relies on elapsed time or mouse events. A single
+        # jump supplies neither, so use the drag's spatial spacing for a line.
+        self.move(gx, gy, spaced=True)
+        return self.end()
 
     def begin(self, gx: float, gy: float, *, mode: str = "primary") -> bool:
         hub = self.hub
@@ -1790,14 +1818,14 @@ class StrokeEngine:
         finally:
             hub.pending_window = None
 
-    def move(self, gx: float, gy: float) -> None:
+    def move(self, gx: float, gy: float, *, spaced: bool = False) -> None:
         if self.settings is None:
             return
         end = np.array(grid_to_world(gx, gy), dtype=float)
         if self.once:
             self.position = end         # the image stamp: the press's stamp only
             return
-        if self.original_cadence:
+        if self.original_cadence and not spaced:
             previous_hit: np.ndarray = np.trunc(self.position / original_brushes.TEXTURE_MOVE_WORLD_UNITS)
             current_hit: np.ndarray = np.trunc(end / original_brushes.TEXTURE_MOVE_WORLD_UNITS)
             # The original hit-changed flag compares whole world units, not each event's distance.
@@ -1879,10 +1907,16 @@ class StrokeEngine:
                     if (obj.objectid not in offsets and c0 - 1 <= gx <= c1 and r0 - 1 <= gy <= r1):
                         offsets[obj.objectid] = obj.position[2] - sample_height(world, *obj.position[:2])
 
-    def _prepare_finish(self) -> None:
-        if self.document is not None and self.bounds is not None:
+    def _prepare_finish(self) -> tuple[str, tuple[float, float]]:
+        # Also returns the stroke's family and grid end point; the caller
+        # remembers them only once the document has committed the stroke.
+        if self.bounds is not None:
             self.document.reseat_objects(self.offsets, self.bounds)
+        family: str | None = family_of(self.base_tool)
+        assert family is not None, f"Stroke ended with no brush family for {self.base_tool!r}"
+        point_grid: tuple[float, float] = world_to_grid(float(self.position[0]), float(self.position[1]))
         self._clear()
+        return family, point_grid
 
     def _clear(self) -> None:
         self.settings = self.document = self.position = self.bounds = None

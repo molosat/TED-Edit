@@ -43,6 +43,8 @@ class Controllers:
             self.view.visibility_changed.connect(self.objects.reconcile_visibility)
 
     def _document_replaced(self, kind: str, document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
+        if kind == "map":
+            self.strokes.forget_stroke_ends()
         if kind == "map" and hasattr(self, "objects"):
             self.objects.document_changed(replaced=True)
         if kind == "map" and hasattr(self, "decals"):
@@ -100,9 +102,10 @@ class Controllers:
             document = self.strokes.document
             had_stroke = document is not None or (self.session.map_document is not None
                 and self.session.map_document.history.stroke is not None)
-            if document is not None:
+            stroke_end: tuple[str, tuple[float, float]] | None = None
+            if document is not None and document.history.stroke is not None:
                 try:
-                    self.strokes._prepare_finish()
+                    stroke_end = self.strokes._prepare_finish()
                 except Exception as exc:
                     # Cancellation restores the whole stroke, not just the
                     # current stamp. Its notification must refresh every view.
@@ -110,10 +113,13 @@ class Controllers:
                     document.history.cancel_stroke()
                     self.height.report("error", kernel.error_message(exc))
                     return False
-            else:
+            if document is None:
                 document = self.session.map_document
             changed = bool(document is not None and document.history.stroke is not None
                            and document.end_stroke())
+            if stroke_end is not None and document is self.session.map_document:
+                family, point = stroke_end
+                self.strokes.remember_stroke_end(family, point)
             return changed
         finally:
             self.strokes._clear()

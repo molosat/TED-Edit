@@ -21,7 +21,8 @@ from ..overlay_shapes import (
     spline_handle_points, track_guide_points,
 )
 from ..overlay_style import MODERN_STYLE, PIXEL_AXES, WORLD_AXES, OverlayStyleName, ProjectedPoints, project_points
-from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
+from ..controllers.terrain import GESTURE_SHAPE_TOOLS, LINE_TOOLS, PATH_TOOL
+from ..raster import grid_to_world
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
 from ..terrain import CELL_SIZE
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from ..controllers.features import TracksController, ZonesController
     from ..controllers.objects import ObjectsController
     from ..controllers.paths import PathController
+    from ..controllers.schema import GestureEntry
     from ..controllers.shaping import ShapeController
     from ..controllers.spline_tool import SplineTool
     from ..document import MapDocument
@@ -81,6 +83,7 @@ class FeatureOverlays:
     shape: ShapeOverlay | None = None    # the pending Ramp or Plateau (W1)
     shape_active_index: int | None = None
     measure: tuple[PointXY, ...] = ()     # world-space measurement vertices
+    stroke_line: tuple[PointXY, PointXY] | None = None  # world-space straight brush preview
     mirror: MirrorOverlay | None = None  # the live mirror's axes (W4); the brush outline's images follow it
     balance: "BalanceOverlay | None" = None               # the balance report's BalanceOverlay (W6), equal by identity
     protect: tuple[tuple[PointXY, ...], ...] = ()                  # closed world outlines of the protect regions (X1)
@@ -463,6 +466,7 @@ class ViewportInput(QObject):
         self._camera_operation: str = ""
         self._start = self._last = None
         self._stroke = False
+        self._stroke_cursor: PointXY | None = None  # grid point under the pointer for Shift key events
         self._keys = set()
         self._ctrl = False
         self._held = set()              # modifier keys held, for the status readout (D16)
@@ -537,7 +541,7 @@ class ViewportInput(QObject):
             self.controllers.objects.scatter_changed.disconnect(self._push_scatter)
             self.controllers.prefabs.armed_changed.disconnect(self._prefab_changed)
             self.controllers.session.document_edited.disconnect(self._push_mirror)
-            self.controllers.session.document_replaced.disconnect(self._push_mirror)
+            self.controllers.session.document_replaced.disconnect(self._on_session_document_replaced)
             self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
             self.controllers.gameplay.overlay_changed.disconnect(self._push_balance)
             self.controllers.gameplay.overlay_changed.disconnect(self._push_arrival)
@@ -571,7 +575,7 @@ class ViewportInput(QObject):
         controllers.prefabs.armed_changed.connect(self._prefab_changed)
         # The mirror axes follow the mode, the map's size and its playable bounds.
         controllers.session.document_edited.connect(self._push_mirror)
-        controllers.session.document_replaced.connect(self._push_mirror)
+        controllers.session.document_replaced.connect(self._on_session_document_replaced)
         controllers.session_controller.map_configured.connect(self._push_mirror)
         controllers.gameplay.overlay_changed.connect(self._push_balance)
         controllers.gameplay.overlay_changed.connect(self._push_arrival)
@@ -617,6 +621,11 @@ class ViewportInput(QObject):
             self._push_mirror_ghosts()
             if self.controllers.prefabs.armed():
                 self._prefab_changed(True)
+
+    def _on_session_document_replaced(self, kind: str, _document: object) -> None:
+        if kind == "map":
+            self.update_stroke_line(None, Qt.NoModifier)
+        self._push_mirror()
 
     def _push_mirror(self, *_):
         """The live mirror overlay (W4), pushed only when its value changes."""
@@ -1093,6 +1102,18 @@ class ViewportInput(QObject):
         points = tuple(self.controllers.measure.points)
         if points != self._feature_overlays.measure:
             self._push_features(measure=points)
+
+    def update_stroke_line(self, point: PointXY | None, modifiers: Qt.KeyboardModifier) -> None:
+        self._stroke_cursor = point
+        line: tuple[PointXY, PointXY] | None = None
+        # Alt+Shift belongs to the size wheel, so only Shift without Alt previews a line.
+        is_line_modifier: bool = modifiers & (Qt.ShiftModifier | Qt.AltModifier) == Qt.ShiftModifier
+        if point is not None and is_line_modifier:
+            start: PointXY | None = self.controllers.strokes.line_start(self.effective_tool)
+            if start is not None:
+                line = (grid_to_world(*start), grid_to_world(*point))
+        if line != self._feature_overlays.stroke_line:
+            self._push_features(stroke_line=line)
 
     def _push_shape(self) -> None:
         controller: ShapeController = self.controllers.shape
@@ -2185,6 +2206,25 @@ class ViewportInput(QObject):
         self.surface.camera = pose
         self.surface.request_frame()
 
+    def try_stroke_line(self, event: QMouseEvent, *, operation: str | None = None) -> bool:
+        if operation is None:
+            # The 2D brush path calls here before its normal press handling.
+            # The shared 3D press path already resolved the gesture.
+            if event.button() != Qt.LeftButton or not event.modifiers() & Qt.ShiftModifier:
+                return False
+            entry: GestureEntry | None = self._lookup(event, button=event.button())
+            operation = entry.operation_id if entry else ""
+        if operation != "terrain.line":
+            return False
+        point: PointXY | None = self.surface.pick_terrain(event.position())
+        if point is not None:
+            mode: str = "invert" if event.modifiers() & Qt.ControlModifier else "primary"
+            self.controllers.strokes.line_to(*point, mode=mode)
+            self.surface.set_hover(point)
+        self.update_stroke_line(point, event.modifiers())
+        event.accept()
+        return True
+
     def press(self, event):
         if not self._focused():
             event.ignore()
@@ -2260,6 +2300,8 @@ class ViewportInput(QObject):
                 return
         if operation.startswith("camera."):
             self.surface.set_hover(None)
+        if self.try_stroke_line(event, operation=operation):
+            return
         if operation.startswith(("height.", "terrain.", "passability.")):
             point = self.surface.pick_terrain(event.position())
             if point is not None:
@@ -2429,6 +2471,8 @@ class ViewportInput(QObject):
         point = (self.surface.pick_terrain(event.position())
                  if self.effective_tool is not None and not navigating else None)
         self.surface.set_hover(point)
+        if self.effective_tool in LINE_TOOLS:
+            self.update_stroke_line(point, event.modifiers())
         if point is not None:
             self.surface.cursor_moved.emit(*point)
         self.controllers.strokes.set_modifier(bool(event.modifiers() & Qt.ControlModifier))
@@ -2667,6 +2711,9 @@ class ViewportInput(QObject):
         if key == Qt.Key_Shift and self._cinematic_tools():
             self._shift = True
             return True
+        if key == Qt.Key_Shift and self.effective_tool in LINE_TOOLS:
+            self.update_stroke_line(self._stroke_cursor, event.modifiers() | Qt.ShiftModifier)
+            return True
         if (key == Qt.Key_Escape and self._cinematic_tools() and self.controllers is not None
                 and self.controllers.cinematics.cancel_capture()):
             return True   # Esc cancels a running capture (Decision 8)
@@ -2711,6 +2758,9 @@ class ViewportInput(QObject):
             return True
         if key == Qt.Key_Shift and self._cinematic_tools():
             self._shift = False
+            return True
+        if key == Qt.Key_Shift and self.effective_tool in LINE_TOOLS:
+            self.update_stroke_line(self._stroke_cursor, event.modifiers() & ~Qt.ShiftModifier)
             return True
         if key == Qt.Key_Control:
             self._ctrl = False
@@ -2791,6 +2841,7 @@ class ViewportInput(QObject):
             self.surface.setCursor(cursor)
 
     def leave(self) -> None:
+        self.update_stroke_line(None, Qt.NoModifier)
         if self.controllers is not None:
             self.controllers.objects.set_hovered(None)
             self._set_cinematic_hover(None)
@@ -2821,6 +2872,7 @@ class ViewportInput(QObject):
             self._pointer = None
 
     def focus_out(self):
+        self.update_stroke_line(None, Qt.NoModifier)
         self._set_cinematic_hover(None)
         if self.controllers is not None and self._object_tools():
             self.controllers.objects.cancel_transients()

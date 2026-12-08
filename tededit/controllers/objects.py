@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import random
+from functools import partialmethod
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from collections.abc import Callable, Sequence
@@ -33,6 +34,7 @@ from ..gameplay import team_of
 from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
 from ..templates import TemplateChoice
+from ..variant_family import family_members
 from .base import ToolController
 from .schema import (ANGLE_PRESENTATION, WORLD_POSITION_PRESENTATION, Applicability, Choice,
                      Command, CommitPolicy, NumericPresentation, Setting, StateSource, Visibility)
@@ -46,7 +48,7 @@ if TYPE_CHECKING:
     from PySide6.QtCore import QSettings
 
 OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.paste",
-                   "objects.duplicate", "objects.rotate")
+                   "objects.duplicate", "objects.rotate", "objects.variant_next", "objects.variant_previous")
 FALLBACK_NOTE = "; model bounds unavailable, using Spacing + 20 world units"
 TEAM_MIRROR_NOTE = "Team_NN types are placed once: live mirror skipped their images"
 PALETTE_PRESET_ROW_ORDER = 41
@@ -108,6 +110,16 @@ def _paste(c: ObjectsController) -> Applicability:
 
 def _placing(c: ObjectsController) -> Applicability:
     return Applicability.when(c.capabilities()[0], "Open a map whose objects can be edited")
+
+
+def _variant_availability(controller: ObjectsController) -> Applicability:
+    placement: Applicability = controller.applicability("placement_type")
+    if not placement.enabled:
+        return placement
+    tool: str | None = controller.hub.tool()
+    is_placing: bool = tool in ("Select", "Place") and controller.get("mode") == tool
+    return Applicability.when(is_placing and controller.get("placement_type") is not None,
+                              "Choose a type with the Select or Place tool")
 
 
 MODES = ("Select", "Place", "Eyedropper", "Scatter", "Ruler", SPLINE)
@@ -624,6 +636,10 @@ class ObjectsController(ToolController):
         Command("objects.place_at_centre", "Place at view centre", "place_at_centre", availability=lambda c: c.centre_availability(),
                 reads_view=True),
         Command("objects.clear_add_list", "Clear Object List", "clear_add_list", target_document="none"),
+        Command("objects.variant_next", "Next object variant", "variant_next", availability=_variant_availability,
+                shortcut=(".", ">", "Shift+.", "Shift+>"), scope="viewport"),
+        Command("objects.variant_previous", "Previous object variant", "variant_previous", availability=_variant_availability,
+                shortcut=(",", "<", "Shift+,", "Shift+<"), scope="viewport"),
         Command("objects.rotate_left", "Rotate selection -5°", "rotate_left", availability=_rotate, shortcut=("Q",), scope="viewport"),
         Command("objects.rotate_right", "Rotate selection +5°", "rotate_right", availability=_rotate, shortcut=("E",), scope="viewport"),
         Command("objects.delete", "Delete objects", "delete", availability=_delete, shortcut=("Delete",)),
@@ -1575,6 +1591,31 @@ class ObjectsController(ToolController):
         else:
             index = 0 if direction > 0 else -1
         return self.set("placement_type", candidates[index]) if candidates[index] != current else False
+
+    def cycle_variant(self, direction: int) -> bool:
+        if not direction or not _variant_availability(self).enabled:
+            return False
+        current: TemplateChoice = self.get("placement_type")
+        choices: dict[str, TemplateChoice] = {
+            choice.value.name: choice.value for choice in self.placement_choices() if choice.enabled
+        }
+        members: tuple[str, ...] = family_members(current.name, choices)
+        if len(members) <= 1:
+            changed: bool = self.cycle_placement(direction)
+        else:
+            step: int = 1 if direction > 0 else -1
+            index: int = 0 if step > 0 else -1
+            # Search can hide the selected type while leaving its siblings offered.
+            if current.name in members:
+                index = (members.index(current.name) + step) % len(members)
+            changed = self.set("placement_type", choices[members[index]])
+        if changed:
+            selected: TemplateChoice = self.get("placement_type")
+            self.report("info", f"Placing {selected.name}")
+        return changed
+
+    variant_next = partialmethod(cycle_variant, 1)
+    variant_previous = partialmethod(cycle_variant, -1)
 
     def capabilities(self) -> tuple[bool, bool, bool]:
         doc = self.session.map_document

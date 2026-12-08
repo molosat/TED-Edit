@@ -404,7 +404,7 @@ class TypeTable:
         self.factions = tuple(self.xml.factions) if self.xml is not None else None
         self._types = {}
         self._space = {}
-        self._zones = {}
+        self._zones: dict[tuple[int | None, str | None], float | None] = {}
         self._reverse = None
 
     def _names(self):
@@ -475,18 +475,24 @@ class TypeTable:
         reads it), read with ``lookup``'s chain walk."""
         return self._entry(type_crc)[2]
 
-    def zone_radius(self, type_crc):
-        """The type's reinforcement zone radius on this map kind
-        (``drop_zones.radius``), cached per CRC; None without the game XML,
+    def zone_radius(self, type_crc: int | None, *, tag: str | None = None) -> float | None:
+        """The type's zone radius for the given tag or this map kind's default
+        (``drop_zones.radius``), cached per CRC and tag; None without the game XML,
         for an unnamed type or one without a readable radius."""
-        if type_crc not in self._zones:
-            name = self._entry(type_crc)[0]
-            value = None
+        key: tuple[int | None, str | None] = (type_crc, tag)
+        if key not in self._zones:
+            name: str | None = self._entry(type_crc)[0]
+            value: float | None = None
             if name and self.xml is not None:
                 from . import drop_zones
-                value = drop_zones.radius(self.xml, name, self.kind)
-            self._zones[type_crc] = value
-        return self._zones[type_crc]
+                value = drop_zones.radius(self.xml, name, self.kind, tag)
+            self._zones[key] = value
+        return self._zones[key]
+
+    def capture_radius(self, type_crc: int | None) -> float | None:
+        from .drop_zones import CAPTURE_TAG
+
+        return self.zone_radius(type_crc, tag=CAPTURE_TAG)
 
     def space(self, type_crc):
         """The type's space facts (``space_props.read``), cached per CRC in

@@ -792,6 +792,7 @@ OUTSIDE = 0xFFFF2828       # an object outside the playable bounds while the han
 ARRIVAL = {key: 0xFF000000 | int(value[1:], 16) for key, value in space_guides.COLOURS.items()}
 # The reinforcement zones (E4, E12): drop_zones.COLOURS as ARGB, by zone kind.
 ZONES = {key: 0xFF000000 | int(value[1:], 16) for key, value in drop_zones.COLOURS.items()}
+CAPTURE_DASH_PERIOD_SEGMENTS = 2  # One circle segment drawn, then one gap in the Legacy line list.
 SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
 # Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
 # dark-red target paths, the orange Move destination.
@@ -1013,6 +1014,8 @@ def feature_overlay_lines(state: FeatureOverlays, geometry=None, surface: Surfac
         parts.append(draped_polyline(measured, heights, YELLOW, surface=surface))
         for x, y in measured:
             parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT, surface)[0])), 5, YELLOW))
+    if state.stroke_line is not None:
+        parts.append(draped_polyline(state.stroke_line, heights, YELLOW, surface=surface))
     mirror = getattr(state, "mirror", None)
     if mirror is not None:
         for a, b in mirror.axes:
@@ -1066,7 +1069,14 @@ def feature_overlay_lines(state: FeatureOverlays, geometry=None, surface: Surfac
     if zones is not None:
         # The reinforcement zones (E4, E12): each circle draped (flat on space).
         for zone in zones.zones:
-            parts.append(draped_polyline(space_guides.circle(zone), heights, ZONES[zone.kind], surface=surface))
+            circle: np.ndarray = space_guides.circle(zone)
+            colour: int = ZONES[zone.kind]
+            if zone.kind == drop_zones.CAPTURE:
+                starts: np.ndarray = circle[:-1:CAPTURE_DASH_PERIOD_SEGMENTS]
+                ends: np.ndarray = circle[1::CAPTURE_DASH_PERIOD_SEGMENTS]
+                parts.append(_draped(starts, ends, heights, FEATURE_LIFT, colour, surface))
+            else:
+                parts.append(draped_polyline(circle, heights, colour, surface=surface))
     handles = getattr(state, "bounds", None)
     if handles is not None:
         # The playable-bounds handles (X6): crosses at the edge midpoints,

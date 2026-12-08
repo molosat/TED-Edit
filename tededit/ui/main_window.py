@@ -1035,8 +1035,8 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         if name == "zone_mode":
             self._zone_mode_changed(self.controllers.zones.get("zone_mode"))
 
-    def _object_setting_changed(self, name):
-        if name in ("placement_type", "spacing", "cell_snap"):
+    def _object_setting_changed(self, name: str) -> None:
+        if name in ("mode", "placement_type", "spacing", "cell_snap"):
             self._request_object_actions()
         if name == "placement_type":
             self._request_object_assets()

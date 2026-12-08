@@ -365,7 +365,9 @@ class Registry:
     def gestures(self) -> tuple[GestureEntry, ...]:
         return tuple(self._gestures.values())
 
-    def _gesture_available(self, entry: GestureEntry) -> bool:
+    def _gesture_available(self, entry: GestureEntry, tool: str | None = None) -> bool:
+        if entry.operation_id == "terrain.line":
+            return self._controllers["height"].hub.strokes.line_start(tool) is not None
         controller = self._controllers.get(entry.operation_id.partition(".")[0])
         predicate = getattr(controller,"gesture_available",None)
         return predicate(entry) if predicate is not None else True
@@ -375,7 +377,7 @@ class Registry:
                        mode: str | None = None) -> GestureEntry | None:
         matches = [g for g in self.gestures() if g.enabled and g.scope == scope and g.trigger == trigger
                    and g.buttons == buttons and g.key == key and (g.tools is None or tool in g.tools)
-                   and (g.modes is None or mode in g.modes) and self._gesture_available(g)
+                   and (g.modes is None or mode in g.modes) and self._gesture_available(g, tool)
                    and modifiers - g.ignored_modifiers == g.modifiers]
         if not matches:
             return None

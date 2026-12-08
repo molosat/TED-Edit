@@ -158,6 +158,7 @@ Use `[` and `]` for a smaller or larger brush. Under height, texture and passabi
 `Alt`+click samples the height, slot or code under the cursor. `Alt`+wheel adjusts **Strength** where
 the brush has it, `Alt+Shift`+wheel adjusts size and `Alt`+middle-click centres the 2D view. To reuse
 a brush, choose **Tools > Brush presets > Save brush preset...**, then select it from **Preset**.
+With the brush image off, hold `Shift` to preview a line from the last stroke and click to paint it.
 
 Choose **Terrace** to shape ground into steps. Set **Terrace step** to the height between levels. Add
 **Jitter** for uneven levels and raise **Corner** to soften the shoulders. The same **Terrace seed**
@@ -220,6 +221,8 @@ the **Mode**.
 | **Fill** | Click a connected region to replace the texture across that region. |
 | **Polygon** | Click corners or `Shift`+drag a lasso, then press `Enter` or **Apply**. |
 
+In **Draw** mode, `Shift`+click paints a line from your last texture stroke. It also works with the passability brush.
+
 Use **File > Import > Texture or passability mask...** to paint from a grayscale PNG. Choose **Texture
 slot** and **Threshold (%)**. The image stretches across the map, and vertices at or above the
 threshold receive the chosen slot. Use the 3D view to check how the actual textures meet.
@@ -274,6 +277,7 @@ the press point facing the cursor, or `Ctrl`+drag to preview a line and release 
 **Spacing** adds a gap between models in the line. For land types without a team entry, **Cell Snap**
 looks for a free terrain cell. If the editor refuses because an obstacle's footprint is unknown, fix
 the type or switch off snapping.
+In the viewport, press `<` or `>` to cycle the selected type's variants, or the Add List if it has no family.
 
 Choose **Select** and click an object marker. `Shift`+click adds to the selection. The **Objects**
 dock filters by type name and centres the view on the object you select. Drag selected objects in 2D
@@ -467,7 +471,8 @@ objects.
 For FoC land skirmish, check that each team has a usable Neutral spawn marker. A team with only
 faction-owned spawn markers can start without units. On space maps the panel lists starbases, mining
 facilities, spawn and entry points, and planet structure slots. Turn on **Arrival guide lines** or
-**Reinforcement zones** in **Layers** to inspect their layout.
+**Reinforcement zones** in **Layers**. On land, the solid ring shows the drop range and the dashed
+circle shows the capture range.
 
 ### Compare ground routes
 

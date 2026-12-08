@@ -18,6 +18,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 - **Animation / frame events** (`tededit/animation_events.py`, `ui/animation.py`) — the AnimationSFXMaps table: line records, conflict-checked saves and the frame-clock viewer.
 - **Recording command preview** (`tededit/replay_preview.py`) — rebuilds actor command state from a recording's entries on every seek; holds no persistent state.
 - **Original editor compatibility** (`tededit/original_brushes.py`, `controllers/terrain.py`) — the original editor's fixed brush masks, smoothing arithmetic and stroke cadence.
+- **Straight brush strokes** (`tededit/controllers/terrain.py`, `tededit/ui/viewport_input.py`) — `StrokeEngine` shares the last committed endpoint per brush family across viewports and clears it on map replacement. The input router previews that endpoint to the cursor in `FeatureOverlays`.
 - **Numeric edit policy** (`tededit/original_limits.py`) — opt-in clamps and wrapping that match the original editor's limits; applies to edits only, never to loading.
 
 ## Session and controllers ([detail](architecture/controllers.md))
@@ -25,6 +26,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 - **Session and controllers** (`tededit/session.py`, `tededit/controllers/`) — own the open documents, histories, tools, settings and commands; both shells bind to the same schema.
 - **Outside playable bounds** (`tededit/controllers/view.py`) — the persisted "dim outside the playable area" view setting shared by both shells.
 - **Placement choice** (`tededit/controllers/objects.py`) — validates the object type to place against the full catalogue, so Place and Scatter work before any picker is built.
+- **Variant families** (`tededit/variant_family.py`) — match type-name suffixes and order the enabled placement choices for variant cycling.
 - **Layer focus** (`tededit/controllers/object_layers.py`) owns the map's view-only checked layers and indexed focus snapshot. `focus_changed` updates the Layers table and MainWindow, which applies 2D marker styles and supplies the visible ring batch to either 3D renderer.
 - **Scatter** (`tededit/controllers/density_tool.py`, `tededit/scatter.py`) — pending scatter field geometry and seeded density sampling; `scatter_changed` redraws the outline and ghosts.
 - **Spline groups** (`tededit/spline_groups.py`, `controllers/spline_tool.py`) — spline control points, settings and member IDs, stored in the map sidecar and redrawn as guides.
@@ -36,6 +38,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
   Signal wiring is in the `_connect_*` methods; each background `TaskKind` result goes to its `_TASK_RESULT_HANDLERS` entry.
 - **Map load overlay** (`tededit/ui/main_window.py`, `ui/view_host.py`) — covers the viewports while a map opens or reverts and holds input until loading finishes or `MAP_LOAD_OVERLAY_MAX_MS` passes.
 - **Overlay style and shapes** (`tededit/overlay_style.py`, `overlay_shapes.py`) — the Modern viewport's guide shapes and their pixel sizes, cached per renderer.
+- **Reinforcement zones** (`tededit/drop_zones.py`) — builds land drop and capture rings and space no-arrival circles from XML radii cached by `gameplay.TypeTable`.
 - **Available Resources / Map Properties** (`ui/resource_dialog.py`, `ui/map_properties_dialog.py`) — texture picker and map metadata dialogs; OK applies one undoable change, Cancel nothing.
 - **Shell lifecycle** (`tededit/ui/shells/`, `ui/interface_switch.py`) — mounting, parking and rolling back the Modern and Legacy shells around one view host.
 - **ContextBar, KeyHintStrip, Interface toggle** (`ui/shells/context_bar.py`, `chips.py`, `ui/interface_toggle.py`) — Modern's tool bar, its gesture hints, and the Modern/Legacy switch.
