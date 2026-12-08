@@ -129,11 +129,11 @@ class MainWindowThumbnails:
         # The asset browser also shows the game's template index (types the Add Object catalogue
         # leaves out, such as skydomes); each card needs a render job or a failure to resolve.
         # The index is applied before the catalogue is built (_apply_templates_result).
-        game_templates: dict[str, Any] = self.template_provider.game
-        choices: list[tuple[str, str]] = [
-            (name, kind) for kind in kinds
-            for name in dict.fromkeys(chain(catalogue.offered[kind],
-                                            game_templates[kind].templates if kind in game_templates else ()))]
+        game_templates: dict[str, Any] = self.template_provider.game   # kind -> kernel TemplateIndex
+        choices: list[tuple[str, str]] = []
+        for kind in kinds:
+            game_names: tuple[str, ...] = game_templates[kind].templates if kind in game_templates else ()
+            choices.extend((name, kind) for name in dict.fromkeys(chain(catalogue.offered[kind], game_names)))
         manager = self.thumbnail_manager
         manager.stop()
         data = self.game_data
