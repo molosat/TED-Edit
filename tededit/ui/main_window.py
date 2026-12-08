@@ -64,6 +64,7 @@ from .bindings import Links
 from .command_dispatch import CommandDispatcher
 from .interface_switch import InterfaceSwitcher
 from .recovery import RendererRecovery
+from . import renderer_crash_guard
 from .timers import call_later
 from ..controllers.terrain import BRUSH_SETTINGS
 # The brush image (X7) changes the brush the views draw.
@@ -139,6 +140,8 @@ def create_terrain_view(parent):
             if QGuiApplication.platformName().lower() != "windows":
                 raise RuntimeError(f"Direct3D 9 requires Qt's windows platform (current: {QGuiApplication.platformName()})")
             from .d3d_view import D3DTerrainView
+            # Held before the device starts: a native crash in its constructor counts too.
+            renderer_crash_guard.hold_direct3d9_lock()
             return D3DTerrainView(parent)
         except (ImportError, OSError, RuntimeError) as exc:
             reason = f"Using OpenGL (approximate): {exc}"

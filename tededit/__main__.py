@@ -29,19 +29,28 @@ def main(argv: list[str] | None = None) -> int:
             import_kernel_module(name)
         _smoke_output(f"kernel ok: {locate_kernel()}")
         return 0
+    from PySide6.QtCore import QSettings
     from PySide6.QtGui import QIcon
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from .crash_log import enable_crash_log
+    from .ui import renderer_crash_guard
     from .ui.main_window import MainWindow
 
+    enable_crash_log()
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
+    renderer_notice: str = renderer_crash_guard.fall_back_if_direct3d9_crashed(QSettings("tededit", "tededit"))
     window = MainWindow()
     window.show()
+    if renderer_notice:
+        QMessageBox.information(window, "3D renderer changed", renderer_notice)
     # A recovered map takes the window; a path given as well is left unopened.
     if not window.offer_recovery() and args.path:
         window.open_map(args.path)
     window.apply_saved_interface()
-    return app.exec()
+    exit_code: int = app.exec()
+    renderer_crash_guard.release_direct3d9_lock()
+    return exit_code
 
 
 if __name__ == "__main__":
