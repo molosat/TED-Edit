@@ -21,10 +21,12 @@ One line per system, grouped by layer. Each heading links to the area file with 
 - **Original editor compatibility** (`tededit/original_brushes.py`, `controllers/terrain.py`) — the original editor's fixed brush masks, smoothing arithmetic and stroke cadence.
 - **Straight brush strokes** (`tededit/controllers/terrain.py`, `tededit/ui/viewport_input.py`) — `StrokeEngine` shares the last committed endpoint per brush family across viewports and clears it on map replacement. The input router previews that endpoint to the cursor in `FeatureOverlays`.
 - **Numeric edit policy** (`tededit/original_limits.py`) — opt-in clamps and wrapping that match the original editor's limits; applies to edits only, never to loading.
+- **Terrain stamp shapes** (`tededit/terrain_stamps.py`) — builds clipped height targets from shape handles and measures mesa cliffs with the passability slope rule.
 
 ## Session and controllers ([detail](architecture/controllers.md))
 
 - **Session and controllers** (`tededit/session.py`, `tededit/controllers/`) — own the open documents, histories, tools, settings and commands; both shells bind to the same schema.
+- **Stamp tool** (`tededit/controllers/shaping.py`, `tededit/ui/viewport_input.py`) — the shared viewport router feeds the cursor ghost and one-click commit. The shaping controller caches the preview and shares the mask, mirror and undo path with Ramp and Plateau.
 - **Outside playable bounds** (`tededit/controllers/view.py`) — the persisted "dim outside the playable area" view setting shared by both shells.
 - **Placement choice** (`tededit/controllers/objects.py`) — validates the object type to place against the full catalogue, so Place and Scatter work before any picker is built.
 - **Variant families** (`tededit/variant_family.py`) — match type-name suffixes and order the enabled placement choices for variant cycling.

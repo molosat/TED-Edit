@@ -21,7 +21,7 @@ from ..overlay_shapes import (
     spline_handle_points, track_guide_points,
 )
 from ..overlay_style import MODERN_STYLE, PIXEL_AXES, WORLD_AXES, OverlayStyleName, ProjectedPoints, project_points
-from ..controllers.terrain import GESTURE_SHAPE_TOOLS, LINE_TOOLS, PATH_TOOL
+from ..controllers.terrain import GESTURE_SHAPE_TOOLS, LINE_TOOLS, PATH_TOOL, STAMP_TOOL
 from ..raster import grid_to_world
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
@@ -1131,9 +1131,9 @@ class ViewportInput(QObject):
             self._push_shape()
         return shape.hover_handle
 
-    def _shape_press(self, event, operation):
-        shape = self.controllers.shape
-        world = self._gesture_xy(event.position())
+    def _shape_press(self, event: QMouseEvent, operation: str) -> None:
+        shape: ShapeController = self.controllers.shape
+        world: PointXY | None = self._gesture_xy(event.position())
         if operation == "shape.handle":
             if shape.begin_handle(shape.hover_handle):
                 self._shape_action = "handle"
@@ -1143,7 +1143,9 @@ class ViewportInput(QObject):
             if operation:
                 shape.report("warning", "Point at the terrain")
             return
-        if operation == "shape.point":
+        if operation == "stamp.apply":
+            shape.stamp_apply(*world)
+        elif operation == "shape.point":
             shape.add_point(*world)
         elif operation == "shape.pick_target":
             shape.pick_target(*world)
@@ -1152,12 +1154,21 @@ class ViewportInput(QObject):
                 self._shape_action = "lasso"
                 self._capture()
 
-    def _shape_move(self, event):
+    def _shape_move(self, event: QMouseEvent) -> PointXY | None:
         """Hover finds the handle under the cursor; a drag moves it or extends
         the lasso. Returns the ground point (x, y) or None."""
-        shape, action = self.controllers.shape, self._shape_action
+        shape: ShapeController = self.controllers.shape
+        action: str | None = self._shape_action
         self._pointer = event.position()
-        world = self._ground_xy(event.position())      # the readout stays on the map
+        world: PointXY | None = self._ground_xy(event.position())  # the readout stays on the map
+        if self.effective_tool == STAMP_TOOL:
+            # Off the map the gesture point still places the ghost, so a stamp can hang over an edge.
+            point: PointXY | None = world if world is not None else self._gesture_xy(event.position())
+            if point is None:
+                shape.clear_stamp_hover()
+            else:
+                shape.stamp_hover(*point)
+            return world
         if action is None:
             self._shape_hover(event.position())
             self.refresh_cursor()
@@ -1198,6 +1209,7 @@ class ViewportInput(QObject):
         if self.controllers is not None:
             shape: ShapeController = self.controllers.shape
             shape.cancel_drag()
+            shape.clear_stamp_hover()
             if self.surface.overlay_style == "modern" and shape.hover_handle is not None:
                 shape.hover_handle = None
                 self._push_shape()
@@ -2845,6 +2857,7 @@ class ViewportInput(QObject):
         if self.controllers is not None:
             self.controllers.objects.set_hovered(None)
             self._set_cinematic_hover(None)
+            self.controllers.shape.clear_stamp_hover()
             if self._bounds_mode() and self.surface.overlay_style == "modern" and self._bounds_action is None:
                 self.controllers.bounds.set_hover(None)
         if self.surface.overlay_style == "modern" and not self.active():

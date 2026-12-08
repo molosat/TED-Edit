@@ -1349,7 +1349,8 @@ class RightPanel(QWidget):
         # A lazy group the controller already had at build time: its rows'
         # captions and its box follow the rows, as a group built later does.
         for group, form in groups.items():
-            if (controller_id, group) in LAZY_GROUPS:
+            # Shape groups also follow their rows: Stamp settings hide per chosen shape.
+            if (controller_id, group) in LAZY_GROUPS or controller_id == "shape":
                 keys: list[str] = [key for key, setting in entries if setting.group == group and key in controls]
                 self._follow_rows(form.parentWidget(), [(labels.get(key), controls[key]) for key in keys])
         for group, members in lazy.items():

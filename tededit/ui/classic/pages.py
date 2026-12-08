@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 from .template_rectangles import ControlTemplate, DIALOGS
 
-from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
+from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS, STAMP_TOOL
 
 CINEMATIC_PAGE_ID = "cinematics"
 
@@ -166,6 +166,12 @@ PAGES: tuple[Page, ...] = (
             Row("shape.plateau_border"), Row("shape.plateau_mode"), Row("shape.update_passability"),
             Row("shape.apply"), Row("shape.cancel"),
         ), show_when=frozenset(("Plateau",))),
+        Group(STAMP_TOOL, (
+            Row("shape.stamp_shape"), Row("shape.stamp_radius"), Row("shape.stamp_height"),
+            Row("shape.stamp_rim_height"), Row("shape.stamp_rim_width"), Row("shape.stamp_top"),
+            Row("shape.stamp_cliff"), Row("shape.stamp_cliff_note", show_label=False), Row("shape.stamp_falloff"),
+            Row("shape.stamp_roughness"), Row("shape.stamp_seed"), Row("shape.stamp_blend"), Row("shape.stamp_angle"),
+        ), show_when=frozenset((STAMP_TOOL,))),
         Group("Protect", (
             Row("protect.regions"), Row("protect.draw"), Row("protect.delete"), Row("protect.clear", "Delete all"),
         ), show_when=frozenset(("Protect",))),

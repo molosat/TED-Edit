@@ -2996,6 +2996,8 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         editable, writes, _ = objects.capabilities()
         for command_id in OBJECT_COMMANDS:
             self._sync_command(command_id)
+        # Shift+R follows the active tool as well as prefab arming.
+        self._sync_command("prefabs.rotate_quarter")
         can_place = objects.can_place()
         self.view.objects_editable = bool(editable and writes)
         if self.controllers.tool() == "Place":

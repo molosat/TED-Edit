@@ -38,6 +38,7 @@ from ..variant_family import family_members
 from .base import ToolController
 from .schema import (ANGLE_PRESENTATION, WORLD_POSITION_PRESENTATION, Applicability, Choice,
                      Command, CommitPolicy, NumericPresentation, Setting, StateSource, Visibility)
+from .terrain import STAMP_TOOL
 
 if TYPE_CHECKING:
     from . import Controllers
@@ -71,6 +72,7 @@ def _selected(controller: ObjectsController) -> bool:
 
 
 SELECT_REASON = "Select objects with the Select tool on an editable map"
+ROTATE_STEP_DEG = 15.0
 
 
 def _delete(c: ObjectsController) -> Applicability:
@@ -83,6 +85,12 @@ def _rotate(c: ObjectsController) -> Applicability:
     if prefabs is not None and prefabs.armed():
         return Applicability.when(True)
     return Applicability.when(_selected(c) and c.capabilities()[1], SELECT_REASON)
+
+
+def _rotate_step(c: ObjectsController) -> Applicability:
+    if c.hub.tool() == STAMP_TOOL:
+        return c.hub.registry.state("shape.stamp_turn")
+    return _rotate(c)
 
 
 def _copy(c: ObjectsController) -> Applicability:
@@ -648,7 +656,7 @@ class ObjectsController(ToolController):
         Command("objects.paste", "Paste objects", "paste", availability=_paste, shortcut=("Ctrl+V", "Shift+Ins")),
         Command("objects.duplicate", "Duplicate objects", "duplicate", availability=_duplicate,
                 shortcut=("Ctrl+J",)),
-        Command("objects.rotate", "Rotate heading +15°", "rotate", availability=_rotate, shortcut=("R",)),
+        Command("objects.rotate", "Rotate heading +15°", "rotate_step", availability=_rotate_step, shortcut=("R",)),
         # Enter and Esc apply and cancel while a spline is pending (Decision 4a).
         Command("objects.spline_apply", "Place along spline", "spline_apply", availability=_spline_pending,
                 tooltip="Place the previewed objects along the spline (Enter)"),
@@ -2288,7 +2296,13 @@ class ObjectsController(ToolController):
         if self._validate_ids(ids):
             return self._edit(lambda: doc.delete_objects(ids))
 
-    def rotate(self, delta: float = 15.0, *, objectids: Sequence[int] | None = None) -> bool | None:
+    def rotate_step(self, delta: float = ROTATE_STEP_DEG, *, objectids: Sequence[int] | None = None) -> bool | None:
+        # R is one window shortcut; the Stamp tool borrows it to turn the stamp.
+        if self.hub.tool() == STAMP_TOOL:
+            return self.hub.registry.run("shape.stamp_turn")
+        return self.rotate(delta, objectids=objectids)
+
+    def rotate(self, delta: float = ROTATE_STEP_DEG, *, objectids: Sequence[int] | None = None) -> bool | None:
         prefabs = getattr(self.hub, "prefabs", None)
         if objectids is None and prefabs is not None and prefabs.armed():
             return prefabs.rotate_ghost(delta)      # the ghost turns; no object changes

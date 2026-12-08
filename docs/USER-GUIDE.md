@@ -183,6 +183,12 @@ For either shape, press `Enter` or choose **Apply** to commit the preview. `Back
 last point and `Esc` cancels. **Update passability** refreshes Clear and Steep in the changed area.
 Check the resulting path in the passability overlay before placing gameplay markers.
 
+Choose **Stamp** from the height operations, then pick **Crater**, **Mesa**, **Hill** or **Basin**.
+Adjust the handles and move the outline over the map in 2D or 3D. Press `R` or `Shift`+`R` to turn it
+15° or 90°. Click once to apply. **Blend** softens the outer edge, and reusing the **Seed** keeps the
+roughness pattern. On a mesa, the note beneath **Cliff steepness** reports whether most of the cliff
+is Steep at the cursor. Stamps respect Protect, height masks and live mirror.
+
 ### Lay out a road, river or cliff
 
 Choose **Path** and click points in 2D or 3D. Pick a **Preset** such as **Road**, **Dirt road**,

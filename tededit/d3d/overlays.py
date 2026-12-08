@@ -1041,7 +1041,7 @@ def feature_overlay_lines(state: FeatureOverlays, geometry=None, surface: Surfac
         parts.append(_squares(selected, heights, CELL / 2, YELLOW, surface))
     shape = getattr(state, "shape", None)
     if shape is not None:
-        for outline in (shape.outline, *shape.images):
+        for outline in (shape.outline, *shape.contours, *shape.images):
             parts.append(draped_polyline(outline, heights, CYAN, surface=surface))
         for x, y in shape.steep:
             parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT, surface)[0])), 4, RED))

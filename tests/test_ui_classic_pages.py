@@ -179,6 +179,8 @@ ELSEWHERE: dict[str, str] = {
     "objects.paste": "menu: Edit > Paste",
     "objects.duplicate": "menu: Edit > Duplicate",
     "objects.rotate": "menu: Edit > Rotate heading",
+    "shape.stamp_turn": "viewport: R with the Stamp tool",
+    "shape.stamp_turn_quarter": "viewport: Shift+R with the Stamp tool",
     "objects.select_by_owner": "menu: Edit > Select by > Owner",
     "objects.select_by_category": "menu: Edit > Select by > Category",
     "objects.select_by_type": "menu: Edit > Select by > Type",
@@ -257,7 +259,7 @@ def test_page_rows_keep_tool_visibility_and_brush_bindings_explicit() -> None:
     }
     assert dict(height_radius.bind_by_tool)["Paint passability"] == "passability.radius"
     assert height_radius.show_when is not None
-    assert not {"Ramp", "Plateau", "Protect", "Path"} & height_radius.show_when
+    assert not {"Ramp", "Plateau", "Stamp", "Protect", "Path"} & height_radius.show_when
     assert all(not page.land_only for page in PAGES if page.id in {"environment", "objects", "cinematics"})
     assert all(page.land_only for page in PAGES if page.id not in {"environment", "objects", "cinematics"})
 

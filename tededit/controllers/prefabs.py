@@ -24,6 +24,7 @@ from .. import kernel, prefabs
 from ..document import PrefabPlacement
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
+from .terrain import STAMP_TOOL
 
 if TYPE_CHECKING:
     from . import Controllers
@@ -37,6 +38,7 @@ STARTER_NAME = "That name belongs to a starter prefab"
 STARTER_LOCKED = "Starter prefabs cannot be changed"
 CATALOGUE_CHANGED = "The catalogue changed; choose the prefab again"
 IN_LAYER = "; some are in a hidden or locked layer"
+PREFAB_QUARTER_TURN_DEG = 90.0
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,12 @@ def _armed(c: PrefabController) -> Applicability:
     return Applicability.when(c.armed(), "Place a prefab first")
 
 
+def _rotate_quarter_available(controller: PrefabController) -> Applicability:
+    if controller.hub.tool() == STAMP_TOOL:
+        return controller.hub.registry.state("shape.stamp_turn_quarter")
+    return _armed(controller)
+
+
 class PrefabController(ToolController):
     id = "prefabs"
     title = "Prefabs"
@@ -131,7 +139,7 @@ class PrefabController(ToolController):
                 tooltip="Place the chosen prefab: click the map; R turns it 15°, Shift+R 90°"),
         Command("prefabs.cancel", "Cancel prefab", "disarm", availability=_armed, target_document="none"),
         # A window shortcut, as R is: Legacy's 2D map has no viewport actions.
-        Command("prefabs.rotate_quarter", "Rotate prefab 90°", "rotate_quarter", availability=_armed,
+        Command("prefabs.rotate_quarter", "Rotate prefab 90°", "rotate_quarter", availability=_rotate_quarter_available,
                 shortcut=("Shift+R",)),
         Command("prefabs.rename", "Rename prefab...", "rename", availability=_user_prefab,
                 tooltip="Rename the chosen prefab"),
@@ -428,7 +436,10 @@ class PrefabController(ToolController):
         return True
 
     def rotate_quarter(self) -> bool:
-        return self.rotate_ghost(90.0)
+        # Shift+R is one window shortcut; the Stamp tool borrows it for a quarter turn.
+        if self.hub.tool() == STAMP_TOOL:
+            return bool(self.hub.registry.run("shape.stamp_turn_quarter"))
+        return self.rotate_ghost(PREFAB_QUARTER_TURN_DEG)
 
     def catalogue_changed(self) -> None:
         armed = self._armed

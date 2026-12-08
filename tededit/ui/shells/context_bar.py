@@ -14,6 +14,7 @@ from ...controllers.features import ZONE_MODE_STATUS
 from ...controllers.objects import ObjectsController
 from ...controllers.schema import Applicability, Registry, Setting
 from ...controllers.shaping import ShapeController
+from ...controllers.terrain import STAMP_TOOL
 from ..bindings import Binder, _BindingScope
 from ..controls import build_control
 from ..theme import apply_theme, retag, theme_batch
@@ -29,6 +30,7 @@ CONTROL_GAP_PX = 4
 RULER_WIDTH_SAMPLE = "Ruler: 00000.00 (2D 00000.00) · 0000.00 cells"
 
 SHAPE_HINT = "Click points · Enter apply · Backspace undo point · Esc cancel"
+STAMP_HINT = "Click to stamp · R turns · Shift+R quarter-turns"
 SHAPE_GESTURE_PAGES = frozenset(("height", "texture", "passability", "shape"))
 
 HEIGHT_SMOOTH_HINT = "Middle drag smooths"
@@ -92,7 +94,7 @@ APPLICABILITY_SETTINGS = {
     "passability": frozenset((MODE_SETTING, "presets")),
     "objects": frozenset((MODE_SETTING, SCATTER_FILL_SETTING, SCATTER_SHAPE_SETTING, "scatter_depth",
                           "spline_types", "spline_heading", "spline_fixed_height", "palette", "placement_type")),
-    "shape": frozenset(("ramp_ends", "plateau_target_mode")),
+    "shape": frozenset(("ramp_ends", "plateau_target_mode", "stamp_shape")),
     "zones": frozenset((ZONE_MODE_SETTING,)),
 }
 RESET_REVEAL_SETTINGS = frozenset((MODE_SETTING, OPERATION_SETTING))
@@ -138,6 +140,7 @@ RANKING = {
         DEFAULT_RANK: Ranking((HEIGHT_OPERATION_KEY,), (MIRROR_KEY,)),
         "Ramp": Ranking((HEIGHT_OPERATION_KEY, "shape.ramp_width")),
         "Plateau": Ranking((HEIGHT_OPERATION_KEY, "shape.plateau_mode", "shape.plateau_tiers")),
+        STAMP_TOOL: Ranking((HEIGHT_OPERATION_KEY, "shape.stamp_shape", "shape.stamp_radius"), (MIRROR_KEY,)),
     },
     "paths": {DEFAULT_RANK: Ranking((HEIGHT_OPERATION_KEY, "paths.preset", "paths.width"))},
 }
@@ -463,6 +466,8 @@ class ContextBar(QFrame):
         self.details_requested.emit(action.objectName())
 
     def _get_tool_gesture(self) -> str:
+        if self.controller_id == "shape" and self._shape.tool() == STAMP_TOOL:
+            return STAMP_HINT
         if self.controller_id in SHAPE_GESTURE_PAGES and SHAPE_COMMANDS.is_shown(self._shape):
             return SHAPE_HINT
         if self.controller_id == "zones":
@@ -534,7 +539,7 @@ class ContextBar(QFrame):
         tool = self._shape.hub.tool()
         if setting.group == "Both":
             return tool in ("Ramp", "Plateau")
-        return setting.group not in ("Ramp", "Plateau") or setting.group == tool
+        return setting.group not in ("Ramp", "Plateau", STAMP_TOOL) or setting.group == tool
 
     def _filter_mode_keys(self, keys: tuple[str, ...]) -> tuple[str, ...]:
         rules = {"objects": self._inactive_scatter_keys, "height": self._inactive_height_keys}

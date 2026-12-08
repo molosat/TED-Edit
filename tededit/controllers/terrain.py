@@ -37,7 +37,8 @@ from .schema import (ANGLE_PRESENTATION, PERCENT_RATIO_PRESENTATION, WORLD_POSIT
                      Setting, StateSource, ValueState, Visibility)
 
 # Ramp and Plateau (W1): gesture tools beside the height brushes, with no brush.
-SHAPE_CONTROLLER_TOOLS = ("Ramp", "Plateau", "Protect")    # Protect (X1): Plateau's polygon, kept in the sidecar
+STAMP_TOOL = "Stamp"
+SHAPE_CONTROLLER_TOOLS = ("Ramp", "Plateau", STAMP_TOOL, "Protect")
 # The Path tool (X4): a shape tool on the Height rail with its own controller
 # (controllers/paths.py); the shape gestures never fire for it.
 PATH_TOOL = "Path"
@@ -265,12 +266,12 @@ def _round_available(controller: HeightController) -> Applicability:
 
 # Brush mask filters (X1): one filter set per tool family, shared by the
 # family's tools (and, for height, by Ramp, Plateau and Round heights).
-MASK_SHARED = {"height": "the height brushes, Ramp, Plateau and Round heights",
+MASK_SHARED = {"height": "the height brushes, Ramp, Plateau, Stamp and Round heights",
                "texture": "Paint texture and its Fill", "passability": "Paint passability"}
 
 
 def _mask_tools(family: str) -> tuple[str, ...]:
-    return (*FAMILIES[family], *(("Ramp", "Plateau") if family == "height" else ()))
+    return (*FAMILIES[family], *(("Ramp", "Plateau", STAMP_TOOL) if family == "height" else ()))
 
 
 def _for_mask(family: str) -> Callable[..., Any]:

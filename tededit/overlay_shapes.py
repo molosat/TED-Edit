@@ -372,7 +372,7 @@ def shaping_tool_shapes(
     if shape is None:
         return ()
     return (
-        *(_draped_guide(outline, heights, surface) for outline in (shape.outline, *shape.images)),
+        *(_draped_guide(outline, heights, surface) for outline in (shape.outline, *shape.contours, *shape.images)),
         *(Marker(point, ShapeRole.ERROR, None) for point in ground_guide_points(shape.steep, heights, surface)),
         *_handle_shapes(ground_guide_points(shape.handles, heights, surface), active_index),
     )

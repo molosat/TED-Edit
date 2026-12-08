@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .schema import GestureEntry
-from .terrain import GESTURE_SHAPE_TOOLS, HEIGHT_TOOLS, LINE_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS
+from .terrain import GESTURE_SHAPE_TOOLS, HEIGHT_TOOLS, LINE_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS, STAMP_TOOL
 
 if TYPE_CHECKING:
     from .schema import Registry
@@ -74,12 +74,14 @@ def register_gestures(registry: Registry) -> None:
     # Ramp and Plateau (W1, Phase 7 Decision 2). A press on a ramp end handle
     # drags it; Enter, Return, Backspace and Esc are handled by the routers
     # while a shape is pending (Decision 4a), never as command shortcuts.
-    row("shape.point", GESTURE_SHAPE_TOOLS, ("LMB",), ignored=())
+    point_tools: tuple[str, ...] = tuple(tool for tool in GESTURE_SHAPE_TOOLS if tool != STAMP_TOOL)
+    row("shape.point", point_tools, ("LMB",), ignored=())
+    row("stamp.apply", (STAMP_TOOL,), ("LMB",), ignored=("Shift",))
     row("shape.pick_target", ("Plateau",), ("LMB",), ("Ctrl",), ignored=())
     row("shape.lasso", ("Plateau", "Protect", *POLYGON_FILLS.values(), MASK_POLYGON_TOOL), ("LMB",), ("Shift",),
         ignored=())
     row("shape.handle", ("Ramp",), ("LMB",), ignored=(), priority=30)
-    row("shape.commit", GESTURE_SHAPE_TOOLS, ("LMB",), ignored=(), trigger="double-click")
+    row("shape.commit", point_tools, ("LMB",), ignored=(), trigger="double-click")
     # The Path tool (X4): clicks add points; a press on a point drags it and
     # Ctrl+click on one removes it (both only over a point). Enter, Backspace
     # and Esc are handled by the routers while a path is pending or selected.

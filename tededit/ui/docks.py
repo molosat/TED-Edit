@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from ..model import MapModel, ObjectInfo
 from ..templates import IN_MAP_NOTICE, TemplateChoice
 from ..kernel import layer_index_max, error_message
-from ..controllers.terrain import BRUSH_SETTINGS, TOOL_NAMES
+from ..controllers.terrain import BRUSH_SETTINGS, STAMP_TOOL, TOOL_NAMES
 from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slot_palette
 from .height_map import HeightMapPanel
 from .object_layers_list import layer_swatch, shows_swatch
@@ -732,6 +732,7 @@ class ToolsDock(QDockWidget):
             self._brush_setting_keys[controller] = keys
             self._links.connect(controller.changed, self._brush_setting_changed)
         self._links.connect(self.controllers.paths.changed, self._path_setting_changed)
+        self._links.connect(self.controllers.shape.changed, self._on_shape_setting_changed)
         self.sync()
 
     def _build_path_box(self, layout, parent):
@@ -818,6 +819,10 @@ class ToolsDock(QDockWidget):
                 control = QCheckBox(setting.label)
             elif setting.choices is not None:
                 control = QComboBox()
+            elif setting.type is int:
+                control = QSpinBox()
+            elif setting.type is str:
+                control = QLineEdit()
             else:
                 control = QDoubleSpinBox()
                 control.setDecimals(setting.decimals or 3)
@@ -984,13 +989,17 @@ class ToolsDock(QDockWidget):
     def _sync_mask_box(self):
         from ..controllers.terrain import family_of
         tool = self.tool
-        shown = "height" if tool in ("Ramp", "Plateau") else family_of(tool)
+        shown = "height" if tool in ("Ramp", "Plateau", STAMP_TOOL) else family_of(tool)
         for family, group in self.mask_groups.items():
             group.setVisible(family == shown)
         for family, group in getattr(self, "preset_groups", {}).items():
             group.setVisible(family == family_of(tool))
 
-    def _sync_shape_form(self):
+    def _on_shape_setting_changed(self, name: str) -> None:
+        if name == "stamp_shape":
+            self._sync_shape_form()
+
+    def _sync_shape_form(self) -> None:
         # Ramp, Plateau, Protect and the polygon fills (X2): the shape tool
         # the views route, so a fill shows only Apply and Cancel. Measure is
         # not a shape tool: its widgets follow the session tool.
@@ -998,11 +1007,15 @@ class ToolsDock(QDockWidget):
         self.shape_box.setVisible(tool is not None)
         self.measure_clear.setVisible(self.tool == "Measure")
         self.measure_segments.setVisible(self.tool == "Measure")
+        for button in self.shape_buttons.values():
+            button.setVisible(tool != STAMP_TOOL)
         for key, control in self.shape_controls.items():
             ramp = key.startswith(("shape.ramp_", "shape.keep_walkable"))
             plateau = key.startswith("shape.plateau_")
             shown = ((not ramp or tool == "Ramp") and (not plateau or tool == "Plateau")
                      and tool in ("Ramp", "Plateau"))   # Protect and the fills have only the polygon
+            if key.startswith("shape.stamp_"):
+                shown = not self.controllers.shape.applicability(key.removeprefix("shape.")).hidden
             control.setVisible(shown)
             label = self._shape_form.labelForField(control)
             if label is not None:

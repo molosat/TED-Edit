@@ -1415,7 +1415,7 @@ class MapView(QGraphicsView):
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for outline in (shape.outline, *shape.images):
+        for outline in (shape.outline, *shape.contours, *shape.images):
             if len(outline) > 1:
                 painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y in outline])
         pen.setColor(QColor("#ff4040"))

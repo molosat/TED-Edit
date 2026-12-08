@@ -456,13 +456,14 @@ def test_update_passability_equals_kernel_reset_in_area(shape_window, flat_map, 
 
 
 @pytest.mark.parametrize("shell", ["legacy"])
-def test_legacy_buttons_and_modern_operations_list_ramp_and_plateau(
+def test_legacy_buttons_and_modern_operations_list_the_shape_tools(
     shape_window: MainWindow, flat_map: MapDocument, app: QApplication,
 ) -> None:
     window = shape_window
     names = list(window.tools_dock.buttons)
-    # Phase 8 adds Terrace after Noise, Protect after Plateau and Path after Protect (an order change, A9).
-    assert names[names.index("Ramp"):names.index("Ramp") + 4] == ["Ramp", "Plateau", "Protect", "Path"]
+    shape_tools: list[str] = ["Ramp", "Plateau", "Stamp", "Protect", "Path"]
+    start: int = names.index("Ramp")
+    assert names[start:start + len(shape_tools)] == shape_tools
     window.tools_dock.buttons["Ramp"].click()
     pane: ToolPane = window.shell.tool_pane
     page: ClassicPage = pane.pages["height"]
@@ -479,7 +480,7 @@ def test_legacy_buttons_and_modern_operations_list_ramp_and_plateau(
     shell = window.shell
     hub = window.controllers
     operations = [c.value for c in hub.height.choices("operation")]
-    assert operations[-4:] == ["Ramp", "Plateau", "Protect", "Path"]
+    assert operations[-len(shape_tools):] == shape_tools
     assert hub.height.set("operation", "Plateau") and hub.tool() == "Plateau"
     assert shell.entry == "Height" and shell.context_bar.controller_id == "shape"
     assert {"height.operation", "shape.plateau_mode"} <= set(shell.context_bar.controls)

@@ -1,10 +1,5 @@
-"""Ramp and Plateau (W1): gesture tools that preview, then commit once.
-
-The controller owns the pending gesture (ramp ends or plateau corners), the
-settings and the preview; the viewport routers feed it world points and the
-views draw ``preview()``. Apply runs, in order: the reseat preflight, the
-blend, the optional passability reset over the shape's area and one
-``MapDocument.apply_shape`` (one undo entry, "Ramp" or "Plateau").
+"""Own the terrain-shaping settings, pending gestures and viewport previews.
+Ramp, Plateau and Stamp share the height commit path and its one undo entry.
 """
 
 from __future__ import annotations
@@ -17,19 +12,22 @@ from collections.abc import Callable
 import numpy as np
 from PySide6.QtCore import Signal
 
-from .. import brushes, kernel, masking, shaping, slope_rule, symmetry
-from ..shaping import PlateauSpec, RampSpec, ShapeOverlay
+from .. import brushes, kernel, masking, shaping, slope_rule, symmetry, terrain_stamps
+from ..shaping import PlateauSpec, RampSpec, ShapeOverlay, Window
+from ..terrain_stamps import STAMP_SHAPES, StampSpec
 from .base import ToolController
-from .schema import Applicability, Command, CommitPolicy, Setting
-from .terrain import (GESTURE_SHAPE_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS, SHAPE_CONTROLLER_TOOLS, _height_bounds,
-                      view_tool)
+from .schema import PERCENT_PER_RATIO, Applicability, Command, CommitPolicy, Setting, Visibility
+from .terrain import (GESTURE_SHAPE_TOOLS, MASK_POLYGON_TOOL, POLYGON_FILLS, SHAPE_CONTROLLER_TOOLS,
+                      STAMP_TOOL, _height_bounds, view_tool)
 
 if TYPE_CHECKING:
     from . import Controllers
     from ..cinematic import CinematicDocument
     from ..document import MapDocument
     from ..replay import ReplayDocument
-    from ..shaping import PredictedSurface, Window
+    from ..scatter import Filters
+    from ..shaping import PredictedSurface
+    from ..sidecar import ProtectRegion
     from .schema import GestureEntry
 
 PROFILES = {"Linear": "linear", "S-curve": "s-curve"}
@@ -38,6 +36,21 @@ RULE = "editor's Reset slope rule"
 LASSO_STEP = 10.0
 HANDLE_PIXELS = 12
 END_MISMATCH = 2.0
+STAMP_RADIUS_DEFAULT_WORLD, STAMP_RADIUS_RANGE_WORLD = 400.0, (40.0, 2000.0)
+STAMP_HEIGHT_DEFAULT_WORLD, STAMP_HEIGHT_RANGE_WORLD = 120.0, (1.0, 2000.0)
+STAMP_RIM_HEIGHT_DEFAULT_WORLD, STAMP_RIM_HEIGHT_RANGE_WORLD = 25.0, (0.0, 1000.0)
+STAMP_RIM_WIDTH_DEFAULT_PERCENT, STAMP_RIM_WIDTH_RANGE_PERCENT = 20, (5, 90)
+STAMP_TOP_DEFAULT_PERCENT, STAMP_TOP_RANGE_PERCENT = 60, (5, 95)
+STAMP_CLIFF_DEFAULT_PERCENT = 90
+STAMP_FALLOFF_DEFAULT_PERCENT, STAMP_FALLOFF_RANGE_PERCENT = 100, (5, 100)
+STAMP_ROUGHNESS_DEFAULT_PERCENT = 10
+STAMP_PERCENT_RANGE = (0, 100)
+STAMP_SEED_DEFAULT, STAMP_SEED_RANGE = 7, (0, 2_147_483_647)
+STAMP_BLEND_DEFAULT_WORLD, STAMP_BLEND_RANGE_WORLD = 60.0, (0.0, 1000.0)
+STAMP_ANGLE_DEFAULT_DEG, STAMP_ANGLE_RANGE_DEG = 0, (0, 359)
+STAMP_TURN_DEG, STAMP_QUARTER_TURN_DEG, STAMP_FULL_TURN_DEG = 15, 90, 360
+STAMP_OUTLINE_SEGMENTS = 48
+STAMP_DIRECTION_TICK_WORLD = shaping.CELL
 
 
 def _editable(controller: ShapeController) -> bool:
@@ -46,19 +59,31 @@ def _editable(controller: ShapeController) -> bool:
 
 
 def _for(tool: str) -> Callable[..., Any]:
-    return lambda c: Applicability.when(_editable(c) and c.hub.tool() == tool, f"Used by {tool}")
+    def applies(controller: ShapeController) -> Applicability:
+        active_tool: str = controller.hub.tool()
+        if active_tool == STAMP_TOOL and tool != STAMP_TOOL:
+            return Applicability(Visibility.HIDDEN)
+        return Applicability.when(_editable(controller) and active_tool == tool, f"Used by {tool}")
+
+    return applies
 
 
 def _shape_tool(c: ShapeController) -> Applicability:
+    if c.hub.tool() == STAMP_TOOL:
+        return Applicability(Visibility.HIDDEN)
     return Applicability.when(_editable(c) and c.hub.tool() in ("Ramp", "Plateau"), "Used by Ramp and Plateau")
 
 
 def _typed_ends(c: ShapeController) -> Applicability:
+    if c.hub.tool() == STAMP_TOOL:
+        return Applicability(Visibility.HIDDEN)
     return Applicability.when(_editable(c) and c.hub.tool() == "Ramp" and c.get("ramp_ends") == "Typed",
                               "Used when Ramp end heights are Typed")
 
 
 def _typed_target(c: ShapeController) -> Applicability:
+    if c.hub.tool() == STAMP_TOOL:
+        return Applicability(Visibility.HIDDEN)
     return Applicability.when(_editable(c) and c.hub.tool() == "Plateau" and c.get("plateau_target_mode") == "Typed",
                               "Used when the Plateau target is Typed")
 
@@ -77,6 +102,27 @@ def _pending(c: ShapeController) -> Applicability:
 
 def _choices(*values) -> tuple[tuple[str, str], ...]:
     return tuple((v, v) for v in values)
+
+
+def _stamp_setting_applies(*shapes: str, read_only: bool = False) -> Callable[[ShapeController], Applicability]:
+    def applies(controller: ShapeController) -> Applicability:
+        if controller.tool() != STAMP_TOOL or (shapes and controller.get("stamp_shape") not in shapes):
+            return Applicability(Visibility.HIDDEN)
+        return Applicability.when(_editable(controller) and not read_only)
+
+    return applies
+
+
+def _build_stamp_ring(centre: tuple[float, float], radius_world: float,
+                      angle_rad: float) -> tuple[tuple[float, float], ...]:
+    centre_x, centre_y = centre
+    step_rad: float = math.tau / STAMP_OUTLINE_SEGMENTS
+    ring: tuple[tuple[float, float], ...] = tuple(
+        (centre_x + radius_world * math.cos(angle_rad + index * step_rad),
+         centre_y + radius_world * math.sin(angle_rad + index * step_rad))
+        for index in range(STAMP_OUTLINE_SEGMENTS)
+    )
+    return (*ring, ring[0])
 
 
 class ShapeController(ToolController):
@@ -123,12 +169,42 @@ class ShapeController(ToolController):
                 applicability=_shape_tool, surface="bar",
                 tooltip="After the height write, set Clear or Steep by the editor's Reset slope rule "
                         "in the shape's area; other codes are kept"),
+        Setting("stamp_shape", str, STAMP_SHAPES[0], "Shape", STAMP_TOOL, 0,
+                choices=_choices(*STAMP_SHAPES), applicability=_stamp_setting_applies(), surface="bar"),
+        Setting("stamp_radius", float, STAMP_RADIUS_DEFAULT_WORLD, "Radius", STAMP_TOOL, 1,
+                range=STAMP_RADIUS_RANGE_WORLD, decimals=1, applicability=_stamp_setting_applies(), surface="bar"),
+        Setting("stamp_height", float, STAMP_HEIGHT_DEFAULT_WORLD, "Height / depth", STAMP_TOOL, 2,
+                range=STAMP_HEIGHT_RANGE_WORLD, decimals=1, applicability=_stamp_setting_applies()),
+        Setting("stamp_rim_height", float, STAMP_RIM_HEIGHT_DEFAULT_WORLD, "Rim height", STAMP_TOOL, 3,
+                range=STAMP_RIM_HEIGHT_RANGE_WORLD, decimals=1, applicability=_stamp_setting_applies("Crater")),
+        Setting("stamp_rim_width", int, STAMP_RIM_WIDTH_DEFAULT_PERCENT, "Rim width (%)", STAMP_TOOL, 4,
+                range=STAMP_RIM_WIDTH_RANGE_PERCENT, applicability=_stamp_setting_applies("Crater")),
+        Setting("stamp_top", int, STAMP_TOP_DEFAULT_PERCENT, "Top (%)", STAMP_TOOL, 5,
+                range=STAMP_TOP_RANGE_PERCENT, applicability=_stamp_setting_applies("Mesa")),
+        Setting("stamp_cliff", int, STAMP_CLIFF_DEFAULT_PERCENT, "Cliff steepness (%)", STAMP_TOOL, 6,
+                range=STAMP_PERCENT_RANGE, applicability=_stamp_setting_applies("Mesa")),
+        Setting("stamp_cliff_note", str, "", "Cliff", STAMP_TOOL, 7,
+                applicability=_stamp_setting_applies("Mesa", read_only=True), local=True),
+        Setting("stamp_falloff", int, STAMP_FALLOFF_DEFAULT_PERCENT, "Falloff (%)", STAMP_TOOL, 8,
+                range=STAMP_FALLOFF_RANGE_PERCENT, applicability=_stamp_setting_applies("Hill", "Basin")),
+        Setting("stamp_roughness", int, STAMP_ROUGHNESS_DEFAULT_PERCENT, "Roughness (%)", STAMP_TOOL, 9,
+                range=STAMP_PERCENT_RANGE, applicability=_stamp_setting_applies()),
+        Setting("stamp_seed", int, STAMP_SEED_DEFAULT, "Seed", STAMP_TOOL, 10,
+                range=STAMP_SEED_RANGE, applicability=_stamp_setting_applies()),
+        Setting("stamp_blend", float, STAMP_BLEND_DEFAULT_WORLD, "Blend", STAMP_TOOL, 11,
+                range=STAMP_BLEND_RANGE_WORLD, decimals=1, applicability=_stamp_setting_applies()),
+        Setting("stamp_angle", int, STAMP_ANGLE_DEFAULT_DEG, "Angle (°)", STAMP_TOOL, 12,
+                range=STAMP_ANGLE_RANGE_DEG, applicability=_stamp_setting_applies()),
     )
     COMMANDS = (
         Command("shape.apply", "Apply", "apply", availability=_pending,
                 tooltip="Apply the pending Ramp or Plateau (Enter)"),
         Command("shape.cancel", "Cancel", "cancel", availability=_pending,
                 tooltip="Discard the pending Ramp or Plateau (Esc)"),
+        Command("shape.stamp_turn", "Turn stamp 15°", "turn_stamp", availability=_for(STAMP_TOOL),
+                handler_args=(STAMP_TURN_DEG,)),
+        Command("shape.stamp_turn_quarter", "Turn stamp 90°", "turn_stamp", availability=_for(STAMP_TOOL),
+                handler_args=(STAMP_QUARTER_TURN_DEG,)),
     )
 
     def __init__(self, hub: Controllers) -> None:
@@ -145,17 +221,19 @@ class ShapeController(ToolController):
         self._surface = None       # (key, PredictedSurface): the 3D preview, rebuilt per spec
         self._applying = False     # inside apply(): its own edit does not rebuild the preview
         self._edits = 0            # map edits seen, so the surface follows the terrain
+        self._stamp_centre: tuple[float, float] | None = None
+        self._stamp_preview_key: tuple[StampSpec, int, str, Filters, tuple[ProtectRegion, ...]] | None = None
         self.mask_family = None    # the family whose mask polygon is being drawn (row 1.7)
 
     def attached(self) -> None:
-        self.hub.session_controller.changed.connect(self._session_changed)
-        self.hub.height.changed.connect(self._mask_changed)
+        self.hub.session_controller.changed.connect(self._on_session_setting_changed)
+        self.hub.height.changed.connect(self._on_height_setting_changed)
         # A paint tool's mode decides its fill pseudo-tool (X2).
         self.hub.texture.changed.connect(self._family_changed)
         self.hub.passability.changed.connect(self._family_changed)
         self.session.document_replaced.connect(self._document_replaced)
-        self.session.document_edited.connect(self._document_edited)
-        self.changed.connect(self._setting_changed)
+        self.session.document_edited.connect(self._on_session_document_edited)
+        self.changed.connect(self._on_shape_setting_changed)
 
     # -- state ---------------------------------------------------------------
 
@@ -175,13 +253,15 @@ class ShapeController(ToolController):
             return self.hover_handle is not None
         return True
 
-    def _session_changed(self, name: str) -> None:
+    def _on_session_setting_changed(self, name: str) -> None:
         if name == "tool":
             # Choosing any tool ends a mask polygon being drawn, as it cancels a shape.
             if not self._end_mask():
                 self._tool_changed()
-        elif name == "mirror" and self.points and self.dragging is None and not self.lasso:
-            self._update()    # the mirrored outlines and predicted surface follow the mode
+        elif name == "mirror":
+            self._update_stamp_preview()
+            if self.points and self.dragging is None and not self.lasso:
+                self._update()
 
     def _tool_changed(self) -> None:
         tool = self.tool()
@@ -246,13 +326,25 @@ class ShapeController(ToolController):
         """The live mirror mode (W4) the preview and Apply use."""
         return self.hub.session_controller.mirror_mode()
 
-    def _mirrored(self, window: Window | None, shape: tuple[int, int]) -> tuple[Window | None, tuple]:
+    def _mirrored(self, window: Window | None, doc: MapDocument,
+                  stamp: StampSpec | None = None) -> tuple[Window | None, tuple[Window, ...]]:
         """``window`` and its live-mirror images: (combined, images)."""
         mode = self.mirror()
         if window is None or mode == "Off":
             return window, (window,) if window is not None else ()
-        images = shaping.mirror_windows(window, mode, shape)
+        images: tuple[Window, ...] = (shaping.mirror_windows(window, mode, doc.heights.shape) if stamp is None
+                                       else self._mirror_stamp(window, stamp, doc, mode))
         return shaping.combine(images), images
+
+    def _mirror_stamp(self, window: Window, spec: StampSpec, doc: MapDocument, mode: str) -> tuple[Window, ...]:
+        images: list[Window] = [window]
+        for rule in symmetry.rules(mode):
+            rows, cols, transform = symmetry.vertex_map(rule, window.rows, window.cols, doc.width, doc.height)
+            # Read each image's ground in the original stamp's coordinates, then mirror the target.
+            image: Window | None = terrain_stamps.stamp_window(spec, transform(doc.heights), height_scale=doc.height_scale)
+            assert image is not None, "A mirrored terrain plane has the same stamp footprint"
+            images.append(Window(rows, cols, transform(image.weight), transform(image.target)))
+        return tuple(images)
 
     def _masked(self, doc: MapDocument, window: Window | None) -> Window | None:
         """The height mask filters (X1) and the protect regions on a
@@ -261,8 +353,11 @@ class ShapeController(ToolController):
             return None
         return masking.apply_to_window(doc, window, self.hub.height.filters())
 
-    def _mask_changed(self, name: str) -> None:
-        if name.startswith("mask_") and self.points:
+    def _on_height_setting_changed(self, name: str) -> None:
+        if not name.startswith("mask_"):
+            return
+        self._update_stamp_preview()
+        if self.points:
             self._update()
 
     def _images(self, overlay: ShapeOverlay | None) -> ShapeOverlay | None:
@@ -272,24 +367,30 @@ class ShapeController(ToolController):
         mode, doc = self.mirror(), self.session.map_document
         if overlay is None or mode == "Off" or doc is None or self.tool() in ("Protect", MASK_POLYGON_TOOL):
             return overlay        # live mirror does not apply to Protect or the mask polygon
-        images = symmetry.image_points(mode, overlay.outline, doc.width, doc.height) if overlay.outline else ()
+        images = tuple(image for outline in (overlay.outline, *overlay.contours) if outline
+                       for image in symmetry.image_points(mode, outline, doc.width, doc.height))
         return replace(overlay, images=images)
 
     def _document_replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind == "map":
             self.cancel(quiet=True)
 
-    def _document_edited(self, kind: str, _document) -> None:
+    def _on_session_document_edited(self, kind: str,
+                                    _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
         if kind != "map":
             return
         self._edits += 1
+        if not self._applying:
+            self._update_stamp_preview()
         # Undo, redo or any other terrain change under a pending shape: its
         # preview (surface, steep marks, Lengthen) is rebuilt on the terrain
         # as it now is. Its own Apply clears it instead.
         if self.points and not self._applying and self.dragging is None and not self.lasso:
             self._update()
 
-    def _setting_changed(self, _name: str) -> None:
+    def _on_shape_setting_changed(self, name: str) -> None:
+        if name.startswith("stamp_") and name != "stamp_cliff_note":
+            self._update_stamp_preview()
         if self.points:
             self._update()
 
@@ -426,6 +527,8 @@ class ShapeController(ToolController):
         self.points, self.ends = [], []
         self.picked, self.lasso, self.dragging, self.hover_handle = None, False, None, None
         self._spec, self._surface = None, None
+        self._stamp_centre, self._stamp_preview_key = None, None
+        self.load({"stamp_cliff_note": ""})
         if self._preview is not None:
             self._preview = None
             self.preview_changed.emit()
@@ -437,6 +540,80 @@ class ShapeController(ToolController):
         return had or masked
 
     # -- specs and preview ---------------------------------------------------
+
+    def _stamp_spec(self, centre: tuple[float, float]) -> StampSpec:
+        return StampSpec(
+            shape=self.get("stamp_shape"), centre=centre, radius_world=self.get("stamp_radius"),
+            height_world=self.get("stamp_height"), rim_height_world=self.get("stamp_rim_height"),
+            rim_width_ratio=self.get("stamp_rim_width") / PERCENT_PER_RATIO,
+            top_ratio=self.get("stamp_top") / PERCENT_PER_RATIO,
+            cliff_steepness_ratio=self.get("stamp_cliff") / PERCENT_PER_RATIO,
+            falloff_ratio=self.get("stamp_falloff") / PERCENT_PER_RATIO,
+            roughness_ratio=self.get("stamp_roughness") / PERCENT_PER_RATIO,
+            seed=self.get("stamp_seed"), blend_world=self.get("stamp_blend"), angle_deg=self.get("stamp_angle"),
+        )
+
+    def turn_stamp(self, delta_deg: int) -> bool:
+        angle_deg: int = (self.get("stamp_angle") + delta_deg) % STAMP_FULL_TURN_DEG
+        return self.set("stamp_angle", angle_deg)
+
+    def stamp_cliff_note(self) -> str:
+        return self.get("stamp_cliff_note")
+
+    def stamp_hover(self, x: float, y: float) -> None:
+        if self.tool() == STAMP_TOOL:
+            self._stamp_centre = (x, y)
+            self._update_stamp_preview()
+
+    def clear_stamp_hover(self) -> None:
+        if self._stamp_centre is not None:
+            self.cancel(quiet=True)
+
+    def _update_stamp_preview(self) -> None:
+        if self._stamp_centre is None:
+            return
+        doc: MapDocument | None = self._document()
+        if doc is None:
+            self.clear_stamp_hover()
+            return
+        spec: StampSpec = self._stamp_spec(self._stamp_centre)
+        key: tuple[StampSpec, int, str, Filters, tuple[ProtectRegion, ...]] = (
+            spec, self._edits, self.mirror(), self.hub.height.filters(), doc.sidecar.protect)
+        if key == self._stamp_preview_key:
+            return
+        self._stamp_preview_key = key
+        window: Window | None = terrain_stamps.stamp_window(spec, doc.heights, height_scale=doc.height_scale)
+        combined: Window | None
+        combined, _ = self._mirrored(window, doc, spec)
+        masked: Window | None = self._masked(doc, combined)
+        surface: PredictedSurface | None = self._predict_window(doc, masked, "both")
+        note = ""
+        if spec.shape == "Mesa" and masked is not None:
+            blocks: bool = terrain_stamps.mesa_cliff_blocks(spec, doc.heights, doc.height_scale, window=masked)
+            note = "Cliff blocks units" if blocks else "Cliff is walkable in places"
+        if note != self.stamp_cliff_note():
+            self.load({"stamp_cliff_note": note})
+            if note:
+                self.report("info", note)
+        self._preview = self._images(self._stamp_overlay(spec, surface))
+        self.preview_changed.emit()
+
+    def _stamp_overlay(self, spec: StampSpec, surface: PredictedSurface | None) -> ShapeOverlay:
+        angle_rad: float = math.radians(spec.angle_deg)
+        footprint_world: float = spec.radius_world + spec.blend_world
+        outline: tuple[tuple[float, float], ...] = _build_stamp_ring(spec.centre, footprint_world, angle_rad)
+        contours: list[tuple[tuple[float, float], ...]] = []
+        if spec.blend_world:
+            contours.append(_build_stamp_ring(spec.centre, spec.radius_world, angle_rad))
+        if spec.shape == "Crater":
+            contours.append(_build_stamp_ring(spec.centre, spec.radius_world * (1 - spec.rim_width_ratio), angle_rad))
+        if spec.shape == "Mesa":
+            contours.append(_build_stamp_ring(spec.centre, spec.radius_world * spec.top_ratio, angle_rad))
+        # Mark the orientation even when roughness is zero and the shape is circular.
+        tip_x, tip_y = outline[0]
+        contours.append(((tip_x - STAMP_DIRECTION_TICK_WORLD * math.cos(angle_rad),
+                          tip_y - STAMP_DIRECTION_TICK_WORLD * math.sin(angle_rad)), outline[0]))
+        return ShapeOverlay(outline=outline, contours=tuple(contours), surface=surface)
 
     def ramp_spec(self) -> RampSpec | None:
         if self.tool() != "Ramp" or len(self.points) < 2:
@@ -529,7 +706,7 @@ class ShapeController(ToolController):
         return ShapeOverlay(outline=shaping.ramp_outline(spec), handles=handles, steep=steep,
                             surface=None if outline_only else self._predicted(doc, spec))
 
-    def _predicted(self, doc: MapDocument, spec: PlateauSpec | RampSpec) -> PredictedSurface:
+    def _predicted(self, doc: MapDocument, spec: PlateauSpec | RampSpec) -> PredictedSurface | None:
         """The 3D views' predicted surface for ``spec``: the window and the
         blend Apply runs, sampled by shaping.predicted_surface. Rebuilt only
         when the spec or the terrain changes, never per hover."""
@@ -540,20 +717,23 @@ class ShapeController(ToolController):
             window, mode = shaping.ramp_window(spec, doc.heights.shape), "both"
         else:
             window, mode = shaping.plateau_window(spec, doc.heights.shape), spec.mode
-        window, _images = self._mirrored(window, doc.heights.shape)
-        window = self._masked(doc, window)
-        surface = None
-        if window is not None:
-            new, _ = shaping.blend(doc.heights[window.rows, window.cols], window, doc.height_scale, mode)
-            surface = shaping.predicted_surface(window, new, doc.height_scale)
+        window, _images = self._mirrored(window, doc)
+        surface: PredictedSurface | None = self._predict_window(doc, self._masked(doc, window), mode)
         self._surface = (key, surface)
         return surface
+
+    def _predict_window(self, doc: MapDocument, window: Window | None, mode: str) -> PredictedSurface | None:
+        if window is None:
+            return None
+        new: np.ndarray
+        new, _ = shaping.blend(doc.heights[window.rows, window.cols], window, doc.height_scale, mode)
+        return shaping.predicted_surface(window, new, doc.height_scale)
 
     def _steep_points(self, spec: RampSpec, doc: MapDocument) -> tuple[tuple[float, float], ...]:
         """The vertices Apply would leave Steep by the rule. Under a live
         mirror, the combined window of every image blended into the terrain
         each image covers, so asymmetric terrain is judged where it lies."""
-        window, _images = self._mirrored(shaping.ramp_window(spec, doc.heights.shape), doc.heights.shape)
+        window, _images = self._mirrored(shaping.ramp_window(spec, doc.heights.shape), doc)
         if window is None:
             return ()
         window, _new, steep = shaping.steep_in_window(window, doc.heights, doc.height_scale)
@@ -592,7 +772,7 @@ class ShapeController(ToolController):
         if doc is None or doc.heights is None or self.lasso:
             return None
         window = shaping.polygon_window(self.points, doc.heights.shape)
-        window, _images = self._mirrored(window, doc.heights.shape)
+        window, _images = self._mirrored(window, doc)
         if window is not None and family is not None:
             window = masking.apply_to_window(doc, window, self.hub.by_id(family).filters())
         return window
@@ -663,14 +843,50 @@ class ShapeController(ToolController):
         if window is None:
             self.report("warning", f"{tool} not applied: {reason}")
             return False
+        mode: str = PLATEAU_MODES[self.get("plateau_mode")] if tool == "Plateau" else "both"
+        return self._apply_window(doc, window, tool, mode)
+
+    def stamp_apply(self, x: float, y: float) -> bool:
+        doc: MapDocument | None = self._document()
+        if self.tool() != STAMP_TOOL or doc is None:
+            return False
+        spec: StampSpec = self._stamp_spec((x, y))
+        window: Window | None = terrain_stamps.stamp_window(spec, doc.heights, height_scale=doc.height_scale)
+        if window is None:
+            self.report("warning", f"{spec.shape} not applied: the stamp must overlap the map")
+            return False
+        self._stamp_centre = spec.centre
+        return self._apply_window(doc, window, spec.shape, "both", stamp=spec)
+
+    def _calculate_reset_passability(self, doc: MapDocument, window: Window, images: tuple[Window, ...],
+                           heights: np.ndarray) -> np.ndarray:
+        full: np.ndarray = doc.heights.copy()
+        rows, cols = window.rows, window.cols
+        full[rows, cols] = heights
+        old: np.ndarray = doc.passability[rows, cols]
+        passability: np.ndarray = old.copy()
+        # Reset each image's area so the terrain between them keeps its codes.
+        for image in images:
+            part: Window = shaping.expand(image, doc.heights.shape)
+            part_rows: slice = slice(part.rows.start - rows.start, part.rows.stop - rows.start)
+            part_cols: slice = slice(part.cols.start - cols.start, part.cols.stop - cols.start)
+            passability[part_rows, part_cols] = slope_rule.reset_region(doc.passability, full, part.rows, part.cols)
+        # Judge masks against the original terrain, as for heights. The document applies Protect.
+        filters: Filters = self.hub.height.filters()
+        if masking.active(filters):
+            allowed: np.ndarray = masking.window_mask(doc, rows, cols, filters)
+            return np.where(allowed, passability, old).astype(old.dtype)
+        return passability
+
+    def _apply_window(self, doc: MapDocument, window: Window, tool: str, mode: str,
+                      *, stamp: StampSpec | None = None) -> bool:
         self.hub.end_stroke()
         # Live mirror (W4): one write over the union of the images, their
         # weights combined by maximum.
-        window, images = self._mirrored(window, doc.heights.shape)
+        window, images = self._mirrored(window, doc, stamp)
         window = self._masked(doc, window)
         window = shaping.expand(window, doc.heights.shape)
         rows, cols = window.rows, window.cols
-        mode = PLATEAU_MODES[self.get("plateau_mode")] if tool == "Plateau" else "both"
         from ..terrain import sample_heights
         world = doc.heights.astype(np.float32) * doc.height_scale
         # Every object's height over the terrain, in one vectorised sample
@@ -690,25 +906,11 @@ class ShapeController(ToolController):
                 # No separate reseat preflight: apply_shape is one group, and a
                 # refusal while staging the object moves rolls the whole shape back.
                 heights, clamps = shaping.blend(doc.heights[rows, cols], window, doc.height_scale, mode)
-                passability = None
-                if self.get("update_passability") and doc.passability is not None:
-                    full = doc.heights.copy()
-                    full[rows, cols] = heights
-                    # Each image's own area is reset, never the band between them.
-                    old = doc.passability[rows, cols]
-                    passability = old.copy()
-                    for image in images:
-                        part = shaping.expand(image, doc.heights.shape)
-                        passability[part.rows.start - rows.start:part.rows.stop - rows.start,
-                                    part.cols.start - cols.start:part.cols.stop - cols.start] = \
-                            slope_rule.reset_region(doc.passability, full, part.rows, part.cols)
-                    # The height mask gates the passability write as it gates
-                    # the heights (judged on the terrain before the shape);
-                    # _apply_plane keeps the protect regions.
-                    filters = self.hub.height.filters()
-                    if masking.active(filters):
-                        allowed = masking.window_mask(doc, rows, cols, filters)
-                        passability = np.where(allowed, passability, old).astype(old.dtype)
+                passability: np.ndarray | None = None
+                reset_passability: bool = self.get("update_passability") and doc.passability is not None
+                # A stamp shapes height only (spec), so Update passability is a Ramp and Plateau option.
+                if stamp is None and reset_passability:
+                    passability = self._calculate_reset_passability(doc, window, images, heights)
                 # The views redraw the shape's window for the planes it writes.
                 hub.pending_window = ((rows, cols), ("heights", "passability") if passability is not None
                                       else "heights")
@@ -719,7 +921,10 @@ class ShapeController(ToolController):
                 return False
             finally:
                 hub.pending_window = None
-            self.cancel(quiet=True)
+            if stamp is None:
+                self.cancel(quiet=True)
+            else:
+                self._update_stamp_preview()
         finally:
             self._applying = False
             if token is not None:

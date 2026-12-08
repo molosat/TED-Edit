@@ -51,6 +51,7 @@ class ShapeOverlay:
     steep: tuple = ()
     images: tuple = ()
     surface: "PredictedSurface | None" = None   # the 3D views' predicted terrain
+    contours: tuple[tuple[tuple[float, float], ...], ...] = ()
 
 
 @dataclass(frozen=True, eq=False)

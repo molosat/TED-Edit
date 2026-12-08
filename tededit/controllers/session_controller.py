@@ -129,7 +129,7 @@ SEQUENCE_EDITS = {"cinematic": "cinematic edit", "replay": "replay edit"}
 
 
 from .schema import Choice
-from .terrain import SESSION_TOOLS, SHAPE_TOOLS
+from .terrain import SESSION_TOOLS, SHAPE_TOOLS, STAMP_TOOL
 
 # The paint tools name their Polygon mode (X2).
 PAINT_TOOL_TIPS = {"Paint texture": "Paint texture: drag to paint the slot; Mode Sample, Fill or Polygon "
@@ -138,11 +138,12 @@ PAINT_TOOL_TIPS = {"Paint texture": "Paint texture: drag to paint the slot; Mode
                                         "(click corners or Shift+drag a lasso, then Enter fills)"}
 SHAPE_TOOL_TIPS = {"Ramp": "Ramp: click the start and the end, then Enter (Esc cancels)",
                    "Plateau": "Plateau: click corners or Shift+drag a lasso, then Enter (Esc cancels)",
+                   STAMP_TOOL: "Stamp: click to apply once. R turns it 15°, Shift+R 90°",
                    "Protect": ("Protect: click corners or Shift+drag a lasso, then Enter (Esc cancels); no height, "
                                "texture or passability write changes the region"),
                    "Path": ("Path: click points, or choose a path in the list; drag a point to move it and "
                             "Ctrl+click it to remove it; Enter applies the recipe as one undo entry (Esc cancels)")}
-SHAPE_UNAVAILABLE = "Ramp, Plateau, Protect and Path need an editable land map (space maps have no heights)"
+SHAPE_UNAVAILABLE = "Ramp, Plateau, Stamp, Protect and Path need an editable land map (space maps have no heights)"
 
 
 def _tool_available(controller: SessionController, tool: str, place: bool) -> bool:
