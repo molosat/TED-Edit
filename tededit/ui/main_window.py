@@ -32,12 +32,14 @@ from .. import reference_image
 from .. import sidecar as sidecars
 from ..changes import FULL, object_delta
 from ..autosave import AutosaveDeferred, AutosaveStore
+from ..d3d.overlays import MAX_FOCUS_RINGS, FocusRings
 from ..document import UNVERIFIED, MapDocument, SaveRefused
 from ..definitions import forget_parsed_xml
 from ..gamedata import LooseWalks, find_game_roots
 from ..kernel import error_message
 from ..feature_preview import composite_features, decal_image
 from ..model import MapModel
+from ..object_layers import LayerFocus
 from ..overlay_style import OverlayStyleName
 from ..preview import export_preview, preview_path, render_preview
 from ..map_preview import export_map_preview, map_preview_path, render_map_preview
@@ -379,6 +381,8 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         self._feature_composite = None
         self._terrain_dirty = True
         self.terrain_view = None
+        self._focus_rings: FocusRings | None = None
+        self._focus_ring_cap_reported = False
         self.renderer_failure = ""
         self._terrain_failure_message = ""
         self._terrain_failure_timer = QTimer(self)
@@ -653,6 +657,9 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         controllers.objects.hidden_changed.connect(self._update_object_status)
         controllers.objects.hidden_changed.connect(self._push_ranges)
         controllers.objects.draft_members_changed.connect(self._push_ranges)
+        controllers.object_layers.focus_changed.connect(self._on_object_layers_focus_changed)
+        controllers.objects.hidden_changed.connect(self._on_objects_hidden_changed)
+        controllers.objects.draft_members_changed.connect(self._on_objects_draft_members_changed)
         for controller in controllers.all():
             controller.colour_override.connect(self._colour_override)   # live colour preview (I11)
 
@@ -2849,6 +2856,38 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
             locker(self.controllers.objects.locked_ids())
             self.controllers.objects.locked_changed.connect(locker)
 
+    def _on_object_layers_focus_changed(self, focus: LayerFocus) -> None:
+        self.view.set_layer_focus(focus)
+        if not focus.active:
+            self._focus_ring_cap_reported = False
+        self._sync_focus_rings()
+
+    def _on_objects_hidden_changed(self, _ids: frozenset[int]) -> None:
+        self._sync_focus_rings()
+
+    def _on_objects_draft_members_changed(self, _ids: frozenset[int]) -> None:
+        self._sync_focus_rings()
+
+    def _sync_focus_rings(self) -> None:
+        focus = self.controllers.object_layers.focus
+        if not focus.objects and self._focus_rings is None:
+            return
+        hidden = self.view.hidden_objects | self.controllers.objects.spline.draft_member_ids
+        self._focus_rings = FocusRings(focus, hidden) if focus.objects else None
+        if self.terrain_view is not None:
+            self.terrain_view.set_focus_rings(self._focus_rings)
+            if not self._focus_ring_cap_reported and self._focus_rings is not None and self._focus_rings.is_capped:
+                # A document edit can announce its focus before hide and lock have settled.
+                call_later(0, self, self._report_focus_ring_cap)
+
+    def _report_focus_ring_cap(self) -> None:
+        if self._focus_ring_cap_reported or not self.view_host.three_d_active():
+            return
+        if self._focus_rings is None or not self._focus_rings.is_capped:
+            return
+        self._focus_ring_cap_reported = True
+        self.statusBar().showMessage(f"3D focus shows the nearest {MAX_FOCUS_RINGS} object rings")
+
     def _terrain_feature_picked(self, family, index, point):
         self._select_feature(family, index, point)
         self._feature_dock_selected(family, index, point)
@@ -3847,6 +3886,7 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
                     view.failed.connect(self._defer_terrain_failure)
                 self._connect_terrain_view(view)
                 self.terrain_view = view
+                view.set_focus_rings(self._focus_rings)
                 self._push_bounds()
                 self._push_ranges()
                 self._sync_outside_dim()
@@ -3876,6 +3916,8 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         reason = getattr(self.terrain_view, "renderer_fallback_reason", "")
         if reason:
             self.statusBar().showMessage(reason)
+        if self.terrain_view is not None:
+            self._report_focus_ring_cap()
 
     def _terrain_first_presented(self, _moment):
         candidate = self.sender()

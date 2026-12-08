@@ -18,7 +18,8 @@ from ..replay import ReplayDocument
 from ..d3d.overlays import PLACED_SPLINE_COLOUR
 from ..controllers.cinematic_tools import CinematicOverlays
 from ..replay_preview import ReplayPreview
-from ..model import MapModel
+from ..model import MapModel, ObjectInfo
+from ..object_layers import EMPTY_FOCUS, LayerFocus
 from ..overlay_shapes import (
     CinematicGuideCache,
     GameplayGuideCache,
@@ -46,7 +47,8 @@ from ..overlay_shapes import (
     selection_paths_px,
     spline_shapes,
 )
-from ..overlay_style import HALF_RATIO, MODERN_STYLE, OverlayStyle, OverlayStyleName, apply_opacity, validate_overlay_style
+from ..overlay_style import (HALF_RATIO, MODERN_STYLE, UNFOCUSED_MARKER_OPACITY_RATIO, OverlayStyle,
+                             OverlayStyleName, apply_opacity, validate_overlay_style)
 from ..symmetry import MirrorOverlay
 from ..terrain import CELL_SIZE
 from ..terrain_surface import D3D
@@ -133,6 +135,7 @@ MARKER_SELECTED_PEN = QPen(QColor("#ffff00"), 2.5)
 MARKER_Z = 10
 MARKER_SELECTED_Z = 11
 MARKER_BRUSHES = {True: QBrush(QColor("#f5a742")), False: QBrush(QColor("#e9eff7"))}
+FOCUS_FRAME_PADDING_GRID = 2.0
 MARKER_FLAGS = (QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
                 | QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
 
@@ -324,6 +327,8 @@ class MapView(QGraphicsView):
         # copy of marker.data(1), read without crossing into Qt).
         self._marker_objects = []
         self._objects_visibility = None   # (visible, opacity, hidden) last applied to every marker
+        self._layer_focus: LayerFocus = EMPTY_FOCUS
+        self._focus_brushes: dict[str, QBrush] = {}
         self._draft_hidden_objects: frozenset[int] = frozenset()
         self._overlay_style: OverlayStyleName = "legacy"
         self.space_grid = None
@@ -1772,9 +1777,11 @@ class MapView(QGraphicsView):
         self.scene().addItem(self._outline)
         self._outline_key = None          # a new item: its path is built afresh
         self.set_brush(self._brush)
-        for row, map_object in enumerate(model.objects):
-            marker = ObjectMarker(row, model, self._type_names.get(map_object.type_crc))
+        for row, placed in enumerate(model.objects):
+            marker = ObjectMarker(row, model, self._type_names.get(placed.type_crc))
             marker.set_legacy_selection(self._overlay_style == "legacy")
+            if self._layer_focus.active:
+                self._apply_marker_focus(marker, placed, getattr(self, "_objects_opacity", 1.0))
             self.scene().addItem(marker)
             self.markers.append(marker)
         self._marker_objects = list(model.objects)
@@ -2511,7 +2518,11 @@ class MapView(QGraphicsView):
         marker.set_legacy_selection(self._overlay_style == "legacy")
         hidden: frozenset[int] = self.hidden_objects | self._draft_hidden_objects
         marker.setVisible(map_object.objectid not in hidden and getattr(self, "_objects_visible", True))
-        marker.setOpacity(getattr(self, "_objects_opacity", 1.0))
+        opacity: float = getattr(self, "_objects_opacity", 1.0)
+        if self._layer_focus.active:
+            self._apply_marker_focus(marker, map_object, opacity)
+        else:
+            marker.setOpacity(opacity)
         self.scene().addItem(marker)
         if map_object.objectid in selected:
             marker.setSelected(True)
@@ -2713,12 +2724,13 @@ class MapView(QGraphicsView):
                 best = (key, item)
         return best[1] if best is not None and best[0][0] <= r else None
 
-    def _set_navigation_bounds(self) -> None:
+    def _set_navigation_bounds(self, extra: QRectF | None = None) -> None:
         # Leave room to centre edge objects and to pan beyond the map when fitted.
+        bounds = self._content_rect if extra is None else self._content_rect.united(extra)
         scale = self.transform().m11()
-        margin = max(self._content_rect.width(), self._content_rect.height(),
+        margin = max(bounds.width(), bounds.height(),
                      self.viewport().width() / scale, self.viewport().height() / scale) * 2
-        self.setSceneRect(self._content_rect.adjusted(-margin, -margin, margin, margin))
+        self.setSceneRect(bounds.adjusted(-margin, -margin, margin, margin))
 
     def set_raster(self, rgba: RGBA, window=None) -> None:
         if self._raster is None:
@@ -2759,7 +2771,26 @@ class MapView(QGraphicsView):
         self._objects_visibility = (visible, opacity, hidden)
         for marker, obj in zip(self.markers, self._marker_objects):
             marker.setVisible(visible and obj.objectid not in hidden)
-            marker.setOpacity(opacity)
+            if self._layer_focus.active:
+                self._apply_marker_focus(marker, obj, opacity)
+            else:
+                marker.setOpacity(opacity)
+
+    def set_layer_focus(self, focus: LayerFocus) -> None:
+        previous = self._layer_focus
+        self._layer_focus = focus
+        if previous.active == focus.active and previous.colours == focus.colours:
+            return
+        self._focus_brushes = {colour: QBrush(QColor(colour)) for colour in set(focus.colours.values())}
+        opacity: float = getattr(self, "_objects_opacity", 1.0)
+        for marker, placed in zip(self.markers, self._marker_objects):
+            self._apply_marker_focus(marker, placed, opacity)
+
+    def _apply_marker_focus(self, marker: ObjectMarker, placed: ObjectInfo, opacity: float) -> None:
+        tint = self._layer_focus.colours.get((placed.objectid, placed.type_crc))
+        marker.setBrush(self._focus_brushes[tint] if tint else MARKER_BRUSHES[bool(placed.has_team_entry)])
+        is_dimmed = self._layer_focus.active and tint is None
+        marker.setOpacity(opacity * UNFOCUSED_MARKER_OPACITY_RATIO if is_dimmed else opacity)
 
     def select_object(self, row: int) -> None:
         if 0 <= row < len(self.markers):
@@ -2792,9 +2823,25 @@ class MapView(QGraphicsView):
                 self.object_selected.emit(item.data(0))
                 break
 
-    def fit(self) -> None:
-        self.fitInView(self._content_rect, Qt.AspectRatioMode.KeepAspectRatio)
-        self._set_navigation_bounds()
+    def fit(self, rect: QRectF | None = None) -> None:
+        if rect is not None:
+            # A focused object can be outside the map. Qt fits only within the scene rect.
+            self.setSceneRect(self.sceneRect().united(rect))
+        self.fitInView(self._content_rect if rect is None else rect, Qt.AspectRatioMode.KeepAspectRatio)
+        self._set_navigation_bounds(rect)
+        if rect is not None:
+            self.centerOn(rect.center())
+
+    def fit_objects(self, objects: tuple[ObjectInfo, ...]) -> None:
+        positions: list[tuple[float, float]] = [world_to_grid(*placed.position[:2]) for placed in objects
+                                                if all(map(math.isfinite, placed.position[:2]))]
+        if not positions:
+            return
+        x_positions, y_positions = zip(*positions)
+        padding = FOCUS_FRAME_PADDING_GRID
+        bounds = QRectF(QPointF(min(x_positions) - padding, -max(y_positions) - padding),
+                        QPointF(max(x_positions) + padding, -min(y_positions) + padding))
+        self.fit(bounds)
 
     def _alt_family(self):
         from ..controllers.terrain import alt_family

@@ -25,6 +25,7 @@ One line per system, grouped by layer. Each heading links to the area file with 
 - **Session and controllers** (`tededit/session.py`, `tededit/controllers/`) — own the open documents, histories, tools, settings and commands; both shells bind to the same schema.
 - **Outside playable bounds** (`tededit/controllers/view.py`) — the persisted "dim outside the playable area" view setting shared by both shells.
 - **Placement choice** (`tededit/controllers/objects.py`) — validates the object type to place against the full catalogue, so Place and Scatter work before any picker is built.
+- **Layer focus** (`tededit/controllers/object_layers.py`) owns the map's view-only checked layers and indexed focus snapshot. `focus_changed` updates the Layers table and MainWindow, which applies 2D marker styles and supplies the visible ring batch to either 3D renderer.
 - **Scatter** (`tededit/controllers/density_tool.py`, `tededit/scatter.py`) — pending scatter field geometry and seeded density sampling; `scatter_changed` redraws the outline and ghosts.
 - **Spline groups** (`tededit/spline_groups.py`, `controllers/spline_tool.py`) — spline control points, settings and member IDs, stored in the map sidecar and redrawn as guides.
 - **Nature settings** (`tededit/controllers/environment.py`, `ui/settings_dock.py`) — Force Fill alignment and the game resource choices shared by both shells.

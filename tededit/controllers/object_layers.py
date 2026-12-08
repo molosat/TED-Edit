@@ -1,22 +1,22 @@
-"""User and automatic object layers with hide and lock (X5, P8-D11).
+"""User layers, categories and their temporary viewport focus.
 
-The layers live in the map sidecar (P8-D4): every command is one undo entry
-that dirties the document and never changes the map file. The list shows
-the user layers in order, then the categories shared with the asset browser.
-The hide and lock
-filter itself is ``object_layers.layer_filter``; ObjectsController applies
-it to every view.
+Layer edits are undo entries in the map sidecar. The focus snapshot belongs to
+this controller, and ObjectsController applies ``object_layers.layer_filter``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from collections.abc import Callable, Mapping
 
+from PySide6.QtCore import Signal
+
 from .. import object_layers
+from ..model import ObjectInfo
 from ..object_categories import CATEGORY_COLOURS, UNCATEGORISED
-from ..object_layers import AUTOMATIC, AutoLayer, UserLayer
+from ..object_layers import AUTOMATIC, EMPTY_FOCUS, AutoLayer, LayerFocus, UserLayer
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -68,11 +68,18 @@ def _assign(c: ObjectLayersController) -> Applicability:
     return Applicability.when(bool(c.hub.objects.selected_ids()), "Select objects")
 
 
+def _focused_objects(c: ObjectLayersController) -> Applicability:
+    return Applicability.when(bool(c.focus.objects), "Focus a layer with objects")
+
+
 class ObjectLayersController(ToolController):
     id = "object_layers"
     title = "Layers"
     attribute = "object_layers"
     rail = None
+
+    # This controller emits the focus snapshot for the Layers table and MainWindow.
+    focus_changed = Signal(object)
 
     SETTINGS = (
         Setting("rows", object, (), "Object layers", "Layers", 0, state_source=StateSource.RECORDS,
@@ -97,6 +104,12 @@ class ObjectLayersController(ToolController):
         Command("object_layers.toggle_locked", "Lock or unlock layer", "toggle_locked",
                 availability=_row_needed(True),
                 tooltip="Lock or unlock the selected layer: locked objects cannot be picked or edited"),
+        Command("object_layers.clear_focus", "Clear focus", "clear_focus", target_document="none",
+                availability=lambda c: Applicability.when(c.focus.active, "Focus a layer")),
+        Command("object_layers.frame_focus", "Frame focus", "frame_focus", target_document="none",
+                availability=_focused_objects),
+        Command("object_layers.select_focused", "Select focused", "select_focused", target_document="none",
+                availability=_focused_objects),
     )
 
     def __init__(self, hub: Controllers) -> None:
@@ -105,10 +118,12 @@ class ObjectLayersController(ToolController):
         self._rows = ()
         self._key = None
         self._label_inputs = None     # what each object's Layer label and filter match read (_refresh)
+        self._category_rows: dict[str, list[int]] = {}
+        self.focus: LayerFocus = EMPTY_FOCUS
 
     def attached(self) -> None:
-        self.session.document_edited.connect(self._edited)
-        self.session.document_replaced.connect(self._replaced)
+        self.session.document_edited.connect(self._on_session_document_edited)
+        self.session.document_replaced.connect(self._on_session_document_replaced)
 
     # -- state ---------------------------------------------------------------
 
@@ -129,10 +144,11 @@ class ObjectLayersController(ToolController):
             return self.rows()
         return self._values[name]
 
-    def rows(self) -> tuple:
+    def rows(self) -> tuple[LayerRow, ...]:
         doc = self._document()
         if doc is None:
             self._rows, self._key = (), None
+            self._category_rows.clear()
             return ()
         key = (doc.sidecar.layers, doc.sidecar.auto_layers, doc.sidecar.extra, doc.objects,
                doc.automatic_layers)
@@ -146,16 +162,17 @@ class ObjectLayersController(ToolController):
     def _compute_rows(self, doc: MapDocument) -> tuple[LayerRow, ...]:
         ok, reason = self.document_state()
         automatic = doc.automatic_layers
-        counts = dict.fromkeys(AUTOMATIC, 0)
-        for obj in doc.objects:
-            counts[doc.category_of_type(obj.type_crc)] += 1
+        category_rows: dict[str, list[int]] = {name: [] for name in AUTOMATIC}
+        for index, placed in enumerate(doc.objects):
+            category_rows[doc.category_of_type(placed.type_crc)].append(index)
+        self._category_rows = category_rows
         states = {auto.name: auto for auto in doc.sidecar.auto_layers}
         result = [LayerRow(layer.name, False, len(layer.members), layer.hidden, layer.locked, ok, reason, layer.colour)
                   for layer in doc.sidecar.layers]
         for name in AUTOMATIC:
             state = states.get(name, AutoLayer(name))
             enabled = ok and (automatic is not None or name == UNCATEGORISED)
-            result.append(LayerRow(name, True, counts[name], state.hidden, state.locked, enabled,
+            result.append(LayerRow(name, True, len(category_rows[name]), state.hidden, state.locked, enabled,
                                    reason if not ok else "" if enabled else NO_XML, CATEGORY_COLOURS[name]))
         return tuple(result)
 
@@ -206,24 +223,45 @@ class ObjectLayersController(ToolController):
         same_inputs = (inputs is not None and now is not None and inputs[0] is now[0]
                        and inputs[3] == now[3] and self._same_categories(inputs[4], now[4])
                        and not self._labels_moved(inputs, now))
-        if self.rows() != before or not same_inputs:
-            self.changed.emit("rows")
+        rows = self.rows()
+        if self.focus.active:
+            self._refresh_focus(self.focus.layers.intersection((row.automatic, row.name) for row in rows if row.enabled))
         if self._selected is not None and self._selected >= len(self._rows):
             self._selected = None
-        self.request_refresh()
+        if rows != before or not same_inputs:
+            self.changed.emit("rows")
+            self.request_refresh()
 
-    def _edited(self, kind: str, document) -> None:
+    def _on_session_document_edited(self, kind: str, document: MapDocument) -> None:
         if kind != "map":
             return
         change = getattr(document, "change", None)
         if change is not None and not (change.full or change.sidecar or change.objects_added
                                        or change.objects_removed):
+            if self.focus.active and self._focus_touched_by(document, change.objects_changed):
+                self._refresh()
             return          # a move or a field edit: no row changes
         self._refresh()
 
-    def _replaced(self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None) -> None:
+    def _focus_touched_by(self, document: MapDocument, changed_ids: frozenset[int]) -> bool:
+        """A focused object moved or changed, or a changed object's type now falls in a focused
+        category; moves of other objects leave the focus as it is, which matters on large maps."""
+        if not self.focus.ids.isdisjoint(changed_ids):
+            return True
+        focused_categories = {name for automatic, name in self.focus.layers if automatic}
+        if not focused_categories:
+            return False
+        # Read occurrences, not document.object(): a deleted id has none and a shipped map can repeat an id.
+        occurrences = document.object_occurrences()
+        return any(document.category_of_type(placed.type_crc) in focused_categories
+                   for oid in changed_ids for placed in occurrences.get(oid, ()))
+
+    def _on_session_document_replaced(
+        self, kind: str, _document: CinematicDocument | MapDocument | ReplayDocument | None,
+    ) -> None:
         if kind == "map":
-            self._selected = None
+            self.select(None)
+            self.clear_focus()
             self._refresh()
 
     def layers_resolved(self) -> None:
@@ -244,6 +282,75 @@ class ObjectLayersController(ToolController):
     def selected_row(self) -> LayerRow | None:
         index = self.selected_index()
         return None if index is None else self.rows()[index]
+
+    def is_focused(self, row: LayerRow) -> bool:
+        return (row.automatic, row.name) in self.focus.layers
+
+    def set_focused(self, row: LayerRow, is_focused: bool) -> None:
+        if not row.enabled or self.is_focused(row) == is_focused:
+            return
+        changed = {(row.automatic, row.name)}
+        focused = self.focus.layers | changed if is_focused else self.focus.layers - changed
+        self._refresh_focus(focused)
+
+    def _refresh_focus(self, focused: frozenset[tuple[bool, str]]) -> None:
+        focus = self._compute_focus(focused) if focused else EMPTY_FOCUS
+        if focus == self.focus:
+            return
+        self.focus = focus
+        self.focus_changed.emit(focus)
+        self.request_refresh()
+
+    def _compute_focus(self, focused: frozenset[tuple[bool, str]]) -> LayerFocus:
+        doc = self._document()
+        assert doc is not None, "Focus requires a map document"
+        self.rows()     # rebuilds the per-category index if the objects changed since the last refresh
+        objects = doc.objects
+        focused_records: dict[int, ObjectInfo] = {}
+        colours: dict[tuple[int, int], str] = {}
+        for category in AUTOMATIC:
+            if (True, category) not in focused:
+                continue
+            for index in self._category_rows[category]:
+                placed = objects[index]
+                focused_records[id(placed)] = placed
+                colours[placed.objectid, placed.type_crc] = CATEGORY_COLOURS[category]
+        # User-layer colours take precedence when both memberships are focused.
+        for layer in doc.sidecar.layers:
+            if (False, layer.name) not in focused or not layer.members:
+                continue
+            occurrences = doc.object_occurrences()
+            for object_id in layer.members:
+                if doc.sidecar.layer_index.get(object_id) is not layer:
+                    continue
+                for placed in occurrences.get(object_id, ()):
+                    focused_records[id(placed)] = placed
+                    colours[object_id, placed.type_crc] = layer.colour
+        return LayerFocus(focused, MappingProxyType(colours), tuple(focused_records.values()),
+                          frozenset(object_id for object_id, _type_crc in colours))
+
+    def clear_focus(self) -> None:
+        self._refresh_focus(frozenset())
+
+    def frame_focus(self) -> None:
+        self.host.view.fit_objects(self.focus.objects)
+
+    def select_focused(self) -> None:
+        doc = self._document()
+        assert doc is not None, "Focus requires a map document"
+        occurrences = doc.object_occurrences()
+        ordered_ids = dict.fromkeys(placed.objectid for placed in self.focus.objects)
+        # The selection identifies records by id, so a partial match would select unrelated records.
+        self.hub.objects.select(object_id for object_id in ordered_ids
+                                if all((object_id, placed.type_crc) in self.focus.colours
+                                       for placed in occurrences[object_id]))
+
+    def layer_colour(self, oid: int, type_crc: int) -> str:
+        doc = self._document()
+        if doc is None:
+            return CATEGORY_COLOURS[UNCATEGORISED]
+        layer = object_layers.layer_of(doc.sidecar, oid)
+        return layer.colour if layer is not None else CATEGORY_COLOURS[doc.category_of_type(type_crc)]
 
     def layer_text(self, oid: int, type_crc: int) -> str:
         """The Layer cell of an object: its user layer, else its automatic

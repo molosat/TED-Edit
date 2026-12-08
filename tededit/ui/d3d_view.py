@@ -21,7 +21,7 @@ from ..d3d.objects import ObjectAssets, editor_marker_ids, object_request
 from ..d3d.objects_scene import ObjectScene
 from ..d3d.overlay_scene import (TINT_KEYS, OverlayScene, is_overlay_texture_key, object_rings, overlay_texture_names,
                                  select_boxes)
-from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
+from ..d3d.overlays import FocusRings, pick_boxes, pick_terrain, view_ray
 from ..d3d.particle_scene import (ParticleScene, merge_far_first, object_sources, particle_request, sky_sources,
                                   weather_scenario_name)
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, TOPOLOGY_LINES, TOPOLOGY_SCREEN, QualityLevels, Renderer, RendererError, WindowLostError
@@ -631,6 +631,7 @@ class D3DTerrainView(D3DView):
         self._ghost_scene = None
         self._ghost_warm = ()           # an armed prefab's types, drawn once out of sight to warm (X5)
         self._object_overlays = ObjectOverlays()
+        self._focus_rings: FocusRings | None = None
         self._feature_overlays = FeatureOverlays()
         self._cinematic_overlays = CinematicOverlays()
         self._zones = ((), -1, False)   # (zones, selected index, visible)
@@ -952,6 +953,11 @@ class D3DTerrainView(D3DView):
     def set_object_overlays(self, overlays: ObjectOverlays):
         if overlays != self._object_overlays:
             self._object_overlays = overlays
+            self.request_frame()
+
+    def set_focus_rings(self, rings: FocusRings | None) -> None:
+        if self._focus_rings is not rings:
+            self._focus_rings = rings
             self.request_frame()
 
     def set_overlay_style(self, name: str) -> None:
@@ -1682,8 +1688,10 @@ class D3DTerrainView(D3DView):
                                           for oid in self._selection if oid in boxes])
             self._overlays.set_ranges(self._range_rings())
             self._sync_ghost(camera, *size)
+            show_focus = self._show_objects and getattr(self, "_capture_size", None) is None
             self._overlays.set_object_overlays(self._object_overlays, self.devicePixelRatioF(),
-                                               ghost_marker=not bool(self.ghost_draws))
+                                               ghost_marker=not bool(self.ghost_draws),
+                                               focus_rings=self._focus_rings if show_focus else None)
             self._overlays.set_modern_brush(self._hover, self._brush, self._feature_overlays.mirror)
             self._overlays.set_outside_dim_visible(self._outside_dim_visible)
             features: FeatureOverlays = self._feature_overlays

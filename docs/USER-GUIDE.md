@@ -122,6 +122,11 @@ from the view and **Lock** prevents selection and edits. Both apply if either th
 layer or its category has the box checked. Hidden objects still count for occupancy and checks.
 Right-click a user layer and choose **Set colour...** to change its swatch.
 
+Tick **Focus** on one or more rows to tint their objects and dim other markers in 2D. In 3D, focused
+objects have coloured rings at their bases. Large sets show the nearest rings. Use **Frame focus**
+to fit the 2D view to the focused objects, or **Clear focus** to remove the highlighting. Focus resets
+when you open or replace a map.
+
 For terrain work, turn on **Height**, **Texture layer** or **Passability**. Use **Slope heat map** to
 find abrupt slopes and preview where a full **Reset Passability** would change painted codes. For
 layout work, **Footprints** shows obstacle rectangles and **Openness (chokes)** highlights tight
@@ -296,6 +301,8 @@ the map selects the group. To edit one object, select its row in the object list
 
 In **Layers**, use **New** and **Assign selection** to make a user layer for a set of objects.
 The sidecar saves groups, user layers, colours and each map's hide and lock settings.
+The Outliner and Legacy Objects list show each object's user layer or category colour. Use
+**Select focused** to replace the selection with the focused objects you can see and edit.
 
 ### Place along a spline
 

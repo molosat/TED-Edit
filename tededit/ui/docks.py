@@ -12,12 +12,13 @@ from PySide6.QtWidgets import (
     QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox, QFormLayout, QButtonGroup, QToolButton, QPushButton, QGroupBox,
 )
 
-from ..model import MapModel
+from ..model import MapModel, ObjectInfo
 from ..templates import IN_MAP_NOTICE, TemplateChoice
 from ..kernel import layer_index_max, error_message
 from ..controllers.terrain import BRUSH_SETTINGS, TOOL_NAMES
 from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slot_palette
 from .height_map import HeightMapPanel
+from .object_layers_list import layer_swatch, shows_swatch
 
 from ..controllers.view import D3D_LAYER_NOTES, DEFAULT_OPACITY, LAYER_LABELS, TOGGLE_ONLY_LAYERS  # noqa: F401
 from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, pending_value,
@@ -206,6 +207,7 @@ class ObjectsDock(QDockWidget):
     selection_changed = Signal(object)
 
     COLUMNS = ("objectid", "Type", "x", "y", "z", "team", "Category", "Layer")
+    LAYER_COLUMN = COLUMNS.index("Layer")
 
     def __init__(self, parent=None, controllers=None, binder=None) -> None:
         super().__init__("Objects", parent)
@@ -253,6 +255,12 @@ class ObjectsDock(QDockWidget):
         layers = getattr(self.controllers, "object_layers", None)
         return "" if layers is None else layers.layer_text(obj.objectid, obj.type_crc)
 
+    def _set_layer_swatch(self, item: QTableWidgetItem, placed: ObjectInfo) -> None:
+        layers = self.controllers.object_layers
+        swatch = layer_swatch(layers.layer_colour(placed.objectid, placed.type_crc))
+        if not shows_swatch(item.data(Qt.ItemDataRole.DecorationRole), swatch):
+            item.setData(Qt.ItemDataRole.DecorationRole, swatch)
+
     def _layers_changed(self, name):
         """The layers changed (a membership, a hide or lock, the automatic
         map): the filter's entries and the Layer cells whose text changes."""
@@ -275,16 +283,16 @@ class ObjectsDock(QDockWidget):
             self.layer_filter.blockSignals(blocked)
         if self.model is None:
             return
-        column = self.COLUMNS.index("Layer")
         objects = {obj.objectid: obj for obj in self.model.objects}
         written = []
         self.table.blockSignals(True)
         try:
             for row, objectid in enumerate(self.shown_ids()):
                 obj = objects.get(objectid)
-                item = self.table.item(row, column)
+                item = self.table.item(row, self.LAYER_COLUMN)
                 if obj is None or item is None:
                     continue
+                self._set_layer_swatch(item, obj)
                 text = self._layer_text(obj)
                 if item.text() != text:
                     item.setText(text)
@@ -327,6 +335,7 @@ class ObjectsDock(QDockWidget):
         for row, obj in enumerate(model.objects):
             for column, value in enumerate(self._row_values(obj)):
                 self.table.setItem(row, column, QTableWidgetItem(value))
+            self._set_layer_swatch(self.table.item(row, self.LAYER_COLUMN), obj)
             self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
             self.table.item(row, 1).setToolTip(f"0x{obj.type_crc:08X}")
         self._row_ids = [obj.objectid for obj in model.objects]
@@ -402,6 +411,7 @@ class ObjectsDock(QDockWidget):
                         self.table.setItem(row, col, QTableWidgetItem(value))
                     elif item.text() != value:
                         item.setText(value)
+                self._set_layer_swatch(self.table.item(row, self.LAYER_COLUMN), obj)
                 first, second = self.table.item(row, 0), self.table.item(row, 1)
                 if first.data(Qt.UserRole) != obj.objectid:
                     first.setData(Qt.UserRole, obj.objectid)

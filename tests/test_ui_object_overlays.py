@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from PySide6.QtCore import QPointF
+from PySide6.QtWidgets import QApplication
 
 from editing_helpers import app, object_map, fake_provider, event_pixel
 from test_ui_shells import make_window, fake_3d
@@ -13,7 +14,9 @@ from tededit.ui.d3d_view import D3DTerrainView
 from tededit.ui.viewport_input import ObjectOverlays
 from tededit.d3d import overlays, objects_scene
 from tededit.d3d.objects import object_request
-from tededit.overlay_style import MODERN_STYLE
+from tededit.d3d.renderer import TOPOLOGY_LINES
+from tededit.object_layers import LayerFocus
+from tededit.overlay_style import COLOUR_COLUMN, MODERN_STYLE, VERTEX_COLUMNS, WORLD_AXES
 
 
 def filtered_hidden(doc=None):
@@ -164,6 +167,69 @@ def test_overlay_geometry():
     state = ObjectOverlays(ruler=((1., 2., 3.), (4., 5., 6.)))
     lines = overlays.object_overlay_lines(state)
     assert lines[:, :3].tolist() == [[1, 2, 13], [4, 5, 16]]
+
+
+def test_focus_ring_batch_caps_and_orders_by_distance() -> None:
+    count = overlays.MAX_FOCUS_RINGS + 1
+    positions = np.zeros((count, WORLD_AXES), np.float32)
+    positions[:, 0] = np.arange(count, 0, -1)
+    colours = np.arange(count, dtype=np.uint32) | 0xFF000000
+    eye = np.zeros(WORLD_AXES, np.float32)
+    vertices_per_ring = len(overlays.FOCUS_RING_LINE_OFFSETS)
+    lines = overlays.focus_ring_lines(positions, colours, eye)
+    rings = lines.reshape(overlays.MAX_FOCUS_RINGS, vertices_per_ring, VERTEX_COLUMNS)
+    blocks = rings.view(np.uint32)[:, :, COLOUR_COLUMN]
+    np.testing.assert_array_equal(blocks[:, 0], colours[:0:-1])
+    assert np.all(blocks == blocks[:, :1])
+    np.testing.assert_allclose(rings[0, 0, :WORLD_AXES],
+                               (1 + overlays.FOCUS_RING_RADIUS_WORLD, 0, overlays.FOCUS_RING_LIFT_WORLD))
+    np.testing.assert_allclose(rings[:, 0, :WORLD_AXES], rings[:, -1, :WORLD_AXES], atol=1e-5)
+    one_ring = overlays.focus_ring_lines(positions[:1], colours[:1], eye)
+    assert one_ring.shape == (vertices_per_ring, VERTEX_COLUMNS)
+
+
+def test_focus_ring_overlays_draw_one_batch_in_each_backend(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_d3d_overlays import overlay_scene, CAMERA
+    from tededit.ui.terrain3d import Terrain3DView
+
+    objects = object_map().objects[:3]
+    colours = {(placed.objectid, placed.type_crc): "#123456" for placed in objects}
+    focus = LayerFocus(frozenset({(False, "Props")}), colours, objects,
+                       frozenset(placed.objectid for placed in objects))
+    rings = overlays.FocusRings(focus, frozenset({objects[0].objectid}))
+    scene, renderer, _ = overlay_scene(monkeypatch)
+    scene.set_object_overlays(None, focus_rings=rings)
+    scene.sync(CAMERA, 800, 600)
+    (draw,) = scene.object_draws
+    assert draw[-2] == TOPOLOGY_LINES
+    vertices_per_ring = len(overlays.FOCUS_RING_LINE_OFFSETS)
+    uploaded = renderer.prim_meshes[draw[1]][0]
+    assert len(uploaded) == (len(objects) - 1) * vertices_per_ring
+    assert set(uploaded["colour"]) == {0xFF123456}
+    scene.set_object_overlays(None)
+    scene.sync(CAMERA, 800, 600)
+    assert scene.object_draws == []
+    assert ("mesh", draw[1]) in renderer.released
+    scene.clear()
+
+    view = Terrain3DView()
+    draws: list[np.ndarray] = []
+
+    def record_lines(vertices: np.ndarray, _mvp: np.ndarray) -> None:
+        if len(vertices):
+            draws.append(vertices)
+
+    monkeypatch.setattr(view, "_draw_object_lines", record_lines)
+    view.set_focus_rings(rings)
+    view._draw_object_overlays(np.eye(4, dtype=np.float32))
+    (batch,) = draws
+    assert len(batch) == len(uploaded)
+    np.testing.assert_allclose(batch[:, WORLD_AXES:], np.broadcast_to(np.array([0x12, 0x34, 0x56]) / 255,
+                                                                     batch[:, WORLD_AXES:].shape))
+    view.deleteLater()
+    app.processEvents()
 
 
 def test_overlay_scene_uploads_and_releases(monkeypatch):

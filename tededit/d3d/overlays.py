@@ -1,4 +1,4 @@
-"""Editor overlays for the D3D9 view, from pass48 (no Qt, no DLL).
+"""CPU geometry for 3D editor overlays and picking (no Qt, no DLL).
 
 The geometry, colours and states of the editor's View > Passability and View >
 Wireframe terrain overlay, the playable-area boundary, the terrain brush blob
@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .. import drop_zones, space_guides, terrain_surface
+from ..overlay_style import ALPHA_MAX, ALPHA_SHIFT, COLOUR_COLUMN, DISC_DIRECTIONS, VERTEX_COLUMNS, WORLD_AXES
 
 if TYPE_CHECKING:
     from ..controllers.object_tools import PlacedSplineOverlay
     from ..controllers.cinematic_tools import CinematicOverlays
     from ..features import ZoneInfo
+    from ..object_layers import LayerFocus
     from ..shaping import PredictedSurface
     from ..terrain import HeightfieldGeometry
     from ..terrain_surface import Surface
@@ -30,6 +32,64 @@ if TYPE_CHECKING:
 FIELD_MIDPOINT_HALF_WIDTH_WORLD = 5.0
 PLACED_SPLINE_COLOUR = 0x66FFFF00  # ARGB, shared by the 2D and 3D spline guides.
 PLACED_SPLINE_OPACITY = (PLACED_SPLINE_COLOUR >> 24) / 0xFF
+MAX_FOCUS_RINGS = 512
+FOCUS_RING_RADIUS_WORLD = 14.0
+FOCUS_RING_LIFT_WORLD = 1.0
+FOCUS_RING_XY_AXES = 2
+FOCUS_RING_Z_COLUMN = FOCUS_RING_XY_AXES
+FOCUS_RING_LINE_OFFSETS: np.ndarray = (
+    np.stack((DISC_DIRECTIONS[:-1], DISC_DIRECTIONS[1:]), axis=1).reshape(-1, FOCUS_RING_XY_AXES)
+    * FOCUS_RING_RADIUS_WORLD
+)
+
+
+def focus_ring_lines(positions: np.ndarray, colours: np.ndarray, eye: np.ndarray) -> np.ndarray:
+    """Build one line list. Over the cap, keep the nearest bases to the camera eye."""
+    if len(positions) > MAX_FOCUS_RINGS:
+        offsets = positions - eye
+        distances = np.einsum("ij,ij->i", offsets, offsets)
+        cutoff = np.partition(distances, MAX_FOCUS_RINGS - 1)[MAX_FOCUS_RINGS - 1]
+        nearer = np.flatnonzero(distances < cutoff)
+        tied = np.flatnonzero(distances == cutoff)[:MAX_FOCUS_RINGS - len(nearer)]
+        selected = np.concatenate((nearer, tied))
+        selected = selected[np.argsort(distances[selected], kind="stable")]
+        positions, colours = positions[selected], colours[selected]
+    vertices_per_ring = len(FOCUS_RING_LINE_OFFSETS)
+    rows = np.zeros((len(positions), vertices_per_ring, VERTEX_COLUMNS), dtype=np.float32)
+    rows[:, :, :WORLD_AXES] = positions[:, None, :]
+    rows[:, :, :FOCUS_RING_XY_AXES] += FOCUS_RING_LINE_OFFSETS
+    rows[:, :, FOCUS_RING_Z_COLUMN] += FOCUS_RING_LIFT_WORLD
+    rows.view(np.uint32)[:, :, COLOUR_COLUMN] = colours[:, None]
+    return rows.reshape(-1, VERTEX_COLUMNS)
+
+
+class FocusRings:
+    """Snapshot visible bases once and retain the batch across stationary frames."""
+
+    def __init__(self, focus: LayerFocus, hidden: frozenset[int]) -> None:
+        positions: list[tuple[float, float, float]] = []
+        colours: list[int] = []
+        for placed in focus.objects:
+            if placed.objectid in hidden or not all(map(math.isfinite, placed.position)):
+                continue
+            positions.append(placed.position)
+            colour = focus.colours[placed.objectid, placed.type_crc]
+            colours.append((ALPHA_MAX << ALPHA_SHIFT) | int(colour[1:], 16))
+        self.positions = np.asarray(positions, dtype=np.float32).reshape(-1, WORLD_AXES)
+        self.colours = np.asarray(colours, dtype=np.uint32)
+        self._eye: tuple[float, ...] | None = None
+        self._lines: np.ndarray | None = None
+
+    @property
+    def is_capped(self) -> bool:
+        return len(self.positions) > MAX_FOCUS_RINGS
+
+    def lines(self, eye: np.ndarray) -> np.ndarray:
+        eye_key = tuple(eye) if self.is_capped else None
+        if self._lines is None or eye_key != self._eye:
+            self._lines = focus_ring_lines(self.positions, self.colours, eye)
+            self._eye = eye_key
+        return self._lines
 
 
 def marquee_quad(rect: tuple[float, float, float, float]) -> tuple[np.ndarray, np.ndarray]:

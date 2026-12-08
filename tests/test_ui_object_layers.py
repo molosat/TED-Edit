@@ -6,12 +6,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QPoint
-from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
+from PySide6.QtCore import QPoint, QRectF, Qt
+from PySide6.QtGui import QColor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QStyle, QStyleOptionViewItem
 
 from tededit import kernel, object_layers, profiles, sidecar as sidecars
 from tededit.document import MapDocument
-from tededit.object_layers import AutoLayer, UserLayer
+from tededit.object_layers import CATEGORY_COLOURS, AutoLayer, UserLayer
+from tededit.overlay_style import UNFOCUSED_MARKER_OPACITY_RATIO
 from tededit.templates import TemplateChoice, XmlCatalogue
 from tededit.ui.main_window import MainWindow
 from editing_helpers import app, auto_map, fake_3d, fake_provider, layered, make_window, object_map  # noqa: F401
@@ -232,8 +235,9 @@ def test_layer_column_and_filter_in_both_shells(make_window, app, shell):
         dock.show(); app.processEvents()
         column = dock.COLUMNS.index("Layer")
 
-        def cell(oid):
-            return dock.table.item(dock.shown_ids().index(oid), column).text()
+        def cell(oid: int) -> tuple[str, QColor]:
+            item = dock.table.item(dock.shown_ids().index(oid), column)
+            return item.text(), item.data(Qt.ItemDataRole.DecorationRole).toImage().pixelColor(0, 0)
 
         def shown():
             return [oid for row, oid in enumerate(dock.shown_ids()) if not dock.table.isRowHidden(row)]
@@ -244,16 +248,21 @@ def test_layer_column_and_filter_in_both_shells(make_window, app, shell):
         panel.tabs.setCurrentWidget(panel.outliner); app.processEvents()
         outliner = panel.outliner
 
-        def cell(oid):
+        def cell(oid: int) -> tuple[str, QColor]:
             item = outliner.rows[oid]
-            return item.parent().child(item.row(), 1).text()
+            layer_item = item.parent().child(item.row(), 1)
+            return layer_item.text(), layer_item.data(Qt.ItemDataRole.DecorationRole).toImage().pixelColor(0, 0)
 
         def shown():
             return [oid for oid, item in outliner.rows.items()
                     if outliner.proxy.mapFromSource(item.index()).isValid()]
         combo = outliner.layer_filter
         assert combo.objectName() == "outlinerLayerFilter"
-    assert cell(11) == "Walls" and cell(14) == "(Units)" and cell(13) == "Keep (locked)"
+    assert cell(11) == ("Walls", QColor(UserLayer("Walls").colour))
+    assert cell(14) == ("(Units)", QColor(CATEGORY_COLOURS["Units"]))
+    assert cell(13)[0] == "Keep (locked)"
+    assert hub.object_layers.set_colour("Walls", "#ff7700")
+    assert cell(11) == ("Walls", QColor("#ff7700"))
     combo.setCurrentIndex(combo.findText("Walls")); app.processEvents()
     assert shown() == [11]
     combo.setCurrentIndex(combo.findText("No layer")); app.processEvents()
@@ -263,10 +272,11 @@ def test_layer_column_and_filter_in_both_shells(make_window, app, shell):
 
 
 def test_layers_list_reachable_in_both_shells(make_window, app, shell):
-    from tededit.ui.object_layers_list import ObjectLayersList
+    from tededit.ui.object_layers_list import FOCUS_COLUMN, HIDE_COLUMN, LOCK_COLUMN, ObjectLayersList
     window, doc = open_window(make_window, app, shell)
     keys = {"object_layers.rows", *(f"object_layers.{c}" for c in (
-        "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked"))}
+        "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked",
+        "clear_focus", "frame_focus", "select_focused"))}
     assert keys <= window.shell.reachable(), keys - window.shell.reachable()
     if shell == "legacy":
         window.layers_dock.show()
@@ -284,10 +294,159 @@ def test_layers_list_reachable_in_both_shells(make_window, app, shell):
     assert widget.table.rowCount() == len(object_layers.AUTOMATIC) + 1
     assert window.controllers.object_layers.set_colour("Walls", "#ff7700")
     assert doc.sidecar.layers[0].colour == "#ff7700"
-    widget.table.item(0, 2).setCheckState(__import__("PySide6.QtCore", fromlist=["Qt"]).Qt.CheckState.Checked)
+    widget.table.item(0, HIDE_COLUMN).setCheckState(Qt.CheckState.Checked)
     app.processEvents()
     assert doc.history.labels[-1] == "Hide layer" and doc.sidecar.layers[0].hidden
     assert window.controllers.objects.hidden_ids() == {11}
+    layers = window.controllers.object_layers
+    units_row = layers.filter_names().index("(Units)") - 1
+    labels = doc.history.labels
+    widget.table.item(0, FOCUS_COLUMN).setCheckState(Qt.CheckState.Checked)
+    units_check = widget.table.item(units_row, FOCUS_COLUMN)
+    widget.table.scrollToItem(units_check)
+    option = QStyleOptionViewItem()
+    option.rect = widget.table.visualItemRect(units_check)
+    option.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+    indicator = widget.table.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator,
+                                                   option, widget.table)
+    QTest.mouseClick(widget.table.viewport(), Qt.MouseButton.LeftButton, pos=indicator.center())
+    app.processEvents()
+    assert layers.focus.ids == {11, 14, 15, 16}
+    assert layers.selected_row().name == "Walls"
+    assert widget.table.item(0, HIDE_COLUMN).checkState() == Qt.CheckState.Checked
+    assert widget.table.item(units_row, LOCK_COLUMN).checkState() == Qt.CheckState.Unchecked
+    assert doc.history.labels == labels
+    widget.buttons["object_layers.clear_focus"].click()
+    assert not layers.focus.active
+    assert all(widget.table.item(index, FOCUS_COLUMN).checkState() == Qt.CheckState.Unchecked
+               for index in (0, units_row))
+
+
+def test_focus_is_view_state_and_select_focused_is_one_change(app: QApplication) -> None:
+    doc = auto_map(object_map())
+    hub = hub_for(doc)
+    layers = hub.object_layers
+    saved_sidecar = doc.sidecar
+    hub.objects.select((12,))
+    layers.set_focused(row(hub, "Other props"), True)
+    assert layers.focus.ids == {11, 12, 13}
+    assert hub.session.selection == (12,)
+    assert not doc.dirty and not doc.can_undo and doc.sidecar is saved_sidecar
+    layered(doc, layers=(UserLayer("Hidden", (11,), hidden=True), UserLayer("Locked", (12,), locked=True)))
+    hub.objects.select((14,))
+    selections: list[tuple[int, ...]] = []
+    hub.session.selection_changed.connect(selections.append)
+    hub.registry.run("object_layers.select_focused")
+    assert hub.session.selection == (13,)
+    assert selections == [(13,)]
+    assert doc.history.labels == ("Layers",)
+    hub.session.set_document("map", auto_map(object_map()))
+    assert not layers.focus.active
+    assert not hub.registry.state("object_layers.clear_focus").enabled
+
+
+def test_select_focused_skips_ids_shared_with_an_unfocused_record(app: QApplication) -> None:
+    from editing_helpers import fx, selected_record
+
+    records = [selected_record(object_id, crc(name), (40, 60, 0), (0, 0, 0), 0)
+               for object_id, name in ((11, "PROP_A"), (11, "PROP_B"), (12, "PROP_A"))]
+    raw = fx.land_map(*records, grid=fx.height_grid(33, 33, cells=[0] * 1089))
+    hub = hub_for(auto_map(MapDocument.from_bytes(raw, Path("shared.ted"))))
+    layers = hub.object_layers
+    layers.set_focused(row(hub, "Other props"), True)
+    assert layers.focus.ids == {11, 12}
+    hub.registry.run("object_layers.select_focused")
+    assert hub.session.selection == (12,)
+
+
+def test_focus_uses_user_tint_and_frames_2d_bounds(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window, doc = open_window(make_window, app, "legacy")
+    hub = window.controllers
+    view = window.view
+    layered(doc, layers=(UserLayer("Walls", (11,), colour="#ff7700"),))
+    view.set_objects_visible(True, 0.8)
+    original = tuple(marker.brush().color() for marker in view.markers)
+    hub.object_layers.set_focused(row(hub, "Other props"), True)
+    hub.object_layers.set_focused(row(hub, "Walls"), True)
+    assert view.markers[0].brush().color() == QColor("#ff7700")
+    assert view.markers[1].brush().color() == QColor(CATEGORY_COLOURS["Other props"])
+    assert view.markers[1].opacity() == pytest.approx(0.8)
+    assert view.markers[3].brush().color() == original[3]
+    assert view.markers[3].opacity() == pytest.approx(0.8 * UNFOCUSED_MARKER_OPACITY_RATIO)
+
+    fitted: list[tuple[float, float, float, float]] = []
+    original_fit = view.fitInView
+
+    def record_fit(bounds: QRectF, aspect: Qt.AspectRatioMode) -> None:
+        fitted.append(bounds.getRect())
+        original_fit(bounds, aspect)
+
+    monkeypatch.setattr(view, "fitInView", record_fit)
+    hub.registry.run("object_layers.frame_focus")
+    assert fitted == [(0.0, -5.0, 6.0, 4.0)]
+    hub.registry.run("view.fit")
+    assert fitted[-1] == view._content_rect.getRect()
+
+    hub.registry.run("object_layers.clear_focus")
+    assert tuple(marker.brush().color() for marker in view.markers) == original
+    assert all(marker.opacity() == pytest.approx(0.8) for marker in view.markers)
+
+
+def test_deleting_an_object_under_a_focused_category_keeps_the_focus(app: QApplication) -> None:
+    doc = auto_map(object_map())
+    hub = hub_for(doc)
+    layers = hub.object_layers
+    layers.set_focused(row(hub, "Units"), True)
+    hub.objects.delete((11,))
+    assert layers.focus.ids == {14, 15, 16}
+    hub.objects.delete((14,))
+    assert layers.focus.ids == {15, 16}
+
+
+@pytest.mark.parametrize("command", ["rename", "delete"])
+def test_edited_layer_drops_out_of_focus(app: QApplication, command: str) -> None:
+    doc = auto_map(object_map())
+    hub = hub_for(doc)
+    layers = hub.object_layers
+    layered(doc, layers=(UserLayer("Walls", (11,)),))
+    choose(hub, "Walls")
+    layers.set_focused(row(hub, "Walls"), True)
+    layers.set_focused(row(hub, "Units"), True)
+    hub.prompts.answers = ["Towers"]
+    assert hub.registry.run(f"object_layers.{command}")
+    assert layers.focus.layers == {(True, "Units")}
+    assert layers.focus.ids == {14, 15, 16}
+    doc.undo()
+    assert layers.focus.layers == {(True, "Units")}
+
+
+def test_focus_ring_limit_status_appears_once_when_3d_opens(
+    make_window: Callable[[], MainWindow], app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tededit.d3d import overlays
+    from tededit.ui import main_window
+    from tededit.ui.view_host import WORKSPACE_2D, WORKSPACE_3D, WORKSPACE_ORDER
+
+    window, doc = open_window(make_window, app, "legacy")
+    monkeypatch.setattr(overlays, "MAX_FOCUS_RINGS", 2)
+    monkeypatch.setattr(main_window, "MAX_FOCUS_RINGS", 2)
+    window.tabs.setCurrentIndex(WORKSPACE_ORDER.index(WORKSPACE_2D))
+    messages: list[str] = []
+    window.statusBar().messageChanged.connect(messages.append)
+    hub = window.controllers
+    hub.object_layers.set_focused(row(hub, "Units"), True)
+    notice = "3D focus shows the nearest 2 object rings"
+    assert notice not in messages
+    window.tabs.setCurrentIndex(WORKSPACE_ORDER.index(WORKSPACE_3D))
+    assert messages.count(notice) == 1
+    doc.move_object(14, 210, 210)
+    assert (210.0, 210.0) in [placed.position[:2] for placed in hub.object_layers.focus.objects]
+    window.tabs.setCurrentIndex(WORKSPACE_ORDER.index(WORKSPACE_2D))
+    window.statusBar().clearMessage()
+    window.tabs.setCurrentIndex(WORKSPACE_ORDER.index(WORKSPACE_3D))
+    assert messages.count(notice) == 1
 
 
 def test_type_and_outliner_menus_share_mod_override(

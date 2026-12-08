@@ -185,7 +185,8 @@ SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MO
                     "paths.paths": ("paths.new", "paths.store", "paths.delete"),
                     # And the object layers list (Phase 8 X5).
                     "object_layers.rows": tuple(f"object_layers.{name}" for name in (
-                        "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked")),
+                        "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked",
+                        "clear_focus", "frame_focus", "select_focused")),
                     # And the checkpoints list (Phase 8 X8).
                     "checkpoints.rows": ("checkpoints.jump", "checkpoints.diff", "checkpoints.delete")}
 # Commands placed inside a setting group rather than below the page.

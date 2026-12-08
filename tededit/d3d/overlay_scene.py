@@ -227,6 +227,7 @@ class OverlayScene:
         self._presets_for = None
         self._needed = []
         self._object_state: ObjectOverlays | None = None
+        self._focus_rings: overlays.FocusRings | None = None
         self._object_ratio = 1.
         self._object_meshes = []
         self._object_key = None
@@ -289,9 +290,13 @@ class OverlayScene:
 
     # --- inputs -------------------------------------------------------------
 
-    def set_object_overlays(self, state: "ObjectOverlays | None", ratio: float = 1.0, *, ghost_marker: bool = False) -> None:
+    def set_object_overlays(
+        self, state: ObjectOverlays | None, ratio: float = 1.0, *, ghost_marker: bool = False,
+        focus_rings: overlays.FocusRings | None = None,
+    ) -> None:
         self._object_state, self._object_ratio = state, ratio
         self._ghost_marker = ghost_marker
+        self._focus_rings = focus_rings
 
     def set_overlay_style(self, name: str) -> None:
         style: OverlayStyleName = validate_overlay_style(name)
@@ -720,12 +725,16 @@ class OverlayScene:
         self._sync_cinematic_screen(view, projection, width, height, screen_key)
         self._sync_feature_screen(view, projection, width, height, screen_key)
         key: tuple[object, ...] = (state, self._overlay_style, self._ghost_marker, id(self._object_geometry),
-                                   screen_key)
+                                   screen_key, self._focus_rings)
         if key == self._object_key:
             return
         for mesh, _, _ in self._object_meshes: self.renderer.release_mesh(mesh)
         self._object_meshes = []
         arrays: list[tuple[np.ndarray, np.ndarray | None, int]] = []
+        if self._focus_rings is not None:
+            lines = self._focus_rings.lines(camera.eye)
+            if len(lines):
+                arrays.append((lines, None, TOPOLOGY_LINES))
         if state is not None:
             line_state = without_object_tool_lines(state) if is_modern else state
             lines = overlays.object_overlay_lines(line_state, self._object_geometry, ghost_marker=self._ghost_marker)

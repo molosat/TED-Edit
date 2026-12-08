@@ -50,6 +50,7 @@ import json
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from .object_categories import CATEGORY_COLOURS, CHIPS as AUTOMATIC, MARKERS, PROP_CATEGORIES, STRUCTURES, UNCATEGORISED, UNITS
@@ -100,6 +101,23 @@ class AutoLayer:
     name: str
     hidden: bool = False
     locked: bool = False
+
+
+@dataclass(frozen=True)
+class LayerFocus:
+    """One view snapshot. The type distinguishes records sharing an object id."""
+
+    layers: frozenset[tuple[bool, str]]
+    colours: Mapping[tuple[int, int], str]
+    objects: tuple[ObjectInfo, ...]
+    ids: frozenset[int]
+
+    @property
+    def active(self) -> bool:
+        return bool(self.layers)
+
+
+EMPTY_FOCUS = LayerFocus(frozenset(), MappingProxyType({}), (), frozenset())
 
 
 def user_layer_colour(index: int) -> str:

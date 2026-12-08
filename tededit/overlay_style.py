@@ -11,6 +11,7 @@ PIXEL_AXES = 2
 WORLD_AXES = 3
 POLYLINE_MIN_POINTS = 2
 HALF_RATIO = 0.5
+UNFOCUSED_MARKER_OPACITY_RATIO = 0.25
 FULL_CIRCLE_RADIANS: float = 2 * np.pi
 QUARTER_TURN_RADIANS: float = np.pi * HALF_RATIO
 # Rows store x, y, zero, ARGB bits, u, v. OpenGL offsets the ghost's local u

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QAbstractItemView, QComboBox, QHeaderView, QLineEd
 
 from ...model import ObjectInfo
 from ..bindings import Binder
+from ..object_layers_list import layer_swatch, shows_swatch
 from ..theme.tokens import OUTLINER_INDENTATION_PX, OUTLINER_LAYER_CAP_PX
 
 if TYPE_CHECKING:
@@ -280,7 +281,7 @@ class OutlinerTab(QWidget):
         item.setToolTip(f"{' / '.join(path)} / {oid}\n{coordinates}")
         if self._query:
             self._sync_search_row(oid)
-        self._set_layer_text(oid, obj)
+        self._set_layer_cell(oid, obj)
         self._set_visibility(oid)
 
     @staticmethod
@@ -295,10 +296,14 @@ class OutlinerTab(QWidget):
         result: QStandardItem | None = self._search_rows.get(object_id)
         return (source,) if result is None else (source, result)
 
-    def _set_layer_text(self, oid: int, obj: ObjectInfo) -> None:
-        text: str = self.window.controllers.object_layers.layer_text(oid, obj.type_crc)
+    def _set_layer_cell(self, oid: int, obj: ObjectInfo) -> None:
+        layers = self.window.controllers.object_layers
+        text = layers.layer_text(oid, obj.type_crc)
+        swatch = layer_swatch(layers.layer_colour(oid, obj.type_crc))
         for item in self._all_row_items(oid):
             cell: QStandardItem = self._layer_item(item)
+            if not shows_swatch(cell.data(Qt.ItemDataRole.DecorationRole), swatch):
+                cell.setData(swatch, Qt.ItemDataRole.DecorationRole)
             if cell.text() != text:
                 cell.setText(text)
                 cell.setToolTip(text)
@@ -335,7 +340,7 @@ class OutlinerTab(QWidget):
         for oid in self.rows:
             obj = self.controller._roster.get(oid)
             if obj is not None:
-                self._set_layer_text(oid, obj)
+                self._set_layer_cell(oid, obj)
         if self.proxy.layer != ALL_LAYERS:
             self.proxy.refilter()
 

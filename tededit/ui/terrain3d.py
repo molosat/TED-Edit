@@ -463,7 +463,7 @@ void main() {
 
 
 from ..d3d.camera import EditorCamera, map_camera, for_document, editor_view_basis
-from ..d3d.overlays import pick_terrain as terrain_hit, pick_boxes
+from ..d3d.overlays import FocusRings, pick_terrain as terrain_hit, pick_boxes
 from .viewport_input import (CameraSurface, CinematicOverlays, FeatureOverlays, ViewportInput, ObjectOverlays,
                              TRACK_PICK_PIXELS)
 
@@ -507,6 +507,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._marker_rows = {}
         self._markers_dirty = True
         self._object_overlays = ObjectOverlays()
+        self._focus_rings: FocusRings | None = None
         self._feature_overlays = FeatureOverlays()
         self._feature_line_state: FeatureOverlays = self._feature_overlays
         self._cinematic_overlays = CinematicOverlays()
@@ -819,6 +820,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def set_object_overlays(self, overlays: ObjectOverlays):
         if overlays != self._object_overlays:
             self._object_overlays = overlays
+            self.request_frame()
+
+    def set_focus_rings(self, rings: FocusRings | None) -> None:
+        if self._focus_rings is not rings:
+            self._focus_rings = rings
             self.request_frame()
 
     @property
@@ -2331,6 +2337,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def _draw_object_overlays(self, mvp: np.ndarray) -> None:
         from ..d3d.overlays import PLACED_SPLINE_OPACITY, object_overlay_lines
 
+        if self._show_objects and self._focus_rings is not None:
+            self._draw_object_lines(rgb_rows(self._focus_rings.lines(self.effective_camera.eye)), mvp)
         self._draw_object_lines(self.object_overlay_vertices(), mvp)
         if self._overlay_style == "legacy" and self._object_overlays.placed_splines:
             guides: ObjectOverlays = ObjectOverlays(placed_splines=self._object_overlays.placed_splines)
