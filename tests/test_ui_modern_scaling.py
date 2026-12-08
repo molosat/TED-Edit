@@ -634,8 +634,8 @@ def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode
         assert {"objects.scatter_rate", "objects.scatter_radius"} <= set(bar.controls)
     chips = {button for button in browser.chips.values() if button.isEnabled()}
     from tededit.object_categories import CHIPS
-    assert {b.text() for b in chips} == {*CHIPS, "Textures", "Decals", "Tracks",
-                                           "Prefabs"}
+    assert {b.property("assetChip") for b in chips} == {*CHIPS, "Textures", "Decals", "Tracks",
+                                                         "Prefabs"}
     assert browser.proxy.rowCount()
     targets = keyboard_targets(editors) | keyboard_targets({browser.search, *chips}) | {browser.view}
     reached, trail = tab_targets(window, app, targets, backward=backward)

@@ -8,13 +8,21 @@ import numpy as np
 from PySide6.QtWidgets import QWidget
 
 from tededit.d3d import renderer
+from tededit.d3d.overlays import FocusRings
 from tededit.ui import main_window
 from tededit.ui.d3d_view import D3DTerrainView
 from test_ui_smoke import app, isolated_settings, synthetic_model
 
 
+class StubTerrainView(QWidget):
+    """The smallest 3D view MainWindow accepts in place of a real renderer."""
+
+    def set_focus_rings(self, rings: FocusRings | None) -> None:
+        pass  # MainWindow hands every new 3D view the layer focus rings
+
+
 def test_renderer_default_and_missing_dll_fallback(app, monkeypatch):
-    monkeypatch.setattr(main_window, "_create_opengl_terrain_view", lambda parent: QWidget(parent))
+    monkeypatch.setattr(main_window, "_create_opengl_terrain_view", StubTerrainView)
     monkeypatch.setattr(renderer, "DLL_PATH", Path("missing-phase0-tedrender.dll"))
     window = main_window.MainWindow()
     assert window.settings.value("terrainRenderer", "OpenGL") == "OpenGL"
@@ -29,7 +37,7 @@ def test_renderer_default_and_missing_dll_fallback(app, monkeypatch):
 
 def test_renderer_non_windows_platform_falls_back(app, monkeypatch):
     monkeypatch.setattr(renderer, "load_dll", lambda: object())
-    monkeypatch.setattr(main_window, "_create_opengl_terrain_view", lambda parent: QWidget(parent))
+    monkeypatch.setattr(main_window, "_create_opengl_terrain_view", StubTerrainView)
     window = main_window.MainWindow()
     window.set_terrain_renderer("Direct3D9")
     window.view_host.show_workspace("3d")
@@ -51,7 +59,7 @@ def test_renderer_selects_d3d_when_dll_loads_on_windows(app, monkeypatch):
 
 
 def test_switch_replaces_existing_widget_and_preserves_tab(app, monkeypatch):
-    class FakeView(QWidget):
+    class FakeView(StubTerrainView):
         def cleanup(self):
             self.cleaned = True
     monkeypatch.setattr(main_window, "create_terrain_view", FakeView)

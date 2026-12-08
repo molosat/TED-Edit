@@ -572,8 +572,10 @@ class AssetBrowser(QWidget):
         self.layout_root.setSpacing(2)
         header = QHBoxLayout()
         self.collapse = QPushButton("Assets ▾", self)
+        self.collapse.setObjectName("assetBrowserCollapse")
         self.collapse.clicked.connect(self.toggle_collapsed)
         self.search = QLineEdit(self)
+        self.search.setObjectName("assetSearch")
         self.search.setPlaceholderText("Search assets…")
         self.search.textChanged.connect(self.refilter)
         self.grid_button = QPushButton("Grid", self)
@@ -599,7 +601,9 @@ class AssetBrowser(QWidget):
         chips.setSpacing(2)
         self.chips: dict[str, QPushButton] = {}
         for chip in (*CHIPS, "Textures", "Decals", "Tracks", "Prefabs", FAVOURITES):
-            button = QPushButton(chip, chip_row)
+            # A lone & marks a mnemonic and vanishes ("Lights & lamps" showed as "Lights _lamps").
+            button = QPushButton(chip.replace("&", "&&"), chip_row)
+            button.setObjectName(f"assetChip.{chip}")
             button.setCheckable(True)
             button.setProperty("assetChoice", True)
             button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)

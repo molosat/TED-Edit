@@ -156,7 +156,7 @@ def test_tracks_are_not_roads_and_dressing_uses_offsets(monkeypatch: pytest.Monk
 def test_stock_context_loads_names_and_catalogue_without_mod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "Data").mkdir()
     (tmp_path / "mod" / "Data").mkdir(parents=True)
-    stock: XmlCatalogue = cast(XmlCatalogue, SimpleNamespace(definitions={"STOCK": object()}))
+    stock: XmlCatalogue = cast(XmlCatalogue, SimpleNamespace(definitions={"STOCK": SimpleNamespace(tag="Prop")}))
     game: headless.Game = headless.Game(GameData(tmp_path, mods=(tmp_path / "mod",), cache_root=tmp_path / "cache"), {1: "MOD"}, cast(XmlCatalogue, object()), tmp_path / "mod")
     loader: Mock = Mock(return_value=stock)
     monkeypatch.setattr(reference, "build_xml_catalogue", loader)

@@ -14,6 +14,7 @@ from PySide6.QtCore import QElapsedTimer, QSettings, QThread
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
+from tededit.d3d.overlays import FocusRings
 from tededit.gamedata import type_crc
 from tededit.ui import background, main_window
 from tededit.ui.main_window import MainWindow
@@ -45,6 +46,9 @@ class FakeTerrain(QWidget):
 
     def set_show_light(self, value):
         self.light_visible = value
+
+    def set_focus_rings(self, rings: FocusRings | None) -> None:
+        pass  # MainWindow hands every new 3D view the layer focus rings
 
 
 @pytest.fixture

@@ -58,10 +58,10 @@ WORLD_UNITS_PER_CELL = 20.0
 INTERACTIVE_CLASSES: tuple[type[QWidget], ...] = (QAbstractButton, QComboBox, QAbstractSlider, QLineEdit,
                                                   QAbstractSpinBox)
 # Ratchet: interactive widgets with no address at 1280x800 on the Height tool, measured
-# 2026-11-23. Modern 12: the asset browser's 11 buttons and search box. Legacy 13: the 11
-# panel and mode bar buttons, the tool page's 2 scroll bars.
+# 2026-12-07. Modern 1: the asset browser's chip-row scroll bar. Legacy 13: the 11 panel and
+# mode bar buttons, the tool page's 2 scroll bars.
 # Milestone M2 drives this to zero; lower it as widgets get names, never raise it.
-UNADDRESSED_WIDGET_COUNT = 25
+UNADDRESSED_WIDGET_COUNT = 14
 
 
 @pytest.fixture
