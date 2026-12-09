@@ -345,7 +345,7 @@ class MainWindowMenus:
         self.renderer_actions = {}
         self.renderer_group = QActionGroup(self)
         self.renderer_group.setExclusive(True)
-        selected = self.settings.value(renderer_crash_guard.RENDERER_KEY, renderer_crash_guard.DEFAULT_RENDERER)
+        selected: str = renderer_crash_guard.saved_renderer(self.settings)
         known_renderers: tuple[str, ...] = tuple(key for key, _label in RENDERERS)
         effective_renderer: str = selected if selected in known_renderers else renderer_crash_guard.DEFAULT_RENDERER
         for key, text in RENDERERS:

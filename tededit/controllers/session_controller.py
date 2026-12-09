@@ -13,7 +13,7 @@ from PySide6.QtCore import Signal
 
 from .. import kernel, symmetry
 from ..protection import protection_confirm
-from ..ui.renderer_crash_guard import DEFAULT_RENDERER
+from ..ui.renderer_crash_guard import DEFAULT_RENDERER, DIRECT3D9, OPENGL
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -30,8 +30,8 @@ NO_UNSAVED_MAP_CHANGES_REASON = "No unsaved map changes"
 EXPORT_LOBBY_PREVIEW_REASON = "Open a land or space map saved on disk"
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
-RENDERERS = (("OpenGL", "OpenGL (approximate)"),
-             ("Direct3D9", "Direct3D 9 (game shaders)"))
+RENDERERS = ((OPENGL, "OpenGL (approximate)"),
+             (DIRECT3D9, "Direct3D 9 (game shaders)"))
 
 
 def _doc(controller: SessionController) -> MapDocument | None:

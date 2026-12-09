@@ -22,6 +22,11 @@ FALLBACK_NOTICE = ("TED-Edit closed unexpectedly last time while using the Direc
 _running_lock: QLockFile | None = None
 
 
+def saved_renderer(settings: QSettings) -> str:
+    """The chosen renderer, or DEFAULT_RENDERER while the user has not picked one."""
+    return str(settings.value(RENDERER_KEY, DEFAULT_RENDERER))
+
+
 def _lock_path() -> Path:
     return Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share")) / "TED-Edit" / LOCK_NAME
 
@@ -37,7 +42,7 @@ def fall_back_if_direct3d9_crashed(settings: QSettings) -> str:
     """At startup, before any window reads the renderer: switch a Direct3D 9 choice to OpenGL
     when the last session to run Direct3D 9 died holding the lock. Returns the notice to show,
     or "" when nothing changed."""
-    if settings.value(RENDERER_KEY, DEFAULT_RENDERER) != DIRECT3D9 or not _lock_path().exists():
+    if saved_renderer(settings) != DIRECT3D9 or not _lock_path().exists():
         return ""
     probe: QLockFile = _lock_file()
     # A live owner is another TED-Edit running Direct3D 9 right now, not a crash.
