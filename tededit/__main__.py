@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
     settings = editor_settings()
     _LOG.info("Saved renderer %s, interface %s",
-              settings.value(renderer_crash_guard.RENDERER_KEY, renderer_crash_guard.OPENGL),
+              renderer_crash_guard.saved_renderer(settings),
               settings.value("interface", "modern"))
     # The startup guard runs first: a reset renderer choice makes the Direct3D 9 fallback moot.
     startup_notice: str = startup_guard.reset_after_failed_start(settings)

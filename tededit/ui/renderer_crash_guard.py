@@ -7,16 +7,24 @@ from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QSettings
 
-# Must match the setting and values main_window.create_terrain_view reads.
+# The renderer setting, shared by every reader (main_window.create_terrain_view, the menus, Modern Settings).
 RENDERER_KEY = "terrainRenderer"
 DIRECT3D9 = "Direct3D9"
 OPENGL = "OpenGL"
+# Used until the user picks one. Direct3D 9 runs the game's own shaders; OpenGL is the frozen fallback
+# that a missing DirectX runtime or a Direct3D 9 crash (below) switches to by itself.
+DEFAULT_RENDERER = DIRECT3D9
 LOCK_NAME = "direct3d9-running.lock"
 FALLBACK_NOTICE = ("TED-Edit closed unexpectedly last time while using the Direct3D 9 renderer, "
                    "so it is using OpenGL now. Choose Direct3D 9 in Settings to try it again.")
 
 # This process's hold on the lock while its Direct3D 9 view runs; None when it holds none.
 _running_lock: QLockFile | None = None
+
+
+def saved_renderer(settings: QSettings) -> str:
+    """The chosen renderer, or DEFAULT_RENDERER while the user has not picked one."""
+    return str(settings.value(RENDERER_KEY, DEFAULT_RENDERER))
 
 
 def _lock_path() -> Path:
@@ -34,7 +42,7 @@ def fall_back_if_direct3d9_crashed(settings: QSettings) -> str:
     """At startup, before any window reads the renderer: switch a Direct3D 9 choice to OpenGL
     when the last session to run Direct3D 9 died holding the lock. Returns the notice to show,
     or "" when nothing changed."""
-    if settings.value(RENDERER_KEY, OPENGL) != DIRECT3D9 or not _lock_path().exists():
+    if saved_renderer(settings) != DIRECT3D9 or not _lock_path().exists():
         return ""
     probe: QLockFile = _lock_file()
     # A live owner is another TED-Edit running Direct3D 9 right now, not a crash.

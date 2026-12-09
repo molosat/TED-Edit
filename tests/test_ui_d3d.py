@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from PySide6.QtWidgets import QWidget
 
 from tededit.d3d import renderer
@@ -21,13 +22,12 @@ class StubTerrainView(QWidget):
         pass  # MainWindow hands every new 3D view the layer focus rings
 
 
+@pytest.mark.shipped_renderer_default
 def test_renderer_default_and_missing_dll_fallback(app, monkeypatch):
     monkeypatch.setattr(main_window, "_create_opengl_terrain_view", StubTerrainView)
     monkeypatch.setattr(renderer, "DLL_PATH", Path("missing-phase0-tedrender.dll"))
     window = main_window.MainWindow()
-    assert window.settings.value("terrainRenderer", "OpenGL") == "OpenGL"
-    assert window.renderer_actions["OpenGL"].isChecked()
-    window.renderer_actions["Direct3D9"].trigger()
+    assert window.renderer_actions["Direct3D9"].isChecked()   # Direct3D 9 until the user picks one
     window.view_host.show_workspace("3d")
     assert not isinstance(window.terrain_view, D3DTerrainView)
     assert "OpenGL (approximate)" in window.statusBar().currentMessage()

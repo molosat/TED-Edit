@@ -6,11 +6,12 @@ from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import QMenu
 from ..camera_bookmarks import BOOKMARK_SLOTS, Bookmark
 from ..controllers.schema import Applicability, Command
+from ..controllers.session_controller import RENDERERS
 from ..controllers.view import OUTSIDE_DIM_LABEL
 from .object_menu import GROUP_COMMANDS, LAYER_MENU, SELECT_BY_MENU
 # Names tests patch on main_window are read as main_window.NAME so the patch reaches this code.
 # Import main_window first; this module is its mixin.
-from . import main_window
+from . import main_window, renderer_crash_guard
 
 # The QAction property holding the gating reason _show_gate_reason last wrote as a tooltip.
 GATE_TOOLTIP_PROPERTY = "gateTooltip"
@@ -355,21 +356,22 @@ class MainWindowMenus:
         self.renderer_actions = {}
         self.renderer_group = QActionGroup(self)
         self.renderer_group.setExclusive(True)
-        selected = self.settings.value("terrainRenderer", "OpenGL")
-        for key, text in (("OpenGL", "OpenGL (approximate)"),
-                          ("Direct3D9", "Direct3D 9 (game shaders, experimental)")):
+        selected: str = renderer_crash_guard.saved_renderer(self.settings)
+        known_renderers: tuple[str, ...] = tuple(key for key, _label in RENDERERS)
+        effective_renderer: str = selected if selected in known_renderers else renderer_crash_guard.DEFAULT_RENDERER
+        for key, text in RENDERERS:
             action = self._action(renderer_menu, text,
                                   self._choose_terrain_renderer)
             action.setData(key)
             action.setCheckable(True)
             self.renderer_group.addAction(action)
-            action.setChecked(key == selected or key == "OpenGL" and selected not in ("OpenGL", "Direct3D9"))
+            action.setChecked(key == effective_renderer)
             self.renderer_actions[key] = action
         self._command_action(settings_menu, "renderer.retry_3d")
         settings_interface = settings_menu.addMenu("Interface")
         settings_interface.addAction(self.command_actions["interface.legacy"])
         settings_interface.addAction(self.command_actions["interface.modern"])
-        self.controllers.session_controller.set("renderer", selected if selected in ("OpenGL", "Direct3D9") else "OpenGL")
+        self.controllers.session_controller.set("renderer", effective_renderer)
         variant = self.settings.value("themeVariant", "dark")
         self.controllers.session_controller.set("theme", variant if variant in ("dark", "light") else "dark")
         self._command_action(settings_menu, "settings.template_index")

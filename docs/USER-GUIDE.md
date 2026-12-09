@@ -15,10 +15,12 @@ correct the location, use **Settings > Game folder…** and select the game fold
 Use **Settings > Choose mod folder…** for your mod's textures and object types. TED-Edit reads these
 assets from your installation. If textures are unavailable, the terrain uses palette colours.
 
-**Settings > 3D renderer > Direct3D 9** uses the game's shaders. It requires the DirectX End-User
-Runtime (June 2010), which supplies `d3dx9_43.dll`. If the runtime is missing, the status bar reports
-the switch to OpenGL. Install the runtime with Microsoft's DirectX End-User Runtime web installer. The
-OpenGL view requires desktop OpenGL 3.3. You can still use **2D Map** if 3D fails to start.
+The 3D view uses **Direct3D 9** by default, which runs the game's own shaders. It requires the
+DirectX End-User Runtime (June 2010), which supplies `d3dx9_43.dll`. If the runtime is missing, the
+status bar reports the switch to OpenGL. Install the runtime with Microsoft's DirectX End-User Runtime
+web installer. If Direct3D 9 crashes TED-Edit, the next launch switches to OpenGL and tells you. To
+choose a renderer yourself, use **Settings > 3D renderer**. The OpenGL view is approximate and requires
+desktop OpenGL 3.3. You can still use **2D Map** if 3D fails to start.
 
 If you switch between mods, use **Settings > Profiles > Save settings as profile...** to store the
 current game folder, mod folder and test slot together. Choose a saved profile with **Profile** on the
