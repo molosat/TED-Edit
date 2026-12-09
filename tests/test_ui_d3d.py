@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from PySide6.QtWidgets import QWidget
 
 from tededit.d3d import renderer
@@ -13,6 +14,7 @@ from tededit.ui.d3d_view import D3DTerrainView
 from test_ui_smoke import app, isolated_settings, synthetic_model
 
 
+@pytest.mark.shipped_renderer_default
 def test_renderer_default_and_missing_dll_fallback(app, monkeypatch):
     monkeypatch.setattr(main_window, "_create_opengl_terrain_view", lambda parent: QWidget(parent))
     monkeypatch.setattr(renderer, "DLL_PATH", Path("missing-phase0-tedrender.dll"))

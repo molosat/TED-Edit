@@ -204,6 +204,21 @@ def isolated_session_state(isolated_profile, tmp_path_factory):
     isolated_profile.renew(root / "idle")
 
 
+@pytest.fixture(autouse=True)
+def offscreen_opengl_default(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offscreen windows start on OpenGL until a test picks a renderer.
+
+    The offscreen platform cannot present Direct3D 9, and most offscreen tests
+    build a window from a blank settings file while stubbing the task runner;
+    the shipped Direct3D 9 default made those windows start the native view's
+    terrain-prep task (MainWindow._prepare_terrain_scene) they never expected.
+    Native runs keep the shipped default."""
+    if not _offscreen_platform() or "shipped_renderer_default" in request.keywords:
+        return
+    from tededit.ui import renderer_crash_guard
+    monkeypatch.setattr(renderer_crash_guard, "DEFAULT_RENDERER", renderer_crash_guard.OPENGL)
+
+
 def reset_input_state():
     """Release any keyboard modifier or mouse button Qt still records as
     held (process-wide: QGuiApplication.keyboardModifiers(),
@@ -451,6 +466,10 @@ def pytest_configure(config):
         "markers",
         "native_timing: a native test that asserts a timing gate (thread CPU, a wall budget or a rate); "
         "tools/run_natives.py runs these serially on a quiet machine, after the behaviour tier")
+    config.addinivalue_line(
+        "markers",
+        "shipped_renderer_default: an offscreen test that keeps the shipped Direct3D 9 default "
+        "instead of offscreen_opengl_default's OpenGL")
 
 
 def _offscreen_platform():
