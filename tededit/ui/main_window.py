@@ -136,7 +136,7 @@ def create_terrain_view(parent):
     from PySide6.QtGui import QGuiApplication
     settings = getattr(parent, "settings", None) or QSettings("tededit", "tededit")
     reason = ""
-    if settings.value("terrainRenderer", "OpenGL") == "Direct3D9":
+    if settings.value(renderer_crash_guard.RENDERER_KEY, renderer_crash_guard.DEFAULT_RENDERER) == "Direct3D9":
         try:
             from ..d3d.renderer import load_dll
             load_dll()
@@ -1644,7 +1644,7 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
             return
         view = self.terrain_view
         native = (hasattr(view, "raw_texture_slots") if view is not None
-                  else self.settings.value("terrainRenderer", "OpenGL") == "Direct3D9")
+                  else self.settings.value(renderer_crash_guard.RENDERER_KEY, renderer_crash_guard.DEFAULT_RENDERER) == "Direct3D9")
         if not native:
             return
         from ..d3d.scene import prepare_terrain
@@ -4666,7 +4666,7 @@ class MainWindow(MainWindowMenus, MainWindowLoading, MainWindowThumbnails, QMain
         session = self.controllers.session_controller
         if name == "tool":
             self._tool_changed()
-        elif name == "renderer" and session.get("renderer") != self.settings.value("terrainRenderer", "OpenGL"):
+        elif name == "renderer" and session.get("renderer") != self.settings.value(renderer_crash_guard.RENDERER_KEY, renderer_crash_guard.DEFAULT_RENDERER):
             self.set_terrain_renderer(session.get("renderer"))   # chosen in the Modern Settings entry
         elif name == "theme":
             from .theme import set_default_variant

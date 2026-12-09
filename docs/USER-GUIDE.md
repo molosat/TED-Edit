@@ -1099,11 +1099,13 @@ Launch `TED-Edit.exe` from that folder. You can also give it a map path:
 The package includes Python and the libraries the application needs.
 You don't need a separate Python installation to run it.
 
-**Settings > 3D renderer > Direct3D 9** draws the map with the game's own
-shaders. It needs the DirectX End-User Runtime (June 2010), which provides
-`d3dx9_43.dll`; most machines with the game installed already have it. If it
-is missing, TED-Edit uses the OpenGL renderer and says so in the status bar.
-Install the runtime from Microsoft's DirectX End-User Runtime web installer.
+The 3D view uses **Direct3D 9** by default, which draws the map with the
+game's own shaders. It needs the DirectX End-User Runtime (June 2010), which
+provides `d3dx9_43.dll`; most machines with the game installed already have it.
+If it is missing, TED-Edit uses the OpenGL renderer and says so in the status
+bar. Install the runtime from Microsoft's DirectX End-User Runtime web
+installer. If Direct3D 9 crashes TED-Edit, the next launch switches to OpenGL
+and tells you. To choose a renderer yourself, use **Settings > 3D renderer**.
 
 ### The Legacy interface
 
@@ -1709,8 +1711,8 @@ markers. The passability overlay can also be shown there.
 - Press `R` while the 3D view has focus to reset its navigation camera.
 
 Use the 2D view for terrain and object editing gestures.
-The 3D view requires desktop OpenGL 3.3. If it can't start, the tab reports
-the problem and the 2D map remains available.
+The OpenGL 3D view is approximate and requires desktop OpenGL 3.3. If the 3D
+view can't start, the tab reports the problem and the 2D map remains available.
 
 ### Game camera
 

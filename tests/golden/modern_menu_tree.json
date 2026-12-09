@@ -1206,12 +1206,12 @@
       "visible": true
      },
      {
-      "text": "Direct3D 9 (game shaders, experimental)",
+      "text": "Direct3D 9 (game shaders)",
       "data": "Direct3D9",
       "shortcuts": [],
       "checkable": true,
       "icon_null": true,
-      "status_tip": "Direct3D 9 (game shaders, experimental)",
+      "status_tip": "Direct3D 9 (game shaders)",
       "visible": true
      }
     ]

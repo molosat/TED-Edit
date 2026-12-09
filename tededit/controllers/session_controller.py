@@ -13,6 +13,7 @@ from PySide6.QtCore import Signal
 
 from .. import kernel, symmetry
 from ..protection import protection_confirm
+from ..ui.renderer_crash_guard import DEFAULT_RENDERER
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -30,7 +31,7 @@ EXPORT_LOBBY_PREVIEW_REASON = "Open a land or space map saved on disk"
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 RENDERERS = (("OpenGL", "OpenGL (approximate)"),
-             ("Direct3D9", "Direct3D 9 (game shaders, experimental)"))
+             ("Direct3D9", "Direct3D 9 (game shaders)"))
 
 
 def _doc(controller: SessionController) -> MapDocument | None:
@@ -250,7 +251,7 @@ class SessionController(ToolController):
 
         Setting("autosave_minutes", int, 10, "Autosave", "Settings", 2, state_source=StateSource.SESSION,
                 choices=tuple((m, f"Every {m} minutes" if m else "Off") for m in AUTOSAVE_MINUTES)),
-        Setting("renderer", str, "OpenGL", "3D renderer", "Settings", 3, state_source=StateSource.SESSION,
+        Setting("renderer", str, DEFAULT_RENDERER, "3D renderer", "Settings", 3, state_source=StateSource.SESSION,
                 choices=RENDERERS, modern=True),
         # Decision 12 (D16): the modifiers held with viewport focus ("SHIFT",
         # "CTRL", "SHIFT CTRL" or ""), published by the viewport input and
